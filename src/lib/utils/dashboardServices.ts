@@ -224,6 +224,13 @@ type DashboardServicesOptions = {
   isOnPrem?: boolean;
   /** Plan limits are active on this deployment. Services marked `requiresPlanUsage` are hidden unless true. */
   planUsageEnabled?: boolean;
+  /**
+   * Service ids switched off for this tenant (`CONSOLE_DISABLED_SERVICES`, `CONSOLE_ENABLED_SERVICES` or the license
+   * `services` claim, dependents included: see `getDisabledServices`). An entry whose own id, permission gate or
+   * enterprise module is named here is not offered, and the service reads as 'none' for the pages that sit inside
+   * another service's menu. The Services home entry is never hidden.
+   */
+  disabledServices?: readonly string[];
 };
 
 /**
@@ -232,10 +239,12 @@ type DashboardServicesOptions = {
  * role-based level.
  */
 function serviceLevelOf(
-  options: Pick<DashboardServicesOptions, 'role' | 'servicePermissions' | 'effectivePermissions'>,
+  options: Pick<DashboardServicesOptions, 'role' | 'servicePermissions' | 'effectivePermissions' | 'disabledServices'>,
   id: PermissionService,
 ): ServicePermissionLevel {
-  const { role = 'user', servicePermissions = {}, effectivePermissions = null } = options;
+  const { role = 'user', servicePermissions = {}, effectivePermissions = null, disabledServices } = options;
+  // A switched-off service is nobody's to use, whatever the role or the engine says.
+  if (disabledServices?.includes(id)) return 'none';
   return effectivePermissions?.[id] ?? getEffectiveServicePermission({ role, servicePermissions }, id);
 }
 
@@ -245,7 +254,7 @@ function serviceLevelOf(
  * service entry to be offered by, with the same level the services are judged by.
  */
 export function canUseDashboardService(
-  options: Pick<DashboardServicesOptions, 'role' | 'servicePermissions' | 'effectivePermissions'>,
+  options: Pick<DashboardServicesOptions, 'role' | 'servicePermissions' | 'effectivePermissions' | 'disabledServices'>,
   id: PermissionService,
 ): boolean {
   return serviceLevelOf(options, id) !== 'none';
@@ -256,7 +265,7 @@ export function canUseDashboardService(
  * the services are judged by. A picker offers "+ New …" only then; the gates still decide the request.
  */
 export function canWriteDashboardService(
-  options: Pick<DashboardServicesOptions, 'role' | 'servicePermissions' | 'effectivePermissions'>,
+  options: Pick<DashboardServicesOptions, 'role' | 'servicePermissions' | 'effectivePermissions' | 'disabledServices'>,
   id: PermissionService,
 ): boolean {
   const level = serviceLevelOf(options, id);
@@ -271,9 +280,11 @@ export function getDashboardServices(
     servicesHomeOnly = false,
     isOnPrem = false,
     planUsageEnabled = false,
+    disabledServices = [],
   } = options;
 
   const levelOf = (id: PermissionService): ServicePermissionLevel => serviceLevelOf(options, id);
+  const switchedOff = (id: string | undefined) => id !== undefined && disabledServices.includes(id);
 
   return DASHBOARD_SERVICE_DEFINITIONS.filter((service) => {
     if (service.requiresOnPrem && !isOnPrem) return false;
@@ -283,6 +294,9 @@ export function getDashboardServices(
     const gate = (service.permission ?? service.id) as PermissionService;
 
     if (service.id !== 'services-home') {
+      // Switched off by the deployment or the license: the entry itself, the service that gates it, or
+      // the enterprise module that provides it.
+      if (switchedOff(service.id) || switchedOff(gate) || switchedOff(service.enterpriseModule)) return false;
       if (levelOf(gate) === 'none') return false;
     }
 

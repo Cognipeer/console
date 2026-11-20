@@ -480,6 +480,8 @@ For the full changelog, see [docs/changelog.md](docs/changelog.md). Released ver
   `403 service_disabled` (or `402 service_not_licensed`), and realtime, schedulers and runtime paths skip it. Pages that
   read several services leave the off one out, and scheduled runs that fall due while agents are off stay scheduled.
   The License page lists each service as on or off, with the reason.
+- The dashboard menu, the Services home, the launcher and the command palette leave out a switched-off service (and
+  the pages that sit in another service's menu, such as Webhooks), instead of offering a page that answers 403.
 
 ### Browsers through the MCP module
 

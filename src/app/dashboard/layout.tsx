@@ -12,6 +12,7 @@ import { collectAccessibleProjectIds } from '@/lib/services/projects/accessibleP
 import { isSupportEntryPointEnabled } from '@/lib/services/support/supportHandoff';
 import { LicenseManager } from '@/lib/license/license-manager';
 import { resolveLiveLicenseForTenant } from '@/lib/license/tenantLicense';
+import { getDisabledServices } from '@/lib/services/availability/serviceAvailability';
 
 interface DashboardRouteLayoutProps {
   children: ReactNode;
@@ -87,12 +88,23 @@ export default async function DashboardRouteLayout({ children }: DashboardRouteL
     }
   })();
 
+  // The services this deployment or the tenant's license switched off (the same answer the API gate
+  // refuses them by): the menus leave them out. Unknown (lookup failed) switches nothing off.
+  const disabledServices = await (async () => {
+    try {
+      return [...(await getDisabledServices(tenantId)).keys()];
+    } catch {
+      return [];
+    }
+  })();
+
   return (
     <DashboardLayout
       supportEnabled={isSupportEntryPointEnabled()}
       isOnPrem={getConfig().deployment.isOnPrem}
       planUsageEnabled={planLimitsActive()}
       enterpriseLicensed={enterpriseLicensed}
+      disabledServices={disabledServices}
       docsBaseUrl={getConfig().docs.baseUrl}
       user={{
         name: user.name || (email ? email.split('@')[0] : 'Account'),

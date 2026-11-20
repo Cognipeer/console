@@ -58,6 +58,9 @@ export const SETTINGS_NAV_GROUPS: ReadonlyArray<{ sectionKey: string; ids: reado
   { sectionKey: 'settingsPlatform', ids: ['automations', 'cluster', 'license', 'usage'] },
 ];
 
+/** Stable default for `disabledServices`, so the menu is not rebuilt on every render when nothing is switched off. */
+const NO_DISABLED_SERVICES: readonly string[] = [];
+
 /** Display order of the Settings section items in the left nav. */
 export const SETTINGS_NAV_ORDER: string[] = SETTINGS_NAV_GROUPS.flatMap((group) => [...group.ids]);
 
@@ -89,6 +92,8 @@ interface DashboardLayoutProps {
   planUsageEnabled?: boolean;
   /** Whether the tenant holds an active ENTERPRISE license; undefined when it could not be read. */
   enterpriseLicensed?: boolean;
+  /** Service ids switched off for the tenant (CONSOLE_*_SERVICES, license claim): left out of the menus. */
+  disabledServices?: readonly string[];
   /** Root of the docs site the docs panel and the docs links open (DOCS_BASE_URL). */
   docsBaseUrl?: string;
   user?: {
@@ -102,7 +107,7 @@ interface DashboardLayoutProps {
   };
 }
 
-export default function DashboardLayout({ children, supportEnabled = false, isOnPrem = false, planUsageEnabled = false, enterpriseLicensed, docsBaseUrl: configuredDocsBaseUrl, user }: DashboardLayoutProps) {
+export default function DashboardLayout({ children, supportEnabled = false, isOnPrem = false, planUsageEnabled = false, enterpriseLicensed, disabledServices = NO_DISABLED_SERVICES, docsBaseUrl: configuredDocsBaseUrl, user }: DashboardLayoutProps) {
   const router = useRouter();
   const { push: navigate } = useNavigationFeedback();
   const pathname = usePathname() ?? '';
@@ -199,18 +204,18 @@ export default function DashboardLayout({ children, supportEnabled = false, isOn
   const canUseService = useCallback(
     (service: PermissionService) =>
       canUseDashboardService(
-        { role: defaultUser.role, servicePermissions: defaultUser.servicePermissions, effectivePermissions },
+        { role: defaultUser.role, servicePermissions: defaultUser.servicePermissions, effectivePermissions, disabledServices },
         service,
       ),
-    [defaultUser.role, defaultUser.servicePermissions, effectivePermissions],
+    [defaultUser.role, defaultUser.servicePermissions, effectivePermissions, disabledServices],
   );
   const canWriteService = useCallback(
     (service: PermissionService) =>
       canWriteDashboardService(
-        { role: defaultUser.role, servicePermissions: defaultUser.servicePermissions, effectivePermissions },
+        { role: defaultUser.role, servicePermissions: defaultUser.servicePermissions, effectivePermissions, disabledServices },
         service,
       ),
-    [defaultUser.role, defaultUser.servicePermissions, effectivePermissions],
+    [defaultUser.role, defaultUser.servicePermissions, effectivePermissions, disabledServices],
   );
 
   const allowedServices = useMemo(
@@ -222,8 +227,9 @@ export default function DashboardLayout({ children, supportEnabled = false, isOn
         effectivePermissions,
         isOnPrem,
         planUsageEnabled,
+        disabledServices,
       }),
-    [defaultUser.role, defaultUser.servicePermissions, effectivePermissions, isTenantAdmin, isOnPrem, planUsageEnabled],
+    [defaultUser.role, defaultUser.servicePermissions, effectivePermissions, isTenantAdmin, isOnPrem, planUsageEnabled, disabledServices],
   );
 
   const settingsServices = useMemo(
