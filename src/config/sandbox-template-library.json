@@ -5,7 +5,7 @@
       "key": "multi-base",
       "name": "Cognipeer Sandbox (Python · Node · git)",
       "description": "Single batteries-included image: Python 3.12, Node.js 22, git, curl/wget, jq, ripgrep, build tools. Good default for most agent work. Add your own template for anything special.",
-      "baseImage": "cognipeer/sandbox-base:latest",
+      "baseImage": "cognipeer.azurecr.io/cognipeer-sandbox-base:v1.0.0",
       "runtime": "multi",
       "isolation": "runc",
       "resources": {},
