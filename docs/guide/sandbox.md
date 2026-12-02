@@ -123,7 +123,7 @@ A live browser of the container filesystem (served through the in-container tool
 - **Seed defaults** idempotently loads the built-in library (Python, Node, data-science, web, and the multi-runtime `cognipeer/sandbox-base` image).
 - Each row has **Edit** (update the recipe in place — the `key` stays fixed since other config resolves the template by it) and **Delete**.
 
-The **multi-base** template uses `cognipeer/sandbox-base:latest`, which bundles the toolbox/agent so the container stays alive and supports terminals, the filesystem browser, and git operations out of the box.
+The **multi-base** template uses `cognipeer.azurecr.io/cognipeer-sandbox-base:v1.0.0`, which bundles the toolbox/agent so the container stays alive and supports terminals, the filesystem browser, and git operations out of the box.
 
 ## Volumes & snapshots
 
