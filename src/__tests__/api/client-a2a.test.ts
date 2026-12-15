@@ -82,6 +82,7 @@ vi.mock('@/lib/services/agents/agentService', () => ({
   executeAgentChat: vi.fn(),
   createConversation: vi.fn(),
   getConversationById: vi.fn(),
+  getConversationMessage: vi.fn(),
   deleteConversation: vi.fn(),
 }));
 
@@ -93,6 +94,7 @@ import {
   executeAgentChat,
   getAgentByKey,
   getConversationById,
+  getConversationMessage,
 } from '@/lib/services/agents/agentService';
 import { clientA2aApiPlugin } from '@/server/api/plugins/client-a2a';
 import * as spendLimits from '@/lib/services/agents/agentSpendLimits';
@@ -144,6 +146,11 @@ async function buildApp() {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  // The message store, as the tests describe a conversation: the `messages` of the conversation they return, by place.
+  mockFn(getConversationMessage).mockImplementation(async (tenantDbName: string, conversationId: string, seq: number) => {
+    const conversation = (await getConversationById(tenantDbName, conversationId)) as unknown as { messages?: unknown[] } | null;
+    return (conversation?.messages?.[seq] ?? null) as never;
+  });
   mockFn(requireApiTokenFromHeader).mockResolvedValue(AUTH_CTX);
   limits.override = null;
   queuedStart.run = null;

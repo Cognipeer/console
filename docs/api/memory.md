@@ -106,7 +106,7 @@ GET /api/client/v1/memory/stores/:storeKey/memories?scope=user&scopeId=user-123&
 | `tags` | Comma-separated tag filter |
 | `status` | Filter by status (active, archived, expired) |
 | `search` | Full-text search in content |
-| `limit` | Page size (default 50) |
+| `limit` | Page size (default 50). A value below 1 is refused with 400. |
 | `skip` | Offset for pagination |
 
 ### Get Memory

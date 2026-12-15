@@ -18,9 +18,19 @@ const log = createLogger('limits:tenant');
 
 type StoredLicense = { licenseId?: string | null; licenseKey?: string | null; licensePayload?: unknown; licenseStatus?: string };
 
+/**
+ * Whether the tenant row holds a license payload. An empty object is none: SQLite creates a tenant with
+ * `licensePayload: {}` where MongoDB leaves the field out, and a license reset writes null.
+ */
+function hasLicensePayload(payload: unknown): boolean {
+  if (payload === null || payload === undefined) return false;
+  if (typeof payload === 'object') return Object.keys(payload).length > 0;
+  return Boolean(payload);
+}
+
 /** A stored license (not the 'FREE' placeholder new and reset tenants carry) that grants no plan. */
 function licenseLapsed(tenant: StoredLicense, license: { status?: string; licenseType?: string; plan?: unknown }): boolean {
-  const stored = Boolean(tenant.licenseKey || tenant.licensePayload || (tenant.licenseId && tenant.licenseId !== 'FREE'))
+  const stored = Boolean(tenant.licenseKey || hasLicensePayload(tenant.licensePayload) || (tenant.licenseId && tenant.licenseId !== 'FREE'))
     || tenant.licenseStatus === 'expired' || tenant.licenseStatus === 'invalid';
   if (!stored || license.plan) return false;
   return license.status !== 'active' || license.licenseType !== 'FREE';
@@ -74,6 +84,7 @@ export function limitsFromPlanClaim(
     seats: { ...(claim.seats ?? {}) },
     sandboxMaxSize: limits.sandboxMaxSize ? { ...limits.sandboxMaxSize } : undefined,
     realtimeMaxSessionMinutes: limits.realtimeMaxSessionMinutes,
+    ...(limits.retention ? { retention: { ...limits.retention } } : {}),
     credits: {
       includedPerMonth: claim.credits?.includedPerMonth,
       ...(claim.credits?.usdPerCredit !== undefined ? { usdPerCredit: claim.credits.usdPerCredit } : {}),

@@ -34,5 +34,8 @@ export class NullCacheProvider implements CacheProvider {
   releaseLock(key: string, token: string): Promise<void> {
     return this.local.releaseLock(key, token);
   }
+  extendLock(key: string, token: string, ttlSeconds: number): Promise<boolean> {
+    return this.local.extendLock(key, token, ttlSeconds);
+  }
   async destroy(): Promise<void> { await this.local.destroy(); }
 }

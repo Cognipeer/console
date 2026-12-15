@@ -65,7 +65,9 @@ export async function registerThisNode(): Promise<INodeRecord> {
     tags: cfg.node.tags,
     status: 'online',
     startedAt: new Date(),
-    version: readPackageVersion(),
+    // The release the image was built as (CONSOLE_VERSION), the version the diagnostics summary shows. Outside a
+    // released image there is none, and app/package.json's placeholder stands in.
+    version: cfg.build?.version || readPackageVersion(),
     hostname: os.hostname(),
     pid: process.pid,
   });

@@ -1,5 +1,4 @@
 import type {
-  IMcpAegisConfig,
   IMcpAuthConfig,
   IMcpExposureConfig,
   IMcpGuardrailConfig,
@@ -10,10 +9,22 @@ import type {
   McpAuthType,
   McpSourceType,
   IResourceAccessList,
-  IAgentResourceOwner,
+  IMcpServerOwner,
 } from '@/lib/database';
 import type { SpecFormatHint } from '@/lib/services/specImport';
 import type { IMcpCompositeMemberSummary } from './composite';
+import type { McpRateLimits } from './rateLimitRules';
+
+/**
+ * What a create or update may send for `exposure`. A field left out keeps the stored value (update) or takes the
+ * default (create): both protocols, the API-token access mode, header authentication off. `headerAuth: null` clears
+ * the setting; a name may be left out when switching off or re-enabling a remembered one.
+ */
+export interface McpExposureInput {
+  protocols?: IMcpExposureConfig['protocols'];
+  accessMode?: IMcpExposureConfig['accessMode'];
+  headerAuth?: { enabled: boolean; headerName?: string } | null;
+}
 
 // ── View types ──────────────────────────────────────────────────────────
 
@@ -28,6 +39,10 @@ export interface McpServerView {
   tools: IMcpTool[];
   /** Tool names hidden from callers (tools/list, agents, execute). */
   disabledTools: string[];
+  /** The stored `trustServerHints` setting (absent: the server was created before the setting existed). */
+  trustServerHints?: boolean;
+  /** Effective trust in the server's own hints (`serverHintsTrusted`): what agents and `tools/list` act on. */
+  hintsTrusted: boolean;
   /** Operator overrides for the hints advertised in `tools/list`, keyed by tool name. */
   toolAnnotations?: Record<string, IMcpToolAnnotations>;
   /** Operator-authored tool descriptions, keyed by tool name. */
@@ -36,8 +51,18 @@ export interface McpServerView {
   toolNames?: Record<string, string>;
   /** Operator-authored MCP `instructions`; served instead of `discoveredInstructions` when set. */
   instructions?: string;
-  /** The instructions the source supplied at its last discovery (upstream, provider or composite members). */
+  /** Rate limits on the server's tool calls (absent when none are set). */
+  rateLimits?: McpRateLimits;
+  /** Whether the limits count across all nodes (`cluster`, RATE_LIMIT_PROVIDER=redis) or on each node alone. */
+  rateLimitCounting: 'cluster' | 'node';
+  /**
+   * The instructions the source supplied at its last discovery (upstream, provider or composite members). For a server
+   * whose tools come from outside Console this is the APPROVED text: what the upstream sent since waits in
+   * `instructionsReview` and is not served.
+   */
   discoveredInstructions?: string;
+  /** Instructions an upstream sent that wait for an operator's approval (absent: none). */
+  instructionsReview?: McpInstructionsReviewView;
   /** sourceType 'composite' only: cached display summary of each member. */
   members?: IMcpCompositeMemberSummary[];
   toolsDiscoveredAt?: Date;
@@ -50,10 +75,11 @@ export interface McpServerView {
   exposure: IMcpExposureConfig;
   /** Who may use the server's tools in an agent run (always present: a record without a list reads as `all`). */
   access: IResourceAccessList;
-  /** The agent the server belongs to, when it was created inside that agent (`IAgentResourceOwner`). */
-  owner?: IAgentResourceOwner;
-  /** @deprecated Legacy shield binding; still returned so an un-deployed UI keeps rendering. */
-  aegis?: IMcpAegisConfig;
+  /**
+   * The agent the server belongs to, when it was created inside that agent (`IAgentResourceOwner`), or the person
+   * who added it in a portal (`IPersonResourceOwner`).
+   */
+  owner?: IMcpServerOwner;
   /** Guardrail binding evaluated at `tool.pre` / `tool.post`. */
   guardrail?: IMcpGuardrailConfig;
   status: string;
@@ -65,6 +91,22 @@ export interface McpServerView {
   updatedBy?: string;
   createdAt?: Date;
   updatedAt?: Date;
+}
+
+/**
+ * The instructions text waiting for review, as a view shows it. The text itself, and the excerpts of the findings
+ * (parts of it), are present only for a caller who may edit the server (`locators: 'full'`).
+ */
+export interface McpInstructionsReviewView {
+  reason: 'new' | 'changed' | 'scan';
+  /** What a decision names (`toolReview.instructions.hash`). */
+  hash: string;
+  detectedAt: string;
+  /** Length of the pending text. */
+  chars: number;
+  findings: Array<{ rule: string; severity: 'high' | 'medium' | 'low'; field: string; excerpt?: string }>;
+  /** The pending text (writers only). */
+  text?: string;
 }
 
 export interface McpRequestLogView {
@@ -114,21 +156,20 @@ export interface CreateMcpServerInput {
   internalConfig?: InternalMcpConfigInput;
   /** Member MCP servers to republish (sourceType 'composite'). */
   compositeConfig?: CompositeConfigInput;
-  exposure?: IMcpExposureConfig;
+  exposure?: McpExposureInput;
   /** Custom public-URL path segment (default: a random unguessable slug). Only
    *  meaningful once exposure.accessMode is 'public'; must be unique tenant-wide. */
   endpointSlug?: string;
-  /** @deprecated Legacy shield binding. Accepted for one release; `guardrail` wins. */
-  aegis?: IMcpAegisConfig;
   /** The guardrail that evaluates this server's tool calls; its own mode applies (omit = unguarded). */
   guardrail?: IMcpGuardrailConfig;
   /** Who may use the server's tools in an agent run (omit = everyone who can run the agent). */
   access?: IResourceAccessList;
   /**
-   * The agent the new server belongs to (`IAgentResourceOwner`). Set by the route once it has checked the agent;
-   * fixed for the server's life (an update never changes it).
+   * The agent the new server belongs to (`IAgentResourceOwner`), or the person adding it in a portal
+   * (`IPersonResourceOwner`). Set by the route once it has checked the agent / the person; fixed for the server's life
+   * (an update never changes it).
    */
-  owner?: IAgentResourceOwner;
+  owner?: IMcpServerOwner;
 }
 
 /** Which internal capability backs the server, and its instance + settings. */
@@ -168,11 +209,9 @@ export interface UpdateMcpServerInput {
   internalConfig?: InternalMcpConfigInput;
   /** Full replacement member list (sourceType 'composite'). */
   compositeConfig?: CompositeConfigInput;
-  exposure?: IMcpExposureConfig;
+  exposure?: McpExposureInput;
   /** Rename the server's public-URL path segment; must be unique tenant-wide. */
   endpointSlug?: string;
-  /** @deprecated Legacy shield binding. Accepted for one release; `guardrail` wins. */
-  aegis?: IMcpAegisConfig;
   /** The guardrail that evaluates this server's tool calls; its own mode applies (`{ mode: 'off' }` clears it). */
   guardrail?: IMcpGuardrailConfig;
   /** Full replacement of who may use the server's tools in an agent run. */
@@ -188,8 +227,15 @@ export interface UpdateMcpServerInput {
   toolDescriptions?: Record<string, string | null>;
   /** Partial patch of per-tool name overrides, keyed by real tool name (null/empty restores the discovered name). */
   toolNames?: Record<string, string | null>;
+  /** Full replacement of the server's rate limits (null removes them). Not for a composite server. */
+  rateLimits?: McpRateLimits | null;
   /** PII policy whose round trip protects this server's tool calls (null turns it off). */
   piiProtection?: { policyKey: string } | null;
+  /**
+   * Trust the server's own read-only hints (remote and stdio servers). Turning it on needs MCP admin (the route
+   * checks); turning it off needs write.
+   */
+  trustServerHints?: boolean;
   /** Full replacement list of tools that receive real values instead of PII tokens. */
   piiPassthroughTools?: string[];
   /** What an upstream change to a tool definition does: wait for approval, or only notify. */
@@ -206,6 +252,12 @@ export interface UpdateMcpServerInput {
   toolReview?: {
     approve?: Array<string | { name: string; hash: string }>;
     reject?: Array<string | { name: string; hash: string }>;
+    /**
+     * Approve or reject the `instructions` an upstream sent that wait for review. Always bound to the hash of the text
+     * the reviewer saw (`instructionsReview.hash`): a text that changed since keeps waiting and the decision is refused.
+     * Rejecting keeps the approved text and does not raise the rejected one again.
+     */
+    instructions?: { decision: 'approve' | 'reject'; hash: string };
   };
   /** Operator-authored MCP `instructions` (null/empty falls back to what the source supplies). */
   instructions?: string | null;

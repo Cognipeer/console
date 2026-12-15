@@ -2,8 +2,11 @@ import crypto from 'crypto';
 import { modelMaxOutputTokens } from '@/lib/services/models/outputLimits';
 import { AGENT_REASONING_OVERRIDE } from '@/lib/services/models/reasoning';
 import { createLogger } from '@/lib/core/logger';
-import { abortErrorFrom, withResilience, type RetryConfig } from '@/lib/core/resilience';
-import { fireAndForget } from '@/lib/core/asyncTask';
+import { abortErrorFrom, RequestTimeoutError, withResilience, type RetryConfig } from '@/lib/core/resilience';
+import { getConfig } from '@/lib/core/config';
+import { OcrJobFailedError, OcrSubmissionUnknownError, type OcrJob } from '@/lib/providers/domains/ocr';
+import { trackAcceptedRead } from './acceptedReads';
+import { criticalFireAndForget, fireAndForget } from '@/lib/core/asyncTask';
 
 const logger = createLogger('inference');
 import { IModel } from '@/lib/database';
@@ -22,11 +25,12 @@ import type {
   OcrExtractInput,
   OcrResult,
   ImageGenerateInput,
+  ImageEditInput,
 } from '@/lib/providers';
 import { providerRegistry } from '@/lib/providers';
 import type { UsageAttribution } from '@/lib/services/usage/usageEvents';
 import { shadowInternalLlmUsage } from '@/lib/quota/shadowLlmQuota';
-import { InvalidRequestError, UpstreamRequestError } from '@/lib/providers/contracts/upstreamError';
+import { InvalidRequestError, ModelNotFoundError, UpstreamRequestError } from '@/lib/providers/contracts/upstreamError';
 import { isPlanLimitError } from '@/lib/limits/errors';
 import {
   TTS_PCM_SAMPLE_RATE,
@@ -36,6 +40,9 @@ import {
 } from '@/lib/providers/contracts/audioStream';
 import { getModelByKey } from './modelService';
 import { listReplicas, modelForReplica, primaryReplicaModel, replicaBreakerKey, shouldTryNextReplica } from './replicaPool';
+import { estimateAudioSeconds } from './audioDuration';
+import { estimateDocumentPages } from './documentPages';
+import { ManagedProviderError } from '@/lib/services/providers/managedProviderErrors';
 import {
   openAIStreamRoleChunk,
   openAIStreamStopChunk,
@@ -59,6 +66,14 @@ import {
 import { executeModelCall, MANAGED_CONFIG_STATUSES } from './gatewayCore';
 import { sanitizeForLogging } from './gatewayRequest';
 import type { ModelCallInput, ModelCallOutcome } from './gatewayTypes';
+import {
+  DEVICE_MODEL_DRIVER,
+  currentServed,
+  deviceCallResilience,
+  getDeviceModelRouter,
+  type DeviceInferenceModality,
+} from '@/enterprise/device-models';
+import { DeviceModelUnavailableError } from './deviceModelErrors';
 
 // The pieces the chat pipeline is made of live in their own modules; they stay
 // importable from here, where every caller has always found them.
@@ -356,7 +371,7 @@ function sseStream(outcome: ModelCallOutcome, hangUp: AbortController): Readable
 
 
 function modelNotFound(modelKey: string): Error {
-  return new Error(`Model with key ${modelKey} not found`);
+  return new ModelNotFoundError(modelKey);
 }
 
 interface ModelCallTarget {
@@ -380,6 +395,25 @@ async function loadServingModel(
   const model = primaryReplicaModel(loaded);
   ensureCategory?.(model);
   return model;
+}
+
+/**
+ * A personal-device model (provider driver `device`) is answered by the device router: it picks the caller's device,
+ * retries, and falls back to another model, calling `run` with the model to use. Null when `model` is no device
+ * model, or when the call is already one of the router's own tries (`currentServed()`); the caller goes on.
+ * A device model with no router registered fails clearly (400 `model_unavailable`).
+ */
+function deviceModelRoute<T>(
+  model: IModel,
+  params: { tenantDbName: string; modality: DeviceInferenceModality; signal?: AbortSignal },
+  run: (model: IModel) => Promise<T>,
+): Promise<T> | null {
+  const router = getDeviceModelRouter();
+  if (router?.handlesModel(model) && !currentServed()) {
+    return router.route({ tenantDbName: params.tenantDbName, model, modality: params.modality, signal: params.signal, run });
+  }
+  if (!router && model.providerDriver === DEVICE_MODEL_DRIVER) throw new DeviceModelUnavailableError(model.key);
+  return null;
 }
 
 /** The provider runtime that serves `model` (a replica copy of a model when one serves it). */
@@ -421,7 +455,7 @@ function domainRuntimeConfig(model: IModel) {
 const MANAGED_MODEL_UNAVAILABLE = 'This model is not available right now.';
 
 /**
- * A managed embedding failure reaches the caller as a generic message that keeps only the status: the raw text can
+ * A managed embedding (or transcription) failure reaches the caller as a generic message that keeps only the status: the raw text can
  * quote the operator's endpoint, deployment or vendor. Our own refusals (plan limits, bad requests, a caller's abort)
  * are untouched.
  */
@@ -433,6 +467,18 @@ function managedEmbeddingError(error: unknown, signal?: AbortSignal): unknown {
   return new UpstreamRequestError('Managed model provider request failed.', status >= 400 && status < 600 ? status : 502);
 }
 
+/** What `handleEmbeddingRequest` returns: the OpenAI-shaped list, the latency and the request id. */
+export interface EmbeddingOutcome {
+  response: {
+    object: 'list';
+    data: Array<{ object: 'embedding'; index: number; embedding: number[] }>;
+    model: string;
+    usage: { prompt_tokens: number; total_tokens: number };
+  };
+  latencyMs: number;
+  requestId: string;
+}
+
 export async function handleEmbeddingRequest(params: {
   tenantDbName: string;
   modelKey: string;
@@ -440,7 +486,7 @@ export async function handleEmbeddingRequest(params: {
   body: EmbeddingRequestBody;
   /** Cancels the upstream embedding call (e.g. the agent turn was stopped). */
   signal?: AbortSignal;
-}) {
+}): Promise<EmbeddingOutcome> {
   const { tenantDbName, modelKey, projectId, body, signal } = params;
 
   if (!body?.input) {
@@ -452,6 +498,10 @@ export async function handleEmbeddingRequest(params: {
 
   const loaded = await getModelByKey(tenantDbName, modelKey, projectId);
   if (!loaded) throw modelNotFound(modelKey);
+
+  const viaDevice = deviceModelRoute(loaded, { tenantDbName, modality: 'embedding', signal }, (m) =>
+    handleEmbeddingRequest({ ...params, modelKey: m.key }));
+  if (viaDevice) return viaDevice;
 
   ensureEmbeddingModel(loaded);
 
@@ -533,7 +583,7 @@ export async function handleEmbeddingRequest(params: {
     if (!managed) {
       result = await withResilience(
         () => firstEmbedder!.embed(inputs, embedOptions),
-        { key: `embedding:${tenantDbName}:${model.providerKey}`, ...(signal ? { signal } : {}) },
+        { key: `embedding:${tenantDbName}:${model.providerKey}`, ...deviceCallResilience(model), ...(signal ? { signal } : {}) },
       );
     } else {
       let lastError: unknown;
@@ -729,7 +779,12 @@ export async function handleTranscriptionRequest(params: {
    * speculative transcriptions that went stale this way.
    */
   signal?: AbortSignal;
-}) {
+  /**
+   * Refuses a managed (credit-paid) model before anything is reserved or dialled. The realtime engine sets it: its
+   * speculative per-utterance runs would each pay the call minimum.
+   */
+  refuseManaged?: boolean;
+}): Promise<TranscriptionOutcome> {
   const { tenantDbName, modelKey, projectId, translate } = params;
   const requestId = params.requestId || crypto.randomUUID();
   const start = Date.now();
@@ -744,7 +799,24 @@ export async function handleTranscriptionRequest(params: {
   };
   throwIfCallerAborted();
 
-  const { model, runtime } = await prepareModelCall({ tenantDbName, modelKey, projectId }, ensureSttModel);
+  const loaded = await getModelByKey(tenantDbName, modelKey, projectId);
+  if (!loaded) throw modelNotFound(modelKey);
+  const viaDevice = deviceModelRoute(loaded, { tenantDbName, modality: 'stt', signal: callerSignal }, (m) =>
+    handleTranscriptionRequest({ ...params, modelKey: m.key }));
+  if (viaDevice) return viaDevice;
+  // A managed model is paid with credits and served by the route the host picks (see handleManagedTranscription).
+  if (isManagedModel(loaded)) {
+    ensureSttModel(loaded);
+    if (params.refuseManaged) throw new ManagedProviderError('This model can only be used through the model gateway.');
+    return handleManagedTranscription({
+      tenantDbName, modelKey, projectId, model: loaded, input, translate, requestId, start, callerSignal, throwIfCallerAborted,
+    });
+  }
+
+  // As prepareModelCall, from the record loaded above.
+  const model = primaryReplicaModel(loaded);
+  ensureSttModel(model);
+  const runtime = await openModelRuntime(tenantDbName, projectId, model);
 
   if (!runtime.createSttRuntime) {
     throw new Error('Model provider does not support speech-to-text');
@@ -775,6 +847,7 @@ export async function handleTranscriptionRequest(params: {
       operation.call(sttRuntime, { ...input, signal: attemptSignal } as SttTranscribeInput & SttTranslateInput),
     {
       key: `${translate ? 'stt-translate' : 'stt'}:${model.providerKey}`,
+      ...deviceCallResilience(model),
       ...(callerSignal ? { signal: callerSignal } : {}),
     },
   );
@@ -831,6 +904,176 @@ export async function handleTranscriptionRequest(params: {
     latencyMs,
     requestId,
     model,
+    creditCost: undefined,
+  };
+}
+
+/** What a transcription returns to its route: the response, the usage it was billed at and, when paid with credits, its cost. */
+export interface TranscriptionOutcome {
+  response: {
+    text: string;
+    language?: string;
+    duration?: number;
+    segments?: SttResult['segments'];
+    words?: SttResult['words'];
+    usage?: SttResult['usage'];
+  };
+  rawUsage: SttResult['usage'];
+  usage: TokenUsage;
+  latencyMs: number;
+  requestId: string;
+  model: IModel;
+  /** A credit-paid (managed) model: the USD of the credits the call costs, for the caller's budget. */
+  creditCost: UsageCostResult | undefined;
+}
+
+/**
+ * A transcription by a managed model. Paid with credits: held ONCE before the first upstream call from the estimated
+ * length of the audio (a refusal surfaces as it is, with nothing dialled), booked at the length the provider reports,
+ * returned on any failure. Served by the host's routes in order, the next one tried when a route fails before
+ * answering. Translation is not sold.
+ */
+async function handleManagedTranscription(params: {
+  tenantDbName: string;
+  modelKey: string;
+  projectId: string;
+  model: IModel;
+  input: Omit<SttTranscribeInput, 'signal'>;
+  translate?: boolean;
+  requestId: string;
+  start: number;
+  callerSignal: AbortSignal | undefined;
+  throwIfCallerAborted: () => void;
+}): Promise<TranscriptionOutcome> {
+  const { tenantDbName, modelKey, projectId, model, input, translate, requestId, start, callerSignal, throwIfCallerAborted } = params;
+  if (translate) throw new InvalidRequestError('Model provider does not support audio translation');
+  const routes = listReplicas(model);
+  // No live route: refused with nothing reserved and nothing dialled.
+  if (routes.length === 0) throw new UpstreamRequestError(MANAGED_MODEL_UNAVAILABLE, 503);
+
+  const estimatedSeconds = estimateAudioSeconds(input.audio.data);
+  let lease: ManagedCreditLease | undefined;
+  const host = getManagedCreditsHost();
+  if (host) {
+    lease = await host.reserve({
+      tenantId: model.tenantId,
+      tenantDbName,
+      projectId,
+      providerKey: model.providerKey,
+      driver: model.providerDriver,
+      modelKey,
+      modelId: model.modelId,
+      kind: 'stt',
+      requestId,
+      estimate: { audioSeconds: estimatedSeconds },
+      attribution: { route: 'audio.transcriptions' },
+      // Operator-side attribution only: the first route attempted.
+      routeId: routes[0]?.routeId,
+    });
+  }
+
+  let result: SttResult | undefined;
+  try {
+    let lastError: unknown;
+    for (let i = 0; i < routes.length; i += 1) {
+      const replica = routes[i];
+      try {
+        const served = modelForReplica(model, replica);
+        const runtime = await openModelRuntime(
+          tenantDbName,
+          projectId,
+          { tenantId: model.tenantId, providerKey: served.providerKey },
+          { allowManaged: true, managedConnectionId: replica.connectionId },
+        );
+        if (!runtime.createSttRuntime) throw new Error('Model provider does not support speech-to-text');
+        const sttRuntime = ensureSttRuntime(await runtime.createSttRuntime(domainRuntimeConfig(served)));
+        result = await withResilience(
+          (attemptSignal) => sttRuntime.transcribe({ ...input, signal: attemptSignal }),
+          { key: replicaBreakerKey('stt', tenantDbName, replica), ...(callerSignal ? { signal: callerSignal } : {}) },
+        );
+        break;
+      } catch (error) {
+        lastError = error;
+        if (i === routes.length - 1 || !shouldTryNextReplica(error) || callerSignal?.aborted) throw error;
+        // Server log only: the route id and the upstream error text never reach the tenant.
+        logger.warn('Managed transcription route failed, trying the next one', {
+          modelKey,
+          routeId: replica.routeId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    if (!result) throw lastError;
+  } catch (error) {
+    if (lease) {
+      const held = lease;
+      fireAndForget('managed-credit-release', () => held.release(callerSignal?.aborted ? 'cancelled' : 'error'));
+    }
+    throw managedEmbeddingError(error, callerSignal);
+  }
+  const transcribed = result;
+
+  // The provider reports how long the audio was; without it the estimate is booked, flagged as one.
+  const reported = transcribed.usage?.inputSeconds ?? transcribed.duration;
+  const providerSeconds = typeof reported === 'number' && Number.isFinite(reported) && reported >= 0 ? reported : undefined;
+  const audioSeconds = providerSeconds ?? estimatedSeconds;
+  const booked = providerSeconds !== undefined ? { audioSeconds } : { audioSeconds, estimated: true };
+  let creditCost: UsageCostResult | undefined;
+  if (lease) {
+    const held = lease;
+    try {
+      const quote = held.quote?.(booked);
+      if (quote && Number.isFinite(quote.usd) && quote.usd >= 0) creditCost = costOfCreditQuote(quote);
+    } catch {
+      /* the row falls back to the model's own pricing */
+    }
+    // Booked even when the caller has stopped waiting: the provider has transcribed (and billed) the audio.
+    fireAndForget('managed-credit-settle', () => held.settle(booked));
+  }
+  // Transcribed, but the caller has stopped waiting: nothing to hand over.
+  throwIfCallerAborted();
+
+  const latencyMs = Date.now() - start;
+  const usage: TokenUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0, inputSeconds: audioSeconds };
+  fireAndForget('log-stt-usage', () =>
+    logModelUsage(tenantDbName, model, {
+      requestId,
+      route: 'audio.transcriptions',
+      status: 'success',
+      providerRequest: sanitizeForLogging({
+        model: modelKey,
+        language: input.language,
+        responseFormat: input.responseFormat,
+        audioBytes: input.audio.data.byteLength,
+      }),
+      providerResponse: sanitizeForLogging({
+        text: transcribed.text.slice(0, 500),
+        language: transcribed.language,
+        duration: transcribed.duration,
+      }),
+      latencyMs,
+      usage,
+      ...(creditCost ? { costOverride: creditCost } : {}),
+    }),
+  );
+
+  // The provider's raw answer and the operator's route never reach the tenant.
+  const publicUsage = { inputSeconds: audioSeconds };
+  return {
+    response: {
+      text: transcribed.text,
+      language: transcribed.language,
+      duration: transcribed.duration ?? providerSeconds,
+      segments: transcribed.segments,
+      words: transcribed.words,
+      usage: publicUsage,
+    },
+    rawUsage: publicUsage,
+    usage,
+    latencyMs,
+    requestId,
+    model,
+    creditCost,
   };
 }
 
@@ -840,12 +1083,26 @@ export async function handleSpeechRequest(params: {
   projectId: string;
   input: TtsSynthesizeInput;
   requestId?: string;
-}) {
+}): Promise<SpeechOutcome> {
   const { tenantDbName, modelKey, projectId, input } = params;
   const requestId = params.requestId || crypto.randomUUID();
   const start = Date.now();
 
-  const { model, runtime } = await prepareModelCall({ tenantDbName, modelKey, projectId }, ensureTtsModel);
+  const loaded = await getModelByKey(tenantDbName, modelKey, projectId);
+  if (!loaded) throw modelNotFound(modelKey);
+  const viaDevice = deviceModelRoute(loaded, { tenantDbName, modality: 'tts' }, (m) =>
+    handleSpeechRequest({ ...params, modelKey: m.key }));
+  if (viaDevice) return viaDevice;
+  // A managed model is paid with credits and served by the route the host picks (see handleManagedSpeech).
+  if (isManagedModel(loaded)) {
+    ensureTtsModel(loaded);
+    return handleManagedSpeech({ tenantDbName, modelKey, projectId, model: loaded, input, requestId, start });
+  }
+
+  // As prepareModelCall, from the record loaded above.
+  const model = primaryReplicaModel(loaded);
+  ensureTtsModel(model);
+  const runtime = await openModelRuntime(tenantDbName, projectId, model);
 
   if (!runtime.createTtsRuntime) {
     throw new Error('Model provider does not support text-to-speech');
@@ -857,7 +1114,7 @@ export async function handleSpeechRequest(params: {
 
   const result = await withResilience(
     () => ttsRuntime.synthesize(input),
-    { key: `tts:${model.providerKey}` },
+    { key: `tts:${model.providerKey}`, ...deviceCallResilience(model) },
   );
 
   const latencyMs = Date.now() - start;
@@ -903,6 +1160,185 @@ export async function handleSpeechRequest(params: {
     latencyMs,
     requestId,
     model,
+    creditCost: undefined,
+  };
+}
+
+/** What a speech request returns to its route: the audio, the usage it was billed at and, when paid with credits, its cost. */
+export interface SpeechOutcome {
+  audio: Buffer;
+  contentType: string;
+  format: TtsOutputFormat;
+  rawUsage: TtsResult['usage'];
+  usage: TokenUsage;
+  latencyMs: number;
+  requestId: string;
+  model: IModel;
+  /** A credit-paid (managed) model: the USD of the credits the call costs, for the caller's budget. */
+  creditCost: UsageCostResult | undefined;
+}
+
+/**
+ * A speech synthesis by a managed model. Paid with credits: the characters are known before the call, so the hold
+ * (made ONCE before the first upstream call; a refusal surfaces as it is, with nothing dialled) and the booking are the
+ * same count. Served by the host's routes in order, the next one tried when a route fails before answering; the hold is
+ * returned on a failure before a route answers that the speech is synthesized, and booked on one after it. Upstream
+ * errors reach the caller as generic ones.
+ */
+async function handleManagedSpeech(params: {
+  tenantDbName: string;
+  modelKey: string;
+  projectId: string;
+  model: IModel;
+  input: TtsSynthesizeInput;
+  requestId: string;
+  start: number;
+}): Promise<SpeechOutcome> {
+  const { tenantDbName, modelKey, projectId, model, input, requestId, start } = params;
+  const callerSignal = input.signal;
+  const routes = listReplicas(model);
+  // No live route: refused with nothing reserved and nothing dialled.
+  if (routes.length === 0) throw new UpstreamRequestError(MANAGED_MODEL_UNAVAILABLE, 503);
+  if (callerSignal?.aborted) throw callerSignal.reason ?? new Error('Aborted');
+
+  const characters = input.text.length;
+  let lease: ManagedCreditLease | undefined;
+  const host = getManagedCreditsHost();
+  if (host) {
+    lease = await host.reserve({
+      tenantId: model.tenantId,
+      tenantDbName,
+      projectId,
+      providerKey: model.providerKey,
+      driver: model.providerDriver,
+      modelKey,
+      modelId: model.modelId,
+      kind: 'tts',
+      requestId,
+      estimate: { characters },
+      attribution: { route: 'audio.speech' },
+      // Operator-side attribution only: the first route attempted.
+      routeId: routes[0]?.routeId,
+    });
+  }
+
+  // Once a route has answered that the speech is synthesized, the text is billed: a failure while the audio is read,
+  // or a caller leaving then, books the characters instead of returning the hold, and the text is never sent again
+  // (no retry, no other route).
+  let speechSynthesized = false;
+  let result: TtsResult | undefined;
+  try {
+    let lastError: unknown;
+    for (let i = 0; i < routes.length; i += 1) {
+      const replica = routes[i];
+      try {
+        const served = modelForReplica(model, replica);
+        const runtime = await openModelRuntime(
+          tenantDbName,
+          projectId,
+          { tenantId: model.tenantId, providerKey: served.providerKey },
+          { allowManaged: true, managedConnectionId: replica.connectionId },
+        );
+        if (!runtime.createTtsRuntime) throw new Error('Model provider does not support text-to-speech');
+        const ttsRuntime = ensureTtsRuntime(await runtime.createTtsRuntime(domainRuntimeConfig(served)));
+        result = await withResilience(
+          async (attemptSignal) => {
+            // An earlier attempt was synthesized (its audio was cut off, e.g. by a timeout): not requested again.
+            if (speechSynthesized) {
+              throw Object.assign(new Error('Synthesized speech is not requested again.'), { retryable: false });
+            }
+            try {
+              return await ttsRuntime.synthesize({
+                ...input,
+                signal: attemptSignal,
+                onSynthesized: () => {
+                  speechSynthesized = true;
+                },
+              });
+            } catch (error) {
+              if (!speechSynthesized) throw error;
+              throw Object.assign(new Error('The synthesized audio could not be read.', { cause: error }), { retryable: false });
+            }
+          },
+          { key: replicaBreakerKey('tts', tenantDbName, replica), ...(callerSignal ? { signal: callerSignal } : {}) },
+        );
+        break;
+      } catch (error) {
+        lastError = error;
+        if (speechSynthesized || i === routes.length - 1 || !shouldTryNextReplica(error) || callerSignal?.aborted) throw error;
+        // Server log only: the route id and the upstream error text never reach the tenant.
+        logger.warn('Managed speech route failed, trying the next one', {
+          modelKey,
+          routeId: replica.routeId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    if (!result) throw lastError;
+  } catch (error) {
+    if (lease) {
+      const held = lease;
+      if (speechSynthesized) {
+        fireAndForget('managed-credit-settle', () => held.settle({ characters }));
+      } else {
+        fireAndForget('managed-credit-release', () => held.release(callerSignal?.aborted ? 'cancelled' : 'error'));
+      }
+    }
+    throw managedEmbeddingError(error, callerSignal);
+  }
+  const synthesized = result;
+
+  const booked = { characters };
+  let creditCost: UsageCostResult | undefined;
+  if (lease) {
+    const held = lease;
+    try {
+      const quote = held.quote?.(booked);
+      if (quote && Number.isFinite(quote.usd) && quote.usd >= 0) creditCost = costOfCreditQuote(quote);
+    } catch {
+      /* the row falls back to the model's own pricing */
+    }
+    // Booked even when the caller has stopped waiting: the provider has synthesized (and billed) the text.
+    fireAndForget('managed-credit-settle', () => held.settle(booked));
+  }
+  if (callerSignal?.aborted) throw callerSignal.reason ?? new Error('Aborted');
+
+  const latencyMs = Date.now() - start;
+  const usage: TokenUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0, inputCharacters: characters };
+  fireAndForget('log-tts-usage', () =>
+    logModelUsage(tenantDbName, model, {
+      requestId,
+      route: 'audio.speech',
+      status: 'success',
+      providerRequest: sanitizeForLogging({
+        model: modelKey,
+        voice: input.voice,
+        format: input.format,
+        speed: input.speed,
+        characterCount: characters,
+      }),
+      providerResponse: sanitizeForLogging({
+        contentType: synthesized.contentType,
+        format: synthesized.format,
+        audioBytes: synthesized.audio.byteLength,
+      }),
+      latencyMs,
+      usage,
+      ...(creditCost ? { costOverride: creditCost } : {}),
+    }),
+  );
+
+  // The provider's raw answer and the operator's route never reach the tenant.
+  return {
+    audio: synthesized.audio,
+    contentType: synthesized.contentType,
+    format: synthesized.format,
+    rawUsage: { inputCharacters: characters },
+    usage,
+    latencyMs,
+    requestId,
+    model,
+    creditCost,
   };
 }
 
@@ -970,7 +1406,19 @@ export async function handleSpeechStreamRequest(params: {
   const requestId = params.requestId || crypto.randomUUID();
   const start = Date.now();
 
-  const { model, runtime } = await prepareModelCall({ tenantDbName, modelKey, projectId }, ensureTtsModel);
+  const loaded = await getModelByKey(tenantDbName, modelKey, projectId);
+  if (!loaded) throw modelNotFound(modelKey);
+  // A managed (credit-paid) model is refused before anything is reserved or dialled: every streamed sentence would pay
+  // the call minimum.
+  if (isManagedModel(loaded)) {
+    ensureTtsModel(loaded);
+    throw new ManagedProviderError('This model can only be used through the model gateway.');
+  }
+
+  // As prepareModelCall, from the record loaded above.
+  const model = primaryReplicaModel(loaded);
+  ensureTtsModel(model);
+  const runtime = await openModelRuntime(tenantDbName, projectId, model);
 
   if (!runtime.createTtsRuntime) {
     throw new Error('Model provider does not support text-to-speech');
@@ -1381,9 +1829,11 @@ export async function handleImageRequest(params: {
   modelKey: string;
   projectId: string;
   input: ImageGenerateInput;
+  /** Edit this picture instead of drawing a new one (`ImageRuntime.edit`, OpenAI `/images/edits`). */
+  edit?: Pick<ImageEditInput, 'image' | 'mask'>;
   requestId?: string;
 }) {
-  const { tenantDbName, modelKey, projectId, input } = params;
+  const { tenantDbName, modelKey, projectId, input, edit } = params;
   const requestId = params.requestId || crypto.randomUUID();
   const start = Date.now();
 
@@ -1394,21 +1844,37 @@ export async function handleImageRequest(params: {
   }
 
   const imageRuntime = await runtime.createImageRuntime(domainRuntimeConfig(model));
+  const editImage = imageRuntime.edit?.bind(imageRuntime);
+  if (edit && !editImage) {
+    throw new Error('Model provider does not support image editing');
+  }
 
   const result = await withResilience(
-    () => imageRuntime.generate(input),
+    () => (edit && editImage ? editImage({ ...input, ...edit }) : imageRuntime.generate(input)),
     { key: `image:${model.providerKey}:${model.modelId}` },
   );
 
   const latencyMs = Date.now() - start;
 
+  // What the call used, priced by `calculateCost`: the log row's, and what the callers debit to the spend limits.
+  const { imageInputTokens, imageOutputTokens, ...wireUsage } = result.usage ?? {};
+  const usage: TokenUsage = {
+    inputTokens: result.usage?.inputTokens ?? 0,
+    outputTokens: result.usage?.outputTokens ?? 0,
+    totalTokens: result.usage?.totalTokens ?? 0,
+    images: result.usage?.images ?? result.images.length,
+    ...(imageInputTokens !== undefined ? { imageInputTokens } : {}),
+    ...(imageOutputTokens !== undefined ? { imageOutputTokens } : {}),
+  };
+
   fireAndForget('log-image-usage', () =>
     logModelUsage(tenantDbName, model, {
       requestId,
-      route: 'images.generations',
+      route: edit ? 'images.edits' : 'images.generations',
       status: 'success',
       providerRequest: sanitizeForLogging({
         model: modelKey,
+        ...(edit ? { image: { mimeType: edit.image.mimeType, bytes: edit.image.data.length }, mask: Boolean(edit.mask) } : {}),
         n: input.n,
         size: input.size,
         quality: input.quality,
@@ -1421,12 +1887,7 @@ export async function handleImageRequest(params: {
         revisedPrompt: result.images[0]?.revisedPrompt,
       }),
       latencyMs,
-      usage: {
-        inputTokens: result.usage?.inputTokens ?? 0,
-        outputTokens: result.usage?.outputTokens ?? 0,
-        totalTokens: result.usage?.totalTokens ?? 0,
-        images: result.usage?.images ?? result.images.length,
-      },
+      usage,
     }),
   );
 
@@ -1438,8 +1899,9 @@ export async function handleImageRequest(params: {
         ...(image.url !== undefined ? { url: image.url } : {}),
         ...(image.revisedPrompt !== undefined ? { revised_prompt: image.revisedPrompt } : {}),
       })),
-      usage: result.usage,
+      ...(result.usage ? { usage: wireUsage } : {}),
     },
+    usage,
     latencyMs,
     requestId,
     model,
@@ -1530,12 +1992,28 @@ export async function handleOcrRequest(params: {
    * without access to the document can read.
    */
   logContent?: boolean;
-}) {
+}): Promise<OcrOutcome> {
   const { tenantDbName, modelKey, projectId, input } = params;
   const requestId = params.requestId || crypto.randomUUID();
   const start = Date.now();
 
-  const model = await loadServingModel({ tenantDbName, modelKey, projectId });
+  const loaded = await getModelByKey(tenantDbName, modelKey, projectId);
+  if (!loaded) throw modelNotFound(modelKey);
+  const viaDevice = deviceModelRoute(loaded, { tenantDbName, modality: 'ocr', signal: params.signal }, (m) =>
+    handleOcrRequest({ ...params, modelKey: m.key }));
+  if (viaDevice) return viaDevice;
+  if (isManagedModel(loaded)) {
+    // A vision LLM read is many chat calls: not sold here. Refused before anything is reserved or dialled.
+    if (loaded.category !== 'ocr') {
+      if (params.allowVisionLlm === true && loaded.category === 'llm' && loaded.isMultimodal === true) {
+        throw new ManagedProviderError('This model can only be used through the model gateway.');
+      }
+      ensureOcrModel(loaded);
+    }
+    // A managed OCR model is paid with credits and served by the route the host picks (see handleManagedOcr).
+    return handleManagedOcr({ ...params, model: loaded, requestId, start });
+  }
+  const model = primaryReplicaModel(loaded);
   const visionLlm =
     params.allowVisionLlm === true && model.category === 'llm' && model.isMultimodal === true;
   if (!visionLlm) ensureOcrModel(model);
@@ -1588,6 +2066,7 @@ export async function handleOcrRequest(params: {
       () => ocrRuntime.extract(input),
       {
         key: `ocr:${model.providerKey}`,
+        ...deviceCallResilience(model),
         ...(mode === 'vlm' ? { retry: { enabled: false }, timeoutMs: 0 } : {}),
         ...(params.resilience?.timeoutMs !== undefined ? { timeoutMs: params.resilience.timeoutMs } : {}),
         ...(params.resilience?.retry ? { retry: params.resilience.retry } : {}),
@@ -1685,5 +2164,323 @@ export async function handleOcrRequest(params: {
     latencyMs,
     requestId,
     model,
+    creditCost: undefined,
+  };
+}
+
+/** What an OCR request returns to its caller: the response, the usage it was billed at and, when paid with credits, its cost. */
+export interface OcrOutcome {
+  response: {
+    text: string;
+    pages: OcrResult['pages'];
+    tables: OcrResult['tables'];
+    keyValuePairs: OcrResult['keyValuePairs'];
+    language: OcrResult['language'];
+    invokedVia: OcrResult['invokedVia'] | 'native' | 'vlm';
+    usage: OcrResult['usage'];
+  };
+  usage: TokenUsage;
+  latencyMs: number;
+  requestId: string;
+  model: IModel;
+  /** A credit-paid (managed) model: the USD of the credits the call costs, for the caller's budget. */
+  creditCost: UsageCostResult | undefined;
+}
+
+/**
+ * Waits for `work` until the caller gives up (`AbortError`) or `timeoutMs` passes (`RequestTimeoutError`). Only the
+ * waiting stops: `work` runs on and must settle its own outcome.
+ */
+function waitWithin<T>(work: Promise<T>, signal: AbortSignal | undefined, timeoutMs: number, key: string): Promise<T> {
+  if (signal?.aborted) return Promise.reject(abortErrorFrom(signal));
+  if (!signal && !(timeoutMs > 0)) return work;
+  return new Promise<T>((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const onAbort = () => {
+      cleanup();
+      reject(abortErrorFrom(signal));
+    };
+    const cleanup = () => {
+      if (timer) clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    };
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        cleanup();
+        reject(new RequestTimeoutError(key, timeoutMs));
+      }, timeoutMs);
+      timer.unref?.();
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
+    work.then(
+      (value) => {
+        cleanup();
+        resolve(value);
+      },
+      (error: unknown) => {
+        cleanup();
+        reject(error);
+      },
+    );
+  });
+}
+
+/**
+ * An OCR read by a managed model. Paid with credits: held ONCE before the first upstream call from the estimated pages
+ * of the document (a refusal surfaces as it is, with nothing dialled). The read runs as a job the service bills once it
+ * accepts it: until then the submission is retried and failed over (the hold returned when no route accepts); once
+ * accepted, the job is waited for and settled on its own, whatever the caller does (see the steps below). Upstream
+ * errors reach the caller as generic ones.
+ *
+ * A document is sent as bytes only: its pages cannot be known from a URL, and the operator's resource must not fetch
+ * whatever address a tenant names. Billable add-on features are not requested (only reading the pages is sold).
+ */
+async function handleManagedOcr(params: {
+  tenantDbName: string;
+  modelKey: string;
+  projectId: string;
+  model: IModel;
+  input: OcrExtractInput;
+  requestId: string;
+  start: number;
+  attribution?: Partial<UsageAttribution>;
+  resilience?: { timeoutMs?: number; retry?: Partial<RetryConfig> };
+  logErrors?: boolean;
+  signal?: AbortSignal;
+  logContent?: boolean;
+}): Promise<OcrOutcome> {
+  const { tenantDbName, modelKey, projectId, model, requestId, start, signal } = params;
+  const document = params.input.document;
+  if (document.kind !== 'bytes') {
+    throw new InvalidRequestError('This model reads a document you send: send the document bytes (not a URL).');
+  }
+  // No add-on features: they are billed apart by the service.
+  const input: OcrExtractInput = { ...params.input, document, features: undefined };
+  const routes = listReplicas(model);
+  // No live route: refused with nothing reserved and nothing dialled.
+  if (routes.length === 0) throw new UpstreamRequestError(MANAGED_MODEL_UNAVAILABLE, 503);
+  if (signal?.aborted) throw abortErrorFrom(signal);
+
+  // The hold: the pages of the document; at most the pages asked for.
+  const documentPages = estimateDocumentPages(document.data);
+  const requestedPages = input.pages?.length;
+  const estimatedPages = requestedPages && requestedPages > 0 ? Math.min(documentPages, requestedPages) : documentPages;
+  let lease: ManagedCreditLease | undefined;
+  const host = getManagedCreditsHost();
+  if (host) {
+    lease = await host.reserve({
+      tenantId: model.tenantId,
+      tenantDbName,
+      projectId,
+      providerKey: model.providerKey,
+      driver: model.providerDriver,
+      modelKey,
+      modelId: model.modelId,
+      kind: 'ocr',
+      requestId,
+      estimate: { pages: estimatedPages },
+      attribution: { route: 'ocr' },
+      // Operator-side attribution only: the first route attempted.
+      routeId: routes[0]?.routeId,
+    });
+  }
+
+  const documentRequest = () => sanitizeForLogging({
+    model: modelKey,
+    mode: 'native',
+    documentKind: document.kind,
+    documentBytes: document.data.byteLength,
+    pages: input.pages,
+  });
+
+  // The row a tenant can read carries the generic message, never the upstream's text.
+  const failed = async (error: unknown): Promise<unknown> => {
+    const surfaced = managedEmbeddingError(error, signal);
+    if (params.logErrors && !signal?.aborted) {
+      const message = surfaced instanceof Error ? surfaced.message : 'Unknown error';
+      try {
+        await logModelUsage(tenantDbName, model, {
+          requestId,
+          route: 'ocr',
+          status: 'error',
+          providerRequest: documentRequest(),
+          providerResponse: sanitizeForLogging({ error: message }),
+          errorMessage: message,
+          latencyMs: Date.now() - start,
+          usage: {},
+          ...(params.attribution ? { attribution: params.attribution } : {}),
+        });
+      } catch (logError) {
+        logger.warn('Failed to log OCR error', { error: logError instanceof Error ? logError.message : logError });
+      }
+    }
+    return surfaced;
+  };
+
+  // What a read that may have been accepted costs when its outcome stays unknown: the estimate, flagged.
+  const estimateBooked = { pages: estimatedPages, estimated: true as const };
+
+  // Step 1, the submission. Retried and failed over only while the service has certainly not accepted the document:
+  // it refused it, or it was never sent. A document sent without a usable answer (no answer, a timeout or a caller
+  // giving up mid-request, an acceptance without a job handle) may be running: it is never sent again, to this route
+  // or another, and it is booked at the estimate (the conservative policy: the hold is returned only when
+  // non-acceptance is established).
+  let job: OcrJob | undefined;
+  let mayBeAccepted = false;
+  let breakerKey = replicaBreakerKey('ocr', tenantDbName, routes[0]);
+  try {
+    let lastError: unknown;
+    for (let i = 0; i < routes.length; i += 1) {
+      const replica = routes[i];
+      try {
+        const served = modelForReplica(model, replica);
+        const runtime = await openModelRuntime(
+          tenantDbName,
+          projectId,
+          { tenantId: model.tenantId, providerKey: served.providerKey },
+          { allowManaged: true, managedConnectionId: replica.connectionId },
+        );
+        if (!runtime.createOcrRuntime) throw new Error('Model provider does not support OCR');
+        const ocrRuntime = ensureOcrRuntime(await runtime.createOcrRuntime(domainRuntimeConfig(served)));
+        if (typeof ocrRuntime.submitExtract !== 'function') {
+          throw new Error('Model provider cannot serve a managed OCR model (no job submission).');
+        }
+        breakerKey = replicaBreakerKey('ocr', tenantDbName, replica);
+        job = await withResilience(
+          async (attemptSignal) => {
+            // An earlier attempt was sent and not answered (it may still be settling after a timeout): not again.
+            if (mayBeAccepted) throw new OcrSubmissionUnknownError('An unanswered OCR submission is not sent again.');
+            try {
+              const accepted = await ocrRuntime.submitExtract!(input, {
+                signal: attemptSignal,
+                onSent: () => {
+                  mayBeAccepted = true;
+                },
+              });
+              mayBeAccepted = false;
+              return accepted;
+            } catch (error) {
+              // Any other failure is an answer (a refusal) or happened before sending.
+              if (!(error instanceof OcrSubmissionUnknownError)) mayBeAccepted = false;
+              throw error;
+            }
+          },
+          {
+            key: breakerKey,
+            ...(params.resilience?.timeoutMs !== undefined ? { timeoutMs: params.resilience.timeoutMs } : {}),
+            ...(params.resilience?.retry ? { retry: params.resilience.retry } : {}),
+            ...(signal ? { signal } : {}),
+          },
+        );
+        break;
+      } catch (error) {
+        lastError = error;
+        if (mayBeAccepted || i === routes.length - 1 || !shouldTryNextReplica(error) || signal?.aborted) throw error;
+        // Server log only: the route id and the upstream error text never reach the tenant.
+        logger.warn('Managed OCR route failed, trying the next one', {
+          modelKey,
+          routeId: replica.routeId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    if (!job) throw lastError;
+  } catch (error) {
+    if (lease) {
+      const held = lease;
+      if (mayBeAccepted) {
+        criticalFireAndForget('managed-credit-settle-unknown-ocr', () => held.settle(estimateBooked));
+      } else {
+        fireAndForget('managed-credit-release', () => held.release(signal?.aborted ? 'cancelled' : 'error'));
+      }
+    }
+    throw await failed(error);
+  }
+
+  // Step 2, the accepted read: billed by the service from here on, whatever the caller does. It is waited for once,
+  // without the caller's signal, and settled when it ends: at the pages the service reports (the estimate, flagged,
+  // when it reports none); the hold returned only when the service reports that the read failed; the estimate,
+  // flagged, when the outcome stays unknown. Never retried, never sent to another route. A caller that gives up or
+  // runs out of time only stops waiting. The wait and the booking are tracked lifecycle work: a shutdown that comes
+  // first books the estimate (see acceptedReads).
+  const held = lease;
+  // The provider reports how many pages it read; without it the estimate is booked, flagged as one.
+  const bookedOf = (read: OcrResult) => {
+    const reported = read.usage?.pages;
+    const providerPages =
+      typeof reported === 'number' && Number.isFinite(reported) && reported >= 0 ? reported : undefined;
+    return providerPages !== undefined ? { pages: providerPages } : estimateBooked;
+  };
+  const reading = trackAcceptedRead('managed-ocr-accepted-read', job.result(), {
+    onEnd: async (end) => {
+      if (!held) return;
+      if (end.status === 'fulfilled') await held.settle(bookedOf(end.value));
+      else if (end.reason instanceof OcrJobFailedError) await held.release('error');
+      else await held.settle(estimateBooked);
+    },
+    fallback: async () => {
+      if (held) await held.settle(estimateBooked);
+    },
+  });
+  // The caller may have stopped waiting: the read's own end is handled by the tracker.
+  reading.catch(() => undefined);
+
+  let read: OcrResult;
+  try {
+    read = await waitWithin(reading, signal, params.resilience?.timeoutMs ?? getConfig().gateway.requestTimeoutMs, breakerKey);
+  } catch (error) {
+    throw await failed(error);
+  }
+  const booked = bookedOf(read);
+  const pages = booked.pages;
+  let creditCost: UsageCostResult | undefined;
+  if (held) {
+    try {
+      const quote = held.quote?.(booked);
+      if (quote && Number.isFinite(quote.usd) && quote.usd >= 0) creditCost = costOfCreditQuote(quote);
+    } catch {
+      /* the row falls back to the model's own pricing */
+    }
+  }
+  // Read (and booked above), but the caller has stopped waiting: nothing to hand over.
+  if (signal?.aborted) throw abortErrorFrom(signal);
+
+  const latencyMs = Date.now() - start;
+  const usage: TokenUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0, pages };
+  fireAndForget('log-ocr-usage', () =>
+    logModelUsage(tenantDbName, model, {
+      requestId,
+      route: 'ocr',
+      status: 'success',
+      providerRequest: documentRequest(),
+      providerResponse: sanitizeForLogging({
+        ...(params.logContent === false ? {} : { text: read.text.slice(0, 500) }),
+        pageCount: read.pages?.length,
+        tableCount: read.tables?.length,
+        invokedVia: read.invokedVia,
+      }),
+      latencyMs,
+      usage,
+      ...(creditCost ? { costOverride: creditCost } : {}),
+      ...(params.attribution ? { attribution: params.attribution } : {}),
+    }),
+  );
+
+  // The provider's raw answer and the operator's route never reach the tenant.
+  return {
+    response: {
+      text: read.text,
+      pages: read.pages,
+      tables: read.tables,
+      keyValuePairs: read.keyValuePairs,
+      language: read.language,
+      invokedVia: read.invokedVia ?? 'native',
+      usage: { pages },
+    },
+    usage,
+    latencyMs,
+    requestId,
+    model,
+    creditCost,
   };
 }

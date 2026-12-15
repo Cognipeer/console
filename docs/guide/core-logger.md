@@ -98,6 +98,14 @@ logger.info('Processing request');
 // Output includes requestId, tenantId automatically
 ```
 
+## Credential-shaped values
+
+Redaction by key name (`password`, `token`, `authorization`, `x-api-key`, …) cannot know every field a credential may travel in. The header that carries a credential to an MCP server, for example, is named by the server's admin. So the logger also looks at the **text** of every value it writes, at any depth: the message, an error's message and stack, string fields, and the keys of an object. A Cognipeer API token (`cpeer_…`) and a generated MCP connector secret (`cpmcp_…`) are replaced by their prefix and a mask (`cpeer_[REDACTED]`), whatever field or header name they were found under. Persisted MCP request logs and error texts get the same treatment (their mask is `cpeer_••••••`).
+
+Only runs of 16 or more characters after the prefix are masked, so ordinary text that mentions a prefix is left alone. The mask keeps the prefix, which says what kind of credential was there, and none of the secret.
+
+**Limit.** A secret that an admin *typed* has no recognisable shape and is not found this way. Its protection is that it never reaches a log: the gateway removes the header from the request as soon as the credential has been read, and nothing forwards, stores or logs it. Do not rely on masking for such values; never pass them to a logger.
+
 ## Rules
 
 > **Mandatory**: Never use `console.log`, `console.error`, or `console.warn` in server-side code (`src/lib/`, `src/app/api/`). Always use `createLogger()`.

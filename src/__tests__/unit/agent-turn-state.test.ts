@@ -113,7 +113,7 @@ async function runTurn(input: {
     userMessage: string;
     events?: SmartAgentEvent[];
 }) {
-    const conversation = { _id: 'conv-1', messages: input.transcript as never[] };
+    const conversation = { _id: 'conv-1', messageCount: input.transcript.length };
     const carried = await loadConversationState(input.store, conversation);
     const state = buildTurnInputState({ carried, transcript: input.transcript, userMessage: input.userMessage });
     const result = await input.agent.invoke(state, {
@@ -373,9 +373,9 @@ describe('state persistence helpers', () => {
             state: { messages: [{ role: 'user', content: 'q' }] } as never,
             messageCount: 2,
         });
-        expect(await loadConversationState(store, { _id: 'conv-1', messages: new Array(2) as never })).not.toBeNull();
+        expect(await loadConversationState(store, { _id: 'conv-1', messageCount: 2 })).not.toBeNull();
         // A connected agent (or an older build) appended a turn without saving state.
-        expect(await loadConversationState(store, { _id: 'conv-1', messages: new Array(4) as never })).toBeNull();
+        expect(await loadConversationState(store, { _id: 'conv-1', messageCount: 4 })).toBeNull();
     });
 
     it('never carries the system prompt, the usage ledger or per-run ctx verdicts', async () => {

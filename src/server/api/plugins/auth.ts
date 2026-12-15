@@ -1,12 +1,14 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { SignJWT, jwtVerify } from 'jose';
 import bcrypt from 'bcryptjs';
+import { fireAndForget } from '@/lib/core/asyncTask';
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import { getConfig } from '@/lib/core/config';
 import { createLogger } from '@/lib/core/logger';
 import { getDatabase, runWithTenantScope, type ITenant, type IUser } from '@/lib/database';
 import { LicenseManager, type LicenseType } from '@/lib/license/license-manager';
 import { TokenManager } from '@/lib/license/token-manager';
+import { isTenantSuspended, TENANT_SUSPENDED_STATUS, tenantSuspendedBody } from '@/enterprise/tenant-access';
 import { sendEmail } from '@/lib/email/mailer';
 import { INVITATION_TOKEN_PURPOSE } from '@/lib/services/auth/invitation';
 import {
@@ -19,7 +21,7 @@ import {
   type RateLimitConfig,
 } from '@/lib/services/auth/rateLimiter';
 import { checkSharedRateLimit, peekSharedRateLimit } from '@/lib/services/auth/sharedRateCounter';
-import { DIRECTORY_READ_ONLY_FIELDS, isDirectoryManaged, providerOf } from '@/lib/iam/identity';
+import { isDirectoryManaged, providerOf, readOnlyFieldsOf, signsInWithPassword } from '@/lib/iam/identity';
 import { recordPeopleAudit } from '@/lib/services/users/peopleAudit';
 import {
   BCRYPT_ROUNDS,
@@ -32,7 +34,9 @@ import {
 import { defaultAlertRulesOnCreate, seedDefaultAlertRules } from '@/lib/services/alerts/alertTemplates';
 import { notifyTenantCreated } from '@/enterprise/tenant-lifecycle';
 import { normalizeServicePermissions } from '@/lib/security/rbac';
+import { safeWorkspaceHint } from '@/lib/security/returnTo';
 import { authz } from '@/lib/iam/routeAuthz';
+import { PUBLIC_AUTH_BODY_LIMIT_BYTES } from '../bodyLimits';
 import { computeSessionEffectivePermissions } from '@/lib/iam/effective';
 import { collectAccessibleProjectIds } from '@/lib/services/projects/accessibleProjects';
 import { tryExternalAuthenticate } from '@/enterprise/external-auth';
@@ -53,6 +57,11 @@ const RESET_TOKEN_EXPIRY_SECONDS = 3600;
 const PASSWORD_CHANGE_RATE_LIMIT: RateLimitConfig = { maxAttempts: 10, windowSeconds: 15 * 60 };
 /** Edits of one's own profile per person and minute. */
 const PROFILE_EDIT_RATE_LIMIT: RateLimitConfig = { maxAttempts: 30, windowSeconds: 60 };
+/**
+ * Password-reset requests per account, whatever the client address: a mailbox gets only a few reset
+ * mails an hour. Past it the answer stays the same generic one and no mail is sent.
+ */
+export const FORGOT_PASSWORD_ACCOUNT_RATE_LIMIT: RateLimitConfig = { maxAttempts: 3, windowSeconds: 60 * 60 };
 const MIN_PROFILE_NAME_LENGTH = 2;
 const MAX_PROFILE_NAME_LENGTH = 120;
 /**
@@ -104,6 +113,11 @@ function loginAccountRateLimitKey(normalizedEmail: string, clientAddress: string
   return clientRateLimitKey(`login-account:${digest}`, clientAddress);
 }
 
+/** Rate-limit key for the password-reset requests of one account; the account is stored as a digest. */
+function forgotPasswordAccountRateLimitKey(normalizedEmail: string): string {
+  return `forgot-account:${createHash('sha256').update(normalizedEmail).digest('base64url')}`;
+}
+
 /**
  * A hash no password matches, compared when no account was found, so that a sign-in for an unknown
  * address takes about as long as one for a known address with a wrong password.
@@ -120,8 +134,7 @@ async function compareWithUnmatchedHash(password: string): Promise<void> {
 
 /** What `GET /auth/me` answers (and `PATCH /auth/profile` repeats): the person and what of it they can change themselves. */
 function describeAccount(user: IUser, userId: string) {
-  // An account of a directory keeps its name, email and password there.
-  const managed = isDirectoryManaged(user);
+  // An account of a directory keeps its name and email there, and its password unless it signs in with one (the owner).
   return {
     userId,
     name: user.name,
@@ -129,8 +142,8 @@ function describeAccount(user: IUser, userId: string) {
     role: user.role,
     authProvider: providerOf(user),
     canLogin: user.canLogin !== false,
-    canChangePassword: !managed,
-    managedFields: managed ? [...DIRECTORY_READ_ONLY_FIELDS] : [],
+    canChangePassword: signsInWithPassword(user),
+    managedFields: readOnlyFieldsOf(user),
   };
 }
 
@@ -139,25 +152,84 @@ type LoginBody = {
   password?: string;
   slug?: string;
   /**
-   * The workspace a portal's own address belongs to (the login page passes it on). Unlike `slug` it
-   * only decides which of the person's workspaces is tried first with the password; it never selects
-   * an external authenticator, so a link cannot send a typed password to another workspace's directory.
+   * The workspace the sign-in is for: a portal's own address, a single sign-on that failed, or the
+   * person's answer to `workspace_choice_required` (the login page passes it on). Unlike `slug` it
+   * never selects an external authenticator, so a link cannot send a typed password to another
+   * workspace's directory: it decides which of the workspaces the password opens is opened.
    */
   workspace?: string;
 };
 
-/** The person's workspaces, the hinted one (by slug) first; the order is otherwise kept. */
+/** How a person signed in, as the sign-in logs name it. */
+export type SignInMethod = 'password' | 'ldap' | 'external' | 'sso';
+
+/**
+ * What the sign-in logs say about a session issued by `issueSessionForAuthenticatedUser`: the
+ * authenticator, and for a password how the workspace was decided (`slug`: named by the client,
+ * `hint`: the workspace the sign-in was for, `single`: the only one the password opens).
+ */
+export interface SignInContext {
+  method: SignInMethod;
+  via?: 'slug' | 'hint' | 'single';
+}
+
+/** A workspace the typed password opens, with the account there. */
+interface PasswordMatch {
+  tenant: ITenant;
+  user: IUser;
+}
+
+/**
+ * The hinted workspace, looked up by its slug (whether or not the person's directory entries list
+ * it), and the entries with it first.
+ */
 async function preferWorkspace<T extends { tenantId: string }>(
   db: Awaited<ReturnType<typeof getDatabase>>,
   entries: T[],
-  workspace: string | undefined,
-): Promise<T[]> {
-  const slug = typeof workspace === 'string' ? workspace.trim().toLowerCase() : '';
-  if (!slug || entries.length < 2) return entries;
-  const hinted = await db.findTenantBySlug(slug);
-  const hintedId = hinted?._id ? String(hinted._id) : '';
-  if (!hintedId) return entries;
-  return [...entries.filter((e) => e.tenantId === hintedId), ...entries.filter((e) => e.tenantId !== hintedId)];
+  hint: string,
+): Promise<{ entries: T[]; hintedTenant: ITenant | null; hintedTenantId: string }> {
+  if (!hint) return { entries, hintedTenant: null, hintedTenantId: '' };
+  const hinted = await db.findTenantBySlug(hint);
+  const hintedTenantId = hinted?._id ? String(hinted._id) : '';
+  if (!hinted || !hintedTenantId) return { entries, hintedTenant: null, hintedTenantId: '' };
+  return {
+    entries: [...entries.filter((e) => e.tenantId === hintedTenantId), ...entries.filter((e) => e.tenantId !== hintedTenantId)],
+    hintedTenant: hinted,
+    hintedTenantId,
+  };
+}
+
+/**
+ * Which workspace a password sign-in opens, of those the password opens (`matches`). The hinted
+ * workspace when the password opens it. Otherwise the only one, but only when every workspace of the
+ * person was read (`complete`) and the person has no account in the hinted workspace that this
+ * password does not open: in every other case, as with more than one, the person chooses. A password
+ * that opens one workspace never silently opens it in place of the workspace the sign-in was for (a
+ * person who owns a personal workspace and was sent back by the company's single sign-on would land in
+ * the personal one), nor in place of a workspace that could not be read.
+ */
+function decidePasswordWorkspace(
+  matches: PasswordMatch[],
+  isHinted: (tenant: ITenant) => boolean,
+  hintedHasAccount: boolean,
+  complete: boolean,
+): { signIn: PasswordMatch; via: 'hint' | 'single' } | { choose: PasswordMatch[] } | null {
+  if (matches.length === 0) return null;
+  const hinted = matches.find((m) => isHinted(m.tenant));
+  if (hinted) return { signIn: hinted, via: 'hint' };
+  if (matches.length === 1 && !hintedHasAccount && complete) return { signIn: matches[0], via: 'single' };
+  return { choose: matches };
+}
+
+/** The 409 that asks which workspace to open: only workspaces the typed password has opened. */
+function workspaceChoiceBody(matches: PasswordMatch[]) {
+  return {
+    code: 'workspace_choice_required',
+    error: 'Choose the workspace to sign in to.',
+    workspaces: matches
+      .map((m) => ({ slug: m.tenant.slug, name: m.tenant.companyName || m.tenant.slug }))
+      .sort((a, b) => a.name.localeCompare(b.name) || a.slug.localeCompare(b.slug)),
+  };
 }
 
 type RegisterBody = {
@@ -184,7 +256,8 @@ function sendRateLimitHeaders(
  * the standard login response. This is the shared tail of every login path —
  * local password, and any external authenticator (LDAP, OIDC/SSO) that has
  * already verified the caller and just needs a session. Runs inside the
- * tenant's DB scope for its whole duration.
+ * tenant's DB scope for its whole duration. Logs the outcome with `context`
+ * (ids and codes only: never the email, a password or the token).
  */
 export async function issueSessionForAuthenticatedUser(
   db: Awaited<ReturnType<typeof getDatabase>>,
@@ -192,15 +265,23 @@ export async function issueSessionForAuthenticatedUser(
   authenticatedUser: IUser,
   request: FastifyRequest,
   reply: FastifyReply,
+  context?: SignInContext,
 ): Promise<FastifyReply> {
+  const signIn = {
+    method: context?.method ?? 'unspecified',
+    ...(context?.via ? { via: context.via } : {}),
+    tenantId: String(authenticatedTenant._id ?? ''),
+    userId: String(authenticatedUser._id ?? ''),
+  };
   // Every authenticator ends up here — local password (already rate-limited
   // at the top of /auth/login, which guards against password-guessing before
   // any of this runs), LDAP, and OIDC/SSO's ticket-exchange callback. This is
   // the one place that's guaranteed to run regardless of which of those
   // called it, so it's where a shared, can't-forget-it limit belongs.
-  const clientIp = getClientIp(request);
-  const rl = checkRateLimit(clientRateLimitKey('session', clientIp), SESSION_ISSUANCE_RATE_LIMIT);
+  const clientIp = getAuthzClientIp(request);
+  const rl = await checkSharedRateLimit(clientRateLimitKey('session', clientIp), SESSION_ISSUANCE_RATE_LIMIT);
   if (!rl.allowed) {
+    logger.warn('Sign-in refused', { outcome: 'rate_limited', ...signIn });
     sendRateLimitHeaders(
       {
         'Retry-After': String(rl.retryAfterSeconds),
@@ -217,7 +298,18 @@ export async function issueSessionForAuthenticatedUser(
   // generic failure as a wrong password — no account enumeration.
   // An external account (a person of a host application) never gets a dashboard session either.
   if (isUserDisabled(authenticatedUser) || authenticatedUser.kind === 'external') {
+    logger.info('Sign-in refused', {
+      outcome: authenticatedUser.kind === 'external' ? 'external_account' : 'account_disabled',
+      ...signIn,
+    });
     return reply.code(401).send({ error: 'Invalid email or password' });
+  }
+
+  // A suspended tenant (hosted: the vendor switched it off) gets no new session, whichever authenticator vouched. The
+  // caller has proven who they are by now, so saying why is no enumeration.
+  if (isTenantSuspended(String(authenticatedTenant._id ?? ''))) {
+    logger.info('Sign-in refused', { outcome: 'tenant_suspended', ...signIn });
+    return reply.code(TENANT_SUSPENDED_STATUS).send(tenantSuspendedBody());
   }
 
   return runWithTenantScope(authenticatedTenant.dbName, async () => {
@@ -294,6 +386,7 @@ export async function issueSessionForAuthenticatedUser(
       activeProjectId,
       token,
     });
+    logger.info('Sign-in finished', { outcome: 'signed_in', ...signIn });
 
     return reply.code(200).send({
       message: 'Login successful',
@@ -336,10 +429,10 @@ async function reissueSessionCookie(request: FastifyRequest, reply: FastifyReply
 }
 
 export const authApiPlugin: FastifyPluginAsync = async (app) => {
-  app.post('/auth/login', { config: authz.public() }, async (request, reply) => {
+  app.post('/auth/login', { config: authz.public(), bodyLimit: PUBLIC_AUTH_BODY_LIMIT_BYTES }, async (request, reply) => {
     try {
-      const clientIp = getClientIp(request);
-      const rl = checkRateLimit(clientRateLimitKey('login', clientIp), LOGIN_RATE_LIMIT);
+      const clientIp = getAuthzClientIp(request);
+      const rl = await checkSharedRateLimit(clientRateLimitKey('login', clientIp), LOGIN_RATE_LIMIT);
       if (!rl.allowed) {
         sendRateLimitHeaders(
           {
@@ -403,10 +496,12 @@ export const authApiPlugin: FastifyPluginAsync = async (app) => {
 
       let tenant: ITenant | null = null;
       let user = null;
+      let signInContext: SignInContext = { method: 'password' };
 
       if (slug) {
         tenant = await db.findTenantBySlug(slug);
         if (!tenant) {
+          logger.info('Sign-in refused', { outcome: 'unknown_workspace', method: 'password' });
           return reply
             .code(401)
             .send({ error: 'Invalid company identifier' });
@@ -435,7 +530,8 @@ export const authApiPlugin: FastifyPluginAsync = async (app) => {
               return null;
             }
 
-            return external.user;
+            const method: SignInMethod = providerOf(external.user) === 'ldap' ? 'ldap' : 'external';
+            return { user: external.user, method };
           }
 
           const candidateUser =
@@ -443,6 +539,7 @@ export const authApiPlugin: FastifyPluginAsync = async (app) => {
             || (await db.findUserByEmail(email));
 
           if (!candidateUser) {
+            await compareWithUnmatchedHash(password);
             return null;
           }
 
@@ -451,6 +548,14 @@ export const authApiPlugin: FastifyPluginAsync = async (app) => {
           // Same generic failure as any other auth rejection — never leak
           // that the account exists but can't log in.
           if (isUserLoginBlocked(candidateUser)) {
+            await compareWithUnmatchedHash(password);
+            return null;
+          }
+
+          // An account its directory (SSO, LDAP) signs in is never opened by a password here, whatever the row
+          // still holds (the owner excepted, see `signsInWithPassword`). Same generic failure.
+          if (!signsInWithPassword(candidateUser)) {
+            await compareWithUnmatchedHash(password);
             return null;
           }
 
@@ -459,23 +564,69 @@ export const authApiPlugin: FastifyPluginAsync = async (app) => {
             return null;
           }
 
-          return candidateUser;
+          return { user: candidateUser, method: 'password' as const };
         });
 
         if (!slugAuthResult) {
           await recordFailedAccountAttempt();
+          logger.info('Sign-in refused', { outcome: 'invalid_credentials', method: 'password', via: 'slug' });
           return reply
             .code(401)
             .send({ error: 'Invalid email or password' });
         }
 
-        user = slugAuthResult;
+        user = slugAuthResult.user;
+        signInContext = { method: slugAuthResult.method, via: 'slug' };
       } else {
-        const tenantEntries = await preferWorkspace(db, await db.listTenantsForUser(normalizedEmail), workspace);
+        const hint = safeWorkspaceHint(workspace);
+        const { entries: tenantEntries, hintedTenant, hintedTenantId } = await preferWorkspace(
+          db,
+          await db.listTenantsForUser(normalizedEmail),
+          hint,
+        );
+        const isHinted = (candidate: ITenant): boolean =>
+          Boolean(hint) && (candidate.slug === hint || (hintedTenantId !== '' && String(candidate._id) === hintedTenantId));
         const checkedTenantIds = new Set<string>();
-        let accountFound = false;
+        // Every workspace the password opens, not only the first: which one is opened is decided below.
+        const matches: PasswordMatch[] = [];
+        // Password comparisons this request has paid for; a refusal always costs at least one.
+        let comparisons = 0;
+        let hintedHasAccount = false;
+        // A workspace that could not be read may be one the password opens, or the one the sign-in is
+        // for: then no workspace is opened on its own (the person chooses).
+        let lookupFailed = false;
+
+        // Each candidate gets its own isolated tenant scope: nothing about one
+        // candidate's DB binding should leak into the next one or into a
+        // concurrent request for another tenant.
+        const tryPassword = (candidateTenant: ITenant): Promise<PasswordMatch | null> =>
+          runWithTenantScope(candidateTenant.dbName, async () => {
+            const foundUser =
+              (await db.findUserByEmail(normalizedEmail))
+              || (await db.findUserByEmail(email));
+            if (foundUser) {
+              if (isHinted(candidateTenant)) hintedHasAccount = true;
+            }
+
+            // Login-disabled ("Programmatic User") accounts never
+            // authenticate via password — same generic failure as
+            // "not found" or "wrong password".
+            if (!foundUser) return null;
+            // A blocked account, and one its directory signs in (see `signsInWithPassword`), is skipped without a
+            // comparison; the request pays for one dummy below when none ran.
+            if (isUserLoginBlocked(foundUser) || !signsInWithPassword(foundUser)) return null;
+
+            comparisons += 1;
+            const isPasswordValid = await bcrypt.compare(password, foundUser.password);
+            return isPasswordValid ? { tenant: candidateTenant, user: foundUser } : null;
+          });
 
         for (const entry of tenantEntries) {
+          // The directory may hold the same workspace twice (its email index is not unique): one
+          // workspace is one candidate, checked once.
+          if (checkedTenantIds.has(entry.tenantId)) {
+            continue;
+          }
           checkedTenantIds.add(entry.tenantId);
 
           try {
@@ -484,55 +635,32 @@ export const authApiPlugin: FastifyPluginAsync = async (app) => {
               continue;
             }
 
-            // Each candidate gets its own isolated tenant scope: nothing
-            // about one candidate's DB binding should leak into the next
-            // iteration or into a concurrent request for another tenant.
-            const candidateUser = await runWithTenantScope(
-              candidateTenant.dbName,
-              async () => {
-                const foundUser =
-                  (await db.findUserByEmail(normalizedEmail))
-                  || (await db.findUserByEmail(email));
-                if (foundUser) accountFound = true;
-
-                // Login-disabled ("Programmatic User") accounts never
-                // authenticate via password — same generic failure as
-                // "not found" or "wrong password".
-                if (!foundUser || isUserLoginBlocked(foundUser)) {
-                  return null;
-                }
-
-                const isPasswordValid = await bcrypt.compare(
-                  password,
-                  foundUser.password,
-                );
-
-                return isPasswordValid ? foundUser : null;
-              },
-            );
-
-            if (!candidateUser) {
-              continue;
-            }
-
-            tenant = candidateTenant;
-            user = candidateUser;
-            break;
+            const match = await tryPassword(candidateTenant);
+            if (match) matches.push(match);
           } catch (error) {
+            lookupFailed = true;
             logger.error('Tenant lookup failed', { error });
           }
         }
 
-        // Accounts are found through the cross-tenant directory, which every
-        // account write keeps current. Searching every tenant for an address the
-        // directory does not know is a legacy option (AUTH_LOGIN_TENANT_SCAN);
-        // without it an unknown address costs one password comparison, as a
-        // wrong password does.
-        if ((!tenant || !user) && !getConfig().auth.loginTenantScan && !accountFound) {
-          await compareWithUnmatchedHash(password);
+        // The workspace the sign-in is for is read even when the directory does not list it, so an
+        // incomplete directory never lets the password open another workspace in its place.
+        if (hintedTenant && hintedTenantId && !checkedTenantIds.has(hintedTenantId)) {
+          checkedTenantIds.add(hintedTenantId);
+          try {
+            const match = await tryPassword(hintedTenant);
+            if (match) matches.push(match);
+          } catch (error) {
+            lookupFailed = true;
+            logger.error('Tenant lookup failed', { error });
+          }
         }
 
-        if ((!tenant || !user) && getConfig().auth.loginTenantScan) {
+        // With the legacy scan the directory may miss accounts, so every tenant it does not list is
+        // read before deciding, not only when it gave no match: a directory that lists one of the
+        // person's workspaces must not make that one look like the only one. Skipped only when the
+        // workspace the sign-in is for has opened, which decides on its own.
+        if (getConfig().auth.loginTenantScan && !matches.some((m) => isHinted(m.tenant))) {
           const allTenants = await db.listTenants();
 
           for (const candidateTenant of allTenants) {
@@ -548,58 +676,63 @@ export const authApiPlugin: FastifyPluginAsync = async (app) => {
               continue;
             }
 
+            checkedTenantIds.add(candidateTenantId);
+            let match: PasswordMatch | null;
             try {
-              // Isolated scope per candidate, same reasoning as the loop above.
-              const candidateUser = await runWithTenantScope(
-                candidateTenant.dbName,
-                async () => {
-                  const foundUser =
-                    (await db.findUserByEmail(normalizedEmail))
-                    || (await db.findUserByEmail(email));
+              match = await tryPassword(candidateTenant);
+            } catch (error) {
+              lookupFailed = true;
+              logger.error('Tenant fallback lookup failed', { error });
+              continue;
+            }
+            if (!match) {
+              continue;
+            }
 
-                  // Login-disabled ("Programmatic User") accounts never
-                  // authenticate via password — same generic failure as
-                  // "not found" or "wrong password".
-                  if (!foundUser || isUserLoginBlocked(foundUser)) {
-                    return null;
-                  }
-
-                  const isPasswordValid = await bcrypt.compare(
-                    password,
-                    foundUser.password,
-                  );
-
-                  return isPasswordValid ? foundUser : null;
-                },
-              );
-
-              if (!candidateUser) {
-                continue;
-              }
-
-              tenant = candidateTenant;
-              user = candidateUser;
-
+            matches.push(match);
+            try {
               await db.registerUserInDirectory({
-                email: candidateUser.email,
+                email: match.user.email,
                 tenantCompanyName: candidateTenant.companyName,
                 tenantDbName: candidateTenant.dbName,
                 tenantId: candidateTenantId,
                 tenantSlug: candidateTenant.slug,
               });
-              break;
             } catch (error) {
-              logger.error('Tenant fallback lookup failed', { error });
+              logger.error('Could not add the account to the user directory', { error });
             }
           }
         }
 
-        if (!tenant || !user) {
+        // Every search is done: a request that compared against no usable account (unknown address, or only
+        // blocked accounts) pays for exactly one dummy comparison, whatever the scan setting.
+        if (comparisons === 0) await compareWithUnmatchedHash(password);
+
+        const decision = decidePasswordWorkspace(matches, isHinted, hintedHasAccount, !lookupFailed);
+        if (!decision) {
           await recordFailedAccountAttempt();
+          logger.info('Sign-in refused', { outcome: 'invalid_credentials', method: 'password' });
           return reply
             .code(401)
             .send({ error: 'Invalid email or password' });
         }
+
+        // The password is right for every workspace listed, so the list tells
+        // the caller nothing it has not proven; a workspace it does not open is
+        // never named. Not a failed attempt.
+        if ('choose' in decision) {
+          logger.info('Sign-in needs a workspace choice', {
+            outcome: 'workspace_choice_required',
+            method: 'password',
+            workspaces: decision.choose.length,
+            ...(lookupFailed ? { lookupFailed: true } : {}),
+          });
+          return reply.code(409).send(workspaceChoiceBody(decision.choose));
+        }
+
+        tenant = decision.signIn.tenant;
+        user = decision.signIn.user;
+        signInContext = { method: 'password', via: decision.via };
       }
 
       // `tenant`/`user` are guaranteed non-null past this point (every branch
@@ -615,6 +748,7 @@ export const authApiPlugin: FastifyPluginAsync = async (app) => {
         authenticatedUser,
         request,
         reply,
+        signInContext,
       );
     } catch (error) {
       logger.error('Login error', { error });
@@ -628,7 +762,7 @@ export const authApiPlugin: FastifyPluginAsync = async (app) => {
     return reply.send({ mode: getConfig().registration.mode });
   });
 
-  app.post('/auth/register', { config: authz.public() }, async (request, reply) => {
+  app.post('/auth/register', { config: authz.public(), bodyLimit: PUBLIC_AUTH_BODY_LIMIT_BYTES }, async (request, reply) => {
     // Set once a beta access code is claimed, so a failure later in the
     // handler can put the code back instead of burning it.
     let claimedAccessCode: string | null = null;
@@ -641,8 +775,8 @@ export const authApiPlugin: FastifyPluginAsync = async (app) => {
         });
       }
 
-      const clientIp = getClientIp(request);
-      const rl = checkRateLimit(clientRateLimitKey('register', clientIp), REGISTER_RATE_LIMIT);
+      const clientIp = getAuthzClientIp(request);
+      const rl = await checkSharedRateLimit(clientRateLimitKey('register', clientIp), REGISTER_RATE_LIMIT);
       if (!rl.allowed) {
         sendRateLimitHeaders(
           {
@@ -791,6 +925,13 @@ export const authApiPlugin: FastifyPluginAsync = async (app) => {
           activeProjectId: defaultProjectId,
           token,
         });
+        logger.info('Sign-up finished', {
+          outcome: 'registered',
+          tenantId: tenantIdStr,
+          userId: userIdStr,
+          licenseType: finalLicenseType,
+          registrationMode,
+        });
 
         return reply.code(201).send({
           message: 'Company and user registered successfully',
@@ -880,6 +1021,8 @@ export const authApiPlugin: FastifyPluginAsync = async (app) => {
         mustChangePassword: Boolean(user.mustChangePassword),
         projectCount: accessibleProjectIds.length,
         userId: session.userId,
+        // The workspace of the session: /login passes on with it only when a sign-in is not for another one.
+        tenantSlug: session.tenantSlug,
         role: user.role,
         servicePermissions: normalizeServicePermissions(user.servicePermissions),
         effectivePermissions,
@@ -891,8 +1034,9 @@ export const authApiPlugin: FastifyPluginAsync = async (app) => {
     }
   }));
 
-  // Own password only; the handler re-checks the current password. An account whose password lives in a
-  // directory (LDAP, SSO) has nothing to change here, and the attempts are rate limited per person.
+  // Own password only; the handler re-checks the current password. An account a directory (LDAP, SSO) signs in has
+  // nothing to change here, except the owner, who keeps a password (`signsInWithPassword`); the attempts are rate
+  // limited per person.
   const changeOwnPassword = withApiRequestContext(async (request, reply) => {
     try {
       const session = getSessionContext(request);
@@ -944,7 +1088,7 @@ export const authApiPlugin: FastifyPluginAsync = async (app) => {
         return reply.code(401).send({ error: 'Unauthorized' });
       }
 
-      if (isDirectoryManaged(user)) {
+      if (!signsInWithPassword(user)) {
         return reply.code(409).send({
           error: 'The password of this account is managed by your organization\'s directory',
           code: 'password_managed_externally',
@@ -1091,7 +1235,7 @@ export const authApiPlugin: FastifyPluginAsync = async (app) => {
     }
   }));
 
-  app.post('/auth/forgot-password', { config: authz.public() }, async (request, reply) => {
+  app.post('/auth/forgot-password', { config: authz.public(), bodyLimit: PUBLIC_AUTH_BODY_LIMIT_BYTES }, async (request, reply) => {
     // Constant-time response: always wait at least this long before responding,
     // regardless of whether the email/tenant exists. Mitigates user enumeration via timing.
     const MIN_RESPONSE_MS = 250;
@@ -1118,8 +1262,8 @@ export const authApiPlugin: FastifyPluginAsync = async (app) => {
         return reply.code(400).send({ error: 'Email is required' });
       }
 
-      const clientIp = getClientIp(request);
-      const rl = checkRateLimit(
+      const clientIp = getAuthzClientIp(request);
+      const rl = await checkSharedRateLimit(
         clientRateLimitKey('forgot-password', clientIp),
         PASSWORD_RESET_RATE_LIMIT,
       );
@@ -1129,6 +1273,16 @@ export const authApiPlugin: FastifyPluginAsync = async (app) => {
           error:
             'Too many password reset requests. Please try again later.',
         });
+      }
+
+      // Counted for every address, known or not, so the answer does not tell them apart.
+      const accountRl = await checkSharedRateLimit(
+        forgotPasswordAccountRateLimitKey(email.trim().toLowerCase()),
+        FORGOT_PASSWORD_ACCOUNT_RATE_LIMIT,
+      );
+      if (!accountRl.allowed) {
+        logger.info('Password reset request not mailed', { outcome: 'account_rate_limited' });
+        return finishWithSuccess();
       }
 
       // The organizations come from the address, as on login: one message
@@ -1149,9 +1303,10 @@ export const authApiPlugin: FastifyPluginAsync = async (app) => {
         // exactly like an unknown email — no token minted, no link mailed — so
         // the flow neither burns a reset token nor lets a user-chosen password
         // be planted on a no-login record. The same goes for an account its
-        // directory (LDAP, SSO) manages: its password is the directory's, and a
-        // local one planted here would open a second door.
-        if (!user || isUserLoginBlocked(user) || isDirectoryManaged(user)) {
+        // directory (LDAP, SSO) signs in: its password is the directory's, and a
+        // local one planted here would open a second door. The owner keeps a
+        // password, so it can be reset (`signsInWithPassword`).
+        if (!user || isUserLoginBlocked(user) || !signsInWithPassword(user)) {
           continue;
         }
 
@@ -1188,17 +1343,20 @@ export const authApiPlugin: FastifyPluginAsync = async (app) => {
         return finishWithSuccess();
       }
 
-      const emailSent = await sendEmail(recipient.email, 'password-reset', {
-        expiryTime: '1 hour',
-        name: recipient.name,
-        organizations,
-      });
-
-      if (!emailSent) {
-        logger.warn('Password reset email failed to send', {
-          userId: String(recipient._id),
+      // Sent after the response: the time to answer must not depend on whether an account exists.
+      const mailTo = recipient;
+      fireAndForget('password-reset-email', async () => {
+        const emailSent = await sendEmail(mailTo.email, 'password-reset', {
+          expiryTime: '1 hour',
+          name: mailTo.name,
+          organizations,
         });
-      }
+        if (!emailSent) {
+          logger.warn('Password reset email failed to send', {
+            userId: String(mailTo._id),
+          });
+        }
+      });
 
       return finishWithSuccess();
     } catch (error) {
@@ -1207,10 +1365,10 @@ export const authApiPlugin: FastifyPluginAsync = async (app) => {
     }
   });
 
-  app.post('/auth/reset-password', { config: authz.public() }, async (request, reply) => {
+  app.post('/auth/reset-password', { config: authz.public(), bodyLimit: PUBLIC_AUTH_BODY_LIMIT_BYTES }, async (request, reply) => {
     try {
-      const clientIp = getClientIp(request);
-      const rl = checkRateLimit(
+      const clientIp = getAuthzClientIp(request);
+      const rl = await checkSharedRateLimit(
         clientRateLimitKey('reset-password', clientIp),
         PASSWORD_RESET_RATE_LIMIT,
       );
@@ -1253,7 +1411,7 @@ export const authApiPlugin: FastifyPluginAsync = async (app) => {
       };
 
       try {
-        const verified = await jwtVerify(token, secret);
+        const verified = await jwtVerify(token, secret, { algorithms: ['HS256'] });
         payload = verified.payload as typeof payload;
       } catch {
         return reply.code(400).send({
@@ -1283,11 +1441,12 @@ export const authApiPlugin: FastifyPluginAsync = async (app) => {
         // a token minted before `canLogin` was turned off must not be able to
         // set a password on a record that is never supposed to log in. A
         // disabled account is rejected the same way, and so is an account its
-        // directory manages (a token minted before it was linked to SSO or LDAP).
+        // directory signs in (a token minted before it was linked to SSO or LDAP),
+        // the owner excepted (`signsInWithPassword`).
         if (
           !user
           || isUserLoginBlocked(user)
-          || isDirectoryManaged(user)
+          || !signsInWithPassword(user)
           || (isInvitation && (
             !user.invitedBy
             || user.inviteAcceptedAt

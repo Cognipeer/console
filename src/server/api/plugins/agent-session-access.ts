@@ -53,9 +53,10 @@ import { runWithTenantScope, type IAgent, type IAgentConversation, type IAgentRu
 import { agentSessionResource } from '@/lib/iam/agentEntities';
 import { describeTenantPolicySet } from '@/lib/iam/engine';
 import { getAgentByKey, getConversationById, listAgents } from '@/lib/services/agents';
-import { restrictedKnowledgeTagsOf } from '@/lib/services/rag/access/exposure';
+import { hasDeviceContent, restrictedKnowledgeTagsOf } from '@/lib/services/rag/access/exposure';
 import { restrictedKnowledgeReaderFor } from '../restrictedKnowledgeRequest';
 import { apiErrorBody } from '@/lib/services/agents/agentRunService';
+import { roomLetsIn } from '@/enterprise/agent-rooms';
 import {
   authorizationRefusalOf,
   authorizeResourceForRequest,
@@ -91,9 +92,23 @@ export const SESSION_FORBIDDEN_MESSAGE: Readonly<Record<SessionAction, string>> 
 export const SESSION_RESTRICTED_MESSAGE = 'This session used knowledge base documents that are not open to everyone. '
   + 'Only the person who started it and the administrators of those knowledge bases can open it.';
 
+/** The 403 sentence for a session that holds content from its owner's own device (no administrator reads it). */
+export const SESSION_DEVICE_CONTENT_MESSAGE = 'This session holds files or results from its owner\'s own device. '
+  + 'Only the person who started it can open it.';
+
+/** The 403 sentence for a session (or trace) with these marks (`kbRestricted`). */
+export function restrictedSessionMessage(tags: unknown): string {
+  return hasDeviceContent(tags) ? SESSION_DEVICE_CONTENT_MESSAGE : SESSION_RESTRICTED_MESSAGE;
+}
+
+/** The 403 sentence of a `restricted` refusal. */
+function restrictedRefusalMessage(refusal: Extract<SessionRefusal, { reason: 'restricted' }>): string {
+  return refusal.device ? SESSION_DEVICE_CONTENT_MESSAGE : SESSION_RESTRICTED_MESSAGE;
+}
+
 /** The 403 sentence of a refusal that is not a 404 or a 503. */
 export function sessionRefusalMessage(refusal: Exclude<SessionRefusal, { status: 404 }>): string {
-  return refusal.reason === 'restricted' ? SESSION_RESTRICTED_MESSAGE : SESSION_FORBIDDEN_MESSAGE[refusal.need];
+  return refusal.reason === 'restricted' ? restrictedRefusalMessage(refusal) : SESSION_FORBIDDEN_MESSAGE[refusal.need];
 }
 
 /** Who the request acts for and where; the loaders read it from the request unless the caller already has it. */
@@ -125,8 +140,9 @@ export type SessionRefusal =
   | { ok: false; status: 404; reason: 'not_found' }
   | { ok: false; status: 403; reason: 'forbidden'; need: SessionAction; decisionId?: string }
   /** The session holds passages not everyone may read, and the caller is neither its owner nor an administrator of
-   *  every knowledge base they came from (no engine decision of its own). */
-  | { ok: false; status: 403; reason: 'restricted'; need: SessionAction; decisionId?: undefined }
+   *  every knowledge base they came from (no engine decision of its own). `device`: it holds content from its owner's
+   *  own device, which only the owner reads. */
+  | { ok: false; status: 403; reason: 'restricted'; need: SessionAction; decisionId?: undefined; device?: true }
   | { ok: false; status: 503; reason: 'unavailable'; need: SessionAction; decisionId?: string };
 
 export type SessionGrant = {
@@ -202,12 +218,40 @@ async function ask<T>(need: SessionAction, run: () => Promise<T>): Promise<T | {
 }
 
 /**
+ * A room (a session shared by scope, `config.session`) lets its people in on its own rule: a participant reads it
+ * (`view`) and writes into it (`continue`) without the right to see other people's sessions. Never `manage`, and
+ * never past the knowledge-base restriction below. Anything that fails is a "no".
+ */
+async function roomGrantsAccess(
+  actor: SessionActor,
+  conversation: Pick<IAgentConversation, 'agentKey' | 'projectId' | 'createdBy'> & Partial<Pick<IAgentConversation, '_id' | 'tenantId' | 'scopeKind' | 'ownerUserId'>>,
+  need: SessionNeed,
+  known: Pick<IAgent, 'config'> | null | undefined,
+): Promise<boolean> {
+  if (!conversation.scopeKind || !conversation._id || !conversation.tenantId || !actor.userId || need === 'manage') return false;
+  try {
+    const config = known?.config
+      ?? (await getAgentByKey(actor.tenantDbName, conversation.agentKey, conversation.projectId))?.config;
+    return await runWithTenantScope(actor.tenantDbName, (db) => roomLetsIn(db, {
+      tenantId: conversation.tenantId!,
+      conversation: conversation as IAgentConversation,
+      config,
+      userId: actor.userId,
+      need: need === 'view' ? 'read' : 'write',
+    }));
+  } catch (error) {
+    logger.warn('Room access check failed; treated as no', { error: error instanceof Error ? error.message : String(error) });
+    return false;
+  }
+}
+
+/**
  * May the caller touch this (already loaded, already in scope) session? The owner always may; anybody else
  * asks the engine (`need`). Nothing is loaded and no scope is checked - that is `loadSessionForPrincipal`'s.
  */
 export async function decideSessionAccess(
   request: FastifyRequest,
-  conversation: Pick<IAgentConversation, 'agentKey' | 'projectId' | 'createdBy' | 'kbRestricted'>,
+  conversation: Pick<IAgentConversation, 'agentKey' | 'projectId' | 'createdBy' | 'kbRestricted'> & Partial<Pick<IAgentConversation, '_id' | 'tenantId' | 'scopeKind' | 'ownerUserId'>>,
   options: Pick<LoadSessionOptions, 'need' | 'agent' | 'alsoOwnedBy' | 'quiet' | 'actor'>,
 ): Promise<SessionDecision> {
   const actor = options.actor ?? await sessionActorOf(request);
@@ -218,6 +262,10 @@ export async function decideSessionAccess(
   const known = options.agent !== undefined
     ? options.agent
     : await getAgentByKey(actor.tenantDbName, conversation.agentKey, conversation.projectId, { includeOwned: true });
+  // A person's own agent (made in a portal): its sessions are that person's alone (handled above), nobody else's.
+  if (known?.owner?.kind === 'person') {
+    return { ok: false, status: 403, reason: 'forbidden', need: options.need === 'view' ? 'view' : 'manage' };
+  }
   if (known?.owner) return decideOwnedSessionAccess(request, options.need, actor);
 
   const agentId = await agentIdOf(actor.tenantDbName, conversation, known);
@@ -243,12 +291,18 @@ export async function decideSessionAccess(
     return null;
   };
 
+  // The people of a room are let in by the room's own rule when the engine's answer is a plain "no".
+  let roomAnswer: boolean | undefined;
+  const roomGrants = async () => {
+    if (roomAnswer === undefined) roomAnswer = await roomGrantsAccess(actor, conversation, options.need, known as Pick<IAgent, 'config'> | null);
+    return roomAnswer;
+  };
   const refused = await decide(options.need === 'view' ? 'view' : 'manage');
-  if (refused) return refused;
+  if (refused && !(refused.reason === 'forbidden' && await roomGrants())) return refused;
   // A new turn is also read back to the sender: somebody a rule stops from viewing the session is stopped here, as such.
   if (options.need === 'continue') {
     const mayNotView = await decide('view');
-    if (mayNotView) return mayNotView;
+    if (mayNotView && !(mayNotView.reason === 'forbidden' && await roomGrants())) return mayNotView;
   }
   // Passages not everyone may read: whatever else lets the caller in, only the owner and the administrators of every
   // knowledge base they came from open the session, change it or talk into it.
@@ -257,7 +311,7 @@ export async function decideSessionAccess(
     const answer = await ask(need, () => restrictedKnowledgeReaderFor(request, { tenantDbName: actor.tenantDbName, viewerUserId: actor.userId })
       .mayRead(conversation.kbRestricted, owners));
     if (typeof answer === 'object') return { ok: false, status: 503, reason: 'unavailable', need, ...(answer.decisionId ? { decisionId: answer.decisionId } : {}) };
-    if (!answer) return { ok: false, status: 403, reason: 'restricted', need };
+    if (!answer) return { ok: false, status: 403, reason: 'restricted', need, ...(hasDeviceContent(conversation.kbRestricted) ? { device: true as const } : {}) };
   }
   return { ok: true, userId: actor.userId, owner: false };
 }
@@ -391,6 +445,31 @@ export async function canViewOthersSessions(
     quiet: true,
   });
   return result.allowed;
+}
+
+/**
+ * May the caller change sessions of this agent somebody else started (`agent.session_manage_others`)? A room's
+ * managers close it, remove its people and withdraw anybody's waiting message. Quiet, like `canViewOthersSessions`;
+ * an engine that cannot decide is a "no" here (the caller still has its own rights in the room).
+ */
+export async function canManageOthersSessions(
+  request: FastifyRequest,
+  input: { agent: Pick<IAgent, '_id' | 'key'>; projectId?: string; actor?: SessionActor },
+): Promise<boolean> {
+  const actor = input.actor ?? await sessionActorOf(request);
+  const projectId = input.projectId ?? actor.projectId;
+  try {
+    const result = await authorizeResourceForRequest(request, {
+      action: ACTION_OF_NEED.manage,
+      resource: agentSessionResource({ id: String(input.agent._id ?? input.agent.key), key: input.agent.key, projectId, ownerIds: [] }),
+      subject: { resourceName: input.agent.key },
+      projectId,
+      quiet: true,
+    });
+    return result.allowed;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -597,7 +676,7 @@ export async function refuseTracingSession(
   const answer = await ask('view', () => restrictedKnowledgeReaderFor(request, { tenantDbName: options.actor.tenantDbName, viewerUserId: options.actor.userId })
     .mayRead(trace.kbRestricted, [trace.userId]));
   if (typeof answer === 'object') return { ok: false, status: 503, reason: 'unavailable', need: 'view', ...(answer.decisionId ? { decisionId: answer.decisionId } : {}) };
-  return answer ? null : { ok: false, status: 403, reason: 'restricted', need: 'view' };
+  return answer ? null : { ok: false, status: 403, reason: 'restricted', need: 'view', ...(hasDeviceContent(trace.kbRestricted) ? { device: true as const } : {}) };
 }
 
 /** The conversations the rows of this request name, each read once. */
@@ -739,7 +818,7 @@ export async function pageOfVisibleRows<T, P>(
  */
 export function sessionRefusalError(request: FastifyRequest, refusal: SessionRefusal, options: { message?: string } = {}): Error {
   if (refusal.status === 404) return Object.assign(new Error('Session not found'), { status: 404, code: 'session_not_found' });
-  if (refusal.reason === 'restricted') return Object.assign(new Error(SESSION_RESTRICTED_MESSAGE), { status: 403, code: 'session_restricted' });
+  if (refusal.reason === 'restricted') return Object.assign(new Error(restrictedRefusalMessage(refusal)), { status: 403, code: 'session_restricted' });
   return resourceRefusalError(request, {
     action: ACTION_OF_NEED[refusal.need],
     level: LEVEL_OF_NEED[refusal.need],
@@ -756,7 +835,7 @@ export function sendSessionRefusal(
   options: { message?: string } = {},
 ): FastifyReply {
   if (refusal.status === 404) return reply.code(404).send({ error: 'Session not found' });
-  if (refusal.reason === 'restricted') return reply.code(403).send({ error: SESSION_RESTRICTED_MESSAGE, code: 'session_restricted' });
+  if (refusal.reason === 'restricted') return reply.code(403).send({ error: restrictedRefusalMessage(refusal), code: 'session_restricted' });
   const answered = sendProjectContextError(reply, sessionRefusalError(request, refusal, options));
   return answered ?? reply.code(refusal.status).send({ error: options.message ?? SESSION_FORBIDDEN_MESSAGE[refusal.need] });
 }
@@ -804,7 +883,7 @@ export function sendOpenAiSessionRefusal(reply: FastifyReply, request: FastifyRe
     return reply.code(404).send({ error: { message: 'Session not found', type: 'invalid_request_error', code: 'session_not_found' } });
   }
   if (refusal.reason === 'restricted') {
-    return reply.code(403).send({ error: { message: SESSION_RESTRICTED_MESSAGE, type: 'permission_error', code: 'session_restricted' } });
+    return reply.code(403).send({ error: { message: restrictedRefusalMessage(refusal), type: 'permission_error', code: 'session_restricted' } });
   }
   const error = sessionRefusalError(request, refusal) as Error & { headers?: Record<string, string> };
   for (const [name, value] of Object.entries(error.headers ?? {})) void reply.header(name, value);
@@ -818,7 +897,7 @@ export function sendOpenAiSessionRefusal(reply: FastifyReply, request: FastifyRe
 /** The client API's reply to a refusal, in its error envelope. */
 export function sendClientSessionRefusal(reply: FastifyReply, request: FastifyRequest, refusal: SessionRefusal): FastifyReply {
   if (refusal.status === 404) return reply.code(404).send(apiErrorBody('not_found_error', 'Session not found', 'session_not_found'));
-  if (refusal.reason === 'restricted') return reply.code(403).send(apiErrorBody('permission_error', SESSION_RESTRICTED_MESSAGE, 'session_restricted'));
+  if (refusal.reason === 'restricted') return reply.code(403).send(apiErrorBody('permission_error', restrictedRefusalMessage(refusal), 'session_restricted'));
   // The error carries the audit mark (request.iamDenial) and the decision header; the body is the client envelope.
   const error = sessionRefusalError(request, refusal) as Error & { headers?: Record<string, string> };
   for (const [name, value] of Object.entries(error.headers ?? {})) void reply.header(name, value);

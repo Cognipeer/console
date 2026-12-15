@@ -3,14 +3,33 @@
  */
 
 import type {
+  AgentTracingDailyQuery,
   AgentTracingSessionEventDelta,
+  AgentTracingSessionRollupFields,
+  IAgentTracingDailyGroup,
+  IAgentTracingDailyRow,
   IAgentTracingDashboardAggregate,
   IAgentTracingEvent,
   IAgentTracingSession,
 } from '../provider.interface';
+import {
+  AGENT_TRACING_DAILY_DELETE_DAY_SQL,
+  AGENT_TRACING_DAILY_INSERT_SQL,
+  AGENT_TRACING_ROLLUP_PAGE,
+  AGENT_TRACING_ROLLUP_SESSION_SQL,
+  agentTracingDailyAggregateSql,
+  agentTracingDailyCoverageSql,
+  agentTracingDailyGroupFields,
+  agentTracingDailyParams,
+  dayAfter,
+  toAgentTracingDailyGroup,
+  toRollupSession,
+} from '../provider/agentTracingDailySql';
 import type { Constructor, SqliteRow } from './types';
 import { SQLiteProviderBase, TABLES } from './base';
 import { isTruncatedFinishReason, normalizeFinishReason } from '@/lib/shared/finishReason';
+import { errorTypeOf, shellsOf } from '@/lib/shared/tracingSectionShells';
+import { tracingThreadListChunks, tracingThreadsFromRows, tracingThreadsSql } from '../provider/tracingThreads';
 
 export function TracingMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: TBase) {
   return class TracingOps extends Base {
@@ -35,6 +54,11 @@ export function TracingMixin<TBase extends Constructor<SQLiteProviderBase>>(Base
       if (filters?.to) {
         clauses.push(`${activityDate} <= @to`);
         params.to = String(filters.to);
+      }
+      // Sessions created from this instant on (the days before it are read from the daily rollup).
+      if (typeof filters?.createdFrom === 'string') {
+        clauses.push(`${column('createdAt')} >= @createdFrom`);
+        params.createdFrom = new Date(filters.createdFrom).toISOString();
       }
 
       return {
@@ -465,17 +489,26 @@ export function TracingMixin<TBase extends Constructor<SQLiteProviderBase>>(Base
       if (projectId) { clauses.push('projectId = @projectId'); params.projectId = projectId; }
       const exactAgentName =
         typeof filters?.agentNameExact === 'string' ? filters.agentNameExact.trim() : '';
+      // A partial name (the sessions list's agent search) matches a part of the name, ignoring the case of ASCII
+      // letters, as MongoDB's escaped case-insensitive regex does.
+      const partialAgentName =
+        typeof filters?.agentName === 'string' ? filters.agentName.trim() : '';
       if (exactAgentName) {
         clauses.push('agentName = @agentNameExact');
         params.agentNameExact = exactAgentName;
-      } else if (filters?.agentName) {
-        clauses.push('agentName = @agentName');
-        params.agentName = filters.agentName;
+      } else if (partialAgentName) {
+        clauses.push(this.likeAny(['agentName'], '@agentName'));
+        params.agentName = this.likePattern(partialAgentName);
       }
       if (filters?.status) { clauses.push('status = @status'); params.status = filters.status; }
       if (filters?.threadId) { clauses.push('threadId = @threadId'); params.threadId = filters.threadId; }
       if (filters?.from) { clauses.push('COALESCE(startedAt, createdAt) >= @from'); params.from = String(filters.from); }
       if (filters?.to) { clauses.push('COALESCE(startedAt, createdAt) <= @to'); params.to = String(filters.to); }
+      // Sessions created from this instant on (the days before it are read from the daily rollup).
+      if (typeof filters?.createdFrom === 'string') {
+        clauses.push('createdAt >= @createdFrom');
+        params.createdFrom = new Date(filters.createdFrom).toISOString();
+      }
 
       const freeText =
         typeof filters?.query === 'string' ? filters.query.trim() : '';
@@ -527,7 +560,7 @@ export function TracingMixin<TBase extends Constructor<SQLiteProviderBase>>(Base
     }
 
     async aggregateAgentTracingDashboard(
-      filters?: { from?: string; to?: string; timezone?: string },
+      filters?: { from?: string; to?: string; timezone?: string; createdFrom?: string },
       projectId?: string,
     ): Promise<IAgentTracingDashboardAggregate> {
       const db = this.getTenantDb();
@@ -608,11 +641,15 @@ export function TracingMixin<TBase extends Constructor<SQLiteProviderBase>>(Base
         ORDER BY count DESC
       `).all(params) as SqliteRow[];
 
+      // Only non-empty string elements count, as MongoDB's $unwind + { $type: 'string', $ne: '' } keeps them.
+      const elementWhere = (alias: string) =>
+        `${where ? `${where} AND` : 'WHERE'} ${alias}.type = 'text' AND ${alias}.value != ''`;
+
       const modelRows = db.prepare(`
         SELECT model.value as model, COUNT(*) as sessionsCount
         FROM ${TABLES.agentTracingSessions} s
         JOIN json_each(CASE WHEN json_valid(s.modelsUsed) THEN s.modelsUsed ELSE '[]' END) model
-        ${where}
+        ${elementWhere('model')}
         GROUP BY model.value
         ORDER BY sessionsCount DESC
       `).all(params) as SqliteRow[];
@@ -624,7 +661,7 @@ export function TracingMixin<TBase extends Constructor<SQLiteProviderBase>>(Base
           COALESCE(SUM(CASE WHEN s.status = 'error' THEN 1 ELSE 0 END), 0) as errorCalls
         FROM ${TABLES.agentTracingSessions} s
         JOIN json_each(CASE WHEN json_valid(s.toolsUsed) THEN s.toolsUsed ELSE '[]' END) tool
-        ${where}
+        ${elementWhere('tool')}
         GROUP BY tool.value
         ORDER BY totalCalls DESC
       `).all(params) as SqliteRow[];
@@ -675,6 +712,7 @@ export function TracingMixin<TBase extends Constructor<SQLiteProviderBase>>(Base
             agentSessionsCount > 0 ? Math.round(agentTokens / agentSessionsCount) : 0,
           averageDurationMs:
             agentSessionsCount > 0 ? Math.round(agentDurationMs / agentSessionsCount) : 0,
+          totalDurationMs: agentDurationMs,
         };
       });
 
@@ -752,6 +790,7 @@ export function TracingMixin<TBase extends Constructor<SQLiteProviderBase>>(Base
               totalTokens: this.toAggregateNumber(row.totalTokens),
               averageDurationMs:
                 daySessionsCount > 0 ? Math.round(dayDurationMs / daySessionsCount) : 0,
+              totalDurationMs: dayDurationMs,
             };
           }).slice(-30),
         },
@@ -762,53 +801,23 @@ export function TracingMixin<TBase extends Constructor<SQLiteProviderBase>>(Base
       filters?: Record<string, unknown>,
       projectId?: string,
     ): Promise<{ threads: Array<Record<string, unknown>>; total: number }> {
+      // Derived from the sessions, in the shape and with the filters of MongoDB's thread rollup (tracingThreads.ts).
       const db = this.getTenantDb();
-      const clauses: string[] = ['threadId IS NOT NULL', "threadId != ''"];
-      const params: Record<string, unknown> = {};
-
-      if (projectId) { clauses.push('projectId = @projectId'); params.projectId = projectId; }
-      if (filters?.from) { clauses.push('createdAt >= @from'); params.from = (filters.from as Date).toISOString(); }
-      if (filters?.to) { clauses.push('createdAt <= @to'); params.to = (filters.to as Date).toISOString(); }
-
-      const metadataKey =
-        typeof filters?.metadataKey === 'string' ? filters.metadataKey.trim() : '';
-      const metadataValue =
-        typeof filters?.metadataValue === 'string' ? filters.metadataValue : undefined;
-      if (metadataKey && /^[a-zA-Z0-9_]{1,40}$/.test(metadataKey) && metadataValue !== undefined) {
-        clauses.push('json_extract(metadata, @metadataPath) = @metadataValue');
-        params.metadataPath = `$.${metadataKey}`;
-        params.metadataValue = metadataValue;
+      const read = tracingThreadsSql(TABLES.agentTracingSessions, filters, projectId);
+      const page = db.prepare(read.pageSql).all(read.params) as SqliteRow[];
+      const total = page.length > 0
+        ? Number(page[0].matchedThreads ?? 0)
+        : read.skip > 0 ? Number((db.prepare(read.countSql).get(read.params) as SqliteRow | undefined)?.cnt ?? 0) : 0;
+      const sessionRows: SqliteRow[] = [];
+      for (const chunk of tracingThreadListChunks(page.map((row) => String(row.threadId)), projectId)) {
+        sessionRows.push(...db.prepare(read.listsSql(chunk.count)).all(chunk.params) as SqliteRow[]);
       }
-
-      const where = `WHERE ${clauses.join(' AND ')}`;
-      const limit = (filters?.limit as number) ?? 50;
-      const skip = (filters?.skip as number) ?? 0;
-
-      const countRow = db.prepare(
-        `SELECT COUNT(DISTINCT threadId) as cnt FROM ${TABLES.agentTracingSessions} ${where}`,
-      ).get(params) as SqliteRow;
-      const total = (countRow?.cnt as number) ?? 0;
-
-      const rows = db.prepare(`
-        SELECT threadId,
-               COUNT(*) as sessionCount,
-               MIN(createdAt) as firstSession,
-               MAX(createdAt) as lastSession,
-               GROUP_CONCAT(DISTINCT agentName) as agents
-        FROM ${TABLES.agentTracingSessions} ${where}
-        GROUP BY threadId
-        ORDER BY MAX(createdAt) DESC
-        LIMIT @limit OFFSET @skip
-      `).all({ ...params, limit, skip }) as SqliteRow[];
-
-      const threads = rows.map((r) => ({
-        threadId: r.threadId,
-        sessionCount: r.sessionCount,
-        firstSession: r.firstSession,
-        lastSession: r.lastSession,
-        agents: (r.agents as string | null)?.split(',').filter(Boolean) ?? [],
-      }));
-
+      const threads = tracingThreadsFromRows(
+        page,
+        sessionRows,
+        (value) => this.toDate(value),
+        (value) => this.parseJson<unknown[]>(value, []),
+      );
       return { threads, total };
     }
 
@@ -826,11 +835,11 @@ export function TracingMixin<TBase extends Constructor<SQLiteProviderBase>>(Base
         (id, sessionId, traceId, spanId, parentSpanId, tenantId, projectId, eventId, type, label, sequence, timestamp, status,
          actor, metadata, sections, modelNames, model, error, durationMs, actorName, actorRole,
          toolName, toolExecutionId, inputTokens, outputTokens, totalTokens, cachedInputTokens, cachedWriteTokens, finishReason, reasoningTokens,
-         bytesIn, bytesOut, requestBytes, responseBytes, createdAt)
+         bytesIn, bytesOut, requestBytes, responseBytes, sectionShells, errorType, createdAt)
         VALUES (@id, @sessionId, @traceId, @spanId, @parentSpanId, @tenantId, @projectId, @eventId, @type, @label, @sequence, @timestamp, @status,
          @actor, @metadata, @sections, @modelNames, @model, @error, @durationMs, @actorName, @actorRole,
          @toolName, @toolExecutionId, @inputTokens, @outputTokens, @totalTokens, @cachedInputTokens, @cachedWriteTokens, @finishReason, @reasoningTokens,
-         @bytesIn, @bytesOut, @requestBytes, @responseBytes, @createdAt)
+         @bytesIn, @bytesOut, @requestBytes, @responseBytes, @sectionShells, @errorType, @createdAt)
       `).run({
         id,
         sessionId: event.sessionId,
@@ -867,6 +876,9 @@ export function TracingMixin<TBase extends Constructor<SQLiteProviderBase>>(Base
         bytesOut: event.bytesOut ?? 0,
         requestBytes: event.requestBytes ?? 0,
         responseBytes: event.responseBytes ?? 0,
+        // What the step keeps when retention removes its content.
+        sectionShells: this.toJson(shellsOf(event.sections)),
+        errorType: errorTypeOf(event.error) ?? null,
         createdAt: now,
       });
 
@@ -982,6 +994,57 @@ export function TracingMixin<TBase extends Constructor<SQLiteProviderBase>>(Base
       };
     }
 
+    // ── agent_tracing_daily (shared SQL: ../provider/agentTracingDailySql.ts) ──
+
+    async forEachAgentTracingSessionCreated(
+      range: { from: Date; to: Date },
+      onBatch: (sessions: AgentTracingSessionRollupFields[]) => Promise<void> | void,
+    ): Promise<void> {
+      const db = this.getTenantDb();
+      const base = { from: range.from.toISOString(), to: range.to.toISOString(), limit: AGENT_TRACING_ROLLUP_PAGE };
+      const first = db.prepare(AGENT_TRACING_ROLLUP_SESSION_SQL(false));
+      const next = db.prepare(AGENT_TRACING_ROLLUP_SESSION_SQL(true));
+      let after: { afterAt: string; afterId: string } | null = null;
+      for (;;) {
+        const rows = (after ? next.all({ ...base, ...after }) : first.all(base)) as SqliteRow[];
+        if (rows.length === 0) return;
+        await onBatch(rows.map((row) => toRollupSession(row)));
+        if (rows.length < AGENT_TRACING_ROLLUP_PAGE) return;
+        const last = rows[rows.length - 1];
+        after = { afterAt: String(last.cursorAt), afterId: String(last.id) };
+      }
+    }
+
+    async getEarliestAgentTracingSessionCreatedAt(): Promise<Date | null> {
+      const row = this.getTenantDb()
+        .prepare(`SELECT MIN(createdAt) AS createdAt FROM ${TABLES.agentTracingSessions}`)
+        .get() as SqliteRow | undefined;
+      return row?.createdAt ? this.toDate(row.createdAt) ?? null : null;
+    }
+
+    async replaceAgentTracingDailyDay(day: string, rows: IAgentTracingDailyRow[]): Promise<void> {
+      const db = this.getTenantDb();
+      const remove = db.prepare(AGENT_TRACING_DAILY_DELETE_DAY_SQL);
+      const insert = db.prepare(AGENT_TRACING_DAILY_INSERT_SQL);
+      db.transaction(() => {
+        remove.run({ day });
+        for (const row of rows) insert.run(agentTracingDailyParams(row, this.newId()));
+      })();
+    }
+
+    async getAgentTracingDailyCoverage(options?: { settledBefore?: Date }): Promise<Date | null> {
+      const { sql, params } = agentTracingDailyCoverageSql(options?.settledBefore?.getTime());
+      const row = this.getTenantDb().prepare(sql).get(params) as SqliteRow | undefined;
+      return dayAfter(row?.day);
+    }
+
+    async aggregateAgentTracingDaily(query: AgentTracingDailyQuery): Promise<IAgentTracingDailyGroup[]> {
+      const { sql, params } = agentTracingDailyAggregateSql(query);
+      const groupBy = agentTracingDailyGroupFields(query);
+      const rows = this.getTenantDb().prepare(sql).all(params) as SqliteRow[];
+      return rows.map((row) => toAgentTracingDailyGroup(row, groupBy)).filter((group) => group !== null);
+    }
+
     protected mapAgentTracingSessionRow(r: SqliteRow): IAgentTracingSession {
       return {
         _id: r.id as string,
@@ -1048,10 +1111,11 @@ export function TracingMixin<TBase extends Constructor<SQLiteProviderBase>>(Base
         status: r.status as string | undefined,
         actor: this.parseJson(r.actor, {}),
         metadata: this.parseJson(r.metadata, {}),
-        sections: this.parseJson(r.sections, []),
+        // Content removed by retention: the step's shells and error type remain.
+        sections: r.sections == null ? this.parseJson(r.sectionShells, []) : this.parseJson(r.sections, []),
         modelNames: this.parseJson(r.modelNames, []),
         model: r.model as string | undefined,
-        error: this.parseJson(r.error, {}),
+        error: r.error == null && r.errorType ? { type: r.errorType } : this.parseJson(r.error, {}),
         durationMs: r.durationMs as number | undefined,
         actorName: r.actorName as string | undefined,
         actorRole: r.actorRole as string | undefined,

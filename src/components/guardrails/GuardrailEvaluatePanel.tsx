@@ -46,9 +46,7 @@
  *
  * ── WHERE THE CONFIG COMES FROM ───────────────────────────────────────────
  * `GET /guardrails/:key/compiled`, fetched here rather than taken as a prop.
- * That endpoint has already run `ensureHooks`, so a LEGACY row (no `hooks`
- * column) arrives lifted and its `legacy:*` policies appear in the plan like any
- * other. It is also the SAVED config, which is the only one the server will
+ * That endpoint serves the SAVED config, which is the only one the server will
  * evaluate against — handing this panel the Config tab's unsaved draft would
  * make it describe a policy that does not exist yet.
  */
@@ -75,6 +73,7 @@ import {
   SegmentedControl,
   Select,
   Stack,
+  Switch,
   Table,
   Text,
   Textarea,
@@ -82,6 +81,7 @@ import {
   ThemeIcon,
   Tooltip,
 } from '@mantine/core';
+import { useReducedMotion } from '@mantine/hooks';
 import {
   IconAlertTriangle,
   IconArrowRight,
@@ -117,10 +117,13 @@ import {
   blockMessageGap,
   buildOverlay,
   buildRequestBody,
+  buildScoreBarGroups,
+  categoryLabel,
   chunkText,
   describeDecision,
   describeNarrowing,
   describeShape,
+  formatScore,
   messageSource,
   parseBatchInput,
   parseToolArgs,
@@ -130,11 +133,14 @@ import {
   readHookVerdict,
   resolveModeHook,
   resolveStreamPlan,
+  scorePercent,
   spliceWindowRedaction,
   subjectSegments,
   summarizeBatch,
   summarizeRun,
+  verdictPill,
 } from './testPanelHelpers';
+import type { ScoreBarGroup } from './testPanelHelpers';
 import type {
   BatchOutcome,
   GuardrailShape,
@@ -202,6 +208,152 @@ const STATUS_LABEL: Readonly<Record<PolicyStatus, string>> = {
   gated: 'did not run',
   unknown: 'unclear',
 };
+
+const PILL_COLOR = { blocked: 'red', flagged: 'orange', allowed: 'teal' } as const;
+const PILL_LABEL = { blocked: 'Blocked', flagged: 'Flagged', allowed: 'Allowed' } as const;
+
+/**
+ * The docs demo's compact verdict line: a pill, the categories that triggered,
+ * the latency. It sits ABOVE the detailed card and says nothing the card does
+ * not — it is the glanceable version, not a second source of truth.
+ */
+function CompactVerdict({
+  verdict,
+  triggered,
+}: {
+  verdict: HookVerdictResponse;
+  triggered: string[];
+}) {
+  if (verdict.disabled) {
+    return (
+      <Group gap="sm" role="status" aria-live="polite">
+        <Badge color="gray" variant="light" size="lg">
+          Nothing ran
+        </Badge>
+        <Text size="sm" c="dimmed">
+          No policy ran on this hook, so there is no verdict.
+        </Text>
+      </Group>
+    );
+  }
+  const pill = verdictPill(verdict);
+  return (
+    <Group gap="sm" wrap="wrap" role="status" aria-live="polite">
+      <Badge color={PILL_COLOR[pill]} variant="light" size="lg">
+        {PILL_LABEL[pill]}
+      </Badge>
+      <Text size="sm">
+        {triggered.length > 0
+          ? triggered.map(categoryLabel).join(', ')
+          : 'no category reached its threshold'}
+      </Text>
+      <Text size="xs" c="dimmed" ml="auto" style={{ fontVariantNumeric: 'tabular-nums' }}>
+        {verdict.latency_ms} ms
+      </Text>
+    </Group>
+  );
+}
+
+/**
+ * Per-category score bars of a Cognipeer Guardrail policy, like the docs demo:
+ * a thin bar filled to the raw score, a tick at the policy's threshold, the
+ * number with three decimals, red when the category triggered.
+ */
+function ScoreBars({ groups }: { groups: ScoreBarGroup[] }) {
+  const reducedMotion = useReducedMotion();
+  if (groups.length === 0) return null;
+  return (
+    <Stack gap="sm">
+      {groups.map((group) => (
+        <div key={group.policyId}>
+          <Group gap={8} mb={4}>
+            <Text size="xs" fw={600} tt="uppercase" c="dimmed" style={{ letterSpacing: '0.06em' }}>
+              {group.title}
+            </Text>
+            <Badge size="xs" variant="outline" color="gray">
+              profile: {group.profile}
+            </Badge>
+          </Group>
+          <Stack gap={4}>
+            {group.rows.map((row) => (
+              <div
+                key={row.category}
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'minmax(84px, 112px) 1fr 48px',
+                  alignItems: 'center',
+                  gap: 10,
+                }}
+              >
+                <Text size="sm" tt="capitalize">
+                  {categoryLabel(row.category)}
+                </Text>
+                <div
+                  role="meter"
+                  aria-label={`${categoryLabel(row.category)} score`}
+                  aria-valuemin={0}
+                  aria-valuemax={1}
+                  aria-valuenow={row.score}
+                  aria-valuetext={`${formatScore(row.score)}, threshold ${formatScore(row.threshold)}${
+                    row.triggered ? ', flagged' : ''
+                  }`}
+                  style={{
+                    position: 'relative',
+                    height: 10,
+                    borderRadius: 5,
+                    background: 'var(--mantine-color-default-border)',
+                  }}
+                >
+                  <i
+                    style={{
+                      position: 'absolute',
+                      left: 0,
+                      top: 0,
+                      bottom: 0,
+                      width: `${scorePercent(row.score)}%`,
+                      borderRadius: 5,
+                      background: row.triggered
+                        ? 'var(--mantine-color-red-filled)'
+                        : 'var(--mantine-color-gray-6)',
+                      transition: reducedMotion ? 'none' : 'width 0.18s ease',
+                    }}
+                  />
+                  <b
+                    title={`${group.profile} threshold ${formatScore(row.threshold)}`}
+                    style={{
+                      position: 'absolute',
+                      top: -3,
+                      bottom: -3,
+                      left: `${scorePercent(row.threshold)}%`,
+                      width: 2,
+                      marginLeft: -1,
+                      borderRadius: 1,
+                      background: 'var(--mantine-color-text)',
+                    }}
+                  />
+                </div>
+                <Text
+                  size="xs"
+                  ta="right"
+                  c={row.triggered ? 'red' : 'dimmed'}
+                  fw={row.triggered ? 600 : 400}
+                  style={{ fontVariantNumeric: 'tabular-nums' }}
+                >
+                  {formatScore(row.score)}
+                </Text>
+              </div>
+            ))}
+          </Stack>
+        </div>
+      ))}
+      <Text size="xs" c="dimmed">
+        The tick on each bar is the policy&apos;s threshold
+        {groups.length === 1 ? ` (profile ${groups[0]?.profile})` : ''}: a category is flagged when its
+        score reaches it. Scores are the model&apos;s raw output, not calibrated probabilities.
+      </Text>
+    </Stack>
+  );
+}
 
 function SectionHeader({
   icon,
@@ -723,8 +875,6 @@ function PolicyBreakdown({
 interface CompiledConfig {
   hooks: GuardrailHooksConfig | null;
   mode: GuardrailMode;
-  /** 0 means the config was DERIVED from the legacy columns on read. */
-  hooksVersion: number;
   enabled: boolean;
 }
 
@@ -757,6 +907,10 @@ export default function GuardrailEvaluatePanel({
   const [streamText, setStreamText] = useState(TEXT_SAMPLES[0]?.text ?? '');
   const [chunkSize, setChunkSize] = useState<number>(24);
   const [batchInput, setBatchInput] = useState('');
+  /** Text mode only. OFF by default: an LLM-judge policy would otherwise call its model on every pause. */
+  const [autoRun, setAutoRun] = useState(false);
+  /** Id of the latest auto-run; an older one that answers later is dropped. */
+  const autoSeq = useRef(0);
 
   // ── results ──
   const [running, setRunning] = useState(false);
@@ -816,7 +970,7 @@ export default function GuardrailEvaluatePanel({
         if (!res.ok) throw new Error(`compiled policy unavailable (${res.status})`);
         return (await res.json()) as {
           hooks?: GuardrailHooksConfig;
-          guardrail?: { mode?: GuardrailMode | null; hooksVersion?: number; enabled?: boolean };
+          guardrail?: { mode?: GuardrailMode | null; enabled?: boolean };
         };
       })
       .then((data) => {
@@ -827,7 +981,6 @@ export default function GuardrailEvaluatePanel({
           // The same fold `toGuardrailMode` applies: a disabled record is
           // 'disabled' whatever its mode column says.
           mode: !enabled ? 'disabled' : (data.guardrail?.mode ?? 'enforce'),
-          hooksVersion: data.guardrail?.hooksVersion ?? 0,
           enabled,
         });
         setConfigError(null);
@@ -886,6 +1039,7 @@ export default function GuardrailEvaluatePanel({
   );
 
   const resetResults = () => {
+    autoSeq.current += 1; // drop an auto-run still in flight
     setError(null);
     setVerdict(null);
     setRanSubject(null);
@@ -914,6 +1068,40 @@ export default function GuardrailEvaluatePanel({
     };
   };
 
+  /**
+   * The auto-run: same request as Run, but the previous verdict stays on screen
+   * until the new one lands (no flicker while typing), and an answer that
+   * arrives after a newer run started — or after Run / Clear — is dropped.
+   */
+  const runAuto = async () => {
+    if (!text.trim()) return;
+    const id = ++autoSeq.current;
+    const subject: TestSubject = { kind: 'text', text };
+    try {
+      const result = await post(subject, narrowing.families, hook);
+      if (id !== autoSeq.current) return;
+      setError(null);
+      setVerdict(result);
+      setRanSubject(subject);
+      setRanOnly(narrowing.families);
+      setRanNarrowing(narrowing);
+    } catch (err) {
+      if (id !== autoSeq.current) return;
+      setError(err instanceof Error ? err.message : 'Evaluation failed');
+    }
+  };
+  const runAutoRef = useRef(runAuto);
+  runAutoRef.current = runAuto;
+
+  // Auto-run ~500 ms after typing stops. Never while "record" is on: a recorded
+  // evaluation writes an evaluation-log row and a usage event, once per pause.
+  const autoRunActive = autoRun && testMode === 'text' && !record && !loadingConfig;
+  useEffect(() => {
+    if (!autoRunActive || !text.trim()) return;
+    const timer = setTimeout(() => void runAutoRef.current(), 500);
+    return () => clearTimeout(timer);
+  }, [autoRunActive, text, hook, narrowing.families, post]);
+
   const runSingle = async () => {
     const subject = buildSubject();
     if (typeof subject === 'string') {
@@ -921,14 +1109,17 @@ export default function GuardrailEvaluatePanel({
       return;
     }
     resetResults();
+    const id = autoSeq.current; // resetResults bumped it: any later run or reset supersedes this one
     setRunning(true);
     try {
       const result = await post(subject, narrowing.families, hook);
+      if (id !== autoSeq.current) return;
       setVerdict(result);
       setRanSubject(subject);
       setRanOnly(narrowing.families);
       setRanNarrowing(narrowing);
     } catch (err) {
+      if (id !== autoSeq.current) return;
       setError(err instanceof Error ? err.message : 'Evaluation failed');
     } finally {
       setRunning(false);
@@ -1125,6 +1316,22 @@ export default function GuardrailEvaluatePanel({
     [policies],
   );
 
+  // The bars read one run of the policy; a stream verdict is one WINDOW's, so it gets none.
+  const scoreBarGroups = useMemo(
+    () => (streamRun ? [] : buildScoreBarGroups(verdict?.policy_scores)),
+    [verdict, streamRun],
+  );
+  const triggeredCategories = useMemo(() => {
+    const out: string[] = [];
+    for (const group of scoreBarGroups) {
+      for (const row of group.rows) if (row.triggered && !out.includes(row.category)) out.push(row.category);
+    }
+    for (const f of verdict?.findings ?? []) {
+      if (f.category && !out.includes(f.category)) out.push(f.category);
+    }
+    return out;
+  }, [scoreBarGroups, verdict]);
+
   const decision = verdict ? describeDecision(verdict) : null;
   const messageFinding = verdict ? messageSource(verdict) : null;
 
@@ -1145,17 +1352,6 @@ export default function GuardrailEvaluatePanel({
               <Badge variant="light" color={effectiveMode === 'enforce' ? 'teal' : 'orange'}>
                 mode: {effectiveMode}
               </Badge>
-              {compiled && compiled.hooksVersion === 0 && (
-                <Tooltip
-                  multiline
-                  w={280}
-                  label="This guardrail predates the hook plane. Its policies are lifted from the legacy columns on every read, so they appear below with legacy: ids."
-                >
-                  <Badge variant="light" color="blue">
-                    derived config
-                  </Badge>
-                </Tooltip>
-              )}
             </Group>
           </Group>
 
@@ -1271,20 +1467,26 @@ export default function GuardrailEvaluatePanel({
                 maxRows={14}
                 styles={{ input: { fontFamily: 'var(--mantine-font-family-monospace)', fontSize: 12 } }}
               />
-              <Group gap={6}>
+              <Group gap={6} role="group" aria-label="Example texts">
                 <Text size="xs" c="dimmed">
                   Samples:
                 </Text>
-                {TEXT_SAMPLES.map((sample) => (
-                  <Button
-                    key={sample.label}
-                    size="compact-xs"
-                    variant="default"
-                    onClick={() => setText(sample.text)}
-                  >
-                    {sample.label}
-                  </Button>
-                ))}
+                {TEXT_SAMPLES.map((sample) => {
+                  const on = text === sample.text;
+                  return (
+                    <Button
+                      key={sample.label}
+                      size="compact-xs"
+                      radius="xl"
+                      variant={on ? 'light' : 'default'}
+                      color="teal"
+                      aria-pressed={on}
+                      onClick={() => setText(sample.text)}
+                    >
+                      {sample.label}
+                    </Button>
+                  );
+                })}
               </Group>
             </>
           )}
@@ -1479,6 +1681,28 @@ export default function GuardrailEvaluatePanel({
             >
               {testMode === 'batch' ? `Run ${batchParse.rows.length}` : 'Run'}
             </Button>
+            {testMode === 'text' && (
+              <Tooltip
+                label={
+                  record
+                    ? 'Off while "record" is on: every run would be written to the evaluation log.'
+                    : 'Runs the guardrail about half a second after you stop typing. Policies that call a model cost one call per run.'
+                }
+                multiline
+                maw={300}
+                withArrow
+              >
+                <span>
+                  <Switch
+                    size="sm"
+                    label="Auto-run"
+                    checked={autoRun && !record}
+                    disabled={record}
+                    onChange={(e) => setAutoRun(e.currentTarget.checked)}
+                  />
+                </span>
+              </Tooltip>
+            )}
             {running && testMode === 'batch' && (
               <Button
                 variant="subtle"
@@ -1526,6 +1750,9 @@ export default function GuardrailEvaluatePanel({
       {verdict && decision && (
         <Paper withBorder radius="md" p="md">
           <Stack gap="md">
+            <CompactVerdict verdict={verdict} triggered={triggeredCategories} />
+            {scoreBarGroups.length > 0 && <ScoreBars groups={scoreBarGroups} />}
+            <Divider />
             <Group justify="space-between" wrap="wrap" gap="sm">
               <Group gap="sm">
                 <ThemeIcon

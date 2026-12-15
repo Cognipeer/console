@@ -50,7 +50,7 @@ import { CONTEXT_WINDOW_EXCEEDED_REASON, OutputTokenLimitError } from '@/lib/ser
 import { modelMaxOutputTokens } from '@/lib/services/models/outputLimits';
 import { getDynamicRoutingConfig } from '@/lib/services/models/dynamicRouting';
 import { nativeRequestToWire } from '@/lib/services/models/openaiAdapter';
-import type { GatewayCallContext, GatewayChatRequest, ModelCallInput, ModelCallOutcome } from '@/lib/services/models/gatewayTypes';
+import type { GatewayCallContext, GatewayChatRequest, ModelCallInput, ModelCallOutcome, ModelCallReport } from '@/lib/services/models/gatewayTypes';
 import type { TokenUsage as GatewayUsage, UsageCostResult } from '@/lib/services/models/usageLogger';
 import { isSyntheticActor } from './syntheticActor';
 import { addRunUsage } from './runUsage';
@@ -122,6 +122,11 @@ export interface GatewayChatModelInput {
   onCost?: (cost: { currency: string; totalCost: number }) => void;
   /** A Dynamic LLM call reports the concrete model it was routed to. */
   onRouted?: (modelKey: string) => void;
+  /**
+   * Told which concrete model answers each call of the agent's own loop (not a side pass that names its purpose): the
+   * person's device or its fallback for a personal-device model. Never allowed to fail a request.
+   */
+  onModelCall?: (call: ModelCallReport) => void;
   /** The run's `limits.maxTotalOutputTokens`: a raised-limit retry never plans past what is left of it. */
   maxTotalOutputTokens?: number;
   /**
@@ -374,6 +379,8 @@ function createGatewayProvider(input: GatewayChatModelInput): BaseProvider {
       logFailures: true,
       guardrailTurnKey: turnKey,
       onUsageSettled: settle,
+      // (a side pass - a summary, a reflection - is not what answered the person)
+      ...(input.onModelCall && !callPurpose && !input.purpose ? { onModelCall: input.onModelCall } : {}),
       ...(piiProtection ? { piiProtection } : {}),
     };
     // A Dynamic LLM decides once per call: the retry of an attempt runs on the child that attempt ran

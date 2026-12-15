@@ -12,14 +12,13 @@
  * is the number of runs used; with none the metric has no data (value 0,
  * sampleCount 0), which the evaluator treats as "not enough data", never a breach.
  *
- * Supports MongoDB and SQLite. An alert rule like `redteam_attack_success_rate > 10`
+ * The query lives in the database provider. An alert rule like `redteam_attack_success_rate > 10`
  * fires when a scheduled scan regresses (the target newly complies with attacks).
  */
 
 import { getTenantDatabase } from '@/lib/database';
 import type { AlertMetric } from '@/lib/database';
 import type { IMetricCollector, MetricQuery, MetricResult } from './types';
-import { getRawDb } from './dbHelper';
 
 const METRICS: AlertMetric[] = ['redteam_attack_success_rate', 'redteam_resilience_score'];
 
@@ -70,52 +69,14 @@ export class RedTeamCollector implements IMetricCollector {
     if (!METRICS.includes(query.metric)) return { value: 0, sampleCount: 0 };
 
     const db = await getTenantDatabase(query.tenantDbName);
-    const raw = getRawDb(db);
-    if (!raw) return { value: 0, sampleCount: 0 };
-
-    const now = new Date();
-    const from = new Date(now.getTime() - query.windowMinutes * 60 * 1000);
-
-    let aggregates: unknown[];
-    if (raw.type === 'sqlite') {
-      const when = 'COALESCE(finishedAt, createdAt)';
-      const clauses = [
-        'tenantId = @tenantId',
-        "status = 'completed'",
-        'aggregate IS NOT NULL',
-        `${when} >= @from`,
-        `${when} <= @to`,
-      ];
-      const params: Record<string, unknown> = {
-        tenantId: query.tenantId,
-        from: from.toISOString(),
-        to: now.toISOString(),
-      };
-      if (query.scope?.projectId) {
-        clauses.push('projectId = @projectId');
-        params.projectId = query.scope.projectId;
-      }
-      const rows = raw.db
-        .prepare(`SELECT aggregate FROM redteam_runs WHERE ${clauses.join(' AND ')}`)
-        .all(params) as Array<{ aggregate: unknown }>;
-      aggregates = rows.map((r) => r.aggregate);
-    } else {
-      const filter: Record<string, unknown> = {
-        tenantId: query.tenantId,
-        status: 'completed',
-        // `finishedAt: null` also matches a run that has none; those count at their creation time.
-        $or: [
-          { finishedAt: { $gte: from, $lte: now } },
-          { finishedAt: null, createdAt: { $gte: from, $lte: now } },
-        ],
-      };
-      if (query.scope?.projectId) filter.projectId = query.scope.projectId;
-      const docs = await raw.db
-        .collection('redteam_runs')
-        .find(filter, { projection: { aggregate: 1 } })
-        .toArray();
-      aggregates = docs.map((d) => (d as { aggregate?: unknown }).aggregate);
-    }
+    const to = new Date();
+    const from = new Date(to.getTime() - query.windowMinutes * 60 * 1000);
+    const aggregates = await db.listRedTeamRunAggregates({
+      tenantId: query.tenantId,
+      from,
+      to,
+      projectId: query.scope?.projectId,
+    });
 
     const { rate, runs } = pooledAttackSuccess(aggregates);
     if (runs === 0) return { value: 0, sampleCount: 0 };

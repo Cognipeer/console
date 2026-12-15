@@ -15,7 +15,7 @@ const PAGES = docsLinksJson.pages;
 
 export type DocId = keyof typeof PAGES;
 
-/** A page of the docs site by its path from the site root (`/console/guide/...`), `#anchor` allowed. */
+/** A page of the docs site by its path from the site root (`/platform/guide/...`), `#anchor` allowed. */
 export type DocPath = `/${string}`;
 
 export type DocTarget = DocId | DocPath;

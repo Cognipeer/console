@@ -14,7 +14,13 @@ vi.mock('@/lib/limits/tenantLimits', () => ({ resolveTenantPlan: vi.fn() }));
 vi.mock('@/lib/limits/events', () => ({ listLimitEvents: vi.fn(async () => []) }));
 vi.mock('@/lib/limits/leases', () => ({ countPlanLeases: vi.fn(async () => 0) }));
 vi.mock('@/lib/limits/peaks', () => ({ getPeaks24h: vi.fn(async () => ({})) }));
-vi.mock('@/lib/limits/seats', () => ({ countSeats: vi.fn(async () => 0) }));
+// (the pure helpers - portalSeatZone, the peak dimension name - stay real)
+vi.mock('@/lib/limits/seats', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/limits/seats')>()),
+  countSeats: vi.fn(async () => 0),
+  countPortalSeatSplit: vi.fn(async () => ({ members: 0, externals: 0 })),
+  externalSeatsByIssuer: vi.fn(async () => ({ issuers: [], truncated: false })),
+}));
 vi.mock('@/lib/limits/storage', () => ({ getStoredBytes: vi.fn(async () => 0) }));
 vi.mock('@/lib/limits/meters', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/limits/meters')>()),
@@ -29,7 +35,7 @@ import { clearLocalStoreForTests, localRateTake } from '@/lib/limits/localStore'
 import { getMonthlyUsage } from '@/lib/limits/meters';
 import { getPeaks24h } from '@/lib/limits/peaks';
 import { rpmKey } from '@/lib/limits/rpm';
-import { countSeats } from '@/lib/limits/seats';
+import { countPortalSeatSplit, countSeats, externalSeatsByIssuer } from '@/lib/limits/seats';
 import { getStoredBytes } from '@/lib/limits/storage';
 import { resolveTenantPlan } from '@/lib/limits/tenantLimits';
 import type { PlanLimitEvent, ResolvedTenantPlan, TenantLimits } from '@/lib/limits/types';
@@ -153,6 +159,8 @@ describe('buildUsageSummary', () => {
     vi.mocked(countPlanLeases).mockResolvedValue(0);
     vi.mocked(getPeaks24h).mockResolvedValue({});
     vi.mocked(countSeats).mockResolvedValue(0);
+    vi.mocked(countPortalSeatSplit).mockResolvedValue({ members: 0, externals: 0 });
+    vi.mocked(externalSeatsByIssuer).mockResolvedValue({ issuers: [], truncated: false });
     vi.mocked(getStoredBytes).mockResolvedValue(0);
     vi.mocked(getPlanCreditSummary).mockResolvedValue(null);
     vi.mocked(getMonthlyUsage).mockResolvedValue({ searches: 0, flowRuns: 0, crawlerPages: 0, sandboxSeconds: 0 });
@@ -165,6 +173,7 @@ describe('buildUsageSummary', () => {
 
   it('describes the plan, seats, capacity rows, monthly rows and storage', async () => {
     vi.mocked(countSeats).mockImplementation(async (_tenant, kind) => (kind === 'console' ? 3 : 7));
+    vi.mocked(countPortalSeatSplit).mockResolvedValue({ members: 7, externals: 0 });
     vi.mocked(countPlanLeases).mockImplementation(async (_tenant, pool) => (pool === 'agent' ? 4 : 0));
     vi.mocked(getPeaks24h).mockResolvedValue({ agent: 9, apiRpm: 60 });
     vi.mocked(getStoredBytes).mockResolvedValue(1_000_000_000);
@@ -178,7 +187,10 @@ describe('buildUsageSummary', () => {
       source: 'license',
       capacityPacks: 2,
       expiresAt: '2027-01-31T00:00:00.000Z',
-      seats: { console: { used: 3, limit: 5 }, portal: { used: 7, limit: 20 } },
+      seats: {
+        console: { used: 3, limit: 5 },
+        portal: { used: 7, limit: 20, zone: 'within', members: 7, externals: 0 },
+      },
     });
     expect(summary.capacity.map((row) => row.dimension)).toEqual(['apiRpm', 'agent', 'flow', 'job', 'crawler', 'browser', 'realtime', 'sandbox']);
     expect(summary.capacity.find((row) => row.dimension === 'agent')).toEqual({ dimension: 'agent', used: 4, limit: 10, peak24h: 9 });
@@ -257,8 +269,63 @@ describe('buildUsageSummary', () => {
   it('survives a failing source and still answers', async () => {
     vi.mocked(getStoredBytes).mockRejectedValue(new Error('db down'));
     vi.mocked(countSeats).mockRejectedValue(new Error('db down'));
+    vi.mocked(countPortalSeatSplit).mockRejectedValue(new Error('db down'));
     const summary = (await buildUsageSummary('t1'))!;
     expect(summary.storage.usedBytes).toBe(0);
     expect(summary.plan?.seats.console.used).toBe(0);
+    expect(summary.plan?.seats.portal).toMatchObject({ used: 0, members: 0, externals: 0, zone: 'within' });
+  });
+
+  describe('portal seats', () => {
+    it('splits the pool into members and external people, by issuer, with the 24 h peak', async () => {
+      vi.mocked(countPortalSeatSplit).mockResolvedValue({ members: 4, externals: 9 });
+      vi.mocked(externalSeatsByIssuer).mockResolvedValue({
+        issuers: [{ issuer: 'support-app', count: 9 }],
+        truncated: true,
+      });
+      vi.mocked(getPeaks24h).mockResolvedValue({ seats_portal: 15 });
+      const portal = (await buildUsageSummary('t1'))!.plan!.seats.portal;
+      expect(portal).toEqual({
+        used: 13,
+        limit: 20,
+        zone: 'within',
+        members: 4,
+        externals: 9,
+        externalsByIssuer: [{ issuer: 'support-app', count: 9 }],
+        externalsByIssuerTruncated: true,
+        peak24h: 15,
+      });
+    });
+
+    it('does not walk the accounts by issuer when there are no external people', async () => {
+      vi.mocked(countPortalSeatSplit).mockResolvedValue({ members: 4, externals: 0 });
+      await buildUsageSummary('t1');
+      expect(externalSeatsByIssuer).not.toHaveBeenCalled();
+    });
+
+    it('says "over" past the limit with no ceiling, and "full" at the ceiling', async () => {
+      vi.mocked(countPortalSeatSplit).mockResolvedValue({ members: 10, externals: 15 });
+      expect((await buildUsageSummary('t1'))!.plan!.seats.portal).toMatchObject({ used: 25, limit: 20, zone: 'over' });
+      expect((await buildUsageSummary('t1'))!.plan!.seats.portal.ceiling).toBeUndefined();
+
+      vi.mocked(resolveTenantPlan).mockResolvedValue(plan('on', limits({ seats: { console: 5, portal: 20, portalCeiling: 30 } })));
+      expect((await buildUsageSummary('t1'))!.plan!.seats.portal).toMatchObject({ used: 25, ceiling: 30, zone: 'over' });
+      vi.mocked(countPortalSeatSplit).mockResolvedValue({ members: 10, externals: 20 });
+      expect((await buildUsageSummary('t1'))!.plan!.seats.portal).toMatchObject({ used: 30, ceiling: 30, zone: 'full' });
+    });
+
+    it('reports the ceiling that is enforced: a licence ceiling below the limit counts as the limit', async () => {
+      vi.mocked(resolveTenantPlan).mockResolvedValue(plan('on', limits({ seats: { console: 5, portal: 100, portalCeiling: 50 } })));
+      vi.mocked(countPortalSeatSplit).mockResolvedValue({ members: 40, externals: 60 });
+      expect((await buildUsageSummary('t1'))!.plan!.seats.portal).toMatchObject({ used: 100, limit: 100, ceiling: 100, zone: 'full' });
+    });
+
+    it('still reports the split when the license sets no portal limit', async () => {
+      vi.mocked(resolveTenantPlan).mockResolvedValue(plan('on', limits({ seats: { console: 5 } })));
+      vi.mocked(countPortalSeatSplit).mockResolvedValue({ members: 1, externals: 2 });
+      const portal = (await buildUsageSummary('t1'))!.plan!.seats.portal;
+      expect(portal).toMatchObject({ used: 3, zone: 'within', members: 1, externals: 2 });
+      expect(portal.limit).toBeUndefined();
+    });
   });
 });

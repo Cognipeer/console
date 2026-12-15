@@ -1,20 +1,26 @@
 /**
- * What the signed-in user may do with agents, asked from inside the agents
- * routes that serve more than one kind of reader (the Feedback tab shows counts
- * to everyone who can read agents, but the words people wrote only to those who
- * can change them).
+ * What the caller may do with agents, asked from inside the agents routes that
+ * serve more than one kind of reader (the Feedback tab shows counts to everyone
+ * who can read agents, but the words people wrote only to those who can change
+ * them).
  */
 
-import {
-  SERVICE_PERMISSION_LEVELS,
-  resolveCurrentServicePermission,
-  type ServicePermissionLevel,
-} from '@/lib/security/rbac';
-import { resolveSessionRbacContext, type ApiSessionContext } from '../fastify-utils';
+import type { FastifyRequest } from 'fastify';
+import { createLogger } from '@/lib/core/logger';
+import { serviceActionAllowedForRequest } from '../fastify-utils';
 
-/** Does the signed-in user have at least `required` on Agents (role defaults, own grants, group grants)? */
-export async function sessionHasAgentsPermission(session: ApiSessionContext, required: 'read' | 'write'): Promise<boolean> {
-  const { user, groupGrants } = await resolveSessionRbacContext(session);
-  const level: ServicePermissionLevel = resolveCurrentServicePermission(user, 'agents', groupGrants);
-  return SERVICE_PERMISSION_LEVELS.indexOf(level) >= SERVICE_PERMISSION_LEVELS.indexOf(required);
+const log = createLogger('api:agents-permission');
+
+/**
+ * Would the engine let this request change agents in `projectId` (the question the agents write routes put to their
+ * gate: project narrowing, custom policies and forbids included)? The question only shapes a response: a "no" is not
+ * an error and leaves no denial record, and when the engine cannot answer, so is "no".
+ */
+export async function requestCanChangeAgents(request: FastifyRequest, projectId: string): Promise<boolean> {
+  try {
+    return await serviceActionAllowedForRequest(request, 'agents', 'write', { projectId });
+  } catch (error) {
+    log.warn('agents write could not be decided; the response keeps to counts', { error: error instanceof Error ? error.message : String(error) });
+    return false;
+  }
 }

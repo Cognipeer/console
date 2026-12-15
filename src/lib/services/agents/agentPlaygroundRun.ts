@@ -2,13 +2,15 @@
  * Agent playground run: the dashboard-only chat turn and the persistence of a Session turn.
  */
 
+import { randomUUID } from 'node:crypto';
 import { channelFromSource, noteRoutingRun, runWithRoutingCaller, type RoutingCallerContext } from '@/lib/services/models/routingCallerContext';
 import { routeInstanceCall } from '@/lib/core/cluster';
 import type { QueuePayload } from '@/lib/core/queue';
 import { agentEntityId } from './agentEntityId';
 import type { AgentInvokeResult as AgentSdkInvokeResult, Message as AgentSdkMessage, SmartAgentEvent as AgentSdkEvent } from '@cognipeer/agent-sdk';
 import { applyServiceAvailability, assertAgentsEnabled } from './agentServiceAvailability';
-import { getDatabase, type IAgentConversation, type IAgentMessageAttachment } from '@/lib/database';
+import { getDatabase, type IAgentConversationMessage, type IAgentConversationWithMessages, type IAgentMessageAttachment } from '@/lib/database';
+import { findConversationWithMessages } from './conversationMessages';
 import { KnowledgeExposure, runWithKnowledgeExposure } from '@/lib/services/rag/access';
 import { consoleIdentityPersonOf } from '@/lib/iam/consoleIdentity';
 import { runWithTurnSignal } from '@/lib/core/turnSignal';
@@ -59,10 +61,17 @@ import { evaluateBoundGuardrails, guardrailBlockedError } from './agentGuardrail
 import { assertOwnedAgentReachable } from './agentSubagents';
 import { runBoundToolCleanup } from './agentBoundTools';
 import { endRunsOfDroppedPause, MAX_PREVIOUS_VERSIONS, describeRunOutcome } from './agentRecords';
+import { deliverRoomTurnSoon, roomSteeringTap } from '@/enterprise/agent-rooms';
+import { roomAuthorMetadata } from './agentRoomTurn';
+import { mayRewriteUserTurn } from './agentGuardrails';
 import { answeredWithMetadata, createReasoningTap, liveStreamOptions, createTurnFlowSink, turnFlowRecord, turnReasoning } from './agentStreamTaps';
 import { resolveMessageAttachments, assembleMessageAttachments, earlierAttachments, outputFileEvents, mergeSessionRuntimeContext } from './agentAttachments';
-import { runExternalAgentTurn, runFlowAgentTurn, flowActivityFields, buildLocalAgentRun, agentMayStreamAnswer, firstTurnTitle, sessionStopReason } from './agentChatRun';
+import { runWithCitations, createCitationStreamFilter } from './citations';
+import { citationFieldsOf, citationRegistryFor, citeAnswer } from './agentCitationRun';
+import { runExternalAgentTurn, runFlowAgentTurn, flowActivityFields, buildLocalAgentRun, agentMayStreamAnswer, sessionStopReason, storeTurnMessages } from './agentChatRun';
 import { extractPlaygroundSteps, describeStructuredOutputError } from './agentPlaygroundSteps';
+import { backgroundGroupsAfterTurn } from './agentBackgroundSubagents';
+import { resolveBackgroundSubagentsConfig } from './agentBackgroundSubagentsConfig';
 import { createLogger } from '@/lib/core/logger';
 
 const logger = createLogger('agents');
@@ -91,6 +100,8 @@ export async function executePlaygroundChat(
     delete payload.onCompaction;
     delete payload.onPlan;
     delete payload.onSubagent;
+    delete payload.onCanvas;
+    delete payload.onRunPlace;
     delete payload.signal;
     const usage = createRunUsageSink();
     let result: AgentPlaygroundChatResult;
@@ -158,9 +169,9 @@ async function runPlaygroundChatTurn(
     // whatever the caller sent, and remember the row so the exchange can be
     // written back once the run finishes. Scoped to this agent+project — a
     // conversation id for a DIFFERENT agent must 404, not quietly attach.
-    let sessionConversation: IAgentConversation | null = null;
+    let sessionConversation: IAgentConversationWithMessages | null = null;
     if (request.conversationId) {
-        const found = await db.findAgentConversationById(request.conversationId);
+        const found = await findConversationWithMessages(db, request.conversationId);
         if (!found || found.agentKey !== agentKey || found.projectId !== projectId) {
             throw new Error(`Session "${request.conversationId}" not found`);
         }
@@ -231,7 +242,15 @@ async function runPlaygroundChatTurn(
             conversationId: String(sessionConversation._id),
             userMessage,
             trigger: 'message',
+            // (as in `runAgentChatTurn`: where the message is stored, and who wrote it in a room)
+            userMessageData: () => ({
+                messageIndex: (sessionConversation?.messages ?? []).length,
+                ...(roomAuthorMetadata(sessionConversation, request.runtimeContext?.userId) ?? {}),
+            }),
             ...(modelChoice ? { model: modelChoice } : {}),
+            storeReasoning: agentShowsReasoning(config),
+            // Background sub-agents whose group ended while this turn ran report once it is over.
+            afterSettled: backgroundGroupsAfterTurn(resolveBackgroundSubagentsConfig(config.backgroundSubagents), { tenantDbName, tenantId, projectId }, String(sessionConversation._id)),
         })
         : undefined;
     scope.events = turnEvents;
@@ -242,6 +261,8 @@ async function runPlaygroundChatTurn(
         sessionConversation = await cancelPendingForNewMessage(db, sessionConversation, turnEvents?.emit);
         await endRunsOfDroppedPause(db, { tenantId, projectId, conversationId: String(sessionConversation._id) });
     }
+    // (as in `runAgentChatTurn`: a message no guardrail can rewrite opens the turn's log at once)
+    if (turnEvents && !mayRewriteUserTurn(config)) turnEvents.begin();
     // Text deltas ride the caller's own stream callback (see `runAgentChatTurn`).
     const onTextChunk = turnEvents && request.onTextChunk
         ? (text: string) => {
@@ -295,7 +316,7 @@ async function runPlaygroundChatTurn(
                 : {}),
         };
         if (sessionConversation) {
-            const messageCount = await persistSessionTurn(db, sessionConversation, userMessage, externalResult);
+            const messageCount = await persistSessionTurn(db, sessionConversation, userMessage, externalResult, undefined, undefined, request.runtimeContext?.userId);
             await turnEvents?.finish({
                 stopReason: toSessionStopReason(cancelled ? 'cancelled' : 'completed'),
                 content,
@@ -335,7 +356,7 @@ async function runPlaygroundChatTurn(
         };
         if (sessionConversation) {
             const stored = agentShowsReasoning(config) ? flowResult : { ...flowResult, reasoning: undefined };
-            const messageCount = await persistSessionTurn(db, sessionConversation, flowTurn.userMessage, stored);
+            const messageCount = await persistSessionTurn(db, sessionConversation, flowTurn.userMessage, stored, undefined, undefined, request.runtimeContext?.userId);
             await turnEvents?.finish({
                 stopReason: toSessionStopReason('completed'),
                 content: flowTurn.content,
@@ -347,7 +368,9 @@ async function runPlaygroundChatTurn(
         return flowResult;
     }
 
-    const { sdkAgent, model, systemPrompt, cleanupTasks, warnings, hitl, costEstimator, tappedUsd, routedModel, outputLimit, collectOutputs, reconcileTrace, failTrace, noteSdkEvent, identity, hitlLog } = await buildLocalAgentRun({
+    // The sources this turn's tools can hand to the model (an agent with `config.citations` on).
+    const citationRegistry = citationRegistryFor(config, sessionConversation?.messages);
+    const { sdkAgent, model, systemPrompt, cleanupTasks, warnings, hitl, costEstimator, tappedUsd, routedModel, answeredBy, coworkDeviceOf, coworkRanOn, outputLimit, collectOutputs, reconcileTrace, failTrace, noteSdkEvent, identity, hitlLog, notePausedActions } = await buildLocalAgentRun({
         db,
         tenantDbName,
         tenantId,
@@ -356,6 +379,7 @@ async function runPlaygroundChatTurn(
         agent,
         config,
         runtimeContext,
+        ...(request.onRunPlace ? { onRunPlace: request.onRunPlace } : {}),
         // The playground carries no authenticated principal down to here, so
         // the agent stands in for itself. `roles` is `['agent']` either way,
         // which is what `tool_access.allowedRoles` matches on — so a policy
@@ -364,6 +388,7 @@ async function runPlaygroundChatTurn(
         source: 'agent-playground',
         route: 'agent.playground',
         userId: runtimeContext?.userId,
+        ...(citationRegistry?.labels ? { citations: true } : {}),
         conversation: sessionConversation,
         memoryConversationId: sessionConversation ? String(sessionConversation._id) : undefined,
         // A session's turns group under one Observability thread, the same way
@@ -379,6 +404,14 @@ async function runPlaygroundChatTurn(
         ...(request.onReasoningChunk ? { onReasoningChunk: request.onReasoningChunk } : {}),
         // A reminder set here wakes the session on the config this turn ran: the draft, or the version picked.
         reminders: ranVersion !== null ? { version: ranVersion, usePublished: true } : { usePublished: false },
+        // Each canvas write is logged (`agent.canvas`) and told to the caller as it lands (the portal's panel follows it).
+        canvas: {
+            ...(request.activeCanvasId ? { activeCanvasId: request.activeCanvasId } : {}),
+            onChange: (change) => {
+                turnEvents?.emitInTurn('agent.canvas', { ...change });
+                request.onCanvas?.(change);
+            },
+        },
     });
 
     const attached = await assembleMessageAttachments({
@@ -403,17 +436,34 @@ async function runPlaygroundChatTurn(
     // The plan, the sub-agents and the summarization passes of the turn are recorded either way;
     // forwarded live so a session shows each as it happens.
     const flow = createTurnFlowTracker({ targets: subagentTargets(activeSubagentEntries(config)) });
-    const flowSink = createTurnFlowSink({ tracker: flow, turnEvents, agentKey, onToolEvent, onCompaction, onPlan, onSubagent });
+    const flowSink = createTurnFlowSink({
+        tracker: flow, turnEvents, agentKey, onToolEvent, onCompaction, onPlan, onSubagent,
+        ...(coworkDeviceOf ? { toolDevice: coworkDeviceOf } : {}),
+    });
     const streamed = captureStreamedText(onTextChunk);
+    const citationFilter = citationRegistry?.labels && streamed.onTextChunk ? createCitationStreamFilter(streamed.onTextChunk) : undefined;
+    const streamedText = citationFilter ? citationFilter.push : streamed.onTextChunk;
     // The operator's playground always sees the thinking the model produced.
     const reasoningTap = createReasoningTap(onReasoningChunk, agentKey);
+    // Room steering: messages written into this session while the turn works are taken in between steps.
+    const steering = roomSteeringTap({
+        db,
+        tenantId,
+        conversation: sessionConversation,
+        claimId: request.steerClaimId ?? `turn_${randomUUID()}`,
+        config,
+        onTaken: (items) => {
+            for (const item of items) turnEvents?.emitInTurn('user.message', { message_id: item.id, content: item.content, injected: true, inputId: item.id, from: item.from });
+        },
+    });
     const invokeConfig = {
         onEvent: (event: AgentSdkEvent) => {
             reasoningTap.onEvent(event);
             noteSdkEvent(event);
             flowSink(event);
         },
-        ...liveStreamOptions(agentMayStreamAnswer(config) ? streamed.onTextChunk : undefined, reasoningTap, agentKey),
+        ...steering.invokeOptions,
+        ...liveStreamOptions(agentMayStreamAnswer(config) ? streamedText : undefined, reasoningTap, agentKey),
         // The SDK checks it between steps and hands it to the model call.
         ...(signal ? { cancellationToken: signal } : {}),
         ...sessionBudgetInvokeOptions(budgetPlan),
@@ -421,13 +471,15 @@ async function runPlaygroundChatTurn(
 
     const invokeStartedAt = Date.now();
     try {
-        const settled: AgentSdkInvokeResult | null = await runWithTurnSignal(signal, () => sdkAgent.invoke(inputState, invokeConfig))
+        const invokeTurn = () => runWithTurnSignal(signal, () => sdkAgent.invoke(inputState, invokeConfig));
+        const settled: AgentSdkInvokeResult | null = await (citationRegistry ? runWithCitations(citationRegistry, invokeTurn) : invokeTurn())
             .catch((error: unknown) => {
                 // The caller aborted and the in-flight model call threw for
                 // it: an aborted turn resolves with what it had streamed.
                 if (signal?.aborted) return null;
                 throw annotateAgentRunError(error, { modelKey: model.key, providerKey: model.providerKey });
             });
+        citationFilter?.flush();
 
         if (!settled) {
             const aborted: AgentPlaygroundChatResult = {
@@ -438,6 +490,8 @@ async function runPlaygroundChatTurn(
                 stopDetail: CALLER_ABORT_DETAIL,
                 ...turnFlowRecord(flow, () => []),
                 ...(warnings.size > 0 ? { warnings: [...warnings] } : {}),
+                // What streamed is already without markers; the numbers issued stay issued.
+                ...(citationRegistry ? { citationSeq: citationRegistry.lastNumber } : {}),
             };
             logger.info('Playground chat aborted by caller mid-call', { agentKey });
             if (sessionConversation) {
@@ -446,9 +500,10 @@ async function runPlaygroundChatTurn(
                 // saved — the next turn replays the transcript instead.
                 aborted.content = await evaluateBoundGuardrails({
                     tenantDbName, tenantId, projectId, config, hook: 'output.pre', text: aborted.content,
-                    source: 'agent-playground',
+                    source: 'agent-playground', agentKey,
                 });
-                const messageCount = await persistSessionTurn(db, sessionConversation, userMessage, aborted, attached.attachments);
+                const messageCount = await persistSessionTurn(db, sessionConversation, userMessage, aborted, attached.attachments, steering.transcriptMessages(), request.runtimeContext?.userId);
+                if (messageCount !== undefined) steering.keep();
                 await turnEvents?.finish({
                     stopReason: 'cancelled',
                     content: aborted.content,
@@ -485,8 +540,11 @@ async function runPlaygroundChatTurn(
         for (const warning of outputFiles.warnings) warnings.add(warning);
 
         await reconcileTrace(normalizePlaygroundUsage(result.metadata?.usage)?.usage);
+        const cited = citeAnswer(outcome.content, citationRegistry);
+        const producedBy = answeredBy();
         const playgroundResult: AgentPlaygroundChatResult = {
-            content: outcome.content,
+            content: cited?.text ?? outcome.content,
+            ...citationFieldsOf(cited),
             ...(assistantReasoning ? { reasoning: assistantReasoning } : {}),
             ...(result.output !== undefined ? { output: result.output } : {}),
             ...(result.outputError
@@ -494,10 +552,11 @@ async function runPlaygroundChatTurn(
                 : {}),
             ...(normalizePlaygroundUsage(result.metadata?.usage) ?? {}),
             latencyMs: Date.now() - invokeStartedAt,
-            steps: extractPlaygroundSteps(result, priorExecutionIds, hitlLog),
+            steps: extractPlaygroundSteps(result, priorExecutionIds, hitlLog, flow, coworkRanOn),
             ...(outputFiles.attachments.length > 0 ? { attachments: outputFiles.attachments } : {}),
             version: ranVersion,
             ...answeredWithMetadata(model.key, Boolean(modelChoice), routedModel()),
+            ...(producedBy ? { producedBy } : {}),
             ...(outcome.stopReason !== 'completed'
                 ? { stopReason: outcome.stopReason, ...(outcome.stopDetail ? { stopDetail: outcome.stopDetail } : {}) }
                 : {}),
@@ -541,8 +600,12 @@ async function runPlaygroundChatTurn(
                     ...(pausedFor ? { turn: { identity: pausedFor } } : {}),
                     createdBy: runtimeContext?.userId ?? String(sessionConversation.createdBy),
                 });
-                if (pause) playgroundResult.pendingActions = pause.actions.map(toMessagePendingAction);
-                else {
+                if (pause) {
+                    playgroundResult.pendingActions = pause.actions.map(toMessagePendingAction);
+                    // The Cowork approvals this pause opened are bound to the device, the policy generation and the
+                    // call's arguments, as in the other run paths: an approved Cowork call runs only on its binding.
+                    await notePausedActions(pause.actions);
+                } else {
                     // The run cannot be continued: it failed, and says so — not a quiet end of turn.
                     playgroundResult.warnings = [...(playgroundResult.warnings ?? []), PAUSE_UNAVAILABLE_WARNING];
                     const failed = pauseUnavailableOutcome(outcome);
@@ -560,7 +623,20 @@ async function runPlaygroundChatTurn(
                 userMessage,
                 agentShowsReasoning(config) ? playgroundResult : { ...playgroundResult, reasoning: undefined },
                 attached.attachments,
+                steering.transcriptMessages(result.state?.messages as unknown[] | undefined),
+                request.runtimeContext?.userId,
             );
+            if (messageCount !== undefined) steering.keep();
+            // People who wrote into the room from a channel get this answer there too (a paused turn has none yet).
+            if (!pause) {
+                deliverRoomTurnSoon(db, {
+                    tenantDbName,
+                    tenantId,
+                    conversation: sessionConversation,
+                    text: playgroundResult.content,
+                    items: steering.taken,
+                });
+            }
             if (messageCount !== undefined) {
                 await addSessionTurnSpend({
                     db, conversationId: String(sessionConversation._id), plan: spendAccount, spentUsd: budget?.turnCostUsd ?? costUsd ?? 0,
@@ -575,12 +651,15 @@ async function runPlaygroundChatTurn(
                     ...(pause ? { pausedSnapshot: pause.snapshot } : {}),
                 });
             }
-            for (const event of outputFileEvents(String(sessionConversation._id), outputFiles.attachments)) turnEvents?.emitInTurn('agent.output_file', event);
+            for (const event of outputFileEvents(String(sessionConversation._id), outputFiles.attachments, playgroundResult.steps)) turnEvents?.emitInTurn('agent.output_file', event);
             for (const action of pause?.actions ?? []) turnEvents?.emitInTurn('action.required', actionRequiredEventData(action));
             await turnEvents?.finish({
                 stopReason: sessionStopReason(outcome.stopReason, pause, budget),
                 ...(pause ? { pendingActionIds: pause.actions.map((action) => String(action._id)) } : {}),
                 content: playgroundResult.content,
+                ...(playgroundResult.citations?.length ? { citations: playgroundResult.citations } : {}),
+                ...(playgroundResult.citationMarks?.length ? { citationMarks: playgroundResult.citationMarks } : {}),
+                ...(playgroundResult.retrievedSources?.length ? { retrievedSources: playgroundResult.retrievedSources } : {}),
                 ...(messageCount !== undefined ? { messageIndex: messageCount - 1 } : {}),
                 ...(playgroundResult.usage ? { usage: { ...playgroundResult.usage } } : {}),
                 ...(outcome.stopDetail ? { detail: outcome.stopDetail } : {}),
@@ -590,6 +669,7 @@ async function runPlaygroundChatTurn(
 
         return playgroundResult;
     } finally {
+        await steering.release();
         if (sessionConversation) {
             await recordSessionTurnSpend({ db, conversationId: String(sessionConversation._id), plan: spendAccount, tappedUsd: tappedUsd() });
         }
@@ -609,26 +689,36 @@ async function runPlaygroundChatTurn(
  */
 async function persistSessionTurn(
     db: Awaited<ReturnType<typeof getDatabase>>,
-    conversation: IAgentConversation,
+    conversation: IAgentConversationWithMessages,
     userMessage: string,
     result: AgentPlaygroundChatResult,
     /** Files the user message attaches. */
     attachments?: IAgentMessageAttachment[],
+    /** Messages the turn took in while it worked (room steering), stored after the user message. */
+    injected?: IAgentConversationMessage[],
+    /** The person who sent the message; kept on it when the session is a room (`roomAuthorMetadata`). */
+    authorUserId?: string | null,
 ): Promise<number | undefined> {
     try {
         const now = new Date();
-        const messages: IAgentConversation['messages'] = [
-            ...conversation.messages,
+        const authorMeta = roomAuthorMetadata(conversation, authorUserId);
+        const turnMessages: IAgentConversationMessage[] = [
             {
                 role: 'user',
                 content: userMessage,
                 ...(attachments && attachments.length > 0 ? { attachments } : {}),
+                ...(authorMeta ? { metadata: authorMeta } : {}),
                 timestamp: now,
             },
+            ...(injected ?? []),
             {
                 role: 'assistant',
                 content: result.content,
                 timestamp: now,
+                ...(result.citations?.length ? { citations: result.citations } : {}),
+                ...(result.citationMarks?.length ? { citationMarks: result.citationMarks } : {}),
+                ...(result.retrievedSources?.length ? { retrievedSources: result.retrievedSources } : {}),
+                ...(result.citationSeq !== undefined ? { citationSeq: result.citationSeq } : {}),
                 ...(result.reasoning ? { reasoning: result.reasoning } : {}),
                 ...(result.steps && result.steps.length > 0 ? { steps: result.steps } : {}),
                 ...(result.attachments && result.attachments.length > 0 ? { attachments: result.attachments } : {}),
@@ -637,6 +727,7 @@ async function persistSessionTurn(
                 ...(result.usage ? { usage: result.usage } : {}),
                 ...(result.latencyMs !== undefined ? { latencyMs: result.latencyMs } : {}),
                 ...(result.metadata ? { metadata: result.metadata } : {}),
+                ...(result.producedBy ? { producedBy: result.producedBy } : {}),
                 ...(result.stopReason ? { stopReason: result.stopReason } : {}),
                 ...(result.stopDetail ? { stopDetail: result.stopDetail } : {}),
                 ...(result.compactions?.length ? { compactions: result.compactions } : {}),
@@ -651,13 +742,9 @@ async function persistSessionTurn(
                 version: result.version ?? null,
             },
         ];
-        await db.updateAgentConversation(String(conversation._id), {
-            messages,
-            // First exchange in a freshly-created "New session" names itself
-            // after what was actually asked, same convention the live chat
-            // path already uses for its conversation titles.
-            title: firstTurnTitle(conversation, messages.length, userMessage, attachments),
-        });
+        // Appended to the transcript; a first exchange in a freshly-created "New session" names itself after what was
+        // actually asked, only while the title is still the one the turn read at its start (`storeTurnMessages`).
+        const { messages } = await storeTurnMessages(db, conversation, turnMessages, { userText: userMessage, attachments });
         return messages.length;
     } catch (error) {
         logger.error('Failed to persist session turn', {

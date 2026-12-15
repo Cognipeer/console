@@ -17,8 +17,23 @@ import { calculateCost } from '@/lib/services/models/usageLogger';
 import { resolveExternalPricingForDay } from '@/lib/services/modelPriceCatalog/externalPricing';
 import { toUtcDay } from '@/lib/services/usage/usageBreakdown';
 import { normalizeFinishReason } from '@/lib/shared/finishReason';
+import {
+  mergeAgentNames,
+  mergeDaily,
+  mergeDashboard,
+  mergeModels,
+  mergeStatuses,
+  mergeTools,
+  mergeTotals,
+  mergeVersions,
+  readAgentDirectoryRollup,
+  readAgentRollup,
+  readDashboardRollup,
+  readModelRollup,
+  resolveTracingHistorySplit,
+} from '@/lib/services/tracing/tracingHistory';
 import { eventResponse, humanStep, type SectionShell } from '@/lib/shared/tracingSections';
-import dayjs from 'dayjs';
+import { SECTION_SHELL_PROJECTION } from '@/lib/shared/tracingSectionShells';
 
 const logger = createLogger('agent-tracing');
 
@@ -441,29 +456,13 @@ const SESSION_EVENT_SUMMARY_PROJECTION = {
   finishReason: 1,
   spanId: 1,
   parentSpanId: 1,
-  // Per-turn tool menu, names only: sections survive as {kind} shells except
-  // tool_definitions, which keeps tools[].name — a few bytes per event, so
-  // the timeline can show "which tools were offered on this call" without
-  // shipping message/tool payloads. (SQLite ignores projections and always
-  // returns full sections; the summary mapper extracts the same names.)
-  'sections.kind': 1,
-  'sections.tools.name': 1,
-  // Section shells (no content) so the summary can tell what a model call
-  // answered — see `eventResponse` — and who ran each step.
-  'sections.role': 1,
-  'sections.label': 1,
-  'sections.tool': 1,
-  'sections.toolName': 1,
-  'sections.name': 1,
-  'sections.direction': 1,
-  // Human-step keys of a metadata section (approval / question / client
-  // tool), so the summary can say who decided what — see `humanStep`.
-  'sections.data.approvalId': 1,
-  'sections.data.questionId': 1,
-  'sections.data.decision': 1,
-  'sections.data.status': 1,
-  'sections.data.decidedBy': 1,
-  'sections.data.answeredBy': 1,
+  // Section shells, no content: the kind, who ran the step, the tool, the
+  // tool menu's names (tools[].name) and the human-step keys of a metadata
+  // section, so the summary can show the tools offered on a call, what a
+  // model call answered (`eventResponse`) and who decided a human step
+  // (`humanStep`). The same list is what a step keeps (`sectionShells`) when
+  // retention removes its content (src/lib/shared/tracingSectionShells).
+  ...SECTION_SHELL_PROJECTION,
   actor: 1,
   actorName: 1,
   actorRole: 1,
@@ -745,7 +744,8 @@ async function ownedAgentFlows(
   if (owned.length === 0) return index;
   const names = new Map<string, string>();
   for (const agent of owned) {
-    const flowId = agent.owner?.flowId;
+    // (a person's own agent has no flow: its rows stay as they are)
+    const flowId = agent.owner?.kind === 'flow' ? agent.owner.flowId : undefined;
     if (!flowId) continue;
     if (!names.has(flowId)) {
       const flow = await getFlowsHost()
@@ -836,6 +836,8 @@ export interface DashboardOverview {
       averageDurationMs: number;
     }>;
   };
+  /** Set when days were read from the daily rollup: the first UTC day read from the raw sessions. */
+  rolledUpBefore?: string;
 }
 
 type SessionMetricsSource = {
@@ -1093,7 +1095,15 @@ export class AgentTracingService {
 
       return await runWithTenantScope(tenantDbName, async (db) => {
 
-          const overview = await db.aggregateAgentTracingDashboard(filters, projectId);
+          // Sessions created before the history line come from the daily rollup (tracing/tracingHistory.ts).
+          const split = await resolveTracingHistorySplit(db, tenantDbName, projectId, filters ?? {});
+          const overview = split
+            ? mergeDashboard(
+              await db.aggregateAgentTracingDashboard({ ...filters, createdFrom: split.line.toISOString() }, projectId),
+              await readDashboardRollup(db, split),
+              split,
+            )
+            : await db.aggregateAgentTracingDashboard(filters, projectId);
           // Hidden agents a flow owns are not agents of their own: their rows are folded into one `Flow: <name>` row per flow.
           const index = await ownedAgentFlows(db, undefined, projectId);
           if (index.size === 0) return overview;
@@ -1288,7 +1298,7 @@ export class AgentTracingService {
     tenantDbName: string,
     projectId: string,
     agentName: string,
-    filters?: { from?: string; to?: string; timezone?: string },
+    filters?: { from?: string; to?: string; timezone?: string; bucket?: 'hour' },
   ) {
     return runWithTenantScope(tenantDbName, async (db) => {
 
@@ -1299,6 +1309,9 @@ export class AgentTracingService {
           query.from = filters.from;
           query.to = filters.to;
         }
+        // Sessions created before the history line come from the daily rollup (tracing/tracingHistory.ts).
+        const split = await resolveTracingHistorySplit(db, tenantDbName, projectId, filters ?? {});
+        if (split) query.createdFrom = split.line.toISOString();
 
         const sessions = await fetchAllSessionsBatched(
           db,
@@ -1306,8 +1319,9 @@ export class AgentTracingService {
           query,
           AGENT_OVERVIEW_SESSION_PROJECTION,
         );
+        const rolled = split ? await readAgentRollup(db, split, agentName) : null;
 
-        if (sessions.length === 0) {
+        if (sessions.length === 0 && !rolled?.totals) {
           return {
             agent: {
               name: agentName,
@@ -1360,13 +1374,16 @@ export class AgentTracingService {
               new Date(a.startedAt || 0).getTime(),
           );
 
-        const insights = await deriveEnterpriseAgentInsights(
-          db,
-          projectId,
-          sortedSessions as unknown as Array<Record<string, unknown>>,
-        );
+        // Insights and recent sessions read session events: the raw sessions only.
+        const insights = sessions.length > 0
+          ? await deriveEnterpriseAgentInsights(
+            db,
+            projectId,
+            sortedSessions as unknown as Array<Record<string, unknown>>,
+          )
+          : null;
 
-        const totals = buildAggregateTotals(sessions);
+        const totals = mergeTotals(buildAggregateTotals(sessions), rolled?.totals);
 
         const recentSessions = sortedSessions.slice(0, 10).map((s) => ({
           sessionId: s.sessionId,
@@ -1378,18 +1395,22 @@ export class AgentTracingService {
           totalTokens: (s.totalInputTokens || 0) + (s.totalOutputTokens || 0),
         }));
 
-        // Agent info
+        // Agent info: the latest raw session, else the rollup's latest group.
         const latestSession = sortedSessions[0];
+        const latestRolled = latestSession ? undefined : rolled?.byActivity[0];
         const agent = {
           name: agentName,
           label: agentName,
-          latestStatus: latestSession?.status || null,
-          latestVersion: latestSession?.agentVersion || null,
-          latestSessionAt: latestSession?.startedAt || null,
+          latestStatus: latestSession?.status || latestRolled?.status || null,
+          latestVersion: latestSession?.agentVersion || latestRolled?.agentVersion || null,
+          latestSessionAt: latestSession?.startedAt || (latestRolled ? new Date(latestRolled.lastActivityMs) : null),
           versions: Array.from(
-            new Set(sortedSessions.map((s) => s.agentVersion).filter(Boolean)),
+            new Set([
+              ...sortedSessions.map((s) => s.agentVersion),
+              ...(rolled?.byActivity ?? []).map((g) => g.agentVersion),
+            ].filter(Boolean)),
           ),
-          sessionsCount: sessions.length,
+          sessionsCount: totals.sessionsCount,
         };
 
         // Status breakdown
@@ -1398,9 +1419,10 @@ export class AgentTracingService {
           const status = session.status || 'unknown';
           statusMap.set(status, (statusMap.get(status) || 0) + 1);
         });
-        const statuses = Array.from(statusMap.entries())
-          .map(([status, count]) => ({ status, count }))
-          .sort((a, b) => b.count - a.count);
+        const statuses = mergeStatuses(
+          Array.from(statusMap.entries()).map(([status, count]) => ({ status, count })),
+          rolled?.statuses ?? [],
+        );
 
         // Versions breakdown
         const versionMap = new Map<string, number>();
@@ -1408,12 +1430,13 @@ export class AgentTracingService {
           const version = session.agentVersion || 'unknown';
           versionMap.set(version, (versionMap.get(version) || 0) + 1);
         });
-        const versions = Array.from(versionMap.entries())
-          .map(([version, sessionsCount]) => ({
+        const versions = mergeVersions(
+          Array.from(versionMap.entries()).map(([version, sessionsCount]) => ({
             version: version === 'unknown' ? null : version,
             sessionsCount,
-          }))
-          .sort((a, b) => b.sessionsCount - a.sessionsCount);
+          })),
+          rolled?.versions ?? [],
+        );
 
         // Model usage
         const modelMap = new Map<string, number>();
@@ -1422,9 +1445,10 @@ export class AgentTracingService {
             modelMap.set(model, (modelMap.get(model) || 0) + 1);
           });
         });
-        const models = Array.from(modelMap.entries())
-          .map(([model, sessionsCount]) => ({ model, sessionsCount }))
-          .sort((a, b) => b.sessionsCount - a.sessionsCount);
+        const models = mergeModels(
+          Array.from(modelMap.entries()).map(([model, sessionsCount]) => ({ model, sessionsCount })),
+          rolled?.models ?? [],
+        );
 
         // Tool analytics
         const toolMap = new Map<
@@ -1446,26 +1470,12 @@ export class AgentTracingService {
           });
         });
 
-        const toolItems = Array.from(toolMap.entries())
-          .map(([toolName, stats]) => ({
-            toolName,
-            ...stats,
-            errorRate:
-              stats.totalCalls > 0 ? stats.errorCalls / stats.totalCalls : 0,
-          }))
-          .sort((a, b) => b.totalCalls - a.totalCalls);
+        const tools = mergeTools(
+          Array.from(toolMap.entries()).map(([toolName, stats]) => ({ toolName, ...stats, errorRate: 0 })),
+          rolled?.tools ?? [],
+        );
 
-        const toolTotals = {
-          totalCalls: toolItems.reduce((sum, t) => sum + t.totalCalls, 0),
-          errorCalls: toolItems.reduce((sum, t) => sum + t.errorCalls, 0),
-          successCalls: toolItems.reduce((sum, t) => sum + t.successCalls, 0),
-          errorRate: 0,
-        };
-        if (toolTotals.totalCalls > 0) {
-          toolTotals.errorRate = toolTotals.errorCalls / toolTotals.totalCalls;
-        }
-
-        // Daily trend
+        // Daily trend, by the UTC day each session started (the rollup's `startDay`).
         const dailyMap = new Map<
           string,
           {
@@ -1479,7 +1489,11 @@ export class AgentTracingService {
           if (!session.startedAt) {
             return;
           }
-          const dateKey = dayjs(session.startedAt).format('YYYY-MM-DD');
+          const startedAt = new Date(session.startedAt);
+          if (Number.isNaN(startedAt.getTime())) {
+            return;
+          }
+          const dateKey = toUtcDay(startedAt);
           if (!dailyMap.has(dateKey)) {
             dailyMap.set(dateKey, {
               sessionsCount: 0,
@@ -1496,8 +1510,8 @@ export class AgentTracingService {
           entry.totalDurationMs += session.durationMs || 0;
         });
 
-        const daily = Array.from(dailyMap.entries())
-          .sort((a, b) => dayjs(a[0]).valueOf() - dayjs(b[0]).valueOf())
+        const rawDaily = Array.from(dailyMap.entries())
+          .sort((a, b) => a[0].localeCompare(b[0]))
           .map(([date, stats]) => ({
             date,
             sessionsCount: stats.sessionsCount,
@@ -1507,8 +1521,30 @@ export class AgentTracingService {
               stats.sessionsCount > 0
                 ? Math.round(stats.totalDurationMs / stats.sessionsCount)
                 : 0,
-          }))
-          .slice(-30);
+            ...(rolled ? { totalDurationMs: stats.totalDurationMs } : {}),
+          }));
+        const daily = rolled ? mergeDaily(rawDaily, rolled.daily) : rawDaily.slice(-30);
+
+        // Hourly trend (UTC hour of each session start) for a short window, where one daily bar says nothing.
+        // Raw sessions only: a window this short lies after the history line.
+        let hourly: Array<{ hour: string; sessionsCount: number; totalTokens: number }> | undefined;
+        if (filters?.bucket === 'hour') {
+          const hourMap = new Map<string, { sessionsCount: number; totalTokens: number }>();
+          sortedSessions.forEach((session) => {
+            if (!session.startedAt) return;
+            const startedAt = new Date(session.startedAt);
+            if (Number.isNaN(startedAt.getTime())) return;
+            startedAt.setUTCMinutes(0, 0, 0);
+            const key = startedAt.toISOString();
+            const entry = hourMap.get(key) ?? { sessionsCount: 0, totalTokens: 0 };
+            entry.sessionsCount += 1;
+            entry.totalTokens += (session.totalInputTokens || 0) + (session.totalOutputTokens || 0);
+            hourMap.set(key, entry);
+          });
+          hourly = Array.from(hourMap.entries())
+            .sort((a, b) => a[0].localeCompare(b[0]))
+            .map(([hour, stats]) => ({ hour, ...stats }));
+        }
 
         // ── Deterministic insights (bounded event sample of recent sessions) ──
 
@@ -1517,16 +1553,15 @@ export class AgentTracingService {
           recentSessions,
           analytics: {
             totals,
-            tools: {
-              totals: toolTotals,
-              items: toolItems,
-            },
+            tools,
             statuses,
             models,
             versions,
             daily,
+            ...(hourly ? { hourly } : {}),
             insights,
           },
+          ...(split ? { rolledUpBefore: split.rollup.beforeDay } : {}),
         };
     });
   }
@@ -1546,6 +1581,9 @@ export class AgentTracingService {
         const query: SessionListQuery = {};
         if (filters?.from) query.from = filters.from;
         if (filters?.to) query.to = filters.to;
+        // Sessions created before the history line come from the daily rollup (tracing/tracingHistory.ts).
+        const split = await resolveTracingHistorySplit(db, tenantDbName, projectId, filters ?? {});
+        if (split) query.createdFrom = split.line.toISOString();
 
         const sessions = await fetchAllSessionsBatched(
           db,
@@ -1577,6 +1615,19 @@ export class AgentTracingService {
           }
           byAgent.set(name, entry);
         }
+        // The rollup's days: per agent and status, flow-owned sessions already left out.
+        for (const group of split ? await readAgentDirectoryRollup(db, split) : []) {
+          const name = group.agentName;
+          if (!name) continue;
+          const entry = byAgent.get(name) ?? { name, sessionsCount: 0, latestSessionAt: null, latestStatus: null };
+          entry.sessionsCount += group.sessions;
+          const at = group.lastActivityMs > 0 ? new Date(group.lastActivityMs).toISOString() : null;
+          if (at && (!entry.latestSessionAt || at > entry.latestSessionAt)) {
+            entry.latestSessionAt = at;
+            entry.latestStatus = group.status || null;
+          }
+          byAgent.set(name, entry);
+        }
 
         const agents = [...byAgent.values()].sort((a, b) =>
           (b.latestSessionAt ?? '').localeCompare(a.latestSessionAt ?? ''),
@@ -1605,6 +1656,9 @@ export class AgentTracingService {
           query.from = filters.from;
           query.to = filters.to;
         }
+        // Sessions created before the history line come from the daily rollup (tracing/tracingHistory.ts).
+        const split = await resolveTracingHistorySplit(db, tenantDbName, projectId, filters ?? {});
+        if (split) query.createdFrom = split.line.toISOString();
 
         const allSessions = await fetchAllSessionsBatched(
           db,
@@ -1613,8 +1667,9 @@ export class AgentTracingService {
           MODEL_OVERVIEW_SESSION_PROJECTION,
         );
         const sessions = allSessions.filter((s) => (s.modelsUsed || []).includes(modelName));
+        const rolled = split ? await readModelRollup(db, split, modelName) : null;
 
-        if (sessions.length === 0) {
+        if (sessions.length === 0 && !rolled?.totals) {
           return {
             model: {
               name: modelName,
@@ -1640,42 +1695,50 @@ export class AgentTracingService {
               new Date(a.startedAt || 0).getTime(),
           );
 
-        const totals = buildAggregateTotals(sessions);
+        const totals = mergeTotals(buildAggregateTotals(sessions), rolled?.totals);
 
         const statusMap = new Map<string, number>();
         sortedSessions.forEach((session) => {
           const status = session.status || 'unknown';
           statusMap.set(status, (statusMap.get(status) || 0) + 1);
         });
-        const statuses = Array.from(statusMap.entries())
-          .map(([status, count]) => ({ status, count }))
-          .sort((a, b) => b.count - a.count);
+        const statuses = mergeStatuses(
+          Array.from(statusMap.entries()).map(([status, count]) => ({ status, count })),
+          rolled?.statuses ?? [],
+        );
 
         const agentMap = new Map<string, number>();
         sortedSessions.forEach((session) => {
           const name = session.agentName || 'unknown';
           agentMap.set(name, (agentMap.get(name) || 0) + 1);
         });
-        const agents = Array.from(agentMap.entries())
-          .map(([name, sessionsCount]) => ({ name, sessionsCount }))
-          .sort((a, b) => b.sessionsCount - a.sessionsCount);
-
-        const latestSession = sortedSessions[0];
-
-        const insights = await deriveEnterpriseAgentInsights(
-          db,
-          projectId,
-          sortedSessions as unknown as Array<Record<string, unknown>>,
-          { modelName },
+        const agents = mergeAgentNames(
+          Array.from(agentMap.entries()).map(([name, sessionsCount]) => ({ name, sessionsCount })),
+          rolled?.agents ?? [],
         );
 
+        // The latest raw session, else the rollup's latest group.
+        const latestSession = sortedSessions[0];
+        const latestRolled = latestSession ? undefined : rolled?.latest;
+
+        // Insights read session events: the raw sessions only.
+        const insights = sessions.length > 0
+          ? await deriveEnterpriseAgentInsights(
+            db,
+            projectId,
+            sortedSessions as unknown as Array<Record<string, unknown>>,
+            { modelName },
+          )
+          : null;
+
         return {
+          ...(split ? { rolledUpBefore: split.rollup.beforeDay } : {}),
           model: {
             name: modelName,
-            sessionsCount: sessions.length,
+            sessionsCount: totals.sessionsCount,
             agentsCount: agents.length,
-            latestSessionAt: latestSession?.startedAt || null,
-            latestStatus: latestSession?.status || null,
+            latestSessionAt: latestSession?.startedAt || (latestRolled ? new Date(latestRolled.lastActivityMs) : null),
+            latestStatus: latestSession?.status || latestRolled?.status || null,
           },
           analytics: {
             totals,

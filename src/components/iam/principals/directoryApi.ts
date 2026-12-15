@@ -104,6 +104,8 @@ function withQuery(path: string, query?: Query): string {
   return search ? `${path}?${search}` : path;
 }
 
+// Raw fetch on purpose: a refusal names its decision in the `X-Decision-Id` response header, which the shared client's
+// error does not carry (`toDirectoryApiError` reads it).
 async function call(method: string, path: string, options: CallOptions = {}): Promise<unknown> {
   const hasBody = options.body !== undefined;
   const res = await fetch(withQuery(path, options.query), {
@@ -549,6 +551,10 @@ export interface ImportSummary {
   skippedExisting: string[];
   invalid: string[];
   invalidCount: number;
+  /** Existing people whose department or cost centre was written (only with `updateExisting`). */
+  updated: number;
+  /** Fields skipped because the person's directory fills them at every sign-in. */
+  lockedSkipped: number;
   /** The import stopped early (the plan's user limit). */
   halted: boolean;
 }
@@ -562,6 +568,8 @@ export function parseImportSummary(raw: unknown): ImportSummary {
     skippedExisting: strings(r.skippedExisting),
     invalid,
     invalidCount: asNumber(r.invalidCount) ?? invalid.length,
+    updated: asNumber(r.updated) ?? 0,
+    lockedSkipped: asNumber(r.lockedSkipped) ?? 0,
     halted: r.halted !== undefined && r.halted !== null && r.halted !== false,
   };
 }
@@ -672,7 +680,8 @@ export const directoryApi = {
   // people
   async patchUser(
     id: string,
-    patch: { name?: string; email?: string; role?: string },
+    /** `department` / `costCenter`: a string sets, `null` clears. */
+    patch: { name?: string; email?: string; role?: string; department?: string | null; costCenter?: string | null },
   ): Promise<{ user: UserRecord | null; changed: string[] }> {
     const r = asRecord(await call('PATCH', `/api/users/${seg(id)}`, { body: patch }));
     return {
@@ -737,7 +746,7 @@ export const directoryApi = {
     return { at: asString(asRecord(r.accessRequest).at) };
   },
 
-  async bulkImport(body: { csv: string; role: string; projectId?: string }): Promise<ImportSummary> {
+  async bulkImport(body: { csv: string; role: string; projectId?: string; updateExisting?: boolean }): Promise<ImportSummary> {
     return parseImportSummary(await call('POST', '/api/users/bulk-import', { body }));
   },
 

@@ -232,7 +232,7 @@ function toListingError(error: unknown, limitMs: number, aborted: boolean): List
   if (error instanceof ListingError) return error;
   if (aborted || isAbortError(error)) return timeoutError(limitMs);
   if (error instanceof ResponseTooLargeError) {
-    return new ListingError('upstream_error', 'The model list is larger than this console reads; it was not loaded.');
+    return new ListingError('upstream_error', 'The model list is larger than Cognipeer reads; it was not loaded.');
   }
   if (error instanceof ProviderEndpointError) return new ListingError('endpoint_not_allowed', error.message);
   if (error instanceof OutboundPrivateTargetError) {
@@ -668,7 +668,7 @@ function listGoogleDocumentAi(ctx: Context): Listing {
 }
 
 /** Drivers whose listing dials nothing. */
-const STATIC_DRIVERS = new Set(['jina-ai', 'voyage-ai', 'alibaba-modelstudio', 'typesafe', 'aws-textract']);
+const STATIC_DRIVERS = new Set(['jina-ai', 'voyage-ai', 'alibaba-modelstudio', 'typesafe', 'aws-textract', 'azure-speech']);
 
 const LIVE_LISTERS: ReadonlyMap<string, (ctx: Context) => Promise<Listing>> = new Map([
   ['openai', listOpenAi],

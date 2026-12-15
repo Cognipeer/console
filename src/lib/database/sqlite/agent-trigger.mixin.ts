@@ -48,7 +48,7 @@ export function AgentTriggerMixin<TBase extends Constructor<SQLiteProviderBase>>
       if (record.prompt !== undefined) out.prompt = record.prompt;
       if (record.version !== undefined) out.version = record.version ?? null;
       if (record.runClass !== undefined) out.runClass = record.runClass;
-      for (const key of ['variables', 'metadata', 'callback', 'responseFormat'] as const) {
+      for (const key of ['variables', 'metadata', 'callback', 'responseFormat', 'session'] as const) {
         if (record[key] !== undefined) out[key] = record[key] === null ? null : this.toJson(record[key]);
       }
       for (const key of ['nextFireAt', 'lastFireAt'] as const) {
@@ -73,7 +73,7 @@ export function AgentTriggerMixin<TBase extends Constructor<SQLiteProviderBase>>
         createdAt: now,
         updatedAt: now,
         // Defaults for the optional columns a new trigger leaves out.
-        description: null, version: null, variables: null, metadata: null, callback: null, responseFormat: null,
+        description: null, version: null, variables: null, metadata: null, callback: null, responseFormat: null, session: null,
         nextFireAt: null, lastFireAt: null, lastRunId: null, lastStatus: null, lastError: null, updatedBy: null, hookId: null,
         connectorSubscriptionId: null,
         ...this.triggerColumns(record),
@@ -282,6 +282,7 @@ export function AgentTriggerMixin<TBase extends Constructor<SQLiteProviderBase>>
         metadata: row.metadata ? this.parseJson(row.metadata, null as Record<string, string> | null) : null,
         callback: row.callback ? this.parseJson(row.callback, null as IAgentTrigger['callback']) : null,
         responseFormat: row.responseFormat ? this.parseJson(row.responseFormat, null as IAgentTrigger['responseFormat']) : null,
+        session: row.session ? this.parseJson(row.session, null as IAgentTrigger['session']) : null,
         nextFireAt: this.toDate(row.nextFireAt) ?? null,
         lastFireAt: this.toDate(row.lastFireAt) ?? null,
         lastRunId: (row.lastRunId as string) ?? null,

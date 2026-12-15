@@ -17,7 +17,7 @@ import {
   templateHighlights,
 } from '@/lib/services/guardrail/templates/catalog';
 import { readTemplateMarker } from '@/lib/services/guardrail/templates/service';
-import { validateGuardrailHooks } from '@/lib/services/guardrail/hooks/legacy';
+import { validateGuardrailHooks } from '@/lib/services/guardrail/hooks/validate';
 import { familyNeedsModel } from '@/lib/services/guardrail/catalog/families';
 import { PII_CATEGORIES_BY_ID } from '@/lib/services/pii/categories';
 import { scanRegexRules } from '@/lib/services/guardrail/families/regex';

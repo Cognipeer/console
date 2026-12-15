@@ -3,6 +3,7 @@
  *
  *  - U8: a stream that stopped short of its terminal chunk (hang-up, failure, guardrail block) books its
  *    output at the larger of the provider's floor (Anthropic's message_start says ~1) and the estimate;
+ *  - a streamed row's latency runs from the request, as a non-streamed row's does: the wait for the first token is in it;
  *  - OL-M2: a stream with NO finish reason whose usage says the sent output limit is spent is a limit hit;
  *  - VTX-10: a call the provider ended in its own error finish (Gemini MALFORMED_FUNCTION_CALL, Bedrock
  *    malformed_tool_use) fails as an upstream 502 - with the tokens it burned booked once - instead of a `stop`;
@@ -94,6 +95,10 @@ interface Script {
    */
   after?: 'end' | { abort: AbortController } | Error;
   complete?: Record<string, unknown>;
+  /** Runs before the provider sends chunk `index`: a test moves the clock here for the wait on that chunk. */
+  beforeChunk?: (index: number) => void;
+  /** Runs as the provider's answer ends: after a stream's last chunk, or as a non-streamed answer returns. */
+  beforeEnd?: () => void;
 }
 
 /** A native client whose provider answers are scripted, wired in as the model's runtime. */
@@ -104,11 +109,16 @@ function scriptedClient(script: Script, driver = 'anthropic') {
     provider: {},
     normalizeInlineReasoning: false,
     prepare: vi.fn(async (request: unknown) => request),
-    complete: vi.fn(async () => ({
-      id: 'r1', model: 'gpt-4o', content: null, toolCalls: [], usage: nativeUsage(), finishReason: 'stop', raw: null, ...script.complete,
-    })),
+    complete: vi.fn(async () => {
+      script.beforeEnd?.();
+      return { id: 'r1', model: 'gpt-4o', content: null, toolCalls: [], usage: nativeUsage(), finishReason: 'stop', raw: null, ...script.complete };
+    }),
     stream: vi.fn(async function* () {
-      for (const step of script.stream ?? []) yield { id: 'c1', model: 'gpt-4o', ...step };
+      for (const [index, step] of (script.stream ?? []).entries()) {
+        script.beforeChunk?.(index);
+        yield { id: 'c1', model: 'gpt-4o', ...step };
+      }
+      script.beforeEnd?.();
       const after = script.after;
       if (after instanceof Error) throw after;
       if (after && after !== 'end') {
@@ -312,6 +322,85 @@ describe('U8: a stream that stopped short books its output at the larger of the 
     expect(done(events).usageEstimated).toBeUndefined();
     expect(done(events).usage).toMatchObject({ inputTokens: 70, outputTokens: 80, totalTokens: 150 });
     expect(rows()[0]).toMatchObject({ status: 'success', usage: { outputTokens: 80 } });
+  });
+});
+
+// ── Latency ───────────────────────────────────────────────────────────────
+
+describe('a streamed row\'s latency runs from the request, so the wait for the first token is in it', () => {
+  /** The provider takes 15 s to its first chunk and 0.4 s more to its end. Only the clock is fake, and only the script moves it. */
+  const FIRST_CHUNK_WAIT_MS = 15_000;
+  const REST_MS = 400;
+  let now = 0;
+  const move = (ms: number) => {
+    now += ms;
+    vi.setSystemTime(now);
+  };
+  const clock = {
+    beforeChunk: (index: number) => { if (index === 0) move(FIRST_CHUNK_WAIT_MS); },
+    beforeEnd: () => move(REST_MS),
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    now = Date.parse('2026-01-01T00:00:00.000Z');
+    vi.setSystemTime(now);
+  });
+  afterEach(() => vi.useRealTimers());
+
+  it('a stream that completed', async () => {
+    await runStream({
+      stream: [
+        { delta: { content: 'hi' } },
+        { delta: {}, finishReason: 'stop', rawFinishReason: 'end_turn', usage: nativeUsage({ outputTokens: 2, totalTokens: 102 }) },
+      ],
+      ...clock,
+    });
+
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0]).toMatchObject({ status: 'success', latencyMs: FIRST_CHUNK_WAIT_MS + REST_MS });
+  });
+
+  it('a stream the caller left', async () => {
+    const controller = new AbortController();
+    await runStream({ stream: [{ delta: { content: 'hi' } }], after: { abort: controller }, ...clock }, { signal: controller.signal });
+
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0]).toMatchObject({ status: 'cancelled', latencyMs: FIRST_CHUNK_WAIT_MS + REST_MS });
+  });
+
+  it('a stream that failed midway', async () => {
+    await runStream({ stream: [{ delta: { content: 'hi' } }], after: new Error('upstream connection reset'), ...clock });
+
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0]).toMatchObject({ status: 'error', latencyMs: FIRST_CHUNK_WAIT_MS + REST_MS });
+  });
+
+  it('a stream a guardrail blocked at its first chunk', async () => {
+    stubModel(model({ outputGuardrailKey: 'gr' }));
+    (createStreamGate as ReturnType<typeof vi.fn>).mockImplementation(() => ({
+      push: vi.fn(async () => ({
+        emit: [],
+        blocked: true,
+        verdict: { guardrailKey: 'gr', message: { body: 'blocked by policy', reasonClass: 'policy' }, codes: ['X'], riskScore: 0.9 },
+      })),
+      end: vi.fn(async () => ({ emit: [], blocked: false })),
+    }));
+
+    await runStream({ stream: [{ delta: { content: 'hi' } }], ...clock });
+
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0]).toMatchObject({ status: 'error', finishReason: 'content_filter', latencyMs: FIRST_CHUNK_WAIT_MS });
+  });
+
+  it('books the same latency as a non-streamed call that took as long (control)', async () => {
+    scriptedClient({ complete: { content: 'hi' }, beforeEnd: () => move(FIRST_CHUNK_WAIT_MS + REST_MS) });
+
+    await executeModelCall({ ...BASE, request: ASK });
+    await flush();
+
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0]).toMatchObject({ status: 'success', latencyMs: FIRST_CHUNK_WAIT_MS + REST_MS });
   });
 });
 

@@ -10,15 +10,24 @@ import { foldSearchText } from '@/lib/shared/searchFold';
 import Database from 'better-sqlite3';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { handleTenantScopeMismatch, warnGlobalTenantFallback } from '../tenantScopeGuard';
+import { assertTenantOpen } from '../tenantClosure';
+import { tenantWriteGate } from './tenantWriteGate';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { runMigrations, SCHEMA_MIGRATIONS_TABLE, type SqliteMigration } from './migrations';
+import { REDACTED_AT_COLUMN, REDACTED_AT_CORE_TABLES } from '../provider/retentionStamp';
+import { createRetentionTimeIndexes, SQLITE_RETENTION_TIME_INDEXES } from './retentionIndexes';
 import {
   MAIN_SCHEMA_SQL,
   OCR_TENANT_SCHEMA_SQL,
+  SQLITE_AGENT_TRACING_DAILY_SQL,
   TENANT_SCHEMA_SQL,
 } from './schema';
 import type { IAgentResourceOwner, OwnedResourceListFilter } from '../provider/types.domain';
+import { isPersonOwnerKey, personOwnerKey } from '../provider/ownerKeys';
+import { isValidSqliteId } from '../ids';
+import { assertTenantScopeOpen } from '@/lib/core/queue/jobTenantScope';
 
 export const logger = createLogger('sqlite');
 
@@ -38,6 +47,7 @@ export const TABLES = {
   rateLimits: 'rate_limits',
   agentTracingSessions: 'agent_tracing_sessions',
   agentTracingEvents: 'agent_tracing_events',
+  agentTracingDaily: 'agent_tracing_daily',
   models: 'models',
   modelUsageLogs: 'model_usage_logs',
   usageDaily: 'usage_daily',
@@ -67,6 +77,7 @@ export const TABLES = {
   analysisRuns: 'analysis_runs',
   analysisResults: 'analysis_results',
   piiPolicies: 'pii_policies',
+  piiScanLogs: 'pii_scan_logs',
   alertRules: 'alert_rules',
   alertEvents: 'alert_events',
   alertDeliveries: 'alert_deliveries',
@@ -105,6 +116,7 @@ export const TABLES = {
   agents: 'agents',
   agentVersions: 'agent_versions',
   agentConversations: 'agent_conversations',
+  agentConversationMessages: 'agent_conversation_messages',
   agentConversationStates: 'agent_conversation_states',
   agentSessionEvents: 'agent_session_events',
   agentPendingActions: 'agent_pending_actions',
@@ -128,6 +140,7 @@ export const TABLES = {
   batchJobs: 'batch_jobs',
   batchJobItems: 'batch_job_items',
   agentRuns: 'agent_runs',
+  agentRunCheckpoints: 'agent_run_checkpoints',
   realtimeModels: 'realtime_models',
   realtimeSessions: 'realtime_sessions',
   // ── Project membership & future groups ──────────────────────────────
@@ -151,6 +164,11 @@ export const TABLES = {
   gpuFleetCommands: 'gpu_fleet_commands',
   gpuFleetEvents: 'gpu_fleet_events',
   gpuFleetSettings: 'gpu_fleet_settings',
+  // Device Center names for the same tables (the storage names stay). The gpuFleet* keys above are read by the
+  // frozen tenant migrations (sqlite-migrations-frozen.test.ts), so they cannot be renamed.
+  deviceCenterCommands: 'gpu_fleet_commands',
+  deviceCenterEvents: 'gpu_fleet_events',
+  deviceCenterSettings: 'gpu_fleet_settings',
   gpuHostMetrics: 'gpu_host_metrics',
   llmPools: 'llm_pools',
 } as const;
@@ -187,6 +205,8 @@ export class SQLiteProviderBase {
   private readonly tenantRunScope = new AsyncLocalStorage<string>();
   /** Cache of already-opened tenant DB file handles */
   private tenantDbCache: Map<string, Database.Database> = new Map();
+  /** The tenant database name of each open tenant handle (`db.name` is its file path), for the closed-tenant check. */
+  private readonly tenantDbNames = new WeakMap<Database.Database, string>();
 
   constructor(dataDir: string, mainDbName: string = 'console_main') {
     this.dataDir = dataDir;
@@ -204,11 +224,54 @@ export class SQLiteProviderBase {
     this.mainDb = new Database(mainPath);
     this.mainDb.pragma('journal_mode = WAL');
     this.mainDb.pragma('foreign_keys = ON');
+    this.mainDb.pragma('busy_timeout = 5000');
     registerSearchFunctions(this.mainDb);
-    this.mainDb.exec(MAIN_SCHEMA_SQL);
-    this.applyMainMigrations(this.mainDb);
+    // FROZEN lists: versions 1-2 never rerun on existing files. Add schema
+    // changes only as new versions (3+); do not edit the baseline pieces.
+    runMigrations(this.mainDb, [
+      { version: 1, name: 'baseline-schema', up: (d) => d.exec(MAIN_SCHEMA_SQL) },
+      { version: 2, name: 'legacy-column-upgrades', up: (d) => this.applyMainMigrations(d) },
+      { version: 3, name: 'tenant-offboarding', up: (d) => this.applyTenantOffboardingColumns(d) },
+      ...this.extraMainMigrations(),
+    ]);
 
     logger.info('SQLite main DB connected', { path: mainPath });
+  }
+
+  /**
+   * Extra migrations contributed by the enterprise edition (versions 3+ for the
+   * main file). The concrete provider overrides this; the base has none.
+   */
+  protected extraMainMigrations(): SqliteMigration[] {
+    return [];
+  }
+
+  /** Extra tenant-file migrations (versions 4+); see extraMainMigrations. */
+  protected extraTenantMigrations(): SqliteMigration[] {
+    return [];
+  }
+
+  /**
+   * Read-only, for the diagnostics report: the schema versions the main file recorded and, when named, those of a
+   * tenant file this process has open. A file that recorded a version this release does not define was written by a
+   * newer release (a downgrade).
+   */
+  async describeSchemaMigrations(tenantDbName?: string): Promise<Array<{
+    scope: 'main' | 'tenant';
+    versions: number[];
+    lastAppliedAt: string | null;
+  }>> {
+    const read = (db: Database.Database, scope: 'main' | 'tenant') => {
+      const rows = db.prepare(`SELECT version, appliedAt FROM ${SCHEMA_MIGRATIONS_TABLE} ORDER BY version`)
+        .all() as Array<{ version: number; appliedAt: string }>;
+      const last = rows.reduce<string | null>((max, row) => (max === null || row.appliedAt > max ? row.appliedAt : max), null);
+      return { scope, versions: rows.map((row) => Number(row.version)), lastAppliedAt: last };
+    };
+    const out = [];
+    if (this.mainDb) out.push(read(this.mainDb, 'main'));
+    const tenantDb = tenantDbName ? this.tenantDbCache.get(tenantDbName) : undefined;
+    if (tenantDb) out.push(read(tenantDb, 'tenant'));
+    return out;
   }
 
   async disconnect(): Promise<void> {
@@ -226,6 +289,8 @@ export class SQLiteProviderBase {
   }
 
   async switchToTenant(tenantDbName: string): Promise<void> {
+    // Inside a queue job, a suspended tenant's database stays shut (jobTenantScope.ts).
+    assertTenantScopeOpen(tenantDbName);
     // Inside a runWithTenant scope the scope's handle serves every query, so a
     // switch to another tenant would not take effect for this caller.
     const scopeTenant = this.tenantRunScope.getStore();
@@ -243,6 +308,8 @@ export class SQLiteProviderBase {
     if (!this.mainDb) {
       throw new Error('Database not connected. Call connect() first.');
     }
+    // A closed tenant's file is never opened (opening creates it): see ../tenantClosure.
+    assertTenantOpen(tenantDbName);
 
     // Reuse cached connection
     const cached = this.tenantDbCache.get(tenantDbName);
@@ -252,12 +319,34 @@ export class SQLiteProviderBase {
     const db = new Database(tenantPath);
     db.pragma('journal_mode = WAL');
     db.pragma('foreign_keys = ON');
+    db.pragma('busy_timeout = 5000');
     registerSearchFunctions(db);
-    db.exec(TENANT_SCHEMA_SQL);
-    this.applyTenantMigrations(db);
-    this.applyTenantIndexes(db);
+    // FROZEN lists: versions 1-3 never rerun on existing files. Add schema
+    // changes only as new versions (4+); do not edit the baseline pieces.
+    runMigrations(db, [
+      { version: 1, name: 'baseline-schema', up: (d) => d.exec(TENANT_SCHEMA_SQL) },
+      { version: 2, name: 'legacy-column-upgrades', up: (d) => this.applyTenantMigrations(d) },
+      { version: 3, name: 'indexes', up: (d) => this.applyTenantIndexes(d) },
+      { version: 4, name: 'session-scope-columns', up: (d) => this.applySessionScopeColumns(d) },
+      { version: 5, name: 'rag-block-chat-download', up: (d) => this.applyRagBlockChatDownloadColumn(d) },
+      { version: 6, name: 'browser-session-event-order', up: (d) => this.applyBrowserSessionEventOrderIndex(d) },
+      { version: 7, name: 'retention-time-indexes', up: (d) => createRetentionTimeIndexes(d, SQLITE_RETENTION_TIME_INDEXES) },
+      { version: 8, name: 'tracing-event-shells', up: (d) => this.applyTracingEventShellColumns(d) },
+      { version: 9, name: 'retention-redacted-at', up: (d) => this.applyRetentionRedactedAt(d) },
+      { version: 10, name: 'agent-tracing-daily', up: (d) => d.exec(SQLITE_AGENT_TRACING_DAILY_SQL) },
+      // 11 and 12 are taken (Postgres: canvas tables, portal push key).
+      { version: 13, name: 'model-usage-served', up: (d) => this.applyModelUsageServedColumns(d) },
+      { version: 14, name: 'conversation-message-store', up: (d) => this.applyConversationMessageStore(d) },
+      { version: 15, name: 'rag-module-safety', up: (d) => this.applyRagModuleSafetyColumn(d) },
+      { version: 16, name: 'rag-table-documents', up: (d) => this.applyRagTableDocumentColumns(d) },
+      { version: 17, name: 'guardrail-finding-shells', up: (d) => this.applyGuardrailFindingShellColumn(d) },
+      { version: 18, name: 'pii-scan-logs', up: (d) => this.applyPiiScanLogs(d) },
+      { version: 19, name: 'guardrail-eval-agent-key', up: (d) => this.ensureTableColumn(d, TABLES.guardrailEvalLogs, 'agentKey', 'agentKey TEXT') },
+      ...this.extraTenantMigrations(),
+    ]);
 
     this.tenantDbCache.set(tenantDbName, db);
+    this.tenantDbNames.set(db, tenantDbName);
     return db;
   }
 
@@ -271,6 +360,7 @@ export class SQLiteProviderBase {
     tenantDbName: string,
     fn: () => T | Promise<T>,
   ): Promise<T> {
+    assertTenantScopeOpen(tenantDbName);
     // Ensure the tenant DB is opened/cached and the global fallback is warm.
     // The binding itself comes only from the scope below: no `enterWith` here,
     // so the caller's own binding is unchanged once `fn` returns.
@@ -308,6 +398,77 @@ export class SQLiteProviderBase {
         `Tenant context mismatch: active=${active}, expected=${expectedTenantDbName}. Refusing to operate on the wrong tenant.`,
       );
     }
+  }
+
+  /** Main 3: a tenant's offboarding state (src/lib/tenancy/offboarding). Nullable: null = active. */
+  private applyTenantOffboardingColumns(db: Database.Database): void {
+    this.ensureTableColumn(db, TABLES.tenants, 'lifecycleStatus', 'lifecycleStatus TEXT');
+    this.ensureTableColumn(db, TABLES.tenants, 'offboarding', 'offboarding TEXT');
+  }
+
+  /**
+   * Offboarding (DatabaseProvider.purgeTenantDatabase). With nothing to keep the file goes, with its WAL and shared
+   * memory files; otherwise every other table is dropped with `secure_delete` on, then VACUUM rewrites the file, so
+   * the removed rows are not left in free pages. The migrations table stays: a later open finds the schema current
+   * and re-creates nothing.
+   */
+  async purgeTenantDatabase(
+    tenantDbName: string,
+    options: { keep: readonly string[]; batchSize: number; maxBatches: number },
+  ): Promise<{ done: boolean; removed: Record<string, number> }> {
+    if (!/^[A-Za-z0-9_-]+$/.test(tenantDbName)) throw new Error('Invalid tenant database name');
+    const filePath = path.join(this.dataDir, `${tenantDbName}.db`);
+    const removed: Record<string, number> = {};
+    if (!fs.existsSync(filePath)) {
+      this.forgetTenantDb(tenantDbName);
+      return { done: true, removed };
+    }
+    const db = this.openTenantDb(tenantDbName);
+    const keep = new Set(options.keep);
+    Object.assign(removed, this.tenantTableCounts(db, keep));
+    if (keep.size === 0) {
+      this.forgetTenantDb(tenantDbName);
+      for (const suffix of ['', '-wal', '-shm', '-journal']) {
+        fs.rmSync(`${filePath}${suffix}`, { force: true });
+      }
+      return { done: true, removed };
+    }
+    db.pragma('secure_delete = ON');
+    db.pragma('foreign_keys = OFF');
+    for (const table of Object.keys(removed)) db.exec(`DROP TABLE IF EXISTS "${table}"`);
+    db.exec('VACUUM');
+    return { done: true, removed };
+  }
+
+  /** Offboarding preview (DatabaseProvider.countTenantDatabase). A missing file stays missing. */
+  async countTenantDatabase(tenantDbName: string): Promise<Record<string, number>> {
+    if (!/^[A-Za-z0-9_-]+$/.test(tenantDbName)) throw new Error('Invalid tenant database name');
+    if (!fs.existsSync(path.join(this.dataDir, `${tenantDbName}.db`))) return {};
+    const counts = this.tenantTableCounts(this.openTenantDb(tenantDbName), new Set());
+    return Object.fromEntries(Object.entries(counts).filter(([, n]) => n > 0));
+  }
+
+  /** Rows per table of a tenant file, except `keep` and the migrations table (every table, empty ones too). */
+  private tenantTableCounts(db: Database.Database, keep: ReadonlySet<string>): Record<string, number> {
+    const counts: Record<string, number> = {};
+    const tables = (db.prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+    ).all() as Array<{ name: string }>).map((r) => r.name).filter((name) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(name));
+    for (const table of tables) {
+      if (keep.has(table) || table === SCHEMA_MIGRATIONS_TABLE) continue;
+      counts[table] = Number((db.prepare(`SELECT COUNT(*) AS n FROM "${table}"`).get() as { n: number }).n ?? 0);
+    }
+    return counts;
+  }
+
+  /** Closes and forgets a tenant file handle (offboarding removes the file next). */
+  private forgetTenantDb(tenantDbName: string): void {
+    const cached = this.tenantDbCache.get(tenantDbName);
+    if (cached) {
+      cached.close();
+      this.tenantDbCache.delete(tenantDbName);
+    }
+    if (this.tenantDb === cached) this.tenantDb = null;
   }
 
   private applyMainMigrations(db: Database.Database): void {
@@ -911,10 +1072,9 @@ export class SQLiteProviderBase {
       "failMode TEXT NOT NULL DEFAULT 'open'",
     );
     // Guardrail hook plane (v2). The whole configuration is ONE JSON blob so
-    // adding a check family later costs no further migration. '{}' is the
-    // "not authored" sentinel — mapGuardrailRow turns it into undefined so
-    // ensureHooks() re-derives from the legacy columns, which stay populated.
-    // hooksVersion 0 means exactly that; >= 1 means an operator authored it.
+    // adding a policy family later costs no further migration. '{}' is the
+    // "no config" sentinel — mapGuardrailRow turns it into undefined.
+    // hooksVersion is the contract version the blob was written under.
     this.ensureTableColumn(
       db,
       TABLES.guardrails,
@@ -1107,7 +1267,7 @@ export class SQLiteProviderBase {
     this.ensureTableColumn(db, TABLES.externalModelPricing, 'versions', 'versions TEXT');
 
     // MCP Hub: multi-source servers (remote URL / stdio packages), exposure
-    // config, Aegis binding and richer request logs. Safe to ensure on boot
+    // config, guardrail binding and richer request logs. Safe to ensure on boot
     // for tenants created before the feature. NOTE: legacy DBs keep the
     // NOT NULL constraint on openApiSpec/upstreamBaseUrl — the mixin writes
     // '' for non-openapi sources and maps '' back to undefined on read.
@@ -1121,10 +1281,7 @@ export class SQLiteProviderBase {
     this.ensureTableColumn(db, TABLES.mcpServers, 'stdioConfig', 'stdioConfig TEXT');
     this.ensureTableColumn(db, TABLES.mcpServers, 'toolsDiscoveredAt', 'toolsDiscoveredAt TEXT');
     this.ensureTableColumn(db, TABLES.mcpServers, 'exposure', 'exposure TEXT');
-    this.ensureTableColumn(db, TABLES.mcpServers, 'aegis', 'aegis TEXT');
-    // Guardrail binding, successor to `aegis`. Both columns are written for
-    // one release: every stored row still carries `aegis` and the read-time
-    // normaliser needs it to keep an existing binding armed.
+    // Guardrail binding (tool.pre / tool.post).
     this.ensureTableColumn(db, TABLES.mcpServers, 'guardrail', 'guardrail TEXT');
     this.ensureTableColumn(db, TABLES.mcpServers, 'lastError', 'lastError TEXT');
     // Who may use the server's tools in an agent run (IResourceAccessList, JSON); NULL = everyone who can run the agent.
@@ -1151,8 +1308,7 @@ export class SQLiteProviderBase {
     // the server's name) as the log-query scope. serverKey is recycled when
     // a server is deleted and recreated under the same name, which used to
     // make a new server's Logs tab show its predecessor's history — see
-    // mcpLogScopeClause in mcp-server.mixin.ts. Rows written before this
-    // column existed are matched by the legacy fallback in that clause.
+    // mcpLogScopeClause in mcp-server.mixin.ts.
     this.ensureTableColumn(db, TABLES.mcpRequestLogs, 'serverId', 'serverId TEXT');
 
     // Evaluation: dataset items moved to their own table; the denormalised
@@ -1174,6 +1330,14 @@ export class SQLiteProviderBase {
     // so every "pinned" suite quietly tested the published version.
     this.ensureTableColumn(db, TABLES.evaluationTargets, 'agentVersion', 'agentVersion TEXT');
     this.ensureTableColumn(db, TABLES.evaluationRuns, 'agentRevision', 'agentRevision TEXT');
+    // Run lifecycle: cooperative cancel, liveness stamp for stale-run
+    // detection, and the "item details were shrunk to fit" flag.
+    this.ensureTableColumn(db, TABLES.evaluationRuns, 'cancelRequestedAt', 'cancelRequestedAt TEXT');
+    this.ensureTableColumn(db, TABLES.evaluationRuns, 'heartbeatAt', 'heartbeatAt TEXT');
+    this.ensureTableColumn(db, TABLES.evaluationRuns, 'itemsTruncated', 'itemsTruncated INTEGER');
+    // Who started a run (a person or an API token, and which token), so a queued or recovered run executes as them.
+    this.ensureTableColumn(db, TABLES.evaluationRuns, 'actorType', 'actorType TEXT');
+    this.ensureTableColumn(db, TABLES.evaluationRuns, 'apiTokenId', 'apiTokenId TEXT');
     this.ensureTableColumn(db, TABLES.redTeamCampaigns, 'agentVersion', 'agentVersion TEXT');
     this.ensureTableColumn(db, TABLES.redTeamRuns, 'agentRevision', 'agentRevision TEXT');
     // Red-team run lifecycle (claim, lease, cancel) and the attempt-row store.
@@ -1190,6 +1354,16 @@ export class SQLiteProviderBase {
       ['warnings', 'warnings TEXT'],
     ] as const) {
       this.ensureTableColumn(db, TABLES.redTeamRuns, column, ddl);
+    }
+    // Probe library: over-refusal polarity on attempt rows, polarity/origin/clone/source on custom probes.
+    this.ensureTableColumn(db, TABLES.redTeamRunAttempts, 'polarity', 'polarity TEXT');
+    for (const [column, ddl] of [
+      ['polarity', 'polarity TEXT'],
+      ['origin', 'origin TEXT'],
+      ['clonedFrom', 'clonedFrom TEXT'],
+      ['source', 'source TEXT'],
+    ] as const) {
+      this.ensureTableColumn(db, TABLES.redTeamCustomProbes, column, ddl);
     }
     // Red-team campaign and custom-probe keys are unique per project, not per tenant
     // (the by-id routes are project-scoped); the old global unique indexes go.
@@ -1274,6 +1448,9 @@ export class SQLiteProviderBase {
       // answered; the principal a trigger run counts against.
       ['callbackEventId', 'TEXT'], ['resumeTrigger', 'TEXT'], ['resumeUserId', 'TEXT'], ['resumeApiTokenId', 'TEXT'],
       ['accountableUserId', 'TEXT'], ['accountableTokenId', 'TEXT'],
+      // Durable runs: times continued on another node, and the last such move.
+      ['recoveryCount', 'INTEGER'], ['lastRecoveredAt', 'TEXT'], ['lastRecoveryReason', 'TEXT'],
+      ['recoveryDeadlineAt', 'TEXT'], ['durable', 'INTEGER'],
     ] as const) {
       this.ensureTableColumn(db, TABLES.agentRuns, column, `${column} ${type}`);
     }
@@ -1485,6 +1662,7 @@ export class SQLiteProviderBase {
     // indexes). The base schema creates these as plain indexes; upgrade them
     // in place, best-effort — skipped if pre-existing duplicates would violate
     // the constraint, and never leaving the table without an index.
+    this.scopeEvaluationKeyIndexes(db);
     this.upgradeToUniqueIndex(db, 'idx_models_key', TABLES.models, '(key)');
     this.upgradeToUniqueIndex(
       db,
@@ -1492,6 +1670,216 @@ export class SQLiteProviderBase {
       TABLES.providers,
       '(key)',
     );
+  }
+
+  /**
+   * Migration 4: a session's scope (which scope opened it, whose it is, the session it replaced, when it was closed)
+   * and the session settings a trigger's fires use instead of the agent's (JSON `{ scope, keyFrom, whenBusy }`).
+   * Idempotent: a column the table already has is left as it is.
+   */
+  private applySessionScopeColumns(db: Database.Database): void {
+    this.ensureTableColumn(db, TABLES.agentTriggers, 'session', 'session TEXT');
+    this.ensureTableColumn(db, TABLES.agentConversations, 'scopeKind', 'scopeKind TEXT');
+    this.ensureTableColumn(db, TABLES.agentConversations, 'scopeSubject', 'scopeSubject TEXT');
+    this.ensureTableColumn(db, TABLES.agentConversations, 'ownerUserId', 'ownerUserId TEXT');
+    this.ensureTableColumn(db, TABLES.agentConversations, 'rotatedFrom', 'rotatedFrom TEXT');
+    this.ensureTableColumn(db, TABLES.agentConversations, 'closedAt', 'closedAt TEXT');
+  }
+
+  /**
+   * Migration 14: the message store. A conversation's transcript is one row per message (`agent_conversation_messages`:
+   * its place `seq`, its stable `messageId`, role / text / time in columns, the rest in `data`, what a summary counts in
+   * `tally`), never one JSON column of the conversation; the conversation keeps how many it holds and when the last
+   * was written. The old `messages` column is emptied by the night migration (scripts/migrate-conversation-messages.ts).
+   * Idempotent.
+   */
+  private applyConversationMessageStore(db: Database.Database): void {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS agent_conversation_messages (
+        id TEXT PRIMARY KEY,
+        tenantId TEXT NOT NULL,
+        projectId TEXT,
+        conversationId TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        messageId TEXT NOT NULL,
+        role TEXT NOT NULL,
+        content TEXT,
+        timestamp TEXT NOT NULL,
+        tally TEXT NOT NULL,
+        data TEXT NOT NULL,
+        createdAt TEXT NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_acmsg_conversation_seq ON agent_conversation_messages(conversationId, seq);
+      CREATE INDEX IF NOT EXISTS idx_acmsg_conversation_message ON agent_conversation_messages(conversationId, messageId);
+      CREATE INDEX IF NOT EXISTS idx_acmsg_project_conversation ON agent_conversation_messages(projectId, conversationId);
+    `);
+    this.ensureTableColumn(db, TABLES.agentConversations, 'messageCount', 'messageCount INTEGER');
+    this.ensureTableColumn(db, TABLES.agentConversations, 'lastMessageAt', 'lastMessageAt TEXT');
+    // The room merge's barrier (`fenceAgentConversationForMerge`): the room this one is being merged into.
+    this.ensureTableColumn(db, TABLES.agentConversations, 'mergingInto', 'mergingInto TEXT');
+  }
+
+  /**
+   * Migration 5: the knowledge base setting that blocks original file downloads from chats. Nullable, no backfill:
+   * an existing module reads NULL, which the mapper turns into `undefined` = downloads allowed, as before.
+   * Idempotent: a column the table already has is left as it is.
+   */
+  private applyRagBlockChatDownloadColumn(db: Database.Database): void {
+    this.ensureTableColumn(db, TABLES.ragModules, 'blockChatDownload', 'blockChatDownload INTEGER');
+  }
+
+  /**
+   * Migration 15 (Postgres tenant 15, same name): a knowledge base's PII / guardrail screening (`safety`, JSON).
+   * Nullable, no backfill: an existing module reads NULL = nothing screened, as before. Idempotent.
+   */
+  private applyRagModuleSafetyColumn(db: Database.Database): void {
+    this.ensureTableColumn(db, TABLES.ragModules, 'safety', 'safety TEXT');
+  }
+
+  /**
+   * Migration 16 (Postgres tenant 16, same name): table documents of the Knowledge Engine. A document's table schema
+   * (`tableSchema`, JSON) and a module's guide to its filterable keys (`fieldGuide`, JSON). Nullable, no backfill: an
+   * existing document reads NULL = a text document, an existing module NULL = no guide, as before. Idempotent.
+   */
+  private applyRagTableDocumentColumns(db: Database.Database): void {
+    this.ensureTableColumn(db, TABLES.ragDocuments, 'tableSchema', 'tableSchema TEXT');
+    this.ensureTableColumn(db, TABLES.ragModules, 'fieldGuide', 'fieldGuide TEXT');
+  }
+
+  /**
+   * Migration 18 (Postgres: pg track 15, `pii-scan-logs`): the PII API's call log, metadata only (no text, value,
+   * output or vault). The policy's scans list by `(policyId, createdAt)`; the retention engine walks `createdAt`.
+   * Idempotent.
+   */
+  private applyPiiScanLogs(db: Database.Database): void {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS ${TABLES.piiScanLogs} (
+        id TEXT PRIMARY KEY,
+        tenantId TEXT NOT NULL,
+        projectId TEXT,
+        policyId TEXT,
+        policyKey TEXT,
+        policyName TEXT,
+        operation TEXT NOT NULL,
+        action TEXT,
+        inputLength INTEGER NOT NULL DEFAULT 0,
+        findingCount INTEGER NOT NULL DEFAULT 0,
+        categories TEXT DEFAULT '{}',
+        hasBlocking INTEGER NOT NULL DEFAULT 0,
+        languages TEXT,
+        latencyMs INTEGER,
+        source TEXT NOT NULL,
+        requestId TEXT,
+        userId TEXT,
+        apiTokenId TEXT,
+        actorType TEXT,
+        createdAt TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_pii_scan_logs_policy ON ${TABLES.piiScanLogs}(policyId, createdAt);
+    `);
+    createRetentionTimeIndexes(db, [[TABLES.piiScanLogs, 'createdAt']]);
+  }
+
+  /**
+   * Migration 6: a session's events list `ORDER BY sequence, createdAt, rowid` (createdAt and rowid break ties
+   * on sequence, as on MongoDB). The (sessionId, sequence) index cannot serve that order, so every page sorted all
+   * of the session's events in a temporary B-tree; this one serves it (rowid is the implicit last column of every
+   * SQLite index). Idempotent.
+   */
+  private applyBrowserSessionEventOrderIndex(db: Database.Database): void {
+    db.exec(
+      `CREATE INDEX IF NOT EXISTS idx_browser_session_events_seq_createdAt ON ${TABLES.browserSessionEvents}(sessionId, sequence, createdAt)`,
+    );
+  }
+
+  /**
+   * Migration 13 (Postgres tenant 13, same name): who answered a personal-device model call. `served` is JSON (like
+   * `routing`), `servedFor` the device model's key on the fallback rows written for it, indexed for the Logs tab.
+   * Nullable, no data moved. Idempotent.
+   */
+  private applyModelUsageServedColumns(db: Database.Database): void {
+    this.ensureTableColumn(db, TABLES.modelUsageLogs, 'served', 'served TEXT');
+    this.ensureTableColumn(db, TABLES.modelUsageLogs, 'servedFor', 'servedFor TEXT');
+    db.exec(`CREATE INDEX IF NOT EXISTS idx_model_usage_servedFor ON ${TABLES.modelUsageLogs}(servedFor, createdAt)`);
+  }
+
+  /**
+   * Migration 8 (Postgres tenant 8, same name): what a traced step keeps when retention removes its content.
+   * `sectionShells` holds the sections without their content and `errorType` the error's type or code
+   * (../../shared/tracingSectionShells); written with every event and, for older rows, by the content redaction
+   * just before it clears `sections` / `metadata` / `error`. Nullable, no data moved. Idempotent.
+   */
+  private applyTracingEventShellColumns(db: Database.Database): void {
+    this.ensureTableColumn(db, TABLES.agentTracingEvents, 'sectionShells', 'sectionShells TEXT');
+    this.ensureTableColumn(db, TABLES.agentTracingEvents, 'errorType', 'errorType TEXT');
+  }
+
+  /**
+   * Migration 17 (Postgres tenant 17, same name): what a guardrail evaluation keeps of its findings when retention
+   * removes its content. `findingShells` holds the findings without their messages (../../shared/guardrailFindingShells),
+   * stored by the content redaction just before it clears `findings`. Nullable, no data moved. Idempotent.
+   */
+  private applyGuardrailFindingShellColumn(db: Database.Database): void {
+    this.ensureTableColumn(db, TABLES.guardrailEvalLogs, 'findingShells', 'findingShells TEXT');
+  }
+
+  /**
+   * Migration 9: `redactedAt` (when the retention engine cleared the row's content) on the tables with a content phase
+   * (../provider/retentionStamp.ts), and the time indexes the retention batches of the agent run and session event
+   * logs walk (both became engine targets with it). Nullable, no backfill. Idempotent. Version 7 belongs to another
+   * change (the retention time indexes); the runner applies whichever is missing.
+   */
+  private applyRetentionRedactedAt(db: Database.Database): void {
+    for (const table of REDACTED_AT_CORE_TABLES) {
+      this.ensureTableColumn(db, table, REDACTED_AT_COLUMN, `${REDACTED_AT_COLUMN} TEXT`);
+    }
+    db.exec(`CREATE INDEX IF NOT EXISTS idx_agent_runs_retention ON ${TABLES.agentRuns}(completedAt)`);
+    db.exec(`CREATE INDEX IF NOT EXISTS idx_agent_session_events_retention ON ${TABLES.agentSessionEvents}(createdAt)`);
+  }
+
+  /**
+   * Evaluation targets / datasets / suites were unique per `key` GLOBALLY in a
+   * tenant DB, so two projects could not both own a "smoke" suite (MongoDB
+   * never had that limit). Replace the global unique index with a unique
+   * (projectId, key) one. `COALESCE` makes legacy rows without a project
+   * collide on key too (NULLs are otherwise distinct in a unique index).
+   *
+   * Safe on existing data: the new index is created FIRST, and the old one is
+   * only dropped when that succeeded. The old index was stricter, so the new
+   * one cannot fail on data it admitted; if it somehow does, the old index
+   * stays and boot continues. The key stays covered by a plain index.
+   */
+  private scopeEvaluationKeyIndexes(db: Database.Database): void {
+    const specs: Array<{ table: string; legacy: string; scoped: string }> = [
+      { table: TABLES.evaluationTargets, legacy: 'idx_eval_targets_key', scoped: 'idx_eval_targets_project_key' },
+      { table: TABLES.evaluationDatasets, legacy: 'idx_eval_datasets_key', scoped: 'idx_eval_datasets_project_key' },
+      { table: TABLES.evaluationSuites, legacy: 'idx_eval_suites_key', scoped: 'idx_eval_suites_project_key' },
+    ];
+    for (const { table, legacy, scoped } of specs) {
+      try {
+        db.exec(
+          `CREATE UNIQUE INDEX IF NOT EXISTS ${scoped} ON ${table}(COALESCE(projectId, ''), key)`,
+        );
+        const indexes = db.prepare(`PRAGMA index_list(${table})`).all() as Array<{
+          name?: unknown;
+          unique?: unknown;
+        }>;
+        const legacyIsUnique = indexes.some(
+          (index) => String(index.name) === legacy && Number(index.unique) === 1,
+        );
+        if (!legacyIsUnique) continue;
+        db.transaction(() => {
+          db.exec(`DROP INDEX IF EXISTS ${legacy}`);
+          db.exec(`CREATE INDEX IF NOT EXISTS ${legacy} ON ${table}(key)`);
+        })();
+        logger.info('SQLite schema migration applied', { table, migration: 'unique key scoped to project' });
+      } catch (error) {
+        logger.warn('Could not scope evaluation key uniqueness to the project; keeping the global index', {
+          table,
+          error,
+        });
+      }
+    }
   }
 
   private upgradeToUniqueIndex(
@@ -1581,6 +1969,16 @@ export class SQLiteProviderBase {
 
   // ── Public helpers ────────────────────────────────────────────────
 
+  /** A trivial query on the main database. */
+  async ping(): Promise<void> {
+    if (!this.mainDb) throw new Error('No database handle');
+    this.mainDb.prepare('SELECT 1').get();
+  }
+
+  isValidId(id: unknown): id is string {
+    return isValidSqliteId(id);
+  }
+
   /** Expose the main database handle for health checks. */
   getMainDbHandle(): Database.Database | null {
     return this.mainDb;
@@ -1597,14 +1995,24 @@ export class SQLiteProviderBase {
 
   protected getTenantDb(): Database.Database {
     const scoped = this.tenantContext.getStore();
-    if (scoped) return scoped;
+    if (scoped) return this.writeGated(scoped);
     if (!this.tenantDb) {
       throw new Error('Tenant database not set. Call switchToTenant() first.');
     }
     // See tenantScopeGuard: unwrapped callers fall back to the process-global
     // handle, which is a cross-tenant race under concurrent load.
     warnGlobalTenantFallback(this.tenantDb.name);
-    return this.tenantDb;
+    return this.writeGated(this.tenantDb);
+  }
+
+  /**
+   * Every tenant query gets its handle here, so every tenant write goes through the view handed out here
+   * (./tenantWriteGate): each writing statement checks, when it runs, that the tenant is not closed
+   * (../tenantClosure). A handle or statement kept from before the closure is refused too.
+   */
+  private writeGated(db: Database.Database): Database.Database {
+    const name = this.tenantDbNames.get(db);
+    return name === undefined ? db : tenantWriteGate(db, name);
   }
 
   /** Generate a new random ID (replaces MongoDB ObjectId). */
@@ -1651,9 +2059,14 @@ export class SQLiteProviderBase {
    * an `ownerAgentId` column; null when the list returns every record. Sets `@ownerAgentId` in `params` when it uses it.
    */
   protected ownedResourceClause(filter: OwnedResourceListFilter | undefined, params: Record<string, unknown>): string | null {
-    const agentId = filter?.ownerAgentId;
-    if (agentId) {
-      params.ownerAgentId = agentId;
+    // The column holds the owner key (provider/ownerKeys.ts): an agent's id, or `person:<userId>`. A person's key given
+    // as an agent id matches no owned record (a person's records are asked for with `ownerUserId`).
+    if (filter?.ownerAgentId && isPersonOwnerKey(filter.ownerAgentId)) {
+      return filter.owned === 'include' ? 'ownerAgentId IS NULL' : '1 = 0';
+    }
+    const ownerKey = filter?.ownerAgentId || (filter?.ownerUserId ? personOwnerKey(filter.ownerUserId) : undefined);
+    if (ownerKey) {
+      params.ownerAgentId = ownerKey;
       return filter?.owned === 'include' ? '(ownerAgentId IS NULL OR ownerAgentId = @ownerAgentId)' : 'ownerAgentId = @ownerAgentId';
     }
     if (filter?.owned === 'include') return null;

@@ -7,7 +7,6 @@ import {
   Alert,
   Anchor,
   Badge,
-  Box,
   Button,
   Center,
   Code,
@@ -15,8 +14,6 @@ import {
   Group,
   Loader,
   Menu,
-  Modal,
-  Pagination,
   Paper,
   PasswordInput,
   Select,
@@ -56,30 +53,60 @@ import StatusBadge from '@/components/common/ui/StatusBadge';
 import { useConfirmKeyChange } from '@/components/common/confirm/useConfirmKeyChange';
 import { useDeleteResource, ResourceUsageSection } from '@/components/common/confirm';
 import { useTranslations } from '@/lib/i18n';
+import { PackageUpgradeNotice } from '@/components/license/PackageUpgradeNotice';
 import McpToolArgsEditor from '@/components/mcp/McpToolArgsEditor';
 import McpToolsPanel from '@/components/mcp/McpToolsPanel';
+import McpRequestLogsPanel from '@/components/mcp/McpRequestLogsPanel';
 import McpMembersPanel from '@/components/mcp/McpMembersPanel';
-import McpSecurityPanel from '@/components/mcp/McpSecurityPanel';
+import McpSecurityPanel, { McpHeaderConnectCard } from '@/components/mcp/McpSecurityPanel';
+import { guardrailBindingLooksMissing, type McpGuardrailStatus } from '@/components/mcp/guardrailIndicator';
+import { readHeaderSecretStatus, type McpHeaderSecretStatus } from '@/components/mcp/McpHeaderSecretModal';
 import McpGuardrailTemplateMenu from '@/components/mcp/McpGuardrailTemplateMenu';
 import {
+  auditMetadataWithoutTrace,
+  McpAuditPeerLine,
+  McpAuditRequestCell,
+  McpAuditRequestHeader,
+} from '@/components/mcp/McpAuditTrace';
+import {
   DEFAULT_TOOL_GUARDRAIL_KEY,
+  isDefaultResultCheckBinding,
   MCP_GUARDRAIL_MODE_HINTS,
   mcpGuardrailSelectData,
   readMcpGuardrailOptions,
+  unlistedGuardrailLabel,
   type McpGuardrailOption,
   type McpGuardrailOptionMode,
 } from '@/components/mcp/mcpGuardrailOptions';
 import RuntimeContextEditor, { parseRuntimeContextJson } from '@/components/common/RuntimeContextEditor';
 import SpecImportField, { type SpecFormat } from '@/components/common/SpecImportField';
 import ConsoleIdentityNote, { type ConsoleIdentityIssuerInfo } from '@/components/iam/ConsoleIdentityNote';
-import type { McpServerView, McpRequestLogView } from '@/lib/services/mcp';
+import WorkloadGrantFields, {
+  emptyWorkloadGrantValues,
+  workloadGrantPayload,
+  workloadGrantValuesFrom,
+  workloadGrantValuesValid,
+} from '@/components/iam/WorkloadGrantFields';
+import McpOAuthFields, {
+  EMPTY_MCP_OAUTH_VALUES,
+  mcpOAuthBodyOf,
+  mcpOAuthErrors,
+  mcpOAuthValuesFrom,
+  type McpOAuthCapabilities,
+  type McpOAuthFormValues,
+} from '@/components/mcp/McpOAuthFields';
+import McpOAuthConnectionCard from '@/components/mcp/McpOAuthConnectionCard';
+import { readHeaderAuth } from '@/lib/services/mcp/headerAuth';
+import type { McpServerView } from '@/lib/services/mcp';
 
 const AUTH_LABELS: Record<string, string> = {
   none: 'None',
   token: 'Bearer Token',
   header: 'Custom Header',
   basic: 'Basic Auth',
-  console_identity: 'Console identity',
+  console_identity: 'Cognipeer identity',
+  oauth2: 'OAuth 2.0',
+  workload_grant: 'Workload grant',
 };
 
 const SOURCE_LABELS: Record<string, string> = {
@@ -108,11 +135,6 @@ function getInternalServiceLink(server: McpServerView): { href: string; label: s
   return build ? build(internal.instanceKey ?? '') : null;
 }
 
-const STATUS_COLORS: Record<string, string> = {
-  success: 'teal',
-  error: 'red',
-};
-
 interface McpAuditEntry {
   _id?: string;
   action: string;
@@ -120,73 +142,33 @@ interface McpAuditEntry {
   ipAddress?: string;
   userAgent?: string;
   changes?: Record<string, { from?: unknown; to?: unknown }>;
+  /** OAuth entries (connect, disconnect, refresh failure, revoke) carry their facts here instead of a diff. */
+  metadata?: Record<string, unknown>;
   createdAt?: string;
 }
 
-const logColumns: DataGridColumn<McpRequestLogView>[] = [
-  {
-    key: 'detail',
-    label: 'Detail',
-    width: 64,
-    render: (log) => {
-      const hasPayload = !!log.requestPayload || !!log.responsePayload;
-      return (
-        <Text size="xs" c={hasPayload ? 'blue' : 'dimmed'}>
-          {hasPayload ? 'View' : '—'}
-        </Text>
-      );
-    },
-  },
-  { key: 'tool', label: 'Tool', render: (log) => <Code>{log.toolName}</Code> },
-  {
-    key: 'status',
-    label: 'Status',
-    render: (log) => (
-      <Group gap={4} wrap="nowrap">
-        <Badge size="sm" variant="light" color={STATUS_COLORS[log.status] ?? 'gray'}>
-          {log.status}
-        </Badge>
-        {(() => {
-          const auth = (log.requestPayload as Record<string, unknown> | undefined)
-            ?._runtimeAuth as { headerKeys?: string[]; source?: string } | undefined;
-          if (!auth?.headerKeys?.length) return null;
-          return (
-            <Tooltip label={`Runtime headers: ${auth.headerKeys.join(', ')}${auth.source ? ` (${auth.source})` : ''}`}>
-              <Badge size="xs" variant="outline" color="orange">
-                runtime auth
-              </Badge>
-            </Tooltip>
-          );
-        })()}
-      </Group>
-    ),
-  },
-  {
-    key: 'latency',
-    label: 'Latency',
-    render: (log) => (
-      <Text size="sm">{log.latencyMs !== undefined ? `${log.latencyMs}ms` : '—'}</Text>
-    ),
-  },
-  {
-    key: 'error',
-    label: 'Error',
-    render: (log) => (
-      <Text size="xs" c="dimmed" lineClamp={1}>
-        {log.errorMessage || '—'}
-      </Text>
-    ),
-  },
-  {
-    key: 'time',
-    label: 'Time',
-    render: (log) => (
-      <Text size="xs" c="dimmed">
-        {log.createdAt ? new Date(log.createdAt).toLocaleString() : '—'}
-      </Text>
-    ),
-  },
-];
+/** Actions that have a translated label (`mcpOAuth.audit.*`); the others read as their code with spaces. */
+const LABELLED_AUDIT_ACTIONS = new Set([
+  'header_secret_set',
+  'header_secret_rotate',
+  'header_secret_revoke',
+  'header_secret_denied',
+]);
+
+function AuditActionBadge({ action }: { action: string }) {
+  const tAudit = useTranslations('mcpOAuth');
+  return (
+    <Badge size="sm" variant="light" color={
+      action === 'delete' || action === 'oauth_refresh_failed' || action === 'header_secret_denied' ? 'red'
+        : action === 'secrets_change' || action === 'oauth_disconnect' || action === 'oauth_revoke'
+          || action === 'header_secret_rotate' || action === 'header_secret_revoke' ? 'orange'
+          : action === 'create' || action === 'oauth_connect' || action === 'header_secret_set' ? 'teal'
+            : 'blue'
+    }>
+      {LABELLED_AUDIT_ACTIONS.has(action) ? tAudit(`audit.${action}`) : action.replace(/_/g, ' ')}
+    </Badge>
+  );
+}
 
 const auditColumns: DataGridColumn<McpAuditEntry>[] = [
   {
@@ -201,16 +183,7 @@ const auditColumns: DataGridColumn<McpAuditEntry>[] = [
   {
     key: 'action',
     label: 'Action',
-    render: (entry) => (
-      <Badge size="sm" variant="light" color={
-        entry.action === 'delete' ? 'red'
-          : entry.action === 'secrets_change' ? 'orange'
-            : entry.action === 'create' ? 'teal'
-              : 'blue'
-      }>
-        {entry.action.replace(/_/g, ' ')}
-      </Badge>
-    ),
+    render: (entry) => <AuditActionBadge action={entry.action} />,
   },
   {
     key: 'by',
@@ -220,7 +193,17 @@ const auditColumns: DataGridColumn<McpAuditEntry>[] = [
   {
     key: 'ip',
     label: 'IP',
-    render: (entry) => <Text size="xs" ff="monospace" c="dimmed">{entry.ipAddress ?? '—'}</Text>,
+    render: (entry) => (
+      <Stack gap={2}>
+        <Text size="xs" ff="monospace" c="dimmed">{entry.ipAddress ?? '—'}</Text>
+        <McpAuditPeerLine metadata={entry.metadata} />
+      </Stack>
+    ),
+  },
+  {
+    key: 'request',
+    label: <McpAuditRequestHeader />,
+    render: (entry) => <McpAuditRequestCell metadata={entry.metadata} />,
   },
   {
     key: 'changes',
@@ -234,6 +217,16 @@ const auditColumns: DataGridColumn<McpAuditEntry>[] = [
         >
           <Text size="xs" c="dimmed" style={{ cursor: 'help' }}>
             {Object.keys(entry.changes).join(', ')}
+          </Text>
+        </Tooltip>
+      ) : Object.keys(auditMetadataWithoutTrace(entry.metadata)).length ? (
+        <Tooltip
+          multiline
+          maw={420}
+          label={<pre style={{ margin: 0, fontSize: 11 }}>{JSON.stringify(auditMetadataWithoutTrace(entry.metadata), null, 2)}</pre>}
+        >
+          <Text size="xs" c="dimmed" style={{ cursor: 'help' }}>
+            {Object.keys(auditMetadataWithoutTrace(entry.metadata)).join(', ')}
           </Text>
         </Tooltip>
       ) : (
@@ -277,6 +270,10 @@ export default function McpDetailView({ serverId, embedded }: McpDetailViewProps
   const confirmKeyChange = useConfirmKeyChange();
   const deleteResource = useDeleteResource();
   const tNouns = useTranslations('common.confirm.nouns');
+  const tOAuth = useTranslations('mcpOAuth');
+  const tWorkload = useTranslations('workloadGrant');
+  const tHeader = useTranslations('mcpHeaderAuth');
+  const tSecurity = useTranslations('mcpSecurity');
   const searchParams = useSearchParams()!;
   const tabParam = embedded ? null : searchParams.get('tab');
   const initialTab = ['overview', 'usage', 'members', 'tools', 'security', 'playground', 'logs', 'audit'].includes(tabParam ?? '')
@@ -284,7 +281,6 @@ export default function McpDetailView({ serverId, embedded }: McpDetailViewProps
     : 'overview';
 
   const [server, setServer] = useState<(McpServerView & { openApiSpec?: string }) | null>(null);
-  const [logs, setLogs] = useState<McpRequestLogView[]>([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
@@ -295,16 +291,6 @@ export default function McpDetailView({ serverId, embedded }: McpDetailViewProps
   const [slugDraft, setSlugDraft] = useState('');
   const [savingSlug, setSavingSlug] = useState(false);
   const [activeTab, setActiveTab] = useState<string>(initialTab);
-  const [selectedLog, setSelectedLog] = useState<McpRequestLogView | null>(null);
-  const [logsLoading, setLogsLoading] = useState(false);
-  const [logsPage, setLogsPage] = useState(1);
-  const [logsLimit] = useState(20);
-  const [logsTotal, setLogsTotal] = useState(0);
-  const [logsTotalPages, setLogsTotalPages] = useState(1);
-  const [logsKeywordInput, setLogsKeywordInput] = useState('');
-  const [logsKeyword, setLogsKeyword] = useState('');
-  const [logsFrom, setLogsFrom] = useState('');
-  const [logsTo, setLogsTo] = useState('');
   const [overviewLoading, setOverviewLoading] = useState(false);
   const [overviewAggregate, setOverviewAggregate] = useState<McpAggregateView | null>(null);
   const [todaySummary, setTodaySummary] = useState({ total: 0, success: 0, error: 0 });
@@ -312,17 +298,25 @@ export default function McpDetailView({ serverId, embedded }: McpDetailViewProps
   // the enterprise build seam AND the tenant's ENTERPRISE license, so a
   // downgraded tenant sees the warning below. `guardrail.available` folds
   // neither — tool-call enforcement is a community capability, and the flag
-  // only reports whether the hook is wired at all. `aegis.hookAvailable` is the
-  // pre-rename key, read as a fallback so this page stays honest against an API
-  // binary that has not been redeployed yet.
+  // only reports whether the hook is wired at all.
   const [caps, setCaps] = useState<{
     stdioSandbox: { available: boolean };
     guardrail?: { available: boolean };
-    aegis?: { hookAvailable: boolean };
     consoleIdentity?: ConsoleIdentityIssuerInfo;
+    oauth?: McpOAuthCapabilities;
   } | null>(null);
+  // The OAuth client's missing fields are marked after a save attempt, not while typing.
+  const [showOAuthErrors, setShowOAuthErrors] = useState(false);
   const [guardrails, setGuardrails] = useState<McpGuardrailOption[]>([]);
+  // What the server says checks this server's calls (`guardrailStatus` of the read): the guardrail list above is the
+  // project's own and does not hold a tenant-wide guardrail such as the default result check.
+  const [guardrailStatus, setGuardrailStatus] = useState<McpGuardrailStatus | undefined>(undefined);
+  // The server's connector secret: facts only (set, how, when). Read with the server; the value is never kept.
+  const [headerSecret, setHeaderSecret] = useState<McpHeaderSecretStatus>({ set: false });
   const [savingGuardrail, setSavingGuardrail] = useState(false);
+  // Admin-level MCP permission of the viewer (`canTrustServerHints` of the read): the Tools and Security tabs switch off
+  // what the server would refuse and say why. A courtesy; the server decides on every write.
+  const [isMcpAdmin, setIsMcpAdmin] = useState(false);
 
   // ── Playground state ──
   const [pgTool, setPgTool] = useState<string | null>(null);
@@ -349,6 +343,8 @@ export default function McpDetailView({ serverId, embedded }: McpDetailViewProps
       authHeaderValue: '',
       authUsername: '',
       authPassword: '',
+      oauth: { ...EMPTY_MCP_OAUTH_VALUES } as McpOAuthFormValues,
+      workloadGrant: emptyWorkloadGrantValues(),
       openApiSpec: '',
       specFormat: 'auto' as SpecFormat,
       // remote source
@@ -368,7 +364,7 @@ export default function McpDetailView({ serverId, embedded }: McpDetailViewProps
   const loadServer = async () => {
     setLoading(true);
     try {
-      const res = await fetch(`/api/mcp/${serverId}?includeAggregate=true`, { cache: 'no-store' });
+      const res = await fetch(`/api/mcp/${serverId}?includeAggregate=true&includeCapabilities=true`, { cache: 'no-store' });
       if (!res.ok) {
         if (res.status === 404) {
           if (embedded) embedded.onClose();
@@ -379,6 +375,9 @@ export default function McpDetailView({ serverId, embedded }: McpDetailViewProps
       }
       const data = await res.json();
       setServer(data.server);
+      setGuardrailStatus(data.guardrailStatus ?? undefined);
+      setIsMcpAdmin(data.canTrustServerHints === true);
+      setHeaderSecret(readHeaderSecretStatus(data.headerSecret));
       setOverviewAggregate((data.aggregate ?? null) as McpAggregateView | null);
 
       const stdioEnvLines = Object.entries(
@@ -399,6 +398,8 @@ export default function McpDetailView({ serverId, embedded }: McpDetailViewProps
         authHeaderValue: data.server.upstreamAuth?.headerValue || '',
         authUsername: data.server.upstreamAuth?.username || '',
         authPassword: data.server.upstreamAuth?.password || '',
+        oauth: mcpOAuthValuesFrom(data.server.upstreamAuth?.oauth as Record<string, unknown> | undefined),
+        workloadGrant: workloadGrantValuesFrom(data.server.upstreamAuth?.workloadGrant),
         openApiSpec: data.server.openApiSpec || '',
         // Stored spec is already normalized to OpenAPI JSON; a re-import can
         // still bring YAML/Postman, so the format hint resets to auto-detect.
@@ -465,37 +466,6 @@ export default function McpDetailView({ serverId, embedded }: McpDetailViewProps
     }
   };
 
-  const loadLogs = async () => {
-    if (!serverId) return;
-    setLogsLoading(true);
-    try {
-      const query = new URLSearchParams();
-      query.set('page', String(logsPage));
-      query.set('limit', String(logsLimit));
-      if (logsKeyword.trim()) query.set('keyword', logsKeyword.trim());
-      if (logsFrom) query.set('from', logsFrom);
-      if (logsTo) query.set('to', logsTo);
-
-      const res = await fetch(`/api/mcp/${serverId}/logs?${query.toString()}`, {
-        cache: 'no-store',
-      });
-      if (!res.ok) throw new Error('Failed to load request logs');
-
-      const data = await res.json();
-      setLogs(data.logs ?? []);
-      setLogsTotal(data.total ?? 0);
-      setLogsTotalPages(data.totalPages ?? 1);
-    } catch (err) {
-      notifications.show({
-        title: 'Error',
-        message: err instanceof Error ? err.message : 'Failed to load request logs',
-        color: 'red',
-      });
-    } finally {
-      setLogsLoading(false);
-    }
-  };
-
   useEffect(() => {
     loadServer();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -522,12 +492,6 @@ export default function McpDetailView({ serverId, embedded }: McpDetailViewProps
     loadOverviewMetrics();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [serverId]);
-
-  useEffect(() => {
-    if (activeTab !== 'logs') return;
-    loadLogs();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeTab, serverId, logsPage, logsKeyword, logsFrom, logsTo]);
 
   useEffect(() => {
     if (activeTab !== 'audit' || !server) return;
@@ -690,8 +654,20 @@ export default function McpDetailView({ serverId, embedded }: McpDetailViewProps
       // Upstream auth applies to openapi/remote sources; stdio talks over
       // stdin/stdout and authenticates via env vars instead.
       if (sourceType !== 'stdio') {
-        const upstreamAuth: Record<string, string> = { type: values.authType };
-        if (values.authType === 'token' && values.authToken) {
+        const upstreamAuth: Record<string, unknown> = { type: values.authType };
+        if (values.authType === 'oauth2') {
+          if (sourceType !== 'remote') throw new Error('OAuth 2.0 is available for remote MCP servers only');
+          const [firstOAuthError] = Object.values(mcpOAuthErrors(values.oauth, tOAuth));
+          if (firstOAuthError) {
+            setShowOAuthErrors(true);
+            throw new Error(firstOAuthError);
+          }
+          upstreamAuth.oauth = mcpOAuthBodyOf(values.oauth);
+        } else if (values.authType === 'workload_grant') {
+          if (!workloadGrantValuesValid(values.workloadGrant)) throw new Error(tWorkload('authorizationServerHint'));
+          const workloadGrant = workloadGrantPayload(values.workloadGrant);
+          if (Object.keys(workloadGrant).length > 0) upstreamAuth.workloadGrant = workloadGrant;
+        } else if (values.authType === 'token' && values.authToken) {
           upstreamAuth.token = values.authToken;
         } else if (values.authType === 'header') {
           upstreamAuth.headerName = values.authHeaderName;
@@ -772,6 +748,7 @@ export default function McpDetailView({ serverId, embedded }: McpDetailViewProps
         color: 'teal',
       });
       setEditOpen(false);
+      setShowOAuthErrors(false);
       await loadServer();
     } catch (err) {
       notifications.show({
@@ -885,28 +862,35 @@ export default function McpDetailView({ serverId, embedded }: McpDetailViewProps
   const readsInternalData = server.sourceType === 'internal'
     || (server.sourceType === 'composite' && (server.members ?? []).some((m) => m.sourceType === 'internal'));
   // What runs, resolved the way mcpService does it (`resolveMcpGuardrailBinding`):
-  // the new binding when there is one, otherwise the legacy `aegis` mode. A
+  // the server's binding. A
   // binding saved without a key runs the tenant's default tool guardrail; one
   // saved in 'monitor' (before a guardrail could be selected, when the server
   // had a mode of its own) is evaluated but never blocks.
-  const bindingMode = server.guardrail?.mode ?? server.aegis?.mode ?? 'off';
+  const bindingMode = server.guardrail?.mode ?? 'off';
   const guardrailKeyValue = bindingMode === 'off'
     ? null
     : server.guardrail?.guardrailKey ?? DEFAULT_TOOL_GUARDRAIL_KEY;
-  const legacyMonitorOnly = bindingMode === 'monitor';
+  // The check a new server starts with is saved in 'monitor' on purpose (it never blocks); it is not a binding "with a
+  // mode of its own" that wants to be reset.
+  const defaultResultCheck = isDefaultResultCheckBinding(server.guardrail);
+  const legacyMonitorOnly = bindingMode === 'monitor' && !defaultResultCheck;
   const boundGuardrail = guardrails.find((g) => g.key === guardrailKeyValue);
+  // The server's answer counts only for the key it was given for: a key chosen on this page since is read from the list.
+  const guardrailResolved = guardrailStatus?.bound && guardrailStatus.key === guardrailKeyValue ? guardrailStatus.resolved : undefined;
+  const guardrailLooksMissing = guardrailBindingLooksMissing({
+    key: guardrailKeyValue,
+    known: guardrails.map((g) => g.key),
+    resolved: guardrailResolved,
+  });
+  const showDefaultResultCheck = defaultResultCheck && !guardrailLooksMissing;
   const securityMetadata = (server.metadata ?? {}) as Record<string, unknown>;
   const piiProtected = Boolean((securityMetadata.piiProtection as { policyKey?: unknown } | undefined)?.policyKey);
-  const pendingReview = securityMetadata.toolReview && typeof securityMetadata.toolReview === 'object'
+  const pendingTools = securityMetadata.toolReview && typeof securityMetadata.toolReview === 'object'
     ? Object.keys(securityMetadata.toolReview).length
     : 0;
-  // Rendered read-only for one release so an operator can still see what a
-  // server was bound to before the rename. Only worth showing when it says
-  // something — an `{ mode: 'off' }` leftover does not.
-  const legacyAegis = server.aegis && (server.aegis.mode !== 'off' || server.aegis.shieldId)
-    ? server.aegis
-    : undefined;
-  const guardrailHookAvailable = caps?.guardrail?.available ?? caps?.aegis?.hookAvailable ?? false;
+  // Server instructions a text of which waits for approval count as one more item under Security.
+  const pendingReview = pendingTools + (server.instructionsReview ? 1 : 0);
+  const guardrailHookAvailable = caps?.guardrail?.available ?? false;
   const totalRequests = overviewAggregate?.totalRequests ?? 0;
   const successCount = overviewAggregate?.successCount ?? 0;
   const errorCount = overviewAggregate?.errorCount ?? 0;
@@ -917,6 +901,9 @@ export default function McpDetailView({ serverId, embedded }: McpDetailViewProps
     .sort((a, b) => b[1] - a[1])
     .slice(0, 5);
   const origin = typeof window !== 'undefined' ? window.location.origin : 'https://your-instance.com';
+  // Header authentication, when it is on (the setting is read strictly: a name that is no longer valid reads as off).
+  const headerAuthStored = readHeaderAuth(server.exposure);
+  const headerAuthOn = headerAuthStored?.enabled ? headerAuthStored : null;
 
   const headerActions = (
     <>
@@ -1016,7 +1003,7 @@ export default function McpDetailView({ serverId, embedded }: McpDetailViewProps
         actions={headerActions}
       >
 
-      {server.owner && !embedded ? (
+      {server.owner?.kind === 'agent' && !embedded ? (
         <Alert color="blue" variant="light" mb="md" icon={<IconInfoCircle size={16} />} title="This MCP server belongs to an agent">
           It was created inside an agent and is used and managed only there: it is not in the MCP hub, other agents
           cannot use it, and it is not served through the client API or a public URL.{' '}
@@ -1067,24 +1054,24 @@ export default function McpDetailView({ serverId, embedded }: McpDetailViewProps
 
         {/* ── Overview Tab ── */}
         <Tabs.Panel value="overview">
+          {server.sourceType === 'remote' && server.upstreamAuth?.type === 'oauth2' ? (
+            <McpOAuthConnectionCard
+              serverId={serverId}
+              serverName={server.name}
+              onChanged={() => { void loadServer(); }}
+            />
+          ) : null}
           <Paper withBorder p="md" radius="md" mb="md">
             <ResourceUsageSection type="mcp-server" id={serverId} />
           </Paper>
           {/* Two separate alerts, not one: sandbox execution is licensed, tool-call
               enforcement is community and can only be missing its runtime hook. */}
           {caps && server.stdioConfig?.executionMode === 'sandbox' && !caps.stdioSandbox.available ? (
-            <Alert
-              color="yellow"
-              icon={<IconAlertTriangle size={16} />}
-              title="Enterprise features inactive"
-              mb="md"
-            >
-              <Text size="sm">
-                This server is configured for <b>persistent sandbox execution</b>, an Enterprise
-                feature that is not active on your current plan — it will not run until you upgrade
-                under Dashboard → License.
-              </Text>
-            </Alert>
+            <div style={{ marginBottom: 'var(--mantine-spacing-md)' }}>
+              <PackageUpgradeNotice feature="persistentSandbox" variant="inline">
+                This server is configured for persistent sandbox execution: it will not run until then.
+              </PackageUpgradeNotice>
+            </div>
           ) : null}
 
           {caps && guardrailKeyValue && !guardrailHookAvailable ? (
@@ -1184,21 +1171,44 @@ export default function McpDetailView({ serverId, embedded }: McpDetailViewProps
                 >
                   {server.exposure?.accessMode === 'public' ? 'Public URL' : 'API token'}
                 </Badge>
+                {server.exposure?.accessMode !== 'public' && headerAuthOn ? (
+                  <Badge size="sm" variant="light" color="grape" tt="none">
+                    {tHeader('badge', { name: headerAuthOn.headerName })}
+                  </Badge>
+                ) : null}
+                {server.exposure?.accessMode !== 'public' && headerAuthOn && headerSecret.set ? (
+                  <Badge size="sm" variant="light" color="teal">{tHeader('badgeSecret')}</Badge>
+                ) : null}
               </Group>
             </Paper>
             ) : null}
             <Paper withBorder p="md" radius="md">
               <Text size="xs" c="dimmed" tt="uppercase" fw={600}>Security</Text>
               <Group gap="xs" mt="xs">
-                <Badge
-                  size="sm"
-                  variant="light"
-                  color={boundGuardrail ? GUARDRAIL_MODE_COLORS[boundGuardrail.mode] : 'gray'}
-                >
-                  guardrail: {guardrailKeyValue
-                    ? `${boundGuardrail?.name ?? guardrailKeyValue}${legacyMonitorOnly ? ' · monitor only' : ''}`
-                    : 'none'}
-                </Badge>
+                {showDefaultResultCheck ? (
+                  <Tooltip label={tSecurity('guardrail.defaultCheckHint')} multiline maw={320}>
+                    <Badge size="sm" variant="light" color="blue" tt="none" data-testid="mcp-guardrail-default">
+                      {tSecurity('guardrail.defaultCheck')}
+                    </Badge>
+                  </Tooltip>
+                ) : guardrailKeyValue ? (
+                  <Badge
+                    size="sm"
+                    variant="light"
+                    color={boundGuardrail ? GUARDRAIL_MODE_COLORS[boundGuardrail.mode] : 'gray'}
+                  >
+                    guardrail: {`${boundGuardrail?.name ?? unlistedGuardrailLabel(guardrailKeyValue, guardrailResolved)}${legacyMonitorOnly ? ' · monitor only' : ''}`}
+                  </Badge>
+                ) : (
+                  <Tooltip label={tSecurity('guardrail.noneHint')} multiline maw={320}>
+                    <Badge size="sm" variant="light" color="orange" data-testid="mcp-guardrail-none">{tSecurity('guardrail.none')}</Badge>
+                  </Tooltip>
+                )}
+                {guardrailLooksMissing ? (
+                  <Tooltip label={tSecurity('guardrail.missingHint', { key: guardrailKeyValue ?? '' })} multiline maw={320}>
+                    <Badge size="sm" variant="light" color="red">{tSecurity('guardrail.missing')}</Badge>
+                  </Tooltip>
+                ) : null}
                 {piiProtected ? <Badge size="sm" variant="light" color="teal">PII protected</Badge> : null}
                 {pendingReview > 0 ? (
                   <Badge size="sm" variant="light" color="orange">{pendingReview} awaiting review</Badge>
@@ -1405,6 +1415,9 @@ export default function McpDetailView({ serverId, embedded }: McpDetailViewProps
             <Text size="xs" c="dimmed" mt={6}>
               The path segment in the public URL — changing it invalidates any public URL already shared.
             </Text>
+            {slugEditing ? (
+              <Text size="xs" c="dimmed" mt={4} data-testid="mcp-public-path-hint">{tSecurity('publicPath.hint')}</Text>
+            ) : null}
           </Paper>
 
           {server.exposure?.accessMode === 'public' && readsInternalData ? (
@@ -1422,6 +1435,11 @@ export default function McpDetailView({ serverId, embedded }: McpDetailViewProps
         {/* ── Usage Tab ── */}
         <Tabs.Panel value="usage">
           <Stack gap="lg">
+            <McpHeaderConnectCard
+              server={server}
+              headerSecret={headerSecret}
+              onOpenSecurity={() => setActiveTab('security')}
+            />
             {server.exposure?.accessMode === 'public' ? (
               <Paper withBorder p="lg" radius="md" style={{ borderColor: 'var(--mantine-color-orange-4)' }}>
                 <Group gap="xs" mb="sm">
@@ -1692,7 +1710,7 @@ async with sse_client(
           <Tabs.Panel value="members">
             <McpMembersPanel
               serverId={serverId}
-              ownerAgentId={server.owner?.agentId}
+              ownerAgentId={server.owner?.kind === 'agent' ? server.owner.agentId : undefined}
               members={server.members ?? []}
               onServerUpdated={(s) => setServer(s as McpServerView & { openApiSpec?: string })}
             />
@@ -1726,9 +1744,9 @@ async with sse_client(
               </Button>
             ) : null}
           </Group>
-          {pendingReview > 0 ? (
+          {pendingTools > 0 ? (
             <Alert color="orange" variant="light" mb="sm" icon={<IconAlertTriangle size={16} />}>
-              {pendingReview === 1 ? '1 tool is' : `${pendingReview} tools are`} waiting for approval and cannot be
+              {pendingTools === 1 ? '1 tool is' : `${pendingTools} tools are`} waiting for approval and cannot be
               called until then.{' '}
               <Anchor component="button" type="button" size="sm" onClick={() => setActiveTab('security')}>
                 Review under Security
@@ -1740,9 +1758,13 @@ async with sse_client(
             tools={server.tools ?? []}
             disabledTools={server.disabledTools ?? []}
             sourceType={server.sourceType}
+            hintsTrusted={server.hintsTrusted}
             toolAnnotations={server.toolAnnotations ?? {}}
             toolDescriptions={server.toolDescriptions ?? {}}
             toolNames={server.toolNames ?? {}}
+            rateLimits={server.rateLimits}
+            rateLimitCounting={server.rateLimitCounting}
+            canLowerCaution={isMcpAdmin}
             onServerUpdated={(s) => setServer(s as McpServerView & { openApiSpec?: string })}
           />
         </Tabs.Panel>
@@ -1752,6 +1774,9 @@ async with sse_client(
           <McpSecurityPanel
             server={server}
             guardrails={guardrails}
+            headerSecret={headerSecret}
+            onHeaderSecretChange={setHeaderSecret}
+            isMcpAdmin={isMcpAdmin}
             onServerUpdated={(s) => setServer(s as McpServerView & { openApiSpec?: string })}
             guardrailSection={(
                 <Paper withBorder p="md" radius="md">
@@ -1768,7 +1793,7 @@ async with sse_client(
                       searchable
                       placeholder="No guardrail"
                       nothingFoundMessage="No guardrail found"
-                      data={mcpGuardrailSelectData(guardrails, guardrailKeyValue)}
+                      data={mcpGuardrailSelectData(guardrails, guardrailKeyValue, guardrailResolved)}
                       value={guardrailKeyValue}
                       disabled={savingGuardrail}
                       onChange={(val) => {
@@ -1784,7 +1809,12 @@ async with sse_client(
                       }}
                     />
                   </Group>
-                  {boundGuardrail && !legacyMonitorOnly ? (
+                  {showDefaultResultCheck ? (
+                    <Alert color="blue" variant="light" mt="sm" p="xs" icon={<IconInfoCircle size={14} />} data-testid="mcp-default-result-check-note">
+                      <Text size="xs" fw={600}>{tSecurity('guardrail.defaultCheck')}</Text>
+                      <Text size="xs" mt={2}>{tSecurity('guardrail.defaultCheckHint')}</Text>
+                    </Alert>
+                  ) : boundGuardrail && !legacyMonitorOnly ? (
                     <Text size="xs" c="dimmed" mt={6}>{MCP_GUARDRAIL_MODE_HINTS[boundGuardrail.mode]}</Text>
                   ) : null}
                   {legacyMonitorOnly ? (
@@ -1809,26 +1839,6 @@ async with sse_client(
                       “{boundGuardrail.name}” has no tool.pre or tool.post hook enabled, so it checks nothing on
                       this server’s calls yet.
                     </Text>
-                  ) : null}
-                  {legacyAegis ? (
-                    <Box
-                      mt="sm"
-                      pt="sm"
-                      style={{ borderTop: '1px solid var(--mantine-color-default-border)' }}
-                    >
-                      <Text size="xs" c="dimmed" tt="uppercase" fw={600}>Legacy binding</Text>
-                      <Group gap="xs" mt={4}>
-                        <Badge size="xs" variant="light" color="gray">aegis: {legacyAegis.mode}</Badge>
-                        {legacyAegis.shieldId ? (
-                          <Code style={{ fontSize: 11 }}>{legacyAegis.shieldId}</Code>
-                        ) : null}
-                      </Group>
-                      <Text size="xs" c="dimmed" mt={4}>
-                        {server.guardrail
-                          ? 'Kept read-only for one release — the guardrail above is what applies.'
-                          : 'Saved before guardrails could be selected; shield IDs are dead references, so the default tool guardrail applies. Choosing a guardrail above replaces it.'}
-                      </Text>
-                    </Box>
                   ) : null}
                 </Paper>
             )}
@@ -1926,88 +1936,13 @@ async with sse_client(
 
         {/* ── Logs Tab ── */}
         <Tabs.Panel value="logs">
-          <Stack gap="md">
-            <Paper withBorder radius="md" p="md">
-              <Group align="flex-end" gap="sm" wrap="wrap">
-                <TextInput
-                  label="Keyword"
-                  placeholder="Tool name or error message"
-                  value={logsKeywordInput}
-                  onChange={(event) => setLogsKeywordInput(event.currentTarget.value)}
-                  style={{ flex: 1, minWidth: 220 }}
-                />
-                <TextInput
-                  label="From"
-                  type="date"
-                  value={logsFrom}
-                  onChange={(event) => {
-                    setLogsPage(1);
-                    setLogsFrom(event.currentTarget.value);
-                  }}
-                />
-                <TextInput
-                  label="To"
-                  type="date"
-                  value={logsTo}
-                  onChange={(event) => {
-                    setLogsPage(1);
-                    setLogsTo(event.currentTarget.value);
-                  }}
-                />
-                <Button
-                  variant="light"
-                  onClick={() => {
-                    setLogsPage(1);
-                    setLogsKeyword(logsKeywordInput.trim());
-                  }}
-                >
-                  Search
-                </Button>
-                <Button
-                  variant="default"
-                  onClick={() => {
-                    setLogsPage(1);
-                    setLogsKeywordInput('');
-                    setLogsKeyword('');
-                    setLogsFrom('');
-                    setLogsTo('');
-                  }}
-                >
-                  Reset
-                </Button>
-              </Group>
-            </Paper>
-
-            <DataGrid<McpRequestLogView>
-              records={logs}
-              rowKey={(log) => log.id}
-              columns={logColumns}
-              loading={logsLoading}
-              onRowClick={(log) => {
-                if (log.requestPayload || log.responsePayload) setSelectedLog(log);
-              }}
-              empty={{
-                icon: <IconList size={20} />,
-                title: 'No request logs yet',
-                description: 'Logs will appear here once tools are executed via the API endpoint',
-              }}
+          {activeTab === 'logs' && (
+            <McpRequestLogsPanel
+              serverId={serverId}
+              toolNames={(server.tools ?? []).map((tool) => tool.name)}
+              embedded={!!embedded}
             />
-
-            <Group justify="space-between" align="center">
-              <Text size="sm" c="dimmed">
-                {logsTotal > 0
-                  ? `${(logsPage - 1) * logsLimit + 1}-${Math.min(logsPage * logsLimit, logsTotal)} / ${logsTotal}`
-                  : '0 records'}
-              </Text>
-              <Pagination
-                total={logsTotalPages}
-                value={logsPage}
-                onChange={setLogsPage}
-                size="sm"
-                disabled={logsTotalPages <= 1}
-              />
-            </Group>
-          </Stack>
+          )}
         </Tabs.Panel>
 
         {/* ── Audit Tab ── */}
@@ -2020,46 +1955,6 @@ async with sse_client(
             empty={{ title: 'No audit entries yet' }}
           />
         </Tabs.Panel>
-
-      <Modal
-        opened={!!selectedLog}
-        onClose={() => setSelectedLog(null)}
-        title="Request / Response Details"
-        centered
-        size="xl"
-      >
-        {selectedLog && (
-          <Stack gap="md">
-            <Group gap="sm">
-              <Text size="sm" c="dimmed">Tool:</Text>
-              <Code>{selectedLog.toolName}</Code>
-              <Badge size="sm" variant="light" color={STATUS_COLORS[selectedLog.status] ?? 'gray'}>
-                {selectedLog.status}
-              </Badge>
-            </Group>
-
-            <SimpleGrid cols={{ base: 1, md: 2 }} spacing="md">
-              <Box>
-                <Text size="xs" fw={600} c="dimmed" mb={4}>Request</Text>
-                <Code block style={{ maxHeight: 360, overflow: 'auto', fontSize: 12 }}>
-                  {selectedLog.requestPayload
-                    ? JSON.stringify(selectedLog.requestPayload, null, 2)
-                    : 'No request payload'}
-                </Code>
-              </Box>
-
-              <Box>
-                <Text size="xs" fw={600} c="dimmed" mb={4}>Response</Text>
-                <Code block style={{ maxHeight: 360, overflow: 'auto', fontSize: 12 }}>
-                  {selectedLog.responsePayload
-                    ? JSON.stringify(selectedLog.responsePayload, null, 2)
-                    : 'No response payload'}
-                </Code>
-              </Box>
-            </SimpleGrid>
-          </Stack>
-        )}
-      </Modal>
 
       </Tabs>
       </DetailShell>
@@ -2086,7 +1981,7 @@ async with sse_client(
         <FormSection
           number={1}
           title="Identity"
-          description="How this MCP server is identified across the console."
+          description="How this MCP server is identified across Cognipeer."
         >
           <FormRow cols={1}>
             <FormField label="Name" required>
@@ -2257,13 +2152,30 @@ async with sse_client(
                     { value: 'basic', label: 'Basic Auth' },
                     // Console identity needs an upstream URL to mint the token for: remote and OpenAPI servers.
                     ...(server.sourceType === 'remote' || (server.sourceType ?? 'openapi') === 'openapi'
-                      ? [{ value: 'console_identity', label: 'Console identity' }]
+                      ? [{ value: 'console_identity', label: 'Cognipeer identity' }]
+                      : []),
+                    // OAuth signs in to the remote MCP server itself.
+                    ...(server.sourceType === 'remote' ? [{ value: 'oauth2', label: tOAuth('authLabel') }] : []),
+                    // A workload grant is exchanged at the authorization server of a remote or OpenAPI upstream.
+                    ...(server.sourceType === 'remote' || (server.sourceType ?? 'openapi') === 'openapi'
+                      ? [{ value: 'workload_grant', label: tWorkload('optionLabel') }]
                       : []),
                   ]}
                   {...form.getInputProps('authType')}
                 />
               </FormField>
             </FormRow>
+
+            {form.values.authType === 'oauth2' && server.sourceType === 'remote' && (
+              <McpOAuthFields
+                values={form.values.oauth}
+                onChange={(next) => form.setFieldValue('oauth', next)}
+                errors={showOAuthErrors ? mcpOAuthErrors(form.values.oauth, tOAuth) : undefined}
+                remoteUrl={form.values.remoteUrl}
+                capabilities={caps?.oauth}
+                editing={server.upstreamAuth?.type === 'oauth2'}
+              />
+            )}
 
             {form.values.authType === 'token' && (
               <FormRow cols={1}>
@@ -2297,6 +2209,14 @@ async with sse_client(
 
             {form.values.authType === 'console_identity' && (
               <ConsoleIdentityNote info={caps?.consoleIdentity} />
+            )}
+
+            {form.values.authType === 'workload_grant' && (
+              <WorkloadGrantFields
+                values={form.values.workloadGrant}
+                onChange={(next) => form.setFieldValue('workloadGrant', next)}
+                info={caps?.consoleIdentity}
+              />
             )}
           </FormSection>
         ) : null}

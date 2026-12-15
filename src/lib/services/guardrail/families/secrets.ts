@@ -74,7 +74,7 @@ export const KNOWN_SECRET_PATTERNS: readonly SecretPattern[] = [
   { id: 'slack_token', label: 'Slack token', pattern: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g },
   { id: 'console_api_token', label: 'Cognipeer API token', pattern: /\bcpeer_[A-Za-z0-9_-]{16,}\b/g },
   // AI App Gateway per-user credential: `cpgw_` + 32 random bytes as hex
-  // (console-ee aiAppGateway/credentials.ts). It spends the organisation's
+  // (aiAppGateway/credentials.ts). It spends the organisation's
   // upstream credit, so a developer pasting it into a prompt is a real leak.
   { id: 'gateway_credential', label: 'Cognipeer gateway credential', pattern: /\bcpgw_[0-9a-f]{64}\b/g },
   {
@@ -170,6 +170,25 @@ export function isKnownSecret(value: string): boolean {
     if (new RegExp(`^(?:${definition.pattern.source})$`).test(value)) return true;
   }
   return false;
+}
+
+/** One word-like segment: lower case, Capitalised or UPPER letters, optionally closed by up to three digits (`v2`, `app2`), or up to four digits. */
+const SLUG_SEGMENT = /^(?:(?:[a-z]+|[A-Z][a-z]+|[A-Z]+)\d{0,3}|\d{1,4})$/;
+
+/**
+ * True when the token is a path slug: a working path flattened with hyphens or underscores, as some tools name a
+ * folder after it (`-Users-jane-Codes-clients-acme-platform-acme-app`). Every part is an ordinary word (or a short
+ * number), so the token is long and varied only because the path is. A random secret fails this: its parts mix letter
+ * case or carry digits inside the letters, and long ones hold no vowel.
+ */
+export function looksLikePathSlug(value: string): boolean {
+  const segments = value.split(/[-_]+/).filter(Boolean);
+  if (segments.length < 3) return false;
+  return segments.every((segment) => {
+    if (!SLUG_SEGMENT.test(segment)) return false;
+    // A word of four letters or more has a vowel; a run of letters with none is not a word.
+    return !/^[A-Za-z]{4,}\d{0,3}$/.test(segment) || /[aeiouyAEIOUY]/.test(segment);
+  });
 }
 
 interface Candidate extends SecretMatch {
@@ -282,6 +301,7 @@ export function scanSecrets(text: string, options: ScanSecretsOptions = {}): Sec
     collect(GENERIC_TOKEN_PATTERN, text, (value, start) => {
       if (allowed?.has(value)) return;
       if (!hasSecretEntropy(value, minEntropy)) return;
+      if (looksLikePathSlug(value)) return;
       candidates.push({
         start,
         end: start + value.length,
@@ -412,9 +432,8 @@ export async function runSecretsPolicy(
       findings.push({
         type: LEGACY_FINDING_TYPE.secrets,
         category: SECRET_FINDING_CATEGORY,
-        // Unchanged from the legacy detector, including for the generic
-        // heuristic: lowering that one to 'medium' would quietly reduce the
-        // risk score of every guardrail lifted from an existing record.
+        // Including for the generic heuristic: lowering that one to 'medium'
+        // would quietly reduce the risk score of every guardrail running it.
         severity: 'high',
         message: `${match.label} detected`,
         action,
@@ -424,7 +443,7 @@ export async function runSecretsPolicy(
         // stored sample — so this is the shape the log layer expects, not a
         // leak. `critical` is deliberately NOT set: it would force 'block'
         // regardless of the configured action and silently escalate every
-        // guardrail lifted from a legacy record.
+        // guardrail running the secrets policy.
         value: match.value,
         family: 'secrets',
         hook: input.hook,

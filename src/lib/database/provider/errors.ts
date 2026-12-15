@@ -64,3 +64,34 @@ export class AgentSessionEventSeqConflictError extends Error {
     this.writtenIds = writtenIds;
   }
 }
+
+/**
+ * Thrown when a write hits a unique key (a natural key such as a project's `key`, or a primary key) that another
+ * record of the same scope already holds. It names the table and the key's columns, never their values or the
+ * tenant, and carries HTTP 409 (`statusCode`), so an uncaught one answers Conflict instead of 500.
+ *
+ * The message keeps SQLite's wording ("UNIQUE constraint failed: table.column, …") and `code` keeps the driver's
+ * code (Postgres '23505'), so the existing duplicate-key checks of services and mixins recognise it unchanged.
+ */
+export class DuplicateKeyError extends Error {
+  readonly statusCode = 409;
+  /** The driver's code for the violation (Postgres: '23505'). */
+  readonly code: string | number;
+  /** The table (collection) written, when the driver reports it. */
+  readonly table: string | null;
+  /** The columns of the violated key, in key order, without any internal scope column. */
+  readonly fields: readonly string[];
+  /** The name of the violated index or constraint, when the driver reports it. */
+  readonly keyName: string | null;
+
+  constructor(options: { table?: string | null; fields: readonly string[]; code: string | number; keyName?: string | null }) {
+    const table = options.table ?? null;
+    const names = options.fields.map((f) => (table ? `${table}.${f}` : f));
+    super(`UNIQUE constraint failed: ${names.length > 0 ? names.join(', ') : 'a unique key'}`);
+    this.name = 'DuplicateKeyError';
+    this.code = options.code;
+    this.table = table;
+    this.fields = [...options.fields];
+    this.keyName = options.keyName ?? null;
+  }
+}

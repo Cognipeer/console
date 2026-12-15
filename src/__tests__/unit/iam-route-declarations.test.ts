@@ -7,6 +7,8 @@
  * undeclared route (403 route_not_declared) in every workspace, so a route that
  * slips through here would be refused for everybody.
  */
+import { existsSync } from 'node:fs';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { auditRouteDeclarations, collectApiRoutes, type CollectedRoute } from '../helpers/routeDeclarations';
 import { authz, readRouteAuthz, resolveRouteAuthz } from '@/lib/iam/routeAuthz';
@@ -26,6 +28,10 @@ describe('route authorization declarations', () => {
   it('the community routes that had no mapping are all declared explicitly', async () => {
     const routes = await collectApiRoutes();
     const byKey = new Map(routes.map((r) => [`${r.method} ${r.url}`, r]));
+    // The Apps module registers these two routes: checked where the tree carries the module (the community edition does not).
+    const appsRoutes: Array<[string, string, string]> = existsSync(path.resolve(__dirname, '../../modules/apps'))
+      ? [['GET', '/api/apps', 'authenticated'], ['GET', '/api/apps/:id', 'authenticated']]
+      : [];
     const expected: Array<[string, string, string]> = [
       ['POST', '/api/auth/login', 'public'],
       ['POST', '/api/auth/register', 'public'],
@@ -57,6 +63,7 @@ describe('route authorization declarations', () => {
       ['GET', '/api/health/ready', 'public'],
       ['GET', '/api/support/status', 'authenticated'],
       ['POST', '/api/support/handoff', 'authenticated'],
+      ...appsRoutes,
       ['GET', '/api/metrics', 'authenticated'],
     ];
     for (const [method, url, kind] of expected) {
@@ -164,7 +171,7 @@ describe('the audit itself', () => {
       route('POST', '/api/sandbox/agent/x', { kind: 'service', service: 'sandbox' }),           // self-auth prefix declared as a service
       route('GET', '/api/agents/selfdecl', { kind: 'self', reason: 'pretends to authenticate itself' }), // self on a mapped path
       { ...route('GET', '/api/agents/bare'), kind: 'service', gated: false },                    // service route, handler not wrapped
-      { ...route('GET', '/api/gpu-fleet/installer.sh'), kind: 'service', gated: false },        // allowlisted: static installer
+      { ...route('GET', '/api/device-center/installer.sh'), kind: 'service', gated: false },        // allowlisted: static installer
       { ...route('GET', '/api/agents/ok'), kind: 'service', gated: true },                      // wrapped
     ]);
     const forRoute = (prefix: string) => problems.filter((p) => p.startsWith(prefix)).join(' | ');
@@ -179,7 +186,7 @@ describe('the audit itself', () => {
     expect(forRoute('POST /api/sandbox/agent/x')).toContain('self-auth prefix');
     expect(forRoute('GET /api/agents/selfdecl')).toMatch(/declared self but its path is mapped to the "agents" service/);
     expect(forRoute('GET /api/agents/bare')).toMatch(/not wrapped by withApiRequestContext/);
-    expect(forRoute('GET /api/gpu-fleet/installer.sh')).toBe('');
+    expect(forRoute('GET /api/device-center/installer.sh')).toBe('');
     expect(forRoute('GET /api/agents/ok')).toBe('');
   });
 

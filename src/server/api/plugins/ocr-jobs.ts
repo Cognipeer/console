@@ -5,6 +5,9 @@
  * OCR Job = persistent container (rules + bucket + callback). Files are sent to
  * it over time and processed per-file via queue fan-out.
  */
+import { csvCell } from '@/lib/utils/csvCell';
+import { refuseOcrBucketItems } from './ocr-bucket-access';
+import { sendSessionRefusal } from './agent-session-access';
 import type { FastifyPluginAsync } from 'fastify';
 import { createLogger } from '@/lib/core/logger';
 import {
@@ -33,8 +36,10 @@ import {
   readJsonBody,
   requireProjectContextForRequest,
   sendProjectContextError,
+  serviceActionAllowedForRequest,
   withApiRequestContext,
 } from '../fastify-utils';
+import { optionalQueryLimit, querySkip } from '../utils/pagingQuery';
 
 const logger = createLogger('api:ocr-jobs');
 
@@ -132,8 +137,7 @@ function buildCreateInput(body: Record<string, unknown>): CreateOcrJobInput {
 }
 
 function csvEscape(value: unknown): string {
-  const str = value === undefined || value === null ? '' : String(value);
-  return `"${str.replace(/"/g, '""')}"`;
+  return csvCell(value, { alwaysQuote: true });
 }
 
 function ctxFrom(session: { tenantDbName: string; tenantId: string; userId: string; userEmail?: string }, projectId?: string): OcrJobContext {
@@ -166,7 +170,7 @@ export const ocrJobsApiPlugin: FastifyPluginAsync = async (app) => {
     try {
       const { projectId, session } = await requireProjectContextForRequest(request);
       const query = (request.query ?? {}) as { status?: string; limit?: string };
-      const jobs = await listOcrJobs(ctxFrom(session, projectId), { status: query.status, limit: query.limit ? Number(query.limit) : undefined });
+      const jobs = await listOcrJobs(ctxFrom(session, projectId), { status: query.status, limit: optionalQueryLimit(query.limit) });
       return reply.code(200).send({ jobs: jobs.map(serializeJob) });
     } catch (error) {
       if (sendProjectContextError(reply, error)) return;
@@ -252,6 +256,17 @@ export const ocrJobsApiPlugin: FastifyPluginAsync = async (app) => {
       const items = parseOcrJobItems(body.items);
       if (!items.length) return reply.code(400).send({ error: 'At least one file is required' });
       const mode = body.mode === 'sync' ? 'sync' : 'async';
+      const bucketRefusal = await refuseOcrBucketItems(
+        request,
+        { tenantDbName: session.tenantDbName, tenantId: session.tenantId, projectId },
+        items,
+        { filesRead: () => serviceActionAllowedForRequest(request, 'files', 'read', { projectId }) },
+      );
+      if (bucketRefusal) {
+        return bucketRefusal.kind === 'session'
+          ? sendSessionRefusal(reply, request, bucketRefusal.refusal)
+          : reply.code(bucketRefusal.status).send({ error: bucketRefusal.message });
+      }
       const result = await addFilesToJob(ctxFrom(session, projectId), id, items, { mode });
       return reply.code(result.sync ? 200 : 202).send({ items: result.items.map(serializeItem) });
     } catch (error) {
@@ -296,7 +311,7 @@ export const ocrJobsApiPlugin: FastifyPluginAsync = async (app) => {
       const { id } = request.params as { id: string };
       if (!(await jobInProjectScope(session, id, projectId))) return reply.code(404).send({ error: 'Not found' });
       const { limit, skip, status } = (request.query ?? {}) as { limit?: string; skip?: string; status?: string };
-      const items = await getOcrJobItems(session, id, { limit: limit ? Number(limit) : undefined, skip: skip ? Number(skip) : undefined, status });
+      const items = await getOcrJobItems(session, id, { limit: optionalQueryLimit(limit), skip: querySkip(skip), status });
       if (!items) return reply.code(404).send({ error: 'Not found' });
       return reply.code(200).send({ items: items.map(serializeItem) });
     } catch (error) {

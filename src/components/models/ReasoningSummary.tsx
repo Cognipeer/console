@@ -1,27 +1,27 @@
 'use client';
 
-import { Badge, Button, Group, Stack, Text } from '@mantine/core';
-import { IconPencil } from '@tabler/icons-react';
+import { Badge, Group, Stack, Text } from '@mantine/core';
 import { useTranslations } from '@/lib/i18n';
 import { reasoningForcedNoneOnChat } from '@/lib/providers/unsupportedParams';
 import { describeEffectiveReasoning, reasoningBudget } from '@/lib/services/models/reasoning';
+import { upstreamTargetOf } from '@/lib/services/models/upstreamApi';
 
 interface ReasoningSummaryProps {
   settings: Record<string, unknown> | undefined;
   driver?: string;
   modelId?: string;
-  /** Opens the model's edit overlay at its Reasoning section. Omitted when the model has no such editor. */
-  onEdit?: () => void;
+  /** The provider's own settings (base URL, Azure api-version): whether the model is on Chat Completions depends on them. */
+  providerSettings?: unknown;
 }
 
 /**
- * The model page's statement of what reasoning does for this model: the
- * effective default, whether the text reaches callers, and the GPT-5 + tools
- * rule that overrides both when a request carries function tools.
+ * What reasoning does for this model, as the Reasoning section of the model page's Settings tab reads: the effective
+ * default, whether the text reaches callers, and the GPT-5 + tools rule that overrides both when a request carries
+ * function tools. The section around it carries the title and the "Edit".
  */
-export default function ReasoningSummary({ settings, driver, modelId, onEdit }: ReasoningSummaryProps) {
+export default function ReasoningSummary({ settings, driver, modelId, providerSettings }: ReasoningSummaryProps) {
   const t = useTranslations('modelReasoning');
-  const forced = reasoningForcedNoneOnChat(driver, modelId, settings);
+  const forced = reasoningForcedNoneOnChat(driver, modelId, settings, upstreamTargetOf(driver, providerSettings, modelId));
   const { reasoning, returned, forcedNoneWithTools } = describeEffectiveReasoning({
     settings,
     forcedNoneWithTools: forced,
@@ -29,39 +29,23 @@ export default function ReasoningSummary({ settings, driver, modelId, onEdit }: 
   const budget = reasoningBudget(reasoning);
 
   return (
-    <div className="ds-card ds-card-pad-lg" data-testid="model-reasoning-summary">
-      <div className="ds-row-between" style={{ marginBottom: 12 }}>
-        <div className="ds-h4">{t('detail.title')}</div>
-        {onEdit ? (
-          <Button
-            variant="subtle"
-            size="xs"
-            leftSection={<IconPencil size={12} stroke={1.7} />}
-            onClick={onEdit}
-            data-testid="model-reasoning-edit"
-          >
-            {t('detail.edit')}
-          </Button>
-        ) : null}
+    <Stack gap="xs" data-testid="model-reasoning-summary">
+      <div className="ds-row-between" style={{ fontSize: 12.5 }}>
+        <span className="ds-muted">{t('detail.effective')}</span>
+        <Group gap={6}>
+          {reasoning?.effort ? <Badge variant="light" radius="sm">{reasoning.effort}</Badge> : null}
+          {reasoning?.budgetTokens && budget ? (
+            <Badge variant="light" color="gray" radius="sm">
+              {t('detail.budget', { tokens: budget.toLocaleString() })}
+            </Badge>
+          ) : null}
+          {!reasoning ? <span className="ds-faint">{t('detail.notSet')}</span> : null}
+        </Group>
       </div>
-      <Stack gap="xs">
-        <div className="ds-row-between" style={{ fontSize: 12.5 }}>
-          <span className="ds-muted">{t('detail.effective')}</span>
-          <Group gap={6}>
-            {reasoning?.effort ? <Badge variant="light" radius="sm">{reasoning.effort}</Badge> : null}
-            {reasoning?.budgetTokens && budget ? (
-              <Badge variant="light" color="gray" radius="sm">
-                {t('detail.budget', { tokens: budget.toLocaleString() })}
-              </Badge>
-            ) : null}
-            {!reasoning ? <span className="ds-faint">{t('detail.notSet')}</span> : null}
-          </Group>
-        </div>
-        <Text size="xs" c="dimmed">{returned ? t('detail.returned') : t('detail.hidden')}</Text>
-        {forcedNoneWithTools ? (
-          <Text size="xs" c="orange">{t('forcedNoneWithTools')}</Text>
-        ) : null}
-      </Stack>
-    </div>
+      <Text size="xs" c="dimmed">{returned ? t('detail.returned') : t('detail.hidden')}</Text>
+      {forcedNoneWithTools ? (
+        <Text size="xs" c="orange">{t('forcedNoneWithTools')}</Text>
+      ) : null}
+    </Stack>
   );
 }

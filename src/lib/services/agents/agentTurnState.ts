@@ -25,6 +25,7 @@
  */
 
 import { promisify } from 'node:util';
+import { thinCanvasHistoryEntry, thinCanvasMessages } from '@/enterprise/canvas';
 import {
     brotliCompress,
     brotliCompressSync,
@@ -147,7 +148,7 @@ export async function decodeStoredStateAsync(stored: string): Promise<string> {
  * next turn, and `usage` accumulates — carried over, it would bill every turn
  * for all the turns before it.
  */
-const CARRIED_FIELDS = [
+export const CARRIED_FIELDS = [
     'messages',
     'toolHistory',
     'toolHistoryArchived',
@@ -157,7 +158,7 @@ const CARRIED_FIELDS = [
     'planVersion',
 ] as const;
 
-type CarriedState = Partial<Pick<AgentSdkSmartState, (typeof CARRIED_FIELDS)[number]>>;
+export type CarriedState = Partial<Pick<AgentSdkSmartState, (typeof CARRIED_FIELDS)[number]>>;
 
 type LooseMessage = Record<string, unknown> & {
     role?: string;
@@ -283,15 +284,23 @@ function pickCarried(state: AgentSdkSmartState | undefined): CarriedState {
     }
     const messages = Array.isArray(carried.messages) ? carried.messages : [];
     carried.messages = repairToolAdjacency(
-        messages
-            .map(toPlainMessage)
-            .filter((message): message is AgentSdkMessage => message !== null)
-            // The system prompt is rebuilt from the CURRENT config every turn;
-            // a stored one would pin the prompt the conversation started with.
-            .filter((message) => message.role !== 'system')
-            // A limit notice is the console's words, not the model's: the next turn must not see it.
-            .filter((message) => !isOutputLimitNoticeMessage(message)),
+        // A canvas's text lives in the canvas: a stored canvas call and a stored canvas_read answer keep a
+        // placeholder (canvas/transcript.ts).
+        thinCanvasMessages(
+            messages
+                .map(toPlainMessage)
+                .filter((message): message is AgentSdkMessage => message !== null)
+                // The system prompt is rebuilt from the CURRENT config every turn;
+                // a stored one would pin the prompt the conversation started with.
+                .filter((message) => message.role !== 'system')
+                // A limit notice is the console's words, not the model's: the next turn must not see it.
+                .filter((message) => !isOutputLimitNoticeMessage(message)),
+        ),
     );
+    for (const field of ['toolHistory', 'toolHistoryArchived'] as const) {
+        const entries = carried[field];
+        if (Array.isArray(entries)) (carried as Record<string, unknown>)[field] = entries.map(thinCanvasHistoryEntry);
+    }
     return carried;
 }
 
@@ -419,17 +428,17 @@ type StateStore = Pick<DatabaseProvider, 'findAgentConversationState' | 'saveAge
  */
 export async function loadConversationState(
     db: StateStore,
-    conversation: Pick<IAgentConversation, '_id' | 'messages'>,
+    conversation: Pick<IAgentConversation, '_id' | 'messageCount'>,
 ): Promise<CarriedState | null> {
     const conversationId = String(conversation._id);
     try {
         const stored = await db.findAgentConversationState(conversationId);
         if (!stored) return null;
-        if (stored.messageCount !== (conversation.messages?.length ?? 0)) {
+        if (stored.messageCount !== (conversation.messageCount ?? 0)) {
             logger.info('Stored agent state is behind the transcript; replaying the transcript instead', {
                 conversationId,
                 stateMessageCount: stored.messageCount,
-                transcriptMessageCount: conversation.messages?.length ?? 0,
+                transcriptMessageCount: conversation.messageCount ?? 0,
             });
             return null;
         }
@@ -655,6 +664,21 @@ function waitsOnHostPage(state: unknown): boolean {
     return (pending ?? []).some((entry) => entry.status === 'pending' && clientToolMeta(entry) !== null);
 }
 
+/**
+ * The run waits for the person to connect their own account to an MCP server (the `mcpOAuth` entry agentMcpOAuth.ts
+ * writes; read here by its key so this file does not load the OAuth owner rules and the mailer behind them).
+ */
+function waitsOnSignIn(state: unknown): boolean {
+    const pending = (state as { pendingUserQuestions?: Array<{ status?: string; metadata?: Record<string, unknown> }> } | undefined)?.pendingUserQuestions;
+    return (pending ?? []).some((entry) => entry.status === 'pending' && typeof entry.metadata?.mcpOAuth === 'object' && entry.metadata.mcpOAuth !== null);
+}
+
+function questionWaitDetail(state: unknown): string {
+    if (waitsOnHostPage(state)) return 'waiting for the host page to run a tool';
+    if (waitsOnSignIn(state)) return 'waiting for the person to connect their account';
+    return 'waiting for an answer to a question';
+}
+
 export function describeTurnOutcome(
     result: Pick<AgentSdkInvokeResult, 'content' | 'state'>,
     /** How many messages the run started with — only text written after that counts. */
@@ -679,7 +703,7 @@ export function describeTurnOutcome(
         stopDetail = ctx.__awaitingApproval
             ? 'waiting for a tool approval'
             : ctx.__awaitingUserQuestion
-                ? (waitsOnHostPage(result.state) ? 'waiting for the host page to run a tool' : 'waiting for an answer to a question')
+                ? questionWaitDetail(result.state)
                 : undefined;
     }
 

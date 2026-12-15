@@ -102,7 +102,7 @@ export function CrawlerMixin<TBase extends Constructor<MongoDBProviderBase>>(Bas
       const query: Record<string, unknown> = { tenantId };
       if (filters?.projectId) query.projectId = filters.projectId;
       if (filters?.status) query.status = filters.status;
-      if (filters?.search) query.name = { $regex: filters.search, $options: 'i' };
+      if (filters?.search) query.name = { $regex: this.escapeRegex(filters.search), $options: 'i' };
       const docs = await db
         .collection<ICrawler>(COLLECTIONS.crawlers)
         .find(query)
@@ -188,21 +188,48 @@ export function CrawlerMixin<TBase extends Constructor<MongoDBProviderBase>>(Bas
       id: string,
       tenantId: string,
       data: Partial<Omit<ICrawlJob, '_id' | 'tenantId' | 'createdAt'>>,
+      guard?: { startedAt?: Date; updatedBefore?: Date },
     ): Promise<ICrawlJob | null> {
       const db = this.getTenantDb();
       const payload: Partial<ICrawlJob> = { ...data, updatedAt: new Date() };
       delete payload._id;
       delete payload.tenantId;
       delete payload.createdAt;
+      const filter: Record<string, unknown> = { _id: objectId(id), tenantId, status: 'running' };
+      if (guard?.startedAt) filter.startedAt = guard.startedAt;
+      if (guard?.updatedBefore) filter.updatedAt = { $lt: guard.updatedBefore };
+      const result = await db
+        .collection<ICrawlJob>(COLLECTIONS.crawlJobs)
+        .findOneAndUpdate(filter, { $set: payload }, { returnDocument: 'after' });
+      if (!result) return null;
+      return { ...result, _id: toId(result._id) } as ICrawlJob;
+    }
+
+    async touchCrawlJob(id: string, tenantId: string, startedAt: Date): Promise<ICrawlJob | null> {
+      const db = this.getTenantDb();
       const result = await db
         .collection<ICrawlJob>(COLLECTIONS.crawlJobs)
         .findOneAndUpdate(
-          { _id: objectId(id), tenantId, status: 'running' },
-          { $set: payload },
+          { _id: objectId(id), tenantId, status: 'running', startedAt },
+          { $set: { updatedAt: new Date() } },
           { returnDocument: 'after' },
         );
       if (!result) return null;
       return { ...result, _id: toId(result._id) } as ICrawlJob;
+    }
+
+    async clearCrawlJobPublishPending(
+      id: string,
+      tenantId: string,
+      token: string,
+      metadata: Record<string, unknown>,
+    ): Promise<boolean> {
+      const db = this.getTenantDb();
+      const filter: Record<string, unknown> = { _id: objectId(id), tenantId, status: 'queued', 'metadata.publishPending': token };
+      const result = await db
+        .collection<ICrawlJob>(COLLECTIONS.crawlJobs)
+        .updateOne(filter as never, { $set: { metadata, updatedAt: new Date() } });
+      return result.modifiedCount === 1;
     }
 
     async findCrawlJobById(id: string): Promise<ICrawlJob | null> {
@@ -278,7 +305,9 @@ export function CrawlerMixin<TBase extends Constructor<MongoDBProviderBase>>(Bas
       const cursor = db
         .collection<ICrawlResult>(COLLECTIONS.crawlResults)
         .find(this.crawlResultQuery(jobId, options))
-        .sort({ createdAt: 1 });
+        // _id breaks createdAt ties (results written in the same millisecond), as rowid does on SQLite: without it
+        // the order of tied rows is not fixed and offset pages can repeat or skip rows.
+        .sort({ createdAt: 1, _id: 1 });
       if (options?.omitBody) cursor.project({ bodyMarkdown: 0 });
       if (options?.skip) cursor.skip(options.skip);
       if (options?.limit) cursor.limit(options.limit);
@@ -348,6 +377,14 @@ export function CrawlerMixin<TBase extends Constructor<MongoDBProviderBase>>(Bas
         .collection<ICrawlResult>(COLLECTIONS.crawlResults)
         .deleteMany({ jobId });
       return res.deletedCount ?? 0;
+    }
+
+    async deleteCrawlResult(id: string): Promise<boolean> {
+      const db = this.getTenantDb();
+      const res = await db
+        .collection<ICrawlResult>(COLLECTIONS.crawlResults)
+        .deleteOne({ _id: objectId(id) } as never);
+      return res.deletedCount === 1;
     }
   };
 }

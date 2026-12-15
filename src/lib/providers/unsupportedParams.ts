@@ -29,7 +29,7 @@ import { resolveRuleForDriver, unsupportedParamsOfRule } from '@/lib/services/mo
 // (contracts/nativeClients.ts) re-export it. Taken from this pure module, not from nativeClients: that one pulls the
 // server-side clients into the model forms' bundle.
 import { OPENAI_SCHEMA_DRIVERS } from '@/lib/services/models/reasoning';
-import { resolveUpstreamApi } from '@/lib/services/models/upstreamApi';
+import { knownUpstreamApi, type UpstreamApiTarget } from '@/lib/services/models/upstreamApi';
 
 export interface UnsupportedParamRule {
   /** Stable id, used in logs so a surprising drop can be traced to its rule. */
@@ -261,8 +261,11 @@ export function reasoningForcedNoneOnChat(
   driver: string | undefined | null,
   modelId: string | undefined,
   settings: unknown,
+  target?: UpstreamApiTarget,
 ): boolean {
-  if (!driver || resolveUpstreamApi(settings) !== 'chat') return false;
+  // Only when the API is known to be Chat Completions: a caller without the provider's settings may not know an Azure
+  // model's default, and a hint that guesses wrong is worse than none.
+  if (!driver || knownUpstreamApi(settings, { ...target, driver, modelId: target?.modelId ?? modelId }) !== 'chat') return false;
   const autoDetect = settings && typeof settings === 'object'
     ? (settings as Record<string, unknown>).autoDropUnsupportedParams
     : undefined;

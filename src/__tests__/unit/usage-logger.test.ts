@@ -525,3 +525,32 @@ describe('logModelUsage', () => {
     expect(JSON.stringify(payload)).toContain('data:[REDACTED];base64,[REDACTED]');
   });
 });
+
+describe('calculateCost — picture tokens of an image model', () => {
+  const pricing: IModelPricing = {
+    currency: 'USD',
+    inputTokenPer1M: 5,
+    outputTokenPer1M: 10,
+    imageInputTokenPer1M: 8,
+    imageOutputTokenPer1M: 30,
+  };
+
+  it('prices the picture tokens of the input and output at their own rate', () => {
+    // An edit: 100 text + 1,000 picture tokens in, 4,000 picture tokens and 50 text tokens out.
+    const cost = calculateCost(pricing, { inputTokens: 1_100, outputTokens: 4_050, imageInputTokens: 1_000, imageOutputTokens: 4_000 });
+    expect(cost.inputCost).toBeCloseTo((100 * 5 + 1_000 * 8) / 1e6, 10);
+    expect(cost.outputCost).toBeCloseTo((50 * 10 + 4_000 * 30) / 1e6, 10);
+  });
+
+  it('prices them at the text rate when the model has no picture-token price', () => {
+    const cost = calculateCost({ currency: 'USD', inputTokenPer1M: 5, outputTokenPer1M: 10 }, {
+      inputTokens: 1_000, outputTokens: 1_000, imageInputTokens: 600, imageOutputTokens: 1_000,
+    });
+    expect(cost.totalCost).toBeCloseTo((1_000 * 5 + 1_000 * 10) / 1e6, 10);
+  });
+
+  it('never counts more picture tokens than the call used', () => {
+    const cost = calculateCost(pricing, { inputTokens: 10, outputTokens: 10, imageInputTokens: 500, imageOutputTokens: 500 });
+    expect(cost.totalCost).toBeCloseTo((10 * 8 + 10 * 30) / 1e6, 10);
+  });
+});

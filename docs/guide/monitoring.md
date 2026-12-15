@@ -75,8 +75,6 @@ Latency percentiles are read from a fixed histogram (bounds at 100, 250, 500 ms,
 | Analysis, Evaluation, Red Team | `analysis_pass_rate`, `analysis_avg_judge_score`, `analysis_avg_accuracy`, `evaluation_pass_rate`, `evaluation_avg_score`, `redteam_attack_success_rate`, `redteam_resilience_score` (percentages averaged over the runs completed in the window) |
 | AI App Gateway (`ai-app-gateway`) | `appgw_requests`, `appgw_block_rate`, `appgw_error_rate`, `appgw_requests_per_user`, `appgw_output_limit_turns`, `appgw_output_limit_rate` (collected by the Enterprise build) |
 
-Rules created before per-entity alerting use the older module-wide metrics (`error_rate`, `avg_latency_ms`, `p95_latency_ms`, `total_cost`, `total_requests`, `rag_avg_latency_ms`, `rag_total_queries`, `mcp_error_rate`, `mcp_avg_latency_ms`, `mcp_total_requests` and the `aegis_*` spellings of the guardrail metrics). They keep working unchanged, with their scope and their channels, and are no longer offered for new rules. Create the per-entity equivalent to get one state and one incident per model, knowledge base or MCP server.
-
 ### Targets
 
 A per-entity rule has a target:
@@ -345,6 +343,103 @@ In an offline-enterprise deployment you paste the signed token here; the runtime
 
 Multi-node deployments add a second observability surface: the node registry and the per-entity instance assignments. The [Cluster](/guide/cluster) page in **Admin → Cluster** shows every running process, the queue provider in use (in-process vs BullMQ), and which agents, MCP servers, browsers, JS runtimes, inference servers, alert rules, and automations are pinned to which node. The same data is available programmatically via `GET /api/cluster/overview` and `GET /api/cluster/instances`.
 
+## Diagnostics
+
+**Configure → Diagnostics** shows how a self-hosted installation is set up and whether what it depends on works, and prepares a **support bundle**: one file you can send to Cognipeer support instead of giving remote access. The same report is available from a shell with the **doctor** command, for when the console does not open. Both only read: they change nothing and call nothing outside the installation. Calls out happen only in [live checks](#live-checks), when an admin starts them.
+
+### Who can open it
+
+- The page and its API need the **Diagnostics** service (`diagnostics`). It is an admin service: workspace **owners** and **admins** have it; give a support engineer the `read` permission on `diagnostics` (see [Authorization](/guide/authorization)) to open it without making them an admin. Other members get **403**. Running [live checks](#live-checks) needs `admin` on `diagnostics`: a `read` grant shows the page but cannot start them.
+- **Hosted (Cognipeer SaaS):** the installation belongs to Cognipeer, so the installation sections, the installation checks and the support bundle are not offered (`/api/diagnostics/report`, `/api/diagnostics/bundle` and installation checks answer **404**). A workspace admin sees **Modules** (why each module of the workspace is on or off) and **Live checks** of the integrations the workspace configured itself.
+- The doctor command needs a shell in the console's container (or on its host). It reads the same environment and database as the server, so whoever can run it can already read the server's settings.
+
+### What the page shows
+
+| Tab | Contents |
+|-----|----------|
+| **Summary** | Version and build, edition, deployment mode; license (type, status, licensed organization, package, expiry); this server (Node.js version, uptime, memory, CPU, time zone); database provider and target (host and port, no credentials), number of workspaces; free space of the data directory; cluster nodes |
+| **Dependencies** | Every health check of the server (database, cache, queue, cluster, background jobs, …) with its status, latency and a masked message: the checks behind [`GET /api/health/ready`](#health-checks), which answers anonymous callers with the status and latency only |
+| **Configuration** | Every effective setting. A value is shown only for settings on an allowlist (sizes, timeouts, switches, modes, host names); a connection URL is shown as its target (`scheme://host:port`), a file path by its last two segments, and every other setting only as **Set** or **Not set** |
+| **Modules** | For each module: in the license package, switched on by the environment, offered in this deployment, and the outcome with its reason (for example *not in package*, *switched off by `SERVICE_…`*, *needs another module*). This is the answer to "why is this module missing?" |
+| **Background** | Queue counts per queue and the last failures (job name, time, attempts, masked reason), scheduled jobs and their last run, and the schema migrations of a SQLite database |
+| **Recent errors** | The workspace's failed requests from the [audit log](#audit-log): time, method, path (without its query), status, service, error code and request id. No user, e-mail address, IP address or user agent |
+| **Live checks** | **Test now**: connects to what is configured and shows what answered (below) |
+
+**Refresh** rebuilds the report; **Download support bundle** saves it as a file.
+
+### Live checks
+
+Everything above only reads. **Live checks** call out, so they run only when an admin presses **Test now**, one card per scope:
+
+| Scope | Where | What is checked |
+|-------|-------|-----------------|
+| **This workspace** | Every deployment, hosted included | The workspace's own providers — models, embeddings, vector stores, file storage — with the same test as the provider's **Test connection** (a file storage check writes, reads and deletes one probe file), and its remote MCP servers (the tool list is read; nothing is called). Each runs with the workspace's own credentials; a provider the platform provides (deployment credentials, or hosted credits) is skipped, and no other workspace's integration is read. MCP servers that run inside the installation (stdio, OpenAPI, built-in) are not probed |
+| **This installation** | Self-hosted only | **SMTP**: connects and signs in with the configured account; no message is sent. **Outbound**: a `HEAD` request to the docs URL (`DOCS_BASE_URL`) through the outbound guard and the configured proxy. **Clock**: this server's clock against that answer's `Date` header (more than 60 s off fails: signed tokens and one-time codes start failing). **TLS**: the certificate of `APP_URL` when it is `https` — trusted, and not expiring within 14 days |
+
+- Each result shows its target, **OK** / **Failed** / **Skipped**, the latency and a message; a message is one of our own templates chosen by a stable error code (for example `ECONNREFUSED`, `HTTP 503`, a TLS error code); an error we cannot classify shows only its kind and a short fingerprint, never its text. Nothing is stored: run the checks again to refresh them.
+- Each run is written to the audit log as `diagnostics.checks.run` with the scope and the number of OK, failed and skipped checks.
+- A scope runs at most once a minute per workspace (per server process; **429** with `Retry-After` otherwise). A single check gives up after 10 seconds, and at most 25 providers and 25 MCP servers are checked in one run.
+- API: `POST /api/diagnostics/checks` with `{ "scope": "workspace" }` or `{ "scope": "installation" }`.
+
+### Support bundle
+
+The support bundle is the report above as one JSON file, `cognipeer-diagnostics-<version>-<onprem|saas>-<time>.json`. The file name carries no customer name. Each download from the page is written to the audit log as `diagnostics.bundle.download`; a bundle made with the doctor command is not (it needs a shell on the server).
+
+It contains the sections of the page and nothing else. In particular it does **not** contain:
+
+- secrets: keys, tokens, passwords, credentials in connection strings, private keys, cookies. Settings are shown by allowlist (above). The report exports no message body we do not control (an error message, a remote or provider answer, a stack, a health message, a job's failure reason): it shows a stable code, a trusted template chosen by that code, or a short fingerprint of the message (to find the same failure in the logs). The few remaining short text fields (names, paths, hosts) go through one scrubber that removes credentials in URLs (and every URL's query and fragment), `Authorization`/`Cookie` header values, `Bearer`/`Basic` credentials, the value of every key that names a secret (in JSON at any nesting, `key=value`, `key: value` and connection strings), PEM blocks, known token formats and long random-looking tokens, and e-mail addresses;
+- conversations, prompts, model answers, documents or files;
+- people: users appear only as counts.
+
+It does contain host names and internal addresses of your servers and dependencies, and the licensed organization's name as the license states it. It is plain, indented JSON: open it and read it before you send it.
+
+### Doctor command
+
+The doctor command builds the same report from a shell. In the image it runs from the working directory `/app`:
+
+```bash
+# Docker: a readable summary
+docker exec <console-container> node scripts/doctor.mjs
+
+# Docker: the support bundle, written on the host
+docker exec <console-container> node scripts/doctor.mjs --json > cognipeer-diagnostics.json
+
+# Kubernetes: the same through kubectl (no -t: a terminal would mix in control characters)
+kubectl exec -n <namespace> deploy/<console-deployment> -- node scripts/doctor.mjs
+kubectl exec -n <namespace> deploy/<console-deployment> -- node scripts/doctor.mjs --json > cognipeer-diagnostics.json
+
+# From a checkout (standalone Node.js), in the app directory
+npm run -s doctor
+npm run -s doctor -- --bundle /tmp
+```
+
+| Option | Effect |
+|--------|--------|
+| *(none)* | A readable summary: product, license, database, storage, cluster, health, modules that are off, schema, recent errors |
+| `--json` | The full report on stdout: the support bundle's content |
+| `--bundle [path]` | Writes the support bundle (mode `0600`) to `path`, into `path` when it is a directory, or into the current directory under its own name |
+| `--tenant <slug\|id>` | The workspace whose module matrix, license and recent errors the report carries. Needed when the installation has more than one workspace; with exactly one, that one is used |
+| `--server <url>` | The running server, for its health report (default `http://127.0.0.1:$PORT`, port `3000` when `PORT` is not set) |
+| `--no-server` | Do not ask the running server |
+| `-h`, `--help` | The options |
+
+- stdout carries only the report; log lines go to stderr, so `--json > file` gives a clean file.
+- The health checks, the queue and the background jobs live in the server process. The command reads the running server's readiness report (`/api/health/ready` on `127.0.0.1` unless `--server` says otherwise) and shows it under **Health (running server)** (that answer carries statuses and latencies, so the reason of a failing check is in the server log or on the **Dependencies** tab); when the server does not answer, the report says so under *Sections that could not be read* and the rest is still complete. The queue and scheduled-job sections are left out of the command's report.
+- Exit code `0` when the report was built (whatever it says about the installation), `1` when it could not be built or written, `2` for an unknown option.
+
+### Sending it to support
+
+1. Download the bundle from **Configure → Diagnostics**, or create it with `doctor --json > file` (or `--bundle`) when the console does not open.
+2. Read it; remove anything your policy does not allow to leave (it stays valid JSON as long as you edit values only).
+3. Attach the file to your support request with Cognipeer (your support portal or your Cognipeer contact) together with a short description of the problem and when it started. Do not post it in a public issue tracker.
+
+Support may ask for a second bundle after a change: each one carries the time it was made.
+
+### Limitations
+
+- The report and the support bundle only read what the installation already knows; [live checks](#live-checks) are not part of the bundle. SSO/LDAP reachability, connectors and the platform's own system models are not checked live yet.
+- Schema versions are listed for SQLite only; with MongoDB and PostgreSQL the report notes that migrations and indexes are applied at start-up.
+
 ## Structured Logging
 
 All server-side code uses the Winston-based structured logger:
@@ -416,10 +511,12 @@ Per-request fields (`requestId`, `tenantId`, `scope`) enable filtering and corre
   "timestamp": "2025-01-15T10:30:00.000Z",
   "checks": {
     "mongodb": { "status": "ok", "latencyMs": 5 },
-    "cache": { "status": "ok", "latencyMs": 2, "details": { "provider": "redis" } }
+    "cache": { "status": "ok", "latencyMs": 2 }
   }
 }
 ```
+
+The answer is public, so it carries each check's `status` and `latencyMs` only. The message and the details of a check (error text, node names, queue and runtime facts) are not part of it: they are in the **Dependencies** tab of the [Diagnostics page](#diagnostics) and `npm run doctor` (behind the `diagnostics` permission, or on the server's shell), and a check that stops being `ok` is written to the server log once, when its state changes. The HTTP status code is unchanged (`503` when a check is `down`).
 
 ### Status Values
 
@@ -518,6 +615,13 @@ The agent tracing and entity health gauges cover a rolling **24 hours** and are 
 | `console_entity_errors_24h` | gauge | `entity_type` | Failed requests per entity type in the last 24 hours |
 | `console_alert_rules_total` | gauge | `enabled` (`true`, `false`) | Alert rules per enabled state (unchanged) |
 | `console_active_alerts_total` | gauge | | Alert events in status `fired`, that is not yet acknowledged or resolved (unchanged) |
+| `console_retention_last_sweep_timestamp_seconds` | gauge | | When the tenant's last scheduled [retention](/guide/data-retention) sweep slice ran (Unix seconds) |
+| `console_retention_last_sweep_done` | gauge | | `1` when that slice finished every item, `0` when the sweep continues in another slice |
+| `console_retention_last_sweep_rows` | gauge | `class`, `action` (`delete`, `redact`), `mode` (`enforced`, `dry_run`) | Rows the slice deleted or redacted, or, for a class not enforced yet, would have: the backlog enforcing it would clear |
+| `console_retention_last_sweep_errors` | gauge | | Items of that slice that failed |
+| `console_retention_class_enforced` | gauge | `class` | `1` when scheduled sweeps act on the class for this tenant, `0` when they only count |
+
+The retention gauges are read from the last sweep summary in the cache, not from the database. They are absent until the first sweep and for 30 days after the last one.
 
 **Changes from earlier versions.** If you have dashboards or alert rules on these series, update them:
 
@@ -525,6 +629,7 @@ The agent tracing and entity health gauges cover a rolling **24 hours** and are 
 - `console_tracing_sessions_total` now has the `status` values `success`, `error` and `abandoned` only, and counts the sessions that **finished** in the last 24 hours. Before, its `status` label carried the raw status clients had sent (for example `in_progress`, `completed` or `failed`).
 - `console_tracing_agents_total` counts the agents active in the last 24 hours, hosted agents included, instead of every agent ever traced.
 - `console_entity_requests_24h` and `console_entity_errors_24h` are new.
+- The `console_retention_*` families are new.
 
 The other `console_*` families (projects, users, items per module, usage) are unchanged.
 

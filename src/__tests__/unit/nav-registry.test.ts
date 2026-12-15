@@ -62,6 +62,25 @@ describe('the services registry', () => {
     expect(findDashboardService('alerts')?.isSettings).toBeFalsy();
   });
 
+  it('has the Apps catalog in Build, right before Connectors, as the licence module `apps` (hidden until licensed), named in both languages', () => {
+    const apps = findDashboardService('apps')!;
+    expect(apps.href).toBe('/dashboard/apps');
+    expect(apps.category).toBe('build');
+    expect(apps.requiresEnterprise).toBe(true);
+    expect(apps.enterpriseModule).toBe('apps');
+    expect(apps.hiddenUntilLicensed).toBe(true);
+    const order = ids(ALL_DASHBOARD_SERVICES);
+    expect(order.indexOf('apps')).toBe(order.indexOf('connectors') - 1);
+    for (const messages of [en, tr]) {
+      const navigation = messages.navigation as Record<string, string>;
+      expect(navigation[apps.navLabelKey]).toBeTruthy();
+      expect(navigation[apps.navDescriptionKey]).toBeTruthy();
+    }
+    // the Apps catalog is for any member, not an admin page
+    expect(ids(getDashboardServices({ role: 'user' }))).toContain('apps');
+    expect(ids(getDashboardServices({ role: 'portal_user' }))).not.toContain('apps');
+  });
+
   it('names every Settings group heading in both languages', () => {
     for (const { sectionKey } of SETTINGS_NAV_GROUPS) {
       expect((en.navigation as Record<string, string>)[sectionKey], sectionKey).toBeTruthy();

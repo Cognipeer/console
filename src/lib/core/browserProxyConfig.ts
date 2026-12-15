@@ -16,6 +16,7 @@
  * The only visible symptom is every `page.goto()` eventually hitting
  * Playwright's default timeout, with nothing that names a proxy as the cause.
  */
+import { globMatch } from '@/lib/utils/globMatch';
 import { BlockList, isIP } from 'node:net';
 import { readEgressProxyEnv } from './proxyEnv';
 
@@ -181,8 +182,7 @@ function bypassRuleMatches(rule: string, host: string, scheme: string, port: num
     return single.check(host, isIP(host) === 6 ? 'ipv6' : 'ipv4');
   }
   if (pattern.startsWith('.')) pattern = `*${pattern}`;
-  const glob = pattern.split('*').map((part) => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*');
-  return new RegExp(`^${glob}$`).test(host);
+  return globMatch(pattern, host);
 }
 
 /**

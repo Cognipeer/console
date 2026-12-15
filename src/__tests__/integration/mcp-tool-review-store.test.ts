@@ -46,6 +46,7 @@ import { disconnectDatabase, getDatabase } from '@/lib/database';
 import type { IMcpServer, IMcpTool } from '@/lib/database';
 import { createGuardrail } from '@/lib/services/guardrail/guardrailService';
 import { listEnabledMcpTools, refreshMcpServerTools, updateMcpServer } from '@/lib/services/mcp';
+import { ALL_MCP_OPTIONS } from '../helpers/mcp-capabilities';
 import { getDefinitionGuardrail } from '@/lib/services/mcp/definitionGuardrail';
 import type { McpDefinitionFinding } from '@/lib/services/mcp/definitionScan';
 import { executeMcpToolLocal } from '@/lib/services/mcp/mcpService';
@@ -170,14 +171,14 @@ describe('a stdio server saved before exact versions were required', () => {
 
     await expect(updateMcpServer(TENANT_DB_NAME, String(server._id), USER_ID, {
       stdioConfig: { ...config('legacy-mcp'), env: { REGION: 'eu' } },
-    })).resolves.toBeTruthy();
+    }, undefined, ALL_MCP_OPTIONS)).resolves.toBeTruthy();
 
     await expect(updateMcpServer(TENANT_DB_NAME, String(server._id), USER_ID, {
       stdioConfig: config('other-mcp'),
-    })).rejects.toThrow(/exact version/);
+    }, undefined, ALL_MCP_OPTIONS)).rejects.toThrow(/exact version/);
     await expect(updateMcpServer(TENANT_DB_NAME, String(server._id), USER_ID, {
       stdioConfig: config('other-mcp@1.0.0'),
-    })).resolves.toBeTruthy();
+    }, undefined, ALL_MCP_OPTIONS)).resolves.toBeTruthy();
   });
 });
 
@@ -195,16 +196,18 @@ describe('a guardrail checking the tool definitions', () => {
       mode,
       hooks: {
         contractVersion: 2,
+        // A word list rather than a regex rule: the regex family scans within a
+        // wall-clock budget, and on a busy machine an overrun adds a fail-closed
+        // evaluation error next to the match (or holds the clean tool), which
+        // would make the counts below depend on load.
         policies: [
           {
             id: 'p-code-names',
-            family: 'regex',
+            family: 'word_filter',
             enabled: true,
             hooks: ['tool.post'],
             schedule: SYNC_BLOCK,
-            rules: [
-              { id: 'r-falcon', label: 'Falcon', pattern: 'Project Falcon', category: 'custom', severity: 'high', maxMatchChars: 32 },
-            ],
+            words: ['falcon'],
             message: 'Names an internal project.',
           },
         ],
@@ -229,7 +232,7 @@ describe('a guardrail checking the tool definitions', () => {
     const internal = await insertServer({ key: 'check-internal', sourceType: 'internal', tools: [tool('lookup')] });
     await expect(updateMcpServer(TENANT_DB_NAME, String(internal._id), USER_ID, {
       definitionGuardrail: { guardrailKey: rule.key },
-    })).rejects.toThrow(/outside Console/);
+    })).rejects.toThrow(/outside Cognipeer/);
   });
 
   it('holds a definition it blocks, even an approved one, and keeps an approval given after', async () => {

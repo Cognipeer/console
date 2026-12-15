@@ -11,7 +11,7 @@ import { createLogger } from '@/lib/core/logger';
 import { PROMPT_CACHING_OPENAI_DRIVERS } from '@/lib/services/models/promptCaching';
 import type { IModel } from '@/lib/database';
 import { requestReasoningEffortAccepted, resolveUnsupportedParamNames } from '@/lib/providers/unsupportedParams';
-import { resolveUpstreamApi, supportsUpstreamApiChoice } from '@/lib/services/models/upstreamApi';
+import { resolveUpstreamApi, supportsUpstreamApiChoice, type UpstreamApi } from '@/lib/services/models/upstreamApi';
 
 const logger = createLogger('inference');
 
@@ -528,6 +528,11 @@ export function isPlainObject(value: unknown): value is Record<string, unknown> 
 export function resolveModelInvocationConfig(
   model: Pick<IModel, 'settings'> & Partial<Pick<IModel, 'modelId' | 'providerDriver' | 'metadata'>>,
   body: Record<string, unknown>,
+  /**
+   * The Upstream API the provider will call, when the caller has asked its runtime (the default depends on the
+   * provider's base URL and Azure api-version). Without it the driver's own default is assumed.
+   */
+  upstreamApi?: UpstreamApi,
 ): {
   modelSettings: Record<string, unknown>;
   overrides: Record<string, unknown>;
@@ -536,7 +541,8 @@ export function resolveModelInvocationConfig(
 } {
   const settings = asRecord(model.settings);
   // Responses takes reasoning next to function tools, so the Chat Completions tools rules do not apply there.
-  const onResponses = supportsUpstreamApiChoice(model.providerDriver) && resolveUpstreamApi(model.settings) === 'responses';
+  const onResponses = supportsUpstreamApiChoice(model.providerDriver)
+    && (upstreamApi ?? resolveUpstreamApi(model.settings, { driver: model.providerDriver, modelId: model.modelId })) === 'responses';
   const hasTools = Array.isArray(body.tools) && body.tools.length > 0 && !onResponses;
 
   // Resolved here as well as in the contract layer, because the passthrough body

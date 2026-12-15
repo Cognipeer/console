@@ -4,7 +4,8 @@
  * New → Import: bring an agent in from a definition document.
  *
  * Paste or upload JSON, YAML or a Markdown file with YAML front-matter. The
- * server detects the format (a console manifest or a Claude Managed Agent);
+ * server detects the format (a console manifest, a Claude Managed Agent or a
+ * Microsoft Copilot Studio agent, whose topics become draft flows);
  * when it cannot tell, the format picker decides. The preview is where the
  * mapping is settled before anything is written: which console model, what
  * to do with each MCP server (reuse one already here, create it — with its
@@ -12,7 +13,7 @@
  * everything in one go and rolls back if any part fails.
  */
 
-import { useMemo, useRef, useState } from 'react';
+import { useMemo, useRef, useState, type DragEvent } from 'react';
 import {
     Alert,
     Badge,
@@ -30,6 +31,7 @@ import {
 } from '@mantine/core';
 import { IconAlertTriangle, IconFileImport, IconUpload } from '@tabler/icons-react';
 import FormShell, { FormField, FormRow, FormSection, SummaryGroup, SummaryKV } from '@/components/common/ui/FormShell';
+import { httpErrorOr, useImportAgentDocument, usePreviewAgentImport } from '@/lib/api/queries/agents';
 import type { AgentImportPreview as Preview, EmbeddedResourceRow as ResourceRow } from '@/lib/services/agents/import/importService';
 
 type ResourceChoice = {
@@ -43,6 +45,15 @@ type ResourceChoice = {
 };
 const RESOURCE_LABELS: Record<ResourceRow['type'], string> = { skills: 'Skill', prompts: 'Prompt', mcpServers: 'MCP server', tools: 'Tool' };
 const resourceRef = (row: ResourceRow) => `${row.type}:${row.key}`;
+
+/**
+ * What a row does unless the person changes it: use the one this project already has, else create it. A definition
+ * whose address or launch arguments were masked when the file was exported cannot be created from it (the import
+ * refuses), so it defaults to the safe choice: use the existing one, or skip it.
+ */
+const defaultResourceAction = (row: ResourceRow): ResourceChoice['action'] => (
+    row.existing ? 'reuse' : row.maskedLocator ? 'skip' : 'create'
+);
 
 type McpChoice = {
     action: 'reuse' | 'create' | 'skip';
@@ -59,7 +70,14 @@ const FORMAT_OPTIONS = [
     { value: 'auto', label: 'Detect automatically' },
     { value: 'claude-managed-agent', label: 'Claude Managed Agent' },
     { value: 'cognipeer', label: 'Cognipeer agent manifest' },
+    { value: 'copilot-studio', label: 'Microsoft Copilot Studio' },
 ];
+
+const TOPIC_STATUS: Record<NonNullable<Preview['topics']>[number]['status'], { label: string; color: string }> = {
+    flow: { label: 'Draft flow', color: 'yellow' },
+    existing: { label: 'Flow from an earlier import', color: 'blue' },
+    skipped: { label: 'Not imported', color: 'gray' },
+};
 
 export interface ImportAgentShellProps {
     opened: boolean;
@@ -79,6 +97,7 @@ export default function ImportAgentShell({ opened, onClose, onImported, target }
     const [format, setFormat] = useState<string>('auto');
     const [preview, setPreview] = useState<Preview | null>(null);
     const [reading, setReading] = useState(false);
+    const [dragging, setDragging] = useState(false);
     const [importing, setImporting] = useState(false);
     const [error, setError] = useState<string | null>(null);
     const [name, setName] = useState('');
@@ -88,6 +107,8 @@ export default function ImportAgentShell({ opened, onClose, onImported, target }
     const [skills, setSkills] = useState<Record<string, SkillChoice>>({});
     const [resources, setResources] = useState<Record<string, ResourceChoice>>({});
     const resetRef = useRef<() => void>(null);
+    const previewImport = usePreviewAgentImport<Preview>();
+    const importDocument = useImportAgentDocument();
 
     const reset = () => {
         setContent('');
@@ -107,14 +128,7 @@ export default function ImportAgentShell({ opened, onClose, onImported, target }
         setReading(true);
         setError(null);
         try {
-            const res = await fetch('/api/agents/import/document/preview', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ content: text, format: formatHint }),
-            });
-            const data = await res.json();
-            if (!res.ok) throw new Error(data.error ?? `HTTP ${res.status}`);
-            const next = data as Preview;
+            const next = await previewImport.mutateAsync({ content: text, format: formatHint });
             setPreview(next);
             setName(next.agent?.name ?? target?.name ?? '');
             setKey(target?.key ?? next.agent?.key ?? '');
@@ -129,13 +143,13 @@ export default function ImportAgentShell({ opened, onClose, onImported, target }
                 ? { action: 'map', key: skill.existing.key }
                 : { action: 'skip', title: skill.label, header: `Imported ${skill.kind} skill ${skill.label}`, body: '' }])));
             setResources(Object.fromEntries(next.resources.map((row) => [resourceRef(row), {
-                action: row.existing ? 'reuse' : 'create',
+                action: defaultResourceAction(row),
                 ...(row.auth?.headerName ? { headerName: row.auth.headerName } : {}),
                 ...(row.auth?.username ? { username: row.auth.username } : {}),
             } satisfies ResourceChoice])));
         } catch (err) {
             setPreview(null);
-            setError(err instanceof Error ? err.message : String(err));
+            setError(httpErrorOr(err));
         } finally {
             setReading(false);
         }
@@ -149,13 +163,16 @@ export default function ImportAgentShell({ opened, onClose, onImported, target }
         await read(text, format);
     };
 
+    /** Only a file dragged in counts: dragging text inside the textarea keeps working as before. */
+    const carriesFile = (event: DragEvent<HTMLDivElement>) => Array.from(event.dataTransfer.types).includes('Files');
+
     const needsFormat = Boolean(preview && !preview.format.id);
     const isClaude = preview?.format.id === 'claude-managed-agent';
     const blockers = useMemo(() => {
         const list: string[] = [];
         if (!preview || !preview.format.id) list.push('Choose the document format');
         if (preview?.format.id && !modelKey) list.push('Choose a model');
-        if (isClaude && !key.trim()) list.push('Set an agent key');
+        if (preview?.format.id && preview.format.id !== 'cognipeer' && !key.trim()) list.push('Set an agent key');
         for (const [ref, choice] of Object.entries(skills)) {
             if (choice.action === 'map' && !choice.key) list.push(`Pick a skill for ${ref}`);
             if (choice.action === 'create' && (!choice.title?.trim() || !choice.header?.trim())) list.push(`Name the new skill for ${ref}`);
@@ -164,60 +181,54 @@ export default function ImportAgentShell({ opened, onClose, onImported, target }
             if (choice.action === 'reuse' && !choice.key) list.push(`Pick an MCP server for ${ref}`);
         }
         return list;
-    }, [preview, modelKey, isClaude, key, skills, mcp]);
+    }, [preview, modelKey, key, skills, mcp]);
 
     const submit = async () => {
         if (!preview?.format.id) return;
         setImporting(true);
         setError(null);
         try {
-            const res = await fetch('/api/agents/import/document', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    content,
-                    format: preview.format.id,
-                    key: (target?.key ?? key).trim() || undefined,
-                    name: name.trim() || undefined,
-                    ...(updating ? { overwrite: true } : {}),
-                    modelKey,
-                    mcp: Object.fromEntries(Object.entries(mcp).map(([ref, choice]) => [ref,
-                        choice.action === 'reuse' ? { action: 'reuse', key: choice.key }
-                            : choice.action === 'skip' ? { action: 'skip' }
-                                : {
-                                    action: 'create',
-                                    transport: choice.transport,
-                                    auth: {
-                                        type: choice.authType,
-                                        ...(choice.authType === 'token' ? { token: choice.token } : {}),
-                                        ...(choice.authType === 'header' ? { headerName: choice.headerName, headerValue: choice.headerValue } : {}),
-                                    },
-                                }])),
-                    skills: Object.fromEntries(Object.entries(skills).map(([ref, choice]) => [ref,
-                        choice.action === 'map' ? { action: 'map', key: choice.key }
-                            : choice.action === 'create' ? { action: 'create', title: choice.title, header: choice.header, body: choice.body ?? '' }
-                                : { action: 'skip' }])),
-                    resources: Object.fromEntries(Object.entries(resources).map(([ref, choice]) => [ref,
-                        choice.action !== 'create' ? { action: choice.action }
+            const data = await importDocument.mutateAsync({
+                content,
+                format: preview.format.id,
+                key: (target?.key ?? key).trim() || undefined,
+                name: name.trim() || undefined,
+                ...(updating ? { overwrite: true } : {}),
+                modelKey,
+                mcp: Object.fromEntries(Object.entries(mcp).map(([ref, choice]) => [ref,
+                    choice.action === 'reuse' ? { action: 'reuse', key: choice.key }
+                        : choice.action === 'skip' ? { action: 'skip' }
                             : {
                                 action: 'create',
+                                transport: choice.transport,
                                 auth: {
-                                    token: choice.token || undefined,
-                                    headerName: choice.headerName || undefined,
-                                    headerValue: choice.headerValue || undefined,
-                                    username: choice.username || undefined,
-                                    password: choice.password || undefined,
+                                    type: choice.authType,
+                                    ...(choice.authType === 'token' ? { token: choice.token } : {}),
+                                    ...(choice.authType === 'header' ? { headerName: choice.headerName, headerValue: choice.headerValue } : {}),
                                 },
-                                ...(choice.env ? { env: choice.env } : {}),
                             }])),
-                }),
+                skills: Object.fromEntries(Object.entries(skills).map(([ref, choice]) => [ref,
+                    choice.action === 'map' ? { action: 'map', key: choice.key }
+                        : choice.action === 'create' ? { action: 'create', title: choice.title, header: choice.header, body: choice.body ?? '' }
+                            : { action: 'skip' }])),
+                resources: Object.fromEntries(Object.entries(resources).map(([ref, choice]) => [ref,
+                    choice.action !== 'create' ? { action: choice.action }
+                        : {
+                            action: 'create',
+                            auth: {
+                                token: choice.token || undefined,
+                                headerName: choice.headerName || undefined,
+                                headerValue: choice.headerValue || undefined,
+                                username: choice.username || undefined,
+                                password: choice.password || undefined,
+                            },
+                            ...(choice.env ? { env: choice.env } : {}),
+                        }])),
             });
-            const data = await res.json();
-            if (!res.ok) throw new Error(data.error ?? `HTTP ${res.status}`);
             reset();
             onImported(String(data.agent._id));
         } catch (err) {
-            setError(err instanceof Error ? err.message : String(err));
+            setError(httpErrorOr(err));
         } finally {
             setImporting(false);
         }
@@ -235,6 +246,9 @@ export default function ImportAgentShell({ opened, onClose, onImported, target }
                     <SummaryKV label="Agent" value={key || '—'} />
                     <SummaryKV label="MCP servers" value={String(Object.values(mcp).filter((c) => c.action === 'create').length)} />
                     <SummaryKV label="Skills" value={String(Object.values(skills).filter((c) => c.action === 'create').length)} />
+                    {preview.topics?.length ? (
+                        <SummaryKV label="Flows (topics)" value={String(preview.topics.filter((t) => t.status === 'flow').length)} />
+                    ) : null}
                     {preview.resources.length ? (
                         <SummaryKV label="Embedded definitions" value={`${Object.values(resources).filter((c) => c.action === 'create').length} new · ${Object.values(resources).filter((c) => c.action === 'reuse').length} reused`} />
                     ) : null}
@@ -250,8 +264,8 @@ export default function ImportAgentShell({ opened, onClose, onImported, target }
             icon={<IconFileImport size={16} />}
             title={updating ? `Update “${target?.name}” from file` : 'Import agent'}
             subtitle={updating
-                ? 'Replaces this agent’s configuration with the document — Claude Managed Agent or console manifest (JSON, YAML or Markdown). Published versions are not touched.'
-                : 'From a Claude Managed Agent definition or a console agent manifest — JSON, YAML or Markdown with front-matter.'}
+                ? 'Replaces this agent’s configuration with the document — Claude Managed Agent, Copilot Studio agent or Cognipeer manifest (JSON, YAML or Markdown). Published versions are not touched.'
+                : 'From a Claude Managed Agent definition, a Microsoft Copilot Studio agent or a Cognipeer agent manifest — JSON, YAML or Markdown with front-matter.'}
             summary={summary}
             footerStatus={preview ? (blockers.length === 0 ? updating ? 'Ready to update' : 'Ready to import' : blockers[0]) : 'Paste or upload a document'}
             primaryAction={{
@@ -263,7 +277,7 @@ export default function ImportAgentShell({ opened, onClose, onImported, target }
             }}
             secondaryAction={{ label: 'Cancel', variant: 'default', onClick: close }}
         >
-            <FormSection number={1} title="Document" description="Paste the definition or upload a .json, .yaml or .md file." done={Boolean(preview?.format.id)}>
+            <FormSection number={1} title="Document" description="Paste the definition, drop a file here or upload a .json, .yaml or .md file. For Copilot Studio, upload botContent.yml from the agent snapshot." done={Boolean(preview?.format.id)}>
                 <Stack gap="sm">
                     <Group gap="sm">
                         <FileButton resetRef={resetRef} onChange={(file) => { void onFile(file); }} accept=".json,.yaml,.yml,.md,.markdown,application/json,text/yaml,text/markdown">
@@ -285,15 +299,38 @@ export default function ImportAgentShell({ opened, onClose, onImported, target }
                             aria-label="Document format"
                         />
                     </Group>
-                    <Textarea
-                        placeholder={'---\nname: Support agent\nmodel: claude-opus-5-5\nmcp_servers:\n  - type: url\n    name: github\n    url: https://api.githubcopilot.com/mcp/\n---\n\nYou are a helpful support agent.'}
-                        autosize
-                        minRows={8}
-                        maxRows={16}
-                        styles={{ input: { fontFamily: 'var(--mantine-font-family-monospace)', fontSize: 12 } }}
-                        value={content}
-                        onChange={(event) => { setContent(event.currentTarget.value); setPreview(null); }}
-                    />
+                    <div
+                        data-testid="agent-import-dropzone"
+                        onDragOver={(event) => {
+                            if (!carriesFile(event)) return;
+                            event.preventDefault();
+                            setDragging(true);
+                        }}
+                        onDragLeave={(event) => {
+                            if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false);
+                        }}
+                        onDrop={(event) => {
+                            if (!carriesFile(event)) return;
+                            event.preventDefault();
+                            setDragging(false);
+                            void onFile(event.dataTransfer.files?.[0] ?? null);
+                        }}
+                        style={{
+                            borderRadius: 8,
+                            outline: dragging ? '2px dashed var(--mantine-color-teal-6)' : 'none',
+                            outlineOffset: 2,
+                        }}
+                    >
+                        <Textarea
+                            placeholder={'---\nname: Support agent\nmodel: claude-opus-5-5\nmcp_servers:\n  - type: url\n    name: github\n    url: https://api.githubcopilot.com/mcp/\n---\n\nYou are a helpful support agent.'}
+                            autosize
+                            minRows={8}
+                            maxRows={16}
+                            styles={{ input: { fontFamily: 'var(--mantine-font-family-monospace)', fontSize: 12 } }}
+                            value={content}
+                            onChange={(event) => { setContent(event.currentTarget.value); setPreview(null); }}
+                        />
+                    </div>
                     <Group justify="flex-end">
                         <Button size="xs" variant="light" loading={reading} disabled={!content.trim()} onClick={() => { void read(); }}>
                             Read document
@@ -317,7 +354,7 @@ export default function ImportAgentShell({ opened, onClose, onImported, target }
             </FormSection>
 
             {preview?.format.id ? (
-                <FormSection number={2} title="Agent" description="Name, key and the console model that will run it." done={Boolean(modelKey && key)}>
+                <FormSection number={2} title="Agent" description="Name, key and the Cognipeer model that will run it." done={Boolean(modelKey && key)}>
                     <Stack gap="sm">
                         <FormRow cols={2}>
                             <FormField label="Name" required>
@@ -353,6 +390,12 @@ export default function ImportAgentShell({ opened, onClose, onImported, target }
                                     </Badge>
                                 ) : null}
                                 {preview.capabilities.webFetch.requested ? <Badge variant="light" color="blue">web_fetch → Browser Use</Badge> : null}
+                            </Group>
+                        ) : null}
+                        {preview.enables?.length ? (
+                            <Group gap="xs">
+                                <Text size="xs" c="dimmed">Switched on as in Copilot Studio:</Text>
+                                {preview.enables.map((item) => <Badge key={item} variant="light" color="teal">{item}</Badge>)}
                             </Group>
                         ) : null}
                     </Stack>
@@ -430,7 +473,7 @@ export default function ImportAgentShell({ opened, onClose, onImported, target }
             ) : null}
 
             {preview?.format.id && preview.skills.length > 0 ? (
-                <FormSection number={4} title="Skills" description="A Claude skill is referenced by id — its content is not in the file. Map it to a console skill, create a new one to fill in, or skip it.">
+                <FormSection number={4} title="Skills" description="A Claude skill is referenced by id — its content is not in the file. Map it to a Cognipeer skill, create a new one to fill in, or skip it.">
                     <Stack gap="md">
                         {preview.skills.map((skill) => {
                             const choice = skills[skill.ref];
@@ -505,11 +548,17 @@ export default function ImportAgentShell({ opened, onClose, onImported, target }
                                             onChange={(value) => set({ action: value as ResourceChoice['action'] })}
                                             data={[
                                                 ...(row.existing ? [{ value: 'reuse', label: `Use existing ${row.existing.name}` }] : []),
-                                                { value: 'create', label: row.existing ? 'Create a copy' : 'Create' },
+                                                { value: 'create', label: row.existing ? 'Create a copy' : 'Create', disabled: Boolean(row.maskedLocator) },
                                                 { value: 'skip', label: 'Skip' },
                                             ]}
                                         />
                                     </Group>
+                                    {row.maskedLocator ? (
+                                        <Text size="xs" c="dimmed" data-testid="masked-locator-note">
+                                            Its address or launch arguments were masked when this file was exported, so it cannot be created from it.{' '}
+                                            {row.existing ? 'Use the one this project already has, or skip it' : 'Skip it'}, then add it under {row.type === 'tools' ? 'Tools' : 'MCP'} with its full address.
+                                        </Text>
+                                    ) : null}
                                     {choice.action === 'create' && row.auth && row.auth.type !== 'none' ? (
                                         <FormRow cols={2}>
                                             {row.auth.type === 'token' ? (
@@ -553,6 +602,28 @@ export default function ImportAgentShell({ opened, onClose, onImported, target }
                                 </Stack>
                             );
                         })}
+                    </Stack>
+                </FormSection>
+            ) : null}
+
+            {preview?.format.id && preview.topics?.length ? (
+                <FormSection title="Topics" description="Each custom topic becomes a flow the agent calls as a tool. A fully converted one is published at once; one with steps to rebuild stays a draft until you rebuild them and publish it under Flows.">
+                    <Stack gap={6}>
+                        {preview.topics.map((topic, index) => (
+                            <Group key={index} justify="space-between" wrap="nowrap" gap="sm">
+                                <div style={{ minWidth: 0 }}>
+                                    <Text size="sm" fw={600} truncate>{topic.name}</Text>
+                                    {topic.toolName ? <Text size="xs" c="dimmed" ff="monospace" truncate>{topic.toolName}</Text> : null}
+                                    {topic.reason ? <Text size="xs" c="dimmed">{topic.reason}</Text> : null}
+                                </div>
+                                <Group gap={4} wrap="nowrap">
+                                    {topic.unsupported ? <Badge size="xs" variant="light" color="yellow">{topic.unsupported} to rebuild</Badge> : null}
+                                    {topic.published
+                                        ? <Badge size="xs" variant="light" color="teal">Published flow</Badge>
+                                        : <Badge size="xs" variant="light" color={TOPIC_STATUS[topic.status].color}>{TOPIC_STATUS[topic.status].label}</Badge>}
+                                </Group>
+                            </Group>
+                        ))}
                     </Stack>
                 </FormSection>
             ) : null}

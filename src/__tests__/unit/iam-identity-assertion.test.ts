@@ -47,6 +47,7 @@ interface TokenOptions {
   exp?: number | null;
   nbf?: number;
   jti?: string;
+  typ?: string;
   claims?: Record<string, unknown>;
 }
 
@@ -57,6 +58,7 @@ async function mint(options: TokenOptions = {}): Promise<string> {
   const key = options.key ?? enc.encode(SECRET_A);
   const header: Record<string, unknown> = { alg };
   if (options.kid !== undefined) header.kid = options.kid;
+  if (options.typ !== undefined) header.typ = options.typ;
   const jwt = new SignJWT({ ...(options.claims ?? {}) }).setProtectedHeader(header as never);
   if (options.iss !== undefined || !('iss' in options)) jwt.setIssuer(options.iss ?? ISSUER);
   if (options.aud !== undefined || !('aud' in options)) jwt.setAudience(options.aud ?? AUDIENCE);
@@ -322,6 +324,16 @@ describe('claims', () => {
     await expectCode(verifyIdentityAssertion({ token: await mint({ iat: sec - 360, exp: sec - 60 }), trust }), 'expired');
     // without a maximum the life is the issuer's business
     await expect(verifyIdentityAssertion({ token: await mint({ iat: sec, exp: sec + 86_400 }), trust: hsTrust() })).resolves.toBeTruthy();
+  });
+
+  it('never takes a workload authorization grant for a statement about a person, unless that type is asked for', async () => {
+    const trust = hsTrust();
+    for (const typ of ['oauth-wag+jwt', 'application/oauth-wag+jwt', 'OAUTH-WAG+JWT']) {
+      const token = await mint({ kid: 'k1', typ });
+      await expectCode(verifyIdentityAssertion({ token, trust }), 'invalid_assertion');
+      await expect(verifyIdentityAssertion({ token, trust, expectedType: 'oauth-wag+jwt' })).resolves.toBeTruthy();
+    }
+    await expect(verifyIdentityAssertion({ token: await mint({ kid: 'k1', typ: 'JWT' }), trust })).resolves.toBeTruthy();
   });
 
   it('refuses garbage', async () => {

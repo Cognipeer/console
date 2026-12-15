@@ -6,7 +6,14 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { estimateInputTokens, estimateTokensFromText, fromWireUsage, toGatewayUsage, toWireUsage } from '@/lib/services/models/gatewayUsage';
+import {
+  estimateInputTokens,
+  estimateTokensFromText,
+  fromWireUsage,
+  toGatewayUsage,
+  toWireUsage,
+  withEstimatedCounts,
+} from '@/lib/services/models/gatewayUsage';
 import { wireFinishReason } from '@/lib/services/models/gatewayStream';
 import { calculateCost } from '@/lib/services/models/usageLogger';
 
@@ -127,6 +134,70 @@ describe('the OpenAI usage object', () => {
     expect(estimateTokensFromText('')).toBe(0);
     expect(estimateTokensFromText('abcd')).toBe(1);
     expect(estimateTokensFromText('abcde')).toBe(2);
+  });
+});
+
+describe('withEstimatedCounts (a managed call\'s missing counts, each on its own)', () => {
+  const estimate = { inputTokens: () => 4000, outputTokens: () => 300 };
+
+  it('fills a missing prompt from the estimate and keeps a measured output, flagged', () => {
+    expect(withEstimatedCounts({ inputTokens: 0, outputTokens: 500, totalTokens: 500 }, estimate))
+      .toEqual({ usage: { inputTokens: 4000, outputTokens: 500, totalTokens: 4500 }, estimated: true });
+    expect(withEstimatedCounts({ outputTokens: 500 }, estimate).usage.inputTokens).toBe(4000);
+  });
+
+  it('estimates both counts when neither was reported, and never goes below the cache counts the upstream did report', () => {
+    expect(withEstimatedCounts({}, estimate).usage).toEqual({ inputTokens: 4000, outputTokens: 300, totalTokens: 4300 });
+    expect(withEstimatedCounts({}, estimate, { input: false, output: false }).usage).toEqual({ inputTokens: 4000, outputTokens: 300, totalTokens: 4300 });
+    expect(withEstimatedCounts({ cachedInputTokens: 5000, cachedWriteTokens: 100, outputTokens: 10 }, estimate).usage)
+      .toMatchObject({ inputTokens: 5100, outputTokens: 10 });
+  });
+
+  it('an upstream that reported no prompt count is estimated even when the SDK made the prompt its cache counts', () => {
+    // The SDK's mapping of {out 500, read 1000, write 500} without a prompt count.
+    const mapped = { inputTokens: 1500, outputTokens: 500, totalTokens: 2000, cachedInputTokens: 1000, cachedWriteTokens: 500 };
+    expect(withEstimatedCounts(mapped, estimate, { input: false, output: true })).toEqual({
+      usage: { ...mapped, inputTokens: 4000, totalTokens: 4500 },
+      estimated: true,
+    });
+    // Reported (an explicit uncached 0 with cache counts) or not known: the count stands.
+    expect(withEstimatedCounts(mapped, estimate, { input: true, output: true })).toEqual({ usage: mapped, estimated: false });
+    expect(withEstimatedCounts(mapped, estimate)).toEqual({ usage: mapped, estimated: false });
+  });
+
+  it('a reported prompt with no completion count takes the completion from the upstream\'s own total (PR Master: 10000 + total 20000)', () => {
+    const mapped = { inputTokens: 10_000, outputTokens: 0, totalTokens: 20_000 };
+    expect(withEstimatedCounts(mapped, { inputTokens: () => 1, outputTokens: () => 7 }, { input: true, output: false })).toEqual({
+      usage: { inputTokens: 10_000, outputTokens: 10_000, totalTokens: 20_000 },
+      estimated: true,
+    });
+  });
+
+  it('with no total beyond the prompt, a missing completion is the estimate of what was generated; the prompt stays measured', () => {
+    // No total (the SDK made it prompt + 0), or a total the SDK recomputed after folding the cache.
+    expect(withEstimatedCounts({ inputTokens: 10_000, outputTokens: 0, totalTokens: 10_000 }, estimate, { input: true, output: false }))
+      .toEqual({ usage: { inputTokens: 10_000, outputTokens: 300, totalTokens: 10_300 }, estimated: true });
+    // A missing prompt and a missing completion: the total says nothing about the completion then.
+    expect(withEstimatedCounts({ inputTokens: 1500, outputTokens: 0, totalTokens: 9000, cachedInputTokens: 1500 }, estimate, { input: false, output: false }).usage)
+      .toMatchObject({ inputTokens: 4000, outputTokens: 300, totalTokens: 4300 });
+  });
+
+  it('a reported 0 completion stays 0, next to a reported or a missing prompt', () => {
+    const usage = { inputTokens: 10_000, outputTokens: 0, totalTokens: 10_000 };
+    expect(withEstimatedCounts(usage, estimate, { input: true, output: true })).toEqual({ usage, estimated: false });
+    expect(withEstimatedCounts({ inputTokens: 0, outputTokens: 0, totalTokens: 0 }, estimate, { input: false, output: true }).usage)
+      .toEqual({ inputTokens: 4000, outputTokens: 0, totalTokens: 4000 });
+  });
+
+  it('leaves measured counts exactly as they are, without computing an estimate', () => {
+    let asked = 0;
+    const counting = { inputTokens: () => { asked += 1; return 4000; }, outputTokens: () => { asked += 1; return 1; } };
+    const usage = { inputTokens: 1, outputTokens: 0, totalTokens: 1 };
+    const out = withEstimatedCounts(usage, counting);
+    expect(out).toEqual({ usage, estimated: false });
+    expect(out.usage).toBe(usage);
+    expect(withEstimatedCounts(usage, counting, { input: true, output: true }).usage).toBe(usage);
+    expect(asked).toBe(0);
   });
 });
 

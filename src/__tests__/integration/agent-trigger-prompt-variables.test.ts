@@ -252,7 +252,7 @@ describe('a connector trigger: same rule, the event\'s values stay in the messag
 describe('the runs API: a caller\'s own variables are not outside content, so nothing changes', () => {
   it('every variable the call supplies fills the system prompt', async () => {
     const conversation: IAgentConversation = await db.createAgentConversation({
-      tenantId, projectId: PROJECT_ID, agentKey: AGENT_KEY, title: 'New conversation', messages: [], createdBy: 'user-1',
+      tenantId, projectId: PROJECT_ID, agentKey: AGENT_KEY, title: 'New conversation', createdBy: 'user-1',
     });
     const outcome = await queueAgentRun({
       tenantId, tenantDbName: DB_NAME, projectId: PROJECT_ID, agentKey: AGENT_KEY, conversationId: String(conversation._id),

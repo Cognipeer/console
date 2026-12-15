@@ -319,10 +319,9 @@ describe('assertProviderEndpointsAllowed for file stores', () => {
     await expect(assertProviderEndpointsAllowed('file', scope, {}, { endpoint: '93.184.216.34:9000' })).resolves.toBeUndefined();
     await expect(assertProviderEndpointsAllowed('model', scope, {}, { baseUrl: 'http://10.0.0.5:8000/v1' })).rejects.toBeInstanceOf(ProviderEndpointError);
     await expect(assertProviderEndpointsAllowed('model', scope, {}, { instanceName: 'a.evil.com/x' })).rejects.toBeInstanceOf(ProviderEndpointError);
-    // Vector (and any other domain) is not covered here.
-    await expect(assertProviderEndpointsAllowed('vector', scope, {}, { url: 'http://10.0.0.5:9200' })).resolves.toBeUndefined();
-    await expect(assertProviderEndpointsAllowed('vector', scope, { endpoint: '10.0.0.5:9000' })).resolves.toBeUndefined();
-    await expect(assertProviderEndpointsAllowed('vector', scope, { uri: 'mongodb://127.0.0.1:27017' })).resolves.toBeUndefined();
+    // Vector databases and data sources have their own rules (provider-vector-endpoint-guard.test.ts); an unset domain has none.
+    await expect(assertProviderEndpointsAllowed('vector', scope, {}, { url: 'http://10.0.0.5:9200' })).rejects.toBeInstanceOf(ProviderEndpointError);
+    await expect(assertProviderEndpointsAllowed('vector', scope, { uri: 'mongodb://127.0.0.1:27017' })).rejects.toBeInstanceOf(ProviderEndpointError);
     await expect(assertProviderEndpointsAllowed(undefined, scope, {}, { endpoint: 'http://10.0.0.5' })).resolves.toBeUndefined();
   });
 });

@@ -22,7 +22,7 @@
       "category": "operate",
       "navLabelKey": "servicesHome",
       "navDescriptionKey": "servicesHomeDescription",
-      "docsPath": "/console/guide/start/",
+      "docsPath": "/platform/guide/start/",
       "tags": [
         "services",
         "home"
@@ -42,7 +42,7 @@
       "category": "build",
       "navLabelKey": "models",
       "navDescriptionKey": "modelsDescription",
-      "docsPath": "/console/guide/models/model-hub",
+      "docsPath": "/platform/guide/models/model-hub",
       "tags": [
         "llm",
         "providers",
@@ -66,7 +66,7 @@
       "category": "build",
       "navLabelKey": "prompts",
       "navDescriptionKey": "promptsDescription",
-      "docsPath": "/console/guide/models/prompts",
+      "docsPath": "/platform/guide/models/prompts",
       "tags": [
         "templates",
         "prompting"
@@ -76,7 +76,6 @@
         "template",
         "\u015fablon"
       ],
-      "defaultPinned": true,
       "popular": true
     },
     {
@@ -86,7 +85,7 @@
       "category": "data",
       "navLabelKey": "vector",
       "navDescriptionKey": "vectorDescription",
-      "docsPath": "/console/guide/knowledge/vector-stores",
+      "docsPath": "/platform/guide/knowledge/vector-stores",
       "tags": [
         "indexes",
         "embeddings"
@@ -97,7 +96,6 @@
         "pinecone",
         "rag"
       ],
-      "defaultPinned": true,
       "popular": true
     },
     {
@@ -107,7 +105,7 @@
       "category": "data",
       "navLabelKey": "memory",
       "navDescriptionKey": "memoryDescription",
-      "docsPath": "/console/guide/knowledge/memory",
+      "docsPath": "/platform/guide/knowledge/memory",
       "tags": [
         "semantic",
         "memory",
@@ -127,7 +125,7 @@
       "category": "data",
       "navLabelKey": "files",
       "navDescriptionKey": "filesDescription",
-      "docsPath": "/console/guide/knowledge/files",
+      "docsPath": "/platform/guide/knowledge/files",
       "tags": [
         "storage",
         "uploads"
@@ -146,7 +144,7 @@
       "category": "data",
       "navLabelKey": "rag",
       "navDescriptionKey": "ragDescription",
-      "docsPath": "/console/guide/knowledge/rag",
+      "docsPath": "/platform/guide/knowledge/rag",
       "tags": [
         "knowledge",
         "retrieval",
@@ -168,7 +166,7 @@
       "category": "data",
       "navLabelKey": "reranker",
       "navDescriptionKey": "rerankerDescription",
-      "docsPath": "/console/guide/models/reranker",
+      "docsPath": "/platform/guide/models/reranker",
       "tags": [
         "rerank",
         "retrieval",
@@ -190,7 +188,7 @@
       "category": "build",
       "navLabelKey": "realtime",
       "navDescriptionKey": "realtimeDescription",
-      "docsPath": "/console/guide/models/realtime",
+      "docsPath": "/platform/guide/models/realtime",
       "tags": [
         "realtime",
         "voice",
@@ -217,7 +215,7 @@
       "category": "build",
       "navLabelKey": "agents",
       "navDescriptionKey": "agentsDescription",
-      "docsPath": "/console/guide/agents/",
+      "docsPath": "/platform/guide/agents/",
       "tags": [
         "agents",
         "orchestration"
@@ -237,7 +235,7 @@
       "category": "build",
       "navLabelKey": "portals",
       "navDescriptionKey": "portalsDescription",
-      "docsPath": "/console/guide/portals/",
+      "docsPath": "/platform/guide/portals/",
       "tags": [
         "portal",
         "chat",
@@ -256,10 +254,40 @@
         "share agents",
         "\u00e7al\u0131\u015fan asistan\u0131"
       ],
+      "defaultPinned": true,
       "tenantAdminOnly": true,
       "badge": "new",
       "requiresEnterprise": true,
       "enterpriseModule": "portals"
+    },
+    {
+      "id": "apps",
+      "href": "/dashboard/apps",
+      "icon": "IconApps",
+      "category": "build",
+      "navLabelKey": "apps",
+      "navDescriptionKey": "appsDescription",
+      "docsPath": "/platform/guide/agents/",
+      "tags": [
+        "apps",
+        "catalog",
+        "solutions"
+      ],
+      "searchKeywords": [
+        "app",
+        "apps",
+        "application",
+        "catalog",
+        "solution",
+        "uygulama",
+        "uygulamalar",
+        "katalog",
+        "çözüm"
+      ],
+      "permission": "projects",
+      "requiresEnterprise": true,
+      "enterpriseModule": "apps",
+      "hiddenUntilLicensed": true
     },
     {
       "id": "connectors",
@@ -268,7 +296,7 @@
       "category": "build",
       "navLabelKey": "connectors",
       "navDescriptionKey": "connectorsDescription",
-      "docsPath": "/console/guide/connectors/",
+      "docsPath": "/platform/guide/connectors/",
       "tags": [
         "connectors",
         "integrations",
@@ -287,6 +315,7 @@
         "data source",
         "tool marketplace"
       ],
+      "defaultPinned": true,
       "badge": "new",
       "requiresEnterprise": true,
       "enterpriseModule": "connectors"
@@ -298,7 +327,7 @@
       "category": "admin",
       "navLabelKey": "config",
       "navDescriptionKey": "configDescription",
-      "docsPath": "/console/guide/operate/config",
+      "docsPath": "/platform/guide/operate/config",
       "tags": [
         "config",
         "secrets"
@@ -318,7 +347,7 @@
       "category": "operate",
       "navLabelKey": "agentTracing",
       "navDescriptionKey": "agentTracingDescription",
-      "docsPath": "/console/guide/observe/tracing",
+      "docsPath": "/platform/guide/observe/tracing",
       "tags": [
         "observability",
         "sessions"
@@ -329,6 +358,7 @@
         "log",
         "debug"
       ],
+      "defaultPinned": true,
       "popular": true
     },
     {
@@ -338,7 +368,7 @@
       "category": "operate",
       "navLabelKey": "inferenceMonitoring",
       "navDescriptionKey": "inferenceMonitoringDescription",
-      "docsPath": "/console/guide/models/inference",
+      "docsPath": "/platform/guide/models/inference",
       "tags": [
         "vllm",
         "gpu",
@@ -360,7 +390,7 @@
       "category": "operate",
       "navLabelKey": "guardrails",
       "navDescriptionKey": "guardrailsDescription",
-      "docsPath": "/console/guide/govern/guardrails",
+      "docsPath": "/platform/guide/govern/guardrails",
       "tags": [
         "safety",
         "pii",
@@ -380,8 +410,7 @@
         "enforcement",
         "dlp",
         "redaction",
-        "tool call",
-        "aegis"
+        "tool call"
       ],
       "badge": "new"
     },
@@ -392,7 +421,7 @@
       "category": "operate",
       "navLabelKey": "evaluations",
       "navDescriptionKey": "evaluationsDescription",
-      "docsPath": "/console/guide/observe/evaluation",
+      "docsPath": "/platform/guide/observe/evaluation",
       "tags": [
         "evaluation",
         "testing",
@@ -419,7 +448,7 @@
       "category": "operate",
       "navLabelKey": "redteam",
       "navDescriptionKey": "redteamDescription",
-      "docsPath": "/console/guide/observe/red-teaming",
+      "docsPath": "/platform/guide/observe/red-teaming",
       "tags": [
         "redteam",
         "security",
@@ -448,7 +477,7 @@
       "category": "operate",
       "navLabelKey": "analysis",
       "navDescriptionKey": "analysisDescription",
-      "docsPath": "/console/guide/observe/evaluation",
+      "docsPath": "/platform/guide/observe/evaluation",
       "tags": [
         "analysis",
         "conversations",
@@ -475,7 +504,7 @@
       "category": "operate",
       "navLabelKey": "pii",
       "navDescriptionKey": "piiDescription",
-      "docsPath": "/console/guide/govern/pii",
+      "docsPath": "/platform/guide/govern/pii",
       "tags": [
         "pii",
         "redaction",
@@ -501,7 +530,7 @@
       "category": "build",
       "navLabelKey": "mcp",
       "navDescriptionKey": "mcpDescription",
-      "docsPath": "/console/guide/tools/mcp-hub",
+      "docsPath": "/platform/guide/tools/mcp-hub",
       "tags": [
         "mcp",
         "servers",
@@ -524,7 +553,7 @@
       "category": "operate",
       "navLabelKey": "browser",
       "navDescriptionKey": "browserDescription",
-      "docsPath": "/console/guide/agents/browser",
+      "docsPath": "/platform/guide/agents/browser",
       "tags": [
         "browser",
         "automation",
@@ -547,7 +576,7 @@
       "category": "data",
       "navLabelKey": "crawler",
       "navDescriptionKey": "crawlerDescription",
-      "docsPath": "/console/guide/knowledge/crawl",
+      "docsPath": "/platform/guide/knowledge/crawl",
       "tags": [
         "crawler",
         "scraping",
@@ -572,7 +601,7 @@
       "category": "data",
       "navLabelKey": "websearch",
       "navDescriptionKey": "websearchDescription",
-      "docsPath": "/console/guide/tools/web-search",
+      "docsPath": "/platform/guide/tools/web-search",
       "tags": [
         "search",
         "web",
@@ -598,7 +627,7 @@
       "category": "data",
       "navLabelKey": "ocr",
       "navDescriptionKey": "ocrDescription",
-      "docsPath": "/console/guide/knowledge/ocr",
+      "docsPath": "/platform/guide/knowledge/ocr",
       "tags": [
         "ocr",
         "extraction",
@@ -625,7 +654,7 @@
       "category": "operate",
       "navLabelKey": "alerts",
       "navDescriptionKey": "alertsDescription",
-      "docsPath": "/console/guide/operate/monitoring#alerts-incidents",
+      "docsPath": "/platform/guide/operate/monitoring#alerts-incidents",
       "tags": [
         "thresholds",
         "notifications",
@@ -646,7 +675,7 @@
       "category": "operate",
       "navLabelKey": "cost",
       "navDescriptionKey": "costDescription",
-      "docsPath": "/console/guide/observe/cost",
+      "docsPath": "/platform/guide/observe/cost",
       "tags": [
         "finops",
         "spend",
@@ -675,7 +704,7 @@
       "category": "admin",
       "navLabelKey": "automations",
       "navDescriptionKey": "automationsDescription",
-      "docsPath": "/console/guide/operate/automations",
+      "docsPath": "/platform/guide/operate/automations",
       "tags": [
         "automations",
         "scheduler",
@@ -701,7 +730,7 @@
       "category": "admin",
       "navLabelKey": "cluster",
       "navDescriptionKey": "clusterDescription",
-      "docsPath": "/console/guide/operate/cluster",
+      "docsPath": "/platform/guide/operate/cluster",
       "tags": [
         "cluster",
         "nodes",
@@ -723,13 +752,13 @@
       "settings": true
     },
     {
-      "id": "gpu-fleet",
-      "href": "/dashboard/gpu-fleet",
+      "id": "device-center",
+      "href": "/dashboard/device-center",
       "icon": "IconCpu",
       "category": "operate",
-      "navLabelKey": "gpuFleet",
-      "navDescriptionKey": "gpuFleetDescription",
-      "docsPath": "/console/guide/operate/gpu-fleet/overview",
+      "navLabelKey": "deviceCenter",
+      "navDescriptionKey": "deviceCenterDescription",
+      "docsPath": "/platform/guide/operate/device-center/overview",
       "tags": [
         "gpu",
         "fleet",
@@ -748,10 +777,40 @@
         "mig",
         "agent"
       ],
-      "defaultPinned": true,
       "popular": true,
       "requiresEnterprise": true,
-      "enterpriseModule": "gpu-fleet"
+      "permission": "gpu-fleet",
+      "enterpriseModule": "device-center"
+    },
+    {
+      "id": "device-models",
+      "href": "/dashboard/device-models",
+      "icon": "IconDeviceLaptop",
+      "category": "operate",
+      "navLabelKey": "deviceModels",
+      "navDescriptionKey": "deviceModelsDescription",
+      "docsPath": "/platform/guide/operate/device-center/overview",
+      "tags": [
+        "personal devices",
+        "mac",
+        "on-device",
+        "models",
+        "mlx"
+      ],
+      "searchKeywords": [
+        "personal devices",
+        "personal device",
+        "mac",
+        "macbook",
+        "on-device",
+        "mlx",
+        "local model",
+        "kişisel cihaz",
+        "kişisel cihazlar",
+        "cihaz modelleri"
+      ],
+      "requiresEnterprise": true,
+      "enterpriseModule": "device-models"
     },
     {
       "id": "sandbox",
@@ -760,7 +819,7 @@
       "category": "operate",
       "navLabelKey": "sandbox",
       "navDescriptionKey": "sandboxDescription",
-      "docsPath": "/console/guide/agents/sandbox",
+      "docsPath": "/platform/guide/agents/sandbox",
       "tags": [
         "sandbox",
         "runtime",
@@ -791,7 +850,7 @@
       "category": "operate",
       "navLabelKey": "aiAppGateway",
       "navDescriptionKey": "aiAppGatewayDescription",
-      "docsPath": "/console/guide/models/gateway",
+      "docsPath": "/platform/guide/models/gateway",
       "tags": [
         "gateway",
         "coding agents",
@@ -816,13 +875,27 @@
       "enterpriseModule": "ai-app-gateway"
     },
     {
+      "id": "governance",
+      "href": "/dashboard/governance",
+      "icon": "IconShield",
+      "category": "operate",
+      "navLabelKey": "governance",
+      "navDescriptionKey": "governanceDescription",
+      "docsPath": "/platform/guide/govern/security",
+      "tags": ["governance", "ai usage", "findings", "compliance", "shadow ai"],
+      "searchKeywords": ["governance", "ai governance", "shadow ai", "findings", "pending approvals", "agent inventory", "mcp inventory", "compliance api", "yönetişim", "bulgular", "gölge yapay zeka"],
+      "badge": "new",
+      "requiresEnterprise": true,
+      "enterpriseModule": "governance"
+    },
+    {
       "id": "prompt-optimizer",
       "href": "/dashboard/prompt-optimizer",
       "icon": "IconSparkles",
       "category": "operate",
       "navLabelKey": "promptOptimizer",
       "navDescriptionKey": "promptOptimizerDescription",
-      "docsPath": "/console/guide/models/prompt-optimizer",
+      "docsPath": "/platform/guide/models/prompt-optimizer",
       "tags": [
         "prompt",
         "optimization",
@@ -851,7 +924,7 @@
       "category": "admin",
       "navLabelKey": "resources",
       "navDescriptionKey": "resourcesDescription",
-      "docsPath": "/console/guide/govern/resources",
+      "docsPath": "/platform/guide/govern/resources",
       "tags": [
         "inventory",
         "assets",
@@ -873,7 +946,7 @@
       "category": "admin",
       "navLabelKey": "projects",
       "navDescriptionKey": "projectsDescription",
-      "docsPath": "/console/guide/govern/multi-tenancy#projects-members",
+      "docsPath": "/platform/guide/govern/multi-tenancy#projects-members",
       "tags": [
         "workspaces",
         "access"
@@ -891,7 +964,7 @@
       "category": "admin",
       "navLabelKey": "providers",
       "navDescriptionKey": "providersDescription",
-      "docsPath": "/console/guide/models/providers",
+      "docsPath": "/platform/guide/models/providers",
       "tags": [
         "providers",
         "integrations"
@@ -905,13 +978,41 @@
       "settings": true
     },
     {
+      "id": "oauth-apps",
+      "href": "/dashboard/oauth-apps",
+      "icon": "IconLock",
+      "category": "admin",
+      "navLabelKey": "oauthApps",
+      "navDescriptionKey": "oauthAppsDescription",
+      "docsPath": "/platform/guide/govern/authentication",
+      "tags": [
+        "oauth",
+        "integrations",
+        "security"
+      ],
+      "searchKeywords": [
+        "oauth",
+        "oauth apps",
+        "client id",
+        "client secret",
+        "google",
+        "microsoft",
+        "atlassian",
+        "github",
+        "salesforce",
+        "oauth uygulamalar\u0131"
+      ],
+      "tenantAdminOnly": true,
+      "settings": true
+    },
+    {
       "id": "tokens",
       "href": "/dashboard/tokens",
       "icon": "IconKey",
       "category": "admin",
       "navLabelKey": "tokens",
       "navDescriptionKey": "tokensDescription",
-      "docsPath": "/console/guide/govern/authentication#api-token-authentication",
+      "docsPath": "/platform/guide/govern/authentication#api-token-authentication",
       "tags": [
         "api",
         "tokens",
@@ -932,7 +1033,7 @@
       "category": "admin",
       "navLabelKey": "audit",
       "navDescriptionKey": "auditDescription",
-      "docsPath": "/console/guide/operate/monitoring#audit-log",
+      "docsPath": "/platform/guide/operate/monitoring#audit-log",
       "tags": [
         "audit",
         "security",
@@ -955,7 +1056,7 @@
       "category": "admin",
       "navLabelKey": "dataRetention",
       "navDescriptionKey": "dataRetentionDescription",
-      "docsPath": "/console/guide/govern/data-retention",
+      "docsPath": "/platform/guide/govern/data-retention",
       "tags": ["retention", "logs", "privacy", "gdpr", "kvkk"],
       "searchKeywords": ["retention", "data retention", "delete logs", "purge", "clean", "gdpr", "kvkk", "saklama", "veri saklama", "imha", "log silme", "temizle"],
       "tenantAdminOnly": true,
@@ -964,13 +1065,45 @@
       "enterpriseModule": "data-retention"
     },
     {
+      "id": "governance-integrations",
+      "href": "/dashboard/integrations",
+      "icon": "IconPlugConnected",
+      "category": "admin",
+      "navLabelKey": "governanceIntegrations",
+      "navDescriptionKey": "governanceIntegrationsDescription",
+      "docsPath": "/platform/guide/govern/security",
+      "tags": ["integrations", "microsoft", "agent 365", "purview", "export"],
+      "searchKeywords": ["integrations", "microsoft", "agent 365", "purview", "defender", "send to microsoft", "export", "entegrasyon", "dışa aktar"],
+      "tenantAdminOnly": true,
+      "settings": true,
+      "permission": "governance",
+      "requiresEnterprise": true,
+      "enterpriseModule": "governance"
+    },
+    {
+      "id": "cowork",
+      "href": "/dashboard/cowork",
+      "icon": "IconTool",
+      "category": "admin",
+      "navLabelKey": "cowork",
+      "navDescriptionKey": "coworkDescription",
+      "docsPath": "/platform/guide/agents/",
+      "tags": ["cowork", "mac", "agents", "files", "shell", "approvals"],
+      "searchKeywords": ["cowork", "mac", "macbook", "local files", "local tools", "shell", "commands", "approvals", "yerel dosyalar", "komut", "onay"],
+      "tenantAdminOnly": true,
+      "settings": true,
+      "permission": "config",
+      "requiresEnterprise": true,
+      "enterpriseModule": "cowork"
+    },
+    {
       "id": "iam",
       "href": "/dashboard/iam",
       "icon": "IconShield",
       "category": "admin",
       "navLabelKey": "iam",
       "navDescriptionKey": "iamDescription",
-      "docsPath": "/console/guide/govern/iam/",
+      "docsPath": "/platform/guide/govern/iam/",
       "tags": ["iam", "authorization", "policy", "security", "members", "users", "invite", "roles", "groups"],
       "searchKeywords": ["iam", "authorization", "policy", "cedar", "access", "permissions", "yetki", "yetki motoru", "politika", "members", "users", "invite", "roles", "tenant", "people", "groups", "service account", "\u00fcyeler", "ki\u015filer", "gruplar", "servis hesab\u0131"],
       "tenantAdminOnly": true,
@@ -983,7 +1116,7 @@
       "category": "admin",
       "navLabelKey": "license",
       "navDescriptionKey": "licenseDescription",
-      "docsPath": "/console/guide/govern/licensing",
+      "docsPath": "/platform/guide/govern/licensing",
       "tags": [
         "license",
         "limits",
@@ -999,13 +1132,38 @@
       "settings": true
     },
     {
+      "id": "diagnostics",
+      "href": "/dashboard/diagnostics",
+      "icon": "IconHeadset",
+      "category": "admin",
+      "navLabelKey": "diagnostics",
+      "navDescriptionKey": "diagnosticsDescription",
+      "docsPath": "/platform/guide/operate/monitoring#diagnostics",
+      "tags": [
+        "diagnostics",
+        "health",
+        "support"
+      ],
+      "searchKeywords": [
+        "diagnostics",
+        "doctor",
+        "health",
+        "support bundle",
+        "modules",
+        "tanılama",
+        "sağlık",
+        "destek paketi"
+      ],
+      "settings": true
+    },
+    {
       "id": "usage",
       "href": "/dashboard/usage",
       "icon": "IconReportAnalytics",
       "category": "admin",
       "navLabelKey": "usage",
       "navDescriptionKey": "usageDescription",
-      "docsPath": "/console/guide/govern/licensing",
+      "docsPath": "/platform/guide/govern/licensing",
       "tags": [
         "usage",
         "limits",
@@ -1031,7 +1189,7 @@
       "category": "admin",
       "navLabelKey": "sso",
       "navDescriptionKey": "ssoDescription",
-      "docsPath": "/console/guide/govern/authentication#sso-oidc",
+      "docsPath": "/platform/guide/govern/authentication#sso-oidc",
       "tags": [
         "sso",
         "oidc",
@@ -1060,7 +1218,7 @@
       "category": "admin",
       "navLabelKey": "ldap",
       "navDescriptionKey": "ldapDescription",
-      "docsPath": "/console/guide/govern/authentication#ldap",
+      "docsPath": "/platform/guide/govern/authentication#ldap",
       "tags": [
         "ldap",
         "directory",

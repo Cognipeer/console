@@ -145,6 +145,8 @@ export function createTurnFlowSink(options: {
     onCompaction?: (compaction: AgentCompactionEvent) => void;
     onPlan?: (plan: AgentPlanEvent) => void;
     onSubagent?: (event: AgentSubagentEvent) => void;
+    /** The person's device a call of the agent's own loop runs on (its Cowork tools; `coworkDeviceLookup`), told with the call. */
+    toolDevice?: (toolName: string) => { id: string; name: string } | undefined;
 }): (event: AgentSdkEvent) => void {
     const { tracker, turnEvents, agentKey } = options;
     /** A caller's callback must never break the run. */
@@ -165,7 +167,13 @@ export function createTurnFlowSink(options: {
                 if (!options.onToolEvent) return;
                 const payload = toToolCallEvent(event, options.resumedCalls);
                 if (!payload) return;
-                tell('onToolEvent', options.onToolEvent, stamp ? { ...payload, subagent: stamp } : payload);
+                if (stamp) {
+                    tell('onToolEvent', options.onToolEvent, { ...payload, subagent: stamp });
+                    return;
+                }
+                // (a child's call never runs on the person's device: the run's Cowork tools are the agent's own)
+                const device = options.toolDevice?.(payload.name);
+                tell('onToolEvent', options.onToolEvent, device ? { ...payload, device } : payload);
                 return;
             }
             case 'plan': {

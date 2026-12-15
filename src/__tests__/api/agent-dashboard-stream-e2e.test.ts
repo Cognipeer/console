@@ -12,7 +12,7 @@
  * does.
  */
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 vi.mock('@/server/api/fastify-utils', async (importOriginal) => {
     const actual = await importOriginal<typeof import('@/server/api/fastify-utils')>();
@@ -27,8 +27,11 @@ vi.mock('@/server/api/fastify-utils', async (importOriginal) => {
 
 vi.mock('@/lib/database', async () => {
     const errors = await import('@/lib/database/provider/errors');
+    const getDatabase = vi.fn();
     return {
-        getDatabase: vi.fn(),
+        getDatabase,
+        // (a message for a busy session is queued in the tenant's database: the same fake)
+        runWithTenantScope: vi.fn(async (_tenantDbName: string, fn: (db: unknown) => unknown) => fn(await getDatabase())),
         AgentRunConflictError: errors.AgentRunConflictError,
         AgentRunIdempotencyKeyTakenError: errors.AgentRunIdempotencyKeyTakenError,
     };
@@ -64,6 +67,8 @@ import { AgentRunConflictError } from '@/lib/database/provider/errors';
 import { executePlaygroundChatLocal } from '@/lib/services/agents/agentService';
 import { agentsApiPlugin } from '@/server/api/plugins/agents';
 import { sessionEventBus } from '@/lib/services/agents/sessionEvents';
+import { registerAgentRoomsHost, type AgentRoomsHost } from '@/enterprise/agent-rooms';
+import { clientToolSurfaceOf } from '@/lib/services/agents/agentClientTools';
 import { createFastifyApiTestApp } from '../helpers/fastify-api';
 
 const SESSION_CTX = {
@@ -425,6 +430,64 @@ describe('dashboard session turns share the conversation run slot', () => {
         expect(JSON.parse(res.body).code).toBe('agent_run_conflict');
         expect(executePlaygroundChatLocal).not.toHaveBeenCalled();
         expect(deleteAgentRun).not.toHaveBeenCalled();
+    });
+
+    describe('a busy session of the person\'s own (no room), whose agent takes a message while it works (config.busy)', () => {
+        const queueBusyMessage = vi.fn();
+        const busyTurn = async (agentConfig: Record<string, unknown>) => {
+            mockFn(getAgentById).mockResolvedValue({ ...AGENT, config: { ...AGENT.config, ...agentConfig } });
+            createAgentRun.mockRejectedValue(new AgentRunConflictError('conv-1'));
+            mockFn(getDatabase).mockResolvedValue({ createAgentRun, deleteAgentRun, findUserById: async () => ({ _id: 'user-1', name: 'Ada' }) });
+            const app = await build();
+            return app.inject({
+                method: 'POST',
+                url: '/api/agents/agent-1/chat/stream',
+                headers: { authorization: 'Bearer tok' },
+                payload: { message: 'and Q4 too', conversationId: 'conv-1' },
+            });
+        };
+
+        beforeEach(() => {
+            queueBusyMessage.mockResolvedValue({ id: 'in-1', mode: 'queue', body: { object: 'session.input', id: 'in-1', mode: 'queue' } });
+            registerAgentRoomsHost({ queueBusyMessage, letsIn: vi.fn(async () => false), isActive: vi.fn(async () => true) } as unknown as AgentRoomsHost);
+        });
+        afterEach(() => registerAgentRoomsHost(null));
+
+        it('the message waits for the agent (202), sent by the person as from Studio; no turn starts', async () => {
+            const res = await busyTurn({ busy: { mode: 'queue' } });
+            expect(res.statusCode, res.body).toBe(202);
+            expect(JSON.parse(res.body)).toEqual({ queued: true, input: { object: 'session.input', id: 'in-1', mode: 'queue' } });
+            expect(queueBusyMessage).toHaveBeenCalledTimes(1);
+            expect(queueBusyMessage.mock.calls[0][1]).toMatchObject({
+                conversation: { _id: 'conv-1' },
+                config: { busy: { mode: 'queue' } },
+                text: 'and Q4 too',
+                from: { kind: 'studio', userId: 'user-1', display: 'Ada' },
+            });
+            expect(executePlaygroundChatLocal).not.toHaveBeenCalled();
+        });
+
+        it('the waiting message carries the turn\'s playground context, so its follow-up run offers the agent\'s client tools as the turn would', async () => {
+            const res = await busyTurn({ busy: { mode: 'queue' } });
+            expect(res.statusCode, res.body).toBe(202);
+            const { runContext } = queueBusyMessage.mock.calls[0][1] as { runContext?: { runtimeContext?: { source?: string; userId?: string } } };
+            expect(runContext?.runtimeContext).toMatchObject({ userId: 'user-1', source: 'playground' });
+            expect(clientToolSurfaceOf({ source: runContext?.runtimeContext?.source })).toBe('playground');
+        });
+
+        it('an agent without the setting answers the busy session as before, without asking the inbox', async () => {
+            const res = await busyTurn({});
+            expect(res.statusCode).toBe(409);
+            expect(JSON.parse(res.body).code).toBe('agent_run_conflict');
+            expect(queueBusyMessage).not.toHaveBeenCalled();
+        });
+
+        it('the inbox refusing it (somebody else\'s session, no inbox for the workspace) is the busy answer too', async () => {
+            queueBusyMessage.mockResolvedValue(null);
+            const res = await busyTurn({ busy: { mode: 'steer' } });
+            expect(res.statusCode).toBe(409);
+            expect(JSON.parse(res.body).code).toBe('agent_run_conflict');
+        });
     });
 
     it('a stateless turn (no session) takes no reservation', async () => {

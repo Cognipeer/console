@@ -1,5 +1,6 @@
 /**
- * Public (unauthenticated) key set of a workspace's Console identity issuer (lib/iam/consoleIdentity.ts):
+ * Public (unauthenticated) key set of a workspace's Console identity issuer (lib/iam/consoleIdentity.ts), which also
+ * signs the workspace's workload authorization grants (lib/iam/workloadGrantIssuer.ts):
  *
  *   GET /api/public/identity/:tenantId/.well-known/jwks.json
  *   GET /api/public/identity/:tenantId/.well-known/openid-configuration
@@ -20,6 +21,7 @@ import {
   isConsoleIdentityError,
 } from '@/lib/iam/consoleIdentity';
 import { authz } from '@/lib/iam/routeAuthz';
+import { getWorkloadGrantJwks } from '@/lib/iam/workloadGrantIssuer';
 import { checkRateLimit } from '@/lib/services/auth/rateLimiter';
 import { clientAddressBucket } from '@/lib/services/mcp/publicGuard';
 import { getClientIp } from '../fastify-utils';
@@ -69,7 +71,10 @@ export const publicIdentityApiPlugin: FastifyPluginAsync = async (app) => {
       const { tenantId } = request.params as { tenantId: string };
       const tenantDbName = await resolveTenant(tenantId);
       if (!tenantDbName) return reply.code(404).send({ error: 'Not found' });
-      const jwks = await getConsoleIdentityJwks(tenantDbName);
+      // The identity tokens' RS256 keys and the workload grants' ES256 keys: one issuer, one key set (the `typ` of a
+      // token tells the two kinds apart).
+      const [identity, grants] = await Promise.all([getConsoleIdentityJwks(tenantDbName), getWorkloadGrantJwks(tenantDbName)]);
+      const jwks = { keys: [...identity.keys, ...grants.keys] };
       return sendPublicJson(reply, jwks, jwks.keys.length > 0 ? MAX_AGE_SECONDS : EMPTY_MAX_AGE_SECONDS);
     } catch (error) {
       logger.error('Console identity key set error', { error });

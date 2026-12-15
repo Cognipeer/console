@@ -29,6 +29,7 @@ import { AgentQuotaExceededError, AgentSpendLimitError } from './agentErrors';
 import { resolveRunVariables, type VariableIssue } from './agentVariables';
 import { publicAgentRunId, resolveAgentRunLimits, startAgentRun } from './agentRunService';
 import { createConversation, resolveAgentConfig } from './agentService';
+import { dispatchRoomInboxSoon, joinAgentRoom, queueBusyRoomMessage } from '@/enterprise/agent-rooms';
 import { getConnectorTriggerHost, type ConnectorTriggerView } from '@/enterprise/connector-triggers';
 import { serviceOffReason } from '@/lib/services/availability/serviceAvailability';
 import { assertQueuedTurnSpendAllowed } from './agentSpendLimits';
@@ -104,6 +105,8 @@ export function triggerAccountableUserId(trigger: Pick<IAgentTrigger, 'createdBy
 
 export type FireTriggerResult =
   | { kind: 'accepted'; run: IAgentRun }
+  /** The trigger's room was busy: the message waits in its inbox and the room's agent takes it in. */
+  | { kind: 'queued'; conversationId: string; inputId: string }
   /** The idempotency key already started a run of this trigger (pre-check, or the engine's replay). */
   | { kind: 'duplicate'; run?: IAgentRun }
   | { kind: 'concurrency_limit' | 'spend_limit' | 'quota_exceeded'; reason: string; retryAfterSeconds: number }
@@ -176,6 +179,8 @@ export async function fireTrigger(trigger: IAgentTrigger, tenant: TriggerTenant,
     result = await runWithTenantScope(tenant.tenantDbName, async (db): Promise<FireTriggerResult> => {
       // The session made for this fire, removed again when no run starts on it.
       let conversationId: string | null = null;
+      // A room (config.session) the fire continues: never removed, it holds other turns.
+      let roomConversationId: string | null = null;
       const outcome = await (async (): Promise<FireTriggerResult> => {
         if (input.idempotencyKey) {
           const existing = await db.getAgentRunByIdempotencyKey(tenant.tenantId, trigger.projectId, input.idempotencyKey);
@@ -200,16 +205,46 @@ export async function fireTrigger(trigger: IAgentTrigger, tenant: TriggerTenant,
           throw error;
         }
 
-        const conversation = await createConversation(
-          tenant.tenantDbName,
-          tenant.tenantId,
-          trigger.projectId,
-          userId,
-          trigger.agentKey,
-          `${trigger.name} · ${fireAt.toISOString().slice(0, 16).replace('T', ' ')}`,
-          { source: 'trigger', triggerId, trigger: input.trigger },
-        );
-        conversationId = String(conversation._id);
+        // A room-scoped agent (config.session): the fire lands in the room its scope names (Session Rooms module).
+        const runConfig = (await triggerAgentConfig(tenant.tenantDbName, trigger)) ?? agent.config;
+        const message = input.message;
+        let runConversationId: string;
+        const room = await joinAgentRoom(db, {
+          tenantId: tenant.tenantId,
+          projectId: trigger.projectId,
+          agentKey: trigger.agentKey,
+          agentConfig: runConfig,
+          agentOwnerUserId: agent.createdBy,
+          overrides: [trigger.session ?? null],
+          entry: {
+            kind: 'trigger',
+            triggerId,
+            // K8: a user-scoped agent's trigger fires into its owner's room.
+            subjectUserId: principal.userId,
+            metadata,
+            variables: input.variables ?? null,
+            event: input.triggerData ?? null,
+          },
+          // The module names a room after the trigger only where the scope is the trigger's.
+          title: trigger.name,
+          now: fireAt,
+        });
+        if (room) roomConversationId = String(room.conversation._id);
+        if (roomConversationId) {
+          runConversationId = roomConversationId;
+        } else {
+          const conversation = await createConversation(
+            tenant.tenantDbName,
+            tenant.tenantId,
+            trigger.projectId,
+            userId,
+            trigger.agentKey,
+            `${trigger.name} · ${fireAt.toISOString().slice(0, 16).replace('T', ' ')}`,
+            { source: 'trigger', triggerId, trigger: input.trigger },
+          );
+          conversationId = String(conversation._id);
+          runConversationId = conversationId;
+        }
 
         const callback = trigger.callback?.url
           ? { url: trigger.callback.url, secret: openAgentCallbackSecret({ secretSealed: trigger.callback.secretSealed ?? undefined }) }
@@ -218,8 +253,8 @@ export async function fireTrigger(trigger: IAgentTrigger, tenant: TriggerTenant,
           const started = await startAgentRun({
             ...scope,
             agentKey: trigger.agentKey,
-            conversationId,
-            userMessage: input.message,
+            conversationId: runConversationId,
+            userMessage: message,
             userId,
             actorType: 'system',
             accountable: principal,
@@ -258,6 +293,24 @@ export async function fireTrigger(trigger: IAgentTrigger, tenant: TriggerTenant,
               return { kind: 'duplicate' };
             case 'concurrency_limit':
               return { kind: 'concurrency_limit', reason: 'agent run limit reached', retryAfterSeconds: 30 };
+            case 'conflict': {
+              // The room is working: the fire's message joins its inbox (whenBusy), or the fire fails as before.
+              if (!roomConversationId) return { kind: 'failed', reason: 'session busy' };
+              const busyRoom = await db.findAgentConversationById(roomConversationId);
+              const queued = busyRoom
+                ? await queueBusyRoomMessage(db, {
+                  conversation: busyRoom,
+                  config: runConfig,
+                  overrides: [trigger.session ?? null],
+                  text: input.message,
+                  from: { kind: 'trigger', userId: null, display: trigger.name },
+                  metadata: { triggerId, ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}) },
+                })
+                : null;
+              if (!queued) return { kind: 'failed', reason: 'session busy' };
+              dispatchRoomInboxSoon(tenant.tenantDbName, roomConversationId);
+              return { kind: 'queued', conversationId: roomConversationId, inputId: queued.id };
+            }
             default:
               return { kind: 'failed', reason: 'internal error' };
           }
@@ -281,6 +334,8 @@ export async function fireTrigger(trigger: IAgentTrigger, tenant: TriggerTenant,
         await db.setTriggerFireResult(triggerId, outcome.kind === 'accepted'
           ? { fireAt, status: 'started', runId: String(outcome.run._id) }
           : { fireAt, status: 'failed', error: outcome.reason });
+      } else if (outcome.kind === 'queued') {
+        await db.setTriggerFireResult(triggerId, { fireAt, status: 'started', runId: null });
       }
       return outcome;
     });
@@ -292,6 +347,8 @@ export async function fireTrigger(trigger: IAgentTrigger, tenant: TriggerTenant,
 
   if (result.kind === 'accepted') {
     await publishTriggerEvent(trigger, tenant, 'trigger.fired', { trigger: input.trigger, runId: publicAgentRunId(result.run), event: input.event });
+  } else if (result.kind === 'queued') {
+    await publishTriggerEvent(trigger, tenant, 'trigger.fired', { trigger: input.trigger, event: input.event });
   } else if (result.kind !== 'duplicate') {
     await publishTriggerEvent(trigger, tenant, 'trigger.failed', { trigger: input.trigger, event: input.event, reason: result.reason });
   }
@@ -352,7 +409,7 @@ export function resolveTriggerVariables(
 
 /** The fields of a write that do not depend on the trigger's type. */
 export type TriggerFields = Partial<Pick<IAgentTriggerBase,
-  'name' | 'description' | 'enabled' | 'prompt' | 'variables' | 'version' | 'runClass' | 'metadata' | 'callback' | 'responseFormat'>>;
+  'name' | 'description' | 'enabled' | 'prompt' | 'variables' | 'version' | 'runClass' | 'metadata' | 'callback' | 'responseFormat' | 'session'>>;
 
 /**
  * What a create or an update saves. A `type` always comes with its settings
@@ -419,6 +476,7 @@ export function createAgentTrigger(
     metadata: write.metadata ?? null,
     callback: write.callback ?? null,
     responseFormat: write.responseFormat ?? null,
+    session: write.session ?? null,
     nextFireAt: initialNextFireAt({ enabled, ...typeSettings }, now),
     createdBy: userId,
   }));
@@ -576,6 +634,8 @@ export function serializeAgentTrigger(trigger: IAgentTrigger) {
     metadata: trigger.metadata ?? {},
     callback: trigger.callback?.url ? { url: trigger.callback.url, signed: Boolean(trigger.callback.secretSealed) } : null,
     response_format: serializeResponseFormat(trigger.responseFormat),
+    // The room settings this trigger's fires use instead of the agent's (`scope`, `keyFrom`, `whenBusy`); null = the agent's.
+    session: trigger.session ?? null,
     next_fire_at: toEpochSeconds(trigger.nextFireAt),
     last_fire_at: toEpochSeconds(trigger.lastFireAt),
     last_run_id: trigger.lastRunId ? publicAgentRunId({ _id: trigger.lastRunId }) : null,

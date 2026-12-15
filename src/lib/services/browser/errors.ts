@@ -1,4 +1,5 @@
 import { ZodError } from 'zod';
+import { PROXY_PASSWORD_NEEDED } from './sessionConfigSecrets';
 import { formatBrowserValidationError } from './validation';
 
 export function getBrowserErrorStatus(error: unknown): number {
@@ -21,6 +22,7 @@ export function getBrowserErrorStatus(error: unknown): number {
     error.message.includes('No artifact bucket configured')
     || error.message.includes('is not active')
     || error.message.includes('Unsupported action type')
+    || error.message === PROXY_PASSWORD_NEEDED
   ) {
     return 400;
   }

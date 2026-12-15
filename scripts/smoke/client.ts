@@ -124,15 +124,34 @@ export class SmokeClient {
     method: string,
     path: string,
     expect: number[],
-    options: { body?: unknown; headers?: Record<string, string> } = {},
+    options: {
+      body?: unknown;
+      headers?: Record<string, string>;
+      /**
+       * The route belongs to a module that needs an enterprise licence. The smoke tenant is registered on the free
+       * plan, so the licence gate's answer (402 with `requiresEnterprise`) is recorded as skipped, not failed. Any
+       * other status is judged against `expect` as usual.
+       */
+      licensed?: boolean;
+    } = {},
   ): Promise<ApiResponse<T> | null> {
     const startedAt = Date.now();
     let res: ApiResponse<T> | null = null;
     let detail: string | undefined;
     let actualStatus: number | null = null;
     try {
-      res = await this.request<T>(method, path, options);
+      res = await this.request<T>(method, path, { body: options.body, headers: options.headers });
       actualStatus = res.status;
+      if (options.licensed && res.status === 402 && (res.body as { requiresEnterprise?: unknown } | undefined)?.requiresEnterprise === true) {
+        this.skip(name, 'needs an enterprise licence; the smoke tenant has none', {
+          method,
+          path,
+          expected: expect.join('|'),
+          actualStatus: res.status,
+          durationMs: Date.now() - startedAt,
+        });
+        return null;
+      }
       if (!expect.includes(res.status)) {
         const snippet = res.raw ? res.raw.slice(0, 300) : '';
         detail = `expected ${expect.join('|')}, got ${res.status}. body: ${snippet}`;
@@ -166,20 +185,28 @@ export class SmokeClient {
     return passed ? res : null;
   }
 
-  /** Record a step that was intentionally not run (missing prerequisite). */
-  skip(name: string, reason: string): void {
+  /**
+   * Record a skipped step. Without `call` the step was never sent (a missing prerequisite). With `call` it was sent
+   * and its answer means "not judged here" (the licence gate); the request and the answer are kept in the report.
+   */
+  skip(
+    name: string,
+    reason: string,
+    call?: Pick<StepResult, 'method' | 'path' | 'expected' | 'durationMs'> & { actualStatus: number },
+  ): void {
     this.results.push({
       module: this.currentModule,
       name,
-      method: '-',
-      path: '-',
-      expected: '-',
-      actualStatus: null,
+      method: call?.method ?? '-',
+      path: call?.path ?? '-',
+      expected: call?.expected ?? '-',
+      actualStatus: call?.actualStatus ?? null,
       status: 'skip',
-      durationMs: 0,
+      durationMs: call?.durationMs ?? 0,
       detail: reason,
     });
-     
-    console.log(`  ○ [${this.currentModule}] ${name} — skipped (${reason})`);
+
+    const sent = call ? ` ${call.method} ${call.path} → ${call.actualStatus},` : '';
+    console.log(`  ○ [${this.currentModule}] ${name} —${sent} skipped (${reason})`);
   }
 }

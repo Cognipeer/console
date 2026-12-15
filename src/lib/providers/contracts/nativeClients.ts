@@ -19,7 +19,7 @@
  * tool-call deltas, raw finish reason, usage).
  */
 
-import { guardedFetch } from './guardedFetch';
+import { createGuardedFetch, guardedFetch } from './guardedFetch';
 import type {
   ModelRuleLearnedEvent,
   BaseProvider,
@@ -48,6 +48,7 @@ import { promptCachingProviderOption } from '@/lib/services/models/promptCaching
 import { withFileReferenceRestore, withInlineReasoningNormalization } from './wireNormalization';
 import type {
   ModelRuntimeConfig,
+  ModelRuntimeOptions,
   NativeChatClient,
   NativeChatRequest,
   NativeEmbedder,
@@ -123,6 +124,8 @@ export function buildTransformRequest(input: {
   driver: string;
   modelId: string;
   settings: AnyRecord;
+  /** The Upstream API the provider spec resolved (the saved choice or the driver's default); without it the settings' choice decides. */
+  api?: 'chat' | 'responses';
 }): NonNullable<NativeModelOptions['transformRequest']> {
   const openAiSchema = OPENAI_SCHEMA_DRIVERS.has(input.driver);
   const resolve = (hasTools: boolean) => resolveUnsupportedParamNames({
@@ -135,7 +138,8 @@ export function buildTransformRequest(input: {
   const plain = resolve(false);
   // The tools-conditional rules (GPT-5: no reasoning effort next to function tools) are
   // Chat Completions limits; a model whose upstream API is Responses takes both together.
-  const onResponses = openAiSchema && resolveUpstreamApi(input.settings) === 'responses';
+  const onResponses = openAiSchema
+    && (input.api ?? resolveUpstreamApi(input.settings, { driver: input.driver, modelId: input.modelId })) === 'responses';
   const withTools = onResponses ? plain : resolve(true);
 
   return (request: ChatCompletionRequest) => {
@@ -145,6 +149,15 @@ export function buildTransformRequest(input: {
     // and a provider merges its reasoning INTO nested extras (Bedrock's
     // `additionalModelRequestFields`), which would otherwise stick.
     let extra: AnyRecord | undefined = request.extra ? structuredClone(request.extra) : undefined;
+
+    // OpenAI keeps a Responses request's output for 30 days unless told not to (Chat Completions stores nothing by
+    // default); the console does not want it to keep anything. Safe because the SDK's OpenAI provider sends the whole
+    // input on every call: no `previous_response_id`, no item references, no stored ids, and a replayed reasoning
+    // item carries its own `encrypted_content` (requested with `include`), so nothing is looked up by id. Not Azure:
+    // its provider replays reasoning and function-call items by id, which a response that was not stored cannot
+    // resolve. The operator's own `store` in the extra body wins, and a rule listing `store` as unsupported still
+    // removes it below.
+    if (onResponses && STORE_FALSE_DRIVERS.has(input.driver)) extra = { store: false, ...(extra ?? {}) };
 
     // The typed `reasoning` stays on the request for both upstream APIs: the SDK maps the effort to
     // what the model's rule takes (Chat Completions `reasoning_effort`, Responses `reasoning.effort`).
@@ -170,6 +183,12 @@ export function buildTransformRequest(input: {
     return request;
   };
 }
+
+/**
+ * The drivers whose Responses requests say `store: false`: OpenAI only (its driver always calls api.openai.com). Azure
+ * keeps its default (see above), and a self-hosted server is left alone.
+ */
+const STORE_FALSE_DRIVERS: ReadonlySet<string> = new Set(['openai']);
 
 /**
  * Extended thinking and a tool loop only mix when the loop replays the model's
@@ -364,6 +383,7 @@ export function buildNativeOptions(input: {
   reasoning?: NativeReasoning;
   stream?: boolean;
   modelMax?: number;
+  api?: 'chat' | 'responses';
 }): NativeModelOptions {
   const { driver, overrides } = input;
   const openAiSchema = OPENAI_SCHEMA_DRIVERS.has(driver);
@@ -402,18 +422,42 @@ export function buildNativeOptions(input: {
     options.reasoning = reasoning as NonNullable<NativeModelOptions['reasoning']>;
   }
   if (extra) options.extra = extra;
-  options.transformRequest = buildTransformRequest({ driver, modelId: input.modelId, settings: input.settings });
+  options.transformRequest = buildTransformRequest({
+    driver,
+    modelId: input.modelId,
+    settings: input.settings,
+    ...(input.api ? { api: input.api } : {}),
+  });
   return options;
 }
 
-/** The provider config with the transport, retry budget and token-param rule applied. */
+/**
+ * `fetchImpl` that calls `onDispatch` when a request is handed to it with a live signal (see
+ * `NativeTransport.onDispatch`): for a transport's own `fetch`, whose call is taken as the dispatch. The guarded fetch
+ * is not wrapped this way: it reports the dispatch itself, after its asynchronous checks (`createGuardedFetch`).
+ */
+export function withDispatchNotice(fetchImpl: typeof fetch, onDispatch: () => void): typeof fetch {
+  return ((input: RequestInfo | URL, init?: RequestInit) => {
+    const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+    if (!signal?.aborted) onDispatch();
+    return fetchImpl(input, init);
+  }) as typeof fetch;
+}
+
+/** The provider config with the transport, retry budget, token-param rule and usage counting applied. */
 export function buildProviderConfig(
   spec: NativeProviderSpec,
   overrides: ModelSettingsOverrides,
   transport: NativeTransport | undefined,
   maxRetries?: number,
+  usageCounting?: ModelRuntimeOptions['usageCounting'],
 ): NativeProviderSpec['provider'] {
-  const baseFetch = transport?.fetch ?? guardedFetch;
+  // The dispatch is reported where the request leaves, innermost, so the body rewrites around it run first: the
+  // guarded fetch reports it after its guard and DNS checks; a transport's own fetch counts when it is called.
+  const onDispatch = transport?.onDispatch;
+  let baseFetch: typeof fetch;
+  if (transport?.fetch) baseFetch = onDispatch ? withDispatchNotice(transport.fetch, onDispatch) : transport.fetch;
+  else baseFetch = onDispatch ? createGuardedFetch({ onDispatch }) : guardedFetch;
   const kind = spec.provider.provider;
   const normalizingFetch = spec.normalizeInlineReasoning ? withInlineReasoningNormalization(baseFetch) : baseFetch;
   const fetchImpl = kind === 'openai' || kind === 'azure' || kind === 'openai-compatible'
@@ -430,6 +474,8 @@ export function buildProviderConfig(
     ...(overrides.maxTokensRenamed && (kind === 'openai' || kind === 'azure' || kind === 'openai-compatible')
       ? { maxTokensParam: 'max_completion_tokens' as const }
       : {}),
+    // How the upstream's usage counts the prompt against the cache, when the caller knows it (a managed route).
+    ...(usageCounting && (kind === 'openai' || kind === 'azure' || kind === 'openai-compatible') ? { usageCounting } : {}),
   } as NativeProviderSpec['provider'];
 }
 
@@ -466,7 +512,7 @@ export async function buildNativeChatClient(input: BuildNativeChatClientInput): 
   const provider: BaseProvider = await (async () => {
     const { createProvider } = await import('@cognipeer/agent-sdk');
     return createProvider(withPromptCaching(
-      buildProviderConfig(spec, overrides, input.transport, config.options?.maxRetries),
+      buildProviderConfig(spec, overrides, input.transport, config.options?.maxRetries, config.options?.usageCounting),
       driver,
       config.modelId,
       settings,
@@ -487,6 +533,11 @@ export async function buildNativeChatClient(input: BuildNativeChatClientInput): 
     settings,
     modelMax,
     reasoning: settingsReasoning,
+    // What the provider spec resolved, so a client built without the gateway's `upstreamApi` setting (an agent, an
+    // eval) drops the Chat-only parameter rules exactly when its requests go to Responses.
+    ...('api' in spec.provider && (spec.provider.api === 'chat' || spec.provider.api === 'responses')
+      ? { api: spec.provider.api }
+      : {}),
   });
   // `defaults.reasoning` is fitted to the settings' own limit; every call fits the model's default again to ITS limit.
   const { transformRequest, extra: defaultExtra, reasoning: fittedDefaultReasoning, ...scalarDefaults } = defaults;

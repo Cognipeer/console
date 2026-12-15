@@ -16,6 +16,9 @@ import { recordAuditLog } from '@/lib/services/audit';
 /** The event name; the IAM audit feed lists it among the access-rule changes. */
 export const TOKEN_DELEGATION_EVENT = 'token.delegation.updated';
 
+/** A change of which workload identity providers' agents may act as the token (lib/iam/workloadTrust.ts). */
+export const TOKEN_WORKLOAD_TRUST_EVENT = 'token.workload_trust.updated';
+
 export type TokenDelegationChangeKind = 'created' | 'updated' | 'removed';
 
 export interface TokenDelegationAuditInput {
@@ -37,6 +40,8 @@ export interface TokenDelegationAuditInput {
   change: TokenDelegationChangeKind;
   before: Record<string, unknown> | null;
   after: Record<string, unknown> | null;
+  /** Default: {@link TOKEN_DELEGATION_EVENT}. */
+  event?: typeof TOKEN_DELEGATION_EVENT | typeof TOKEN_WORKLOAD_TRUST_EVENT;
 }
 
 export function recordTokenDelegationChange(input: TokenDelegationAuditInput): void {
@@ -52,7 +57,7 @@ export function recordTokenDelegationChange(input: TokenDelegationAuditInput): v
         requestId: input.requestId,
         service: 'tokens',
         action: 'security',
-        event: TOKEN_DELEGATION_EVENT,
+        event: input.event ?? TOKEN_DELEGATION_EVENT,
         method: input.method,
         path: input.path,
         statusCode: 200,

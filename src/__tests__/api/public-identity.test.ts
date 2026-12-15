@@ -10,6 +10,12 @@ import type { FastifyInstance } from 'fastify';
 const hoisted = vi.hoisted(() => ({
   tenantDbName: vi.fn(),
   jwks: vi.fn(),
+  grantJwks: vi.fn(),
+}));
+
+vi.mock('@/lib/iam/workloadGrantIssuer', async (importActual) => ({
+  ...(await importActual<typeof import('@/lib/iam/workloadGrantIssuer')>()),
+  getWorkloadGrantJwks: hoisted.grantJwks,
 }));
 
 vi.mock('@/lib/iam/consoleIdentity', async (importActual) => ({
@@ -47,6 +53,7 @@ beforeEach(() => {
     throw new ConsoleIdentityError('unknown_workspace');
   });
   hoisted.jwks.mockResolvedValue({ keys: [KEY] });
+  hoisted.grantJwks.mockResolvedValue({ keys: [] });
 });
 
 afterEach(() => vi.clearAllMocks());
@@ -59,6 +66,15 @@ describe('GET /api/public/identity/:tenantId/.well-known/jwks.json', () => {
     expect(res.headers['cache-control']).toBe('public, max-age=300');
     expect(res.headers['access-control-allow-origin']).toBe('*');
     expect(hoisted.jwks).toHaveBeenCalledWith('tenant_db');
+  });
+
+  it('publishes the workload grant keys in the same set', async () => {
+    const grantKey = { kty: 'EC', crv: 'P-256', x: 'x', y: 'y', kid: 'kid-2', alg: 'ES256', use: 'sig' };
+    hoisted.grantJwks.mockResolvedValue({ keys: [grantKey] });
+    const res = await app.inject({ method: 'GET', url: `/api/public/identity/${TENANT}/.well-known/jwks.json` });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ keys: [KEY, grantKey] });
+    expect(hoisted.grantJwks).toHaveBeenCalledWith('tenant_db');
   });
 
   it('keeps an empty key set briefly cacheable only', async () => {
@@ -106,6 +122,7 @@ describe('GET /api/public/identity/:tenantId/.well-known/openid-configuration', 
     expect(res.json()).toMatchObject({
       issuer: `https://console.example.com/api/public/identity/${TENANT}`,
       jwks_uri: `https://console.example.com/api/public/identity/${TENANT}/.well-known/jwks.json`,
+      // RS256 identity tokens only: the ES256 workload grant keys share the key set but sign no ID token.
       id_token_signing_alg_values_supported: ['RS256'],
     });
   });

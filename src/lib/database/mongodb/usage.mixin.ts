@@ -7,10 +7,12 @@
  */
 
 import { ObjectId, type Filter } from 'mongodb';
-import type { IUsageDaily, IUsageDailyIncrement } from '../provider.interface';
+import type { IUsageDaily, IUsageDailyDayTotals, IUsageDailyIncrement, UsageDailyDayQuery } from '../provider.interface';
+import { USAGE_DAY_COUNTERS, toUsageDayTotals, usageDayUnitNames } from '../provider/usageDailyDay';
 import type { Constructor } from './types';
 import { MongoDBProviderBase, COLLECTIONS } from './base';
 import { ensureTenantCollectionIndexes } from './indexManifest';
+import { isValidMongoId } from '../ids';
 
 const COUNTER_FIELDS = [
   'requests',
@@ -87,10 +89,12 @@ export function UsageRollupMixin<TBase extends Constructor<MongoDBProviderBase>>
     async setUsageDailyCost(
       updates: Array<{ id: string; costUsd: number }>,
     ): Promise<number> {
-      if (updates.length === 0) return 0;
+      // A malformed id names no row (SQLite updates nothing for it); it must not fail the whole batch.
+      const valid = updates.filter((row) => isValidMongoId(row.id));
+      if (valid.length === 0) return 0;
       const db = this.getTenantDb();
       const result = await db.collection(COLLECTIONS.usageDaily).bulkWrite(
-        updates.map((row) => ({
+        valid.map((row) => ({
           updateOne: {
             filter: { _id: new ObjectId(row.id) },
             update: { $set: { costUsd: row.costUsd, updatedAt: new Date() } },
@@ -137,6 +141,71 @@ export function UsageRollupMixin<TBase extends Constructor<MongoDBProviderBase>>
         .toArray();
 
       return rows.map((row) => ({ ...row, _id: row._id?.toString() }));
+    }
+
+    async aggregateUsageDailyByDay(q: UsageDailyDayQuery): Promise<IUsageDailyDayTotals[]> {
+      const db = this.getTenantDb();
+      const match: Filter<IUsageDaily> = { service: q.service };
+      if (q.refKey !== undefined) match.refKey = q.refKey;
+      if (q.projectId !== undefined) match.projectId = q.projectId;
+      if (q.excludeSources && q.excludeSources.length > 0) match.source = { $nin: q.excludeSources };
+      if (q.fromDay || q.toDay) {
+        match.day = {
+          ...(q.fromDay ? { $gte: q.fromDay } : {}),
+          ...(q.toDay ? { $lte: q.toDay } : {}),
+        };
+      }
+      const unitNames = usageDayUnitNames(q.units);
+      const group: Record<string, unknown> = { _id: '$day' };
+      for (const field of USAGE_DAY_COUNTERS) group[field] = { $sum: { $ifNull: [`$${field}`, 0] } };
+      unitNames.forEach((name, i) => {
+        group[`u${i}`] = { $sum: { $ifNull: [`$units.${name}`, 0] } };
+      });
+
+      const days = await db
+        .collection<IUsageDaily>(COLLECTIONS.usageDaily)
+        .aggregate<Record<string, unknown>>([{ $match: match }, { $group: group }, { $sort: { _id: 1 } }])
+        .toArray();
+      return days.map((d) => toUsageDayTotals(String(d._id), d, unitNames));
+    }
+
+    async forEachUsageDaily(
+      filter: {
+        service: string;
+        refKeys?: string[];
+        projectId?: string;
+        userId?: string;
+        agentKey?: string;
+        fromDay: string;
+        toDay: string;
+        limit: number;
+      },
+      visit: (row: IUsageDaily) => void,
+    ): Promise<{ truncated: boolean }> {
+      if (filter.refKeys && filter.refKeys.length === 0) return { truncated: false };
+      const query: Filter<IUsageDaily> = {
+        service: filter.service,
+        day: { $gte: filter.fromDay, $lte: filter.toDay },
+      };
+      if (filter.refKeys) query.refKey = { $in: filter.refKeys };
+      if (filter.projectId !== undefined) query.projectId = filter.projectId;
+      if (filter.userId !== undefined) query.userId = filter.userId;
+      if (filter.agentKey !== undefined) query.agentKey = filter.agentKey;
+
+      // A cursor, so the range is never held in memory. No index orders the
+      // service's rows by day alone, so the sort may spill on a large range.
+      const cursor = this.getTenantDb()
+        .collection<IUsageDaily>(COLLECTIONS.usageDaily)
+        .find(query)
+        .sort({ day: -1 })
+        .limit(filter.limit)
+        .allowDiskUse(true);
+      let count = 0;
+      for await (const row of cursor) {
+        visit({ ...row, _id: row._id?.toString() });
+        count += 1;
+      }
+      return { truncated: count >= filter.limit };
     }
   };
 }

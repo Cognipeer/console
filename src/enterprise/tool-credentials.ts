@@ -17,6 +17,12 @@
  * Never read a registered value at module scope: resolve it at call time.
  */
 import type { ITool, IToolAuthConfig } from '@/lib/database';
+import type { ConsoleIdentityCaller } from '@/lib/iam/consoleIdentity';
+
+/** What the call is for: `caller`, the VERIFIED identity of the run (an owner whose account is each person's own acts as that person). */
+export interface ManagedToolCallContext {
+  caller?: ConsoleIdentityCaller;
+}
 
 export interface ManagedToolCredential {
   /** Applied to the upstream request like a static credential: `token`, `header` or `basic`. */
@@ -29,9 +35,11 @@ export interface ManagedToolCredential {
  * Returns the credential for one upstream call of `tool`. It throws when the
  * tool is not one its owner manages, or when the account cannot be used (not
  * connected, revoked, needs to be connected again); the message is shown to
- * the caller and the model, so it says what to do and holds no secret.
+ * the caller and the model, so it says what to do and holds no secret. A
+ * person's own account that is missing throws `PersonalAccountRequiredError`
+ * (`@/enterprise/personal-accounts`).
  */
-export type ManagedToolCredentialResolver = (tool: ITool) => Promise<ManagedToolCredential>;
+export type ManagedToolCredentialResolver = (tool: ITool, context?: ManagedToolCallContext) => Promise<ManagedToolCredential>;
 
 let resolver: ManagedToolCredentialResolver | null = null;
 

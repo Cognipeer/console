@@ -187,8 +187,13 @@ describe('middleware: a portal host', () => {
   });
 
   it('has no other page: not the dashboard, not the login', async () => {
-    expect((await middleware(portalRequest('/dashboard/agents', { cookie: token }))).status).toBe(404);
+    expect((await middleware(portalRequest('/dashboard/settings', { cookie: token }))).status).toBe(404);
     expect((await middleware(portalRequest('/hr-desk/extra', { cookie: token }))).status).toBe(404);
+    // A section of a portal's page is that portal's (a portal keyed "dashboard" included), never the Console's.
+    const section = await middleware(portalRequest('/hr-desk/rooms', { cookie: token }));
+    expect(section.headers.get('x-middleware-rewrite')).toBe(`${PORTAL}/p/hr-desk/rooms`);
+    const lookalike = await middleware(portalRequest('/dashboard/agents', { cookie: token }));
+    expect(lookalike.headers.get('x-middleware-rewrite')).toBe(`${PORTAL}/p/dashboard/agents`);
   });
 
   it('leaves the Console host as it was', async () => {

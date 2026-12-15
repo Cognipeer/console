@@ -528,6 +528,38 @@ export function execRuleBounded(
   }
 }
 
+const TEST_SOURCE = '(() => { __regex.lastIndex = 0; return __regex.test(__text); })()';
+let testScript: vm.Script | undefined;
+
+/**
+ * Does `regex` match anywhere in `text`, within `timeoutMs`?
+ *
+ * The same interruptible context as `execRuleBounded`, for callers that only need a yes/no
+ * (an empty match counts, unlike in the sweep). A timeout is reported as `timedOut`, never
+ * as a match or a non-match.
+ */
+export function testRegexBounded(
+  regex: RegExp,
+  text: string,
+  timeoutMs: number,
+): { matched: boolean; timedOut: boolean } {
+  const { context } = sweep();
+  const ctx = context as Record<string, unknown>;
+  ctx.__regex = regex;
+  ctx.__text = text;
+  if (!testScript) testScript = new vm.Script(TEST_SOURCE);
+  try {
+    const matched = testScript.runInContext(context, { timeout: Math.max(1, Math.ceil(timeoutMs)) }) as boolean;
+    return { matched, timedOut: false };
+  } catch {
+    sweepContext = undefined;
+    return { matched: false, timedOut: true };
+  } finally {
+    ctx.__regex = undefined;
+    ctx.__text = undefined;
+  }
+}
+
 /**
  * Run a rule list over one string. Pure and synchronous; the only state it
  * touches is the compile cache.

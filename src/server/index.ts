@@ -1,6 +1,6 @@
 import './polyfills';
 import { createLogger } from '@/lib/core/logger';
-import { createServer } from './app';
+import { chooseBootMode } from './bootMode';
 import { ensureServerEnvLoaded } from './env';
 
 const logger = createLogger('server');
@@ -34,8 +34,21 @@ async function main() {
   const port = resolveListenPort();
   const host = resolveListenHost();
 
+  // A boot mode replaces the application: nothing of the application is loaded (hence the import below).
+  const boot = chooseBootMode(process.env);
+  if (boot.mode) {
+    logger.warn('Boot mode: the application does not start', { mode: boot.mode, flag: boot.flag });
+    const start = await boot.load();
+    await start({ host, port, dev });
+    return;
+  }
+
+  const { createServer } = await import('./app');
   const app = await createServer(dev);
   await app.listen({ host, port });
+  // Calls this console makes to its own routes can now stay in the process (see selfCall.ts).
+  const { markSelfListening } = await import('@/lib/core/selfCall');
+  markSelfListening(host, port);
 
   logger.info('Server listening', {
     dev,

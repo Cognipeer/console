@@ -16,6 +16,11 @@
  *  - Vertex Gemini: `candidatesTokenCount` leaves the thinking tokens out, but they
  *    are billed as output, so they are added to the completion count and stay the
  *    reasoning subset.
+ *
+ * An OpenAI-shaped proxy that passes Anthropic-style counts through is folded by the
+ * agent-sdk itself, never again here: a managed route declares its counting
+ * (`usageCounting`, handed to the SDK provider), otherwise the SDK adds the cache
+ * reads and writes when they exceed the prompt count.
  */
 
 import type { TokenUsage as NativeUsage } from '@cognipeer/agent-sdk';
@@ -128,6 +133,50 @@ export function floorOutputAtEstimate(
       outputTokens: estimatedOutputTokens,
       totalTokens: (usage.inputTokens ?? 0) + estimatedOutputTokens,
     },
+    estimated: true,
+  };
+}
+
+/** Whether the upstream's own usage carried each count: the SDK's `inputTokensReported` / `outputTokensReported`. */
+export interface ReportedCounts {
+  input?: boolean;
+  output?: boolean;
+}
+
+/**
+ * A managed (credit-charged) call's usage with the counts its upstream left out filled in, the prompt and the
+ * completion each on its own.
+ *
+ * - **Prompt:** missing when the upstream's usage carried no prompt count (`reported.input === false`; after the SDK's
+ *   mapping an unreported prompt can look like a measured one equal to its cache counts), or when it is 0 (a chat call
+ *   always has a prompt). It becomes the estimate of the prompt sent, at least the cache reads and writes the upstream
+ *   did report. A reported prompt (an explicit uncached 0 with cache counts included) is kept.
+ * - **Completion:** missing when the upstream's usage carried no completion count (`reported.output === false`), or,
+ *   with no flag (a driver that does not say), when it is 0 next to a missing prompt. It becomes the upstream's own
+ *   total minus its reported prompt when that total says more than the prompt, else the estimate of what was
+ *   generated. A reported 0 is kept.
+ *
+ * `estimated` is true whenever a count was filled; a usage with both counts reported is returned as it is.
+ */
+export function withEstimatedCounts(
+  usage: TokenUsage,
+  estimate: { inputTokens: () => number; outputTokens: () => number },
+  reported: ReportedCounts = {},
+): { usage: TokenUsage; estimated: boolean } {
+  const input = usage.inputTokens ?? 0;
+  const output = usage.outputTokens ?? 0;
+  const inputMissing = reported.input === false || input <= 0;
+  const outputMissing = reported.output === false || (reported.output === undefined && inputMissing && output <= 0);
+  if (!inputMissing && !outputMissing) return { usage, estimated: false };
+  const inputTokens = inputMissing
+    ? Math.max(estimate.inputTokens(), (usage.cachedInputTokens ?? 0) + (usage.cachedWriteTokens ?? 0))
+    : input;
+  // The SDK keeps the upstream's total as it came unless it recomputed it (prompt + completion), so a total above a
+  // reported prompt is the upstream's own word on the completion.
+  const fromTotal = !inputMissing ? (usage.totalTokens ?? 0) - input : 0;
+  const outputTokens = outputMissing ? (fromTotal > 0 ? fromTotal : estimate.outputTokens()) : output;
+  return {
+    usage: { ...usage, inputTokens, outputTokens, totalTokens: inputTokens + outputTokens },
     estimated: true,
   };
 }

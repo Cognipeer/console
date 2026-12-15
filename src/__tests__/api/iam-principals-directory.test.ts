@@ -280,7 +280,8 @@ describeForEachProvider('IAM directory API', (getDb) => {
       expect(asAdmin['Olivia Owner'].disable).toEqual({ allowed: false, reason: 'owner_immutable' });
       expect(asAdmin['Adam Admin'].delete).toEqual({ allowed: false, reason: 'self' });
       expect(asAdmin['Lena Ldap'].delete).toEqual({ allowed: false, reason: 'directory_managed' });
-      expect(asAdmin['Lena Ldap'].editProfile).toEqual({ allowed: false, reason: 'directory_managed' });
+      // (name and email are the directory's, but the department and cost centre are editable while no connection maps them)
+      expect(asAdmin['Lena Ldap'].editProfile).toEqual({ allowed: true });
       expect(asAdmin['Ivy Invitee'].copyInvitationLink).toEqual({ allowed: true });
       // someone who only reads the directory is offered nothing to change
       const asReader = (await list('type=user&limit=100', 'reader')).body.items;

@@ -60,7 +60,7 @@ export const agentChannelsSetupEn = {
           meta: 'About 10 minutes · You need permission to install apps in the Slack workspace',
         },
         teams: {
-          text: "You create your own bot in Azure. Microsoft sends the messages to Console's public address.",
+          text: "You create your own bot in Azure. Microsoft sends the messages to Cognipeer's public address.",
           meta: 'About 15 minutes · You need an Azure subscription and permission to upload apps to Teams',
           onPrem: 'On-premises, only the path /api/public/channels/teams/… has to be reachable from the internet.',
         },
@@ -122,7 +122,7 @@ export const agentChannelsSetupEn = {
     manifest: {
       title: 'Create the app from the manifest',
       check: 'Slack app created',
-      description: 'Console generates the manifest, so the name, permissions, events and Socket Mode are already set. You only paste it.',
+      description: 'Cognipeer generates the manifest, so the name, permissions, events and Socket Mode are already set. You only paste it.',
       steps: {
         open: 'Open {link} and choose **Create New App**, then **From a manifest**.',
         paste: 'Pick your workspace, choose the **JSON** tab and paste the manifest below.',
@@ -132,16 +132,16 @@ export const agentChannelsSetupEn = {
       copyLabel: 'Manifest (JSON)',
       download: 'Download JSON',
       names: 'This manifest creates the app {app} with the bot user {bot}.',
-      naming: 'Console takes both names from the channel name. Slack allows at most 35 characters for an app name, and a bot user name may only use lowercase letters, digits, `-`, `_` and `.` (for example, "Acme Asistan" becomes `acme-asistan`).',
+      naming: 'Cognipeer takes both names from the channel name. Slack allows at most 35 characters for an app name, and a bot user name may only use lowercase letters, digits, `-`, `_` and `.` (for example, "Acme Asistan" becomes `acme-asistan`).',
       tick: 'I created the app',
     },
     appToken: {
       title: 'Get the app-level token',
       check: 'App-level token created',
-      description: 'Console connects to Slack over Socket Mode, which needs an app-level token. It is not part of the manifest, so you create it in Slack.',
+      description: 'Cognipeer connects to Slack over Socket Mode, which needs an app-level token. It is not part of the manifest, so you create it in Slack.',
       steps: {
         open: 'In your Slack app, open **Basic Information** and scroll down to **App-Level Tokens**.',
-        generate: 'Click **Generate Token and Scopes**, give it a name (for example `console`) and add the scope `connections:write`.',
+        generate: 'Click **Generate Token and Scopes**, give it a name (for example `cognipeer`) and add the scope `connections:write`.',
         copy: 'Click **Generate** and copy the token that starts with `xapp-`. You paste it in step {step}.',
       },
       tick: 'I copied the token',
@@ -149,7 +149,7 @@ export const agentChannelsSetupEn = {
     install: {
       title: 'Install the app in your workspace',
       check: 'App installed in the workspace',
-      description: 'Installing the app creates the bot token that Console uses to post answers.',
+      description: 'Installing the app creates the bot token that Cognipeer uses to post answers.',
       steps: {
         install: 'Open **Install App** in the left menu, click **Install to Workspace** and then **Allow**.',
         copy: 'Open **OAuth & Permissions** and copy the **Bot User OAuth Token**. It starts with `xoxb-`.',
@@ -160,7 +160,7 @@ export const agentChannelsSetupEn = {
     credentials: {
       title: 'Paste the tokens and verify',
       check: 'Tokens verified',
-      description: 'Console checks both tokens with Slack and opens a Socket Mode connection to prove that it works.',
+      description: 'Cognipeer checks both tokens with Slack and opens a Socket Mode connection to prove that it works.',
       appToken: {
         label: 'App-level token',
         hint: 'Starts with xapp-. You created it in step {step}.',
@@ -197,16 +197,16 @@ export const agentChannelsSetupEn = {
       tick: 'I invited the bot',
     },
     done: {
-      sockets: 'Slack renews Socket Mode connections every few hours. Console keeps two connections open for each channel, so no message is missed.',
+      sockets: 'Slack renews Socket Mode connections every few hours. Cognipeer keeps two connections open for each channel, so no message is missed.',
     },
   },
 
   teams: {
-    intro: 'Create your own bot in Azure, then download the Teams app package from Console and upload it to Teams. Do each step in Azure or Teams, then tick it off here.',
+    intro: 'Create your own bot in Azure, then download the Teams app package from Cognipeer and upload it to Teams. Do each step in Azure or Teams, then tick it off here.',
     azureBot: {
       title: 'Create an Azure Bot',
       check: 'Azure Bot created',
-      description: 'The bot lives in your Azure subscription. Console is the brain behind it.',
+      description: 'The bot lives in your Azure subscription. Cognipeer is the brain behind it.',
       steps: {
         create: 'Open {link}, click **Create a resource**, search for **Azure Bot** and click **Create**.',
         type: 'Set **Type of App** to **Single Tenant** and **Creation type** to **Create new Microsoft App ID**.',
@@ -226,15 +226,15 @@ export const agentChannelsSetupEn = {
       },
       onPrem: 'On-premises: this address must be reachable from the internet over HTTPS. On your reverse proxy or WAF, it is enough to open the path {path}.',
       warnings: {
-        insecure: 'This address does not use HTTPS, and Azure only calls HTTPS addresses. Ask your administrator to set the public address of Console.',
-        local: 'This address cannot be reached from the internet, so Azure cannot call it. Ask your administrator to set the public address of Console.',
+        insecure: 'This address does not use HTTPS, and Azure only calls HTTPS addresses. Ask your administrator to set the public address of Cognipeer.',
+        local: 'This address cannot be reached from the internet, so Azure cannot call it. Ask your administrator to set the public address of Cognipeer.',
       },
       tick: 'I entered the endpoint',
     },
     credentials: {
       title: 'Copy the credentials and verify',
       check: 'Credentials verified',
-      description: 'Copy three values from Azure and paste them here. Console asks Azure for a token to prove that they work.',
+      description: 'Copy three values from Azure and paste them here. Cognipeer asks Azure for a token to prove that they work.',
       steps: {
         ids: 'On the **Configuration** page, copy **Microsoft App ID** and **App Tenant ID**.',
         secret: 'Click **Manage Password** next to the App ID (**Certificates & secrets**), then **New client secret** and **Add**.',
@@ -277,7 +277,7 @@ export const agentChannelsSetupEn = {
     firstMessage: {
       title: 'Check the connection',
       check: 'First message received',
-      description: 'Console proves that Azure can reach it, and waits for the first message from Teams.',
+      description: 'Cognipeer proves that Azure can reach it, and waits for the first message from Teams.',
       credentialsOk: 'Azure issued a token for the bot.',
       credentialsPending: 'Verify the credentials in step {step} first.',
       waiting: 'Waiting for the first message…',
@@ -285,7 +285,7 @@ export const agentChannelsSetupEn = {
       received: 'First message received',
       receivedAt: 'Received {time}',
       checkNow: 'Check now',
-      disabled: 'This channel is switched off, so Console ignores Teams messages. Switch it on from the channel page.',
+      disabled: 'This channel is switched off, so Cognipeer ignores Teams messages. Switch it on from the channel page.',
       troubleTitle: 'Nothing after a few minutes?',
       trouble: {
         endpoint: 'The messaging endpoint is entered in Azure (step {step}).',
@@ -296,7 +296,7 @@ export const agentChannelsSetupEn = {
     package: {
       title: 'Upload the app to Teams',
       check: 'App uploaded to Teams',
-      description: 'Teams shows your bot as an app. Console generates the package; you upload it.',
+      description: 'Teams shows your bot as an app. Cognipeer generates the package; you upload it.',
       download: 'Download the Teams package (.zip)',
       caption: 'The manifest and the icons. The app ID is the bot ID.',
       needsCredentials: 'Enter the credentials in step {step} first: the package carries the bot ID.',

@@ -39,7 +39,7 @@ const rest = {
   id: 'trg1', object: 'agent.trigger' as const, agent: 'report-bot', name: 'Digest', description: null, enabled: true,
   prompt: 'Summarise.', variables: { region: 'eu' },
   version: 2, class: 'deferred' as const, metadata: { team: 'ops' }, callback: { url: 'https://example.com/hook', signed: true },
-  response_format: { type: 'json_object' }, next_fire_at: null, last_fire_at: null, last_run_id: null, last_status: null, last_error: null,
+  response_format: { type: 'json_object' }, session: null, next_fire_at: null, last_fire_at: null, last_run_id: null, last_status: null, last_error: null,
   created_at: null, updated_at: null,
 };
 
@@ -323,6 +323,33 @@ describe('formFromTrigger', () => {
     // A type a newer server knows: the form falls back to manual rather than failing.
     const row = { ...rest, type: 'something-new' } as unknown as TriggerRow;
     expect(formFromTrigger(row, 'UTC').type).toBe('manual');
+  });
+});
+
+describe('session override', () => {
+  // The form only carries the override: the Session Rooms module (Enterprise) edits it.
+  it('a form without one sends no session; one that was set is sent as it is', () => {
+    const plain = triggerBodyFromForm(base(), [], null, now);
+    expect(plain.ok && 'session' in plain.body).toBe(false);
+    const override = { scope: 'key' as const, keyFrom: 'event.release.id', whenBusy: 'queue' as const };
+    const set = triggerBodyFromForm({ ...base(), session: override }, [], null, now);
+    expect(set.ok && set.body.session).toEqual(override);
+  });
+
+  it('an edit sends the session only when it changed; null hands it back to the agent', () => {
+    const row = { ...stored(), session: { scope: 'workspace' as const } };
+    const unchanged = triggerBodyFromForm(formFromTrigger(row, 'UTC'), [], row, now);
+    expect(unchanged.ok && 'session' in unchanged.body).toBe(false);
+    const cleared = triggerBodyFromForm({ ...formFromTrigger(row, 'UTC'), session: null }, [], row, now);
+    expect(cleared.ok && cleared.body.session).toBeNull();
+    const changed = triggerBodyFromForm({ ...formFromTrigger(row, 'UTC'), session: { scope: 'user' } }, [], row, now);
+    expect(changed.ok && changed.body.session).toEqual({ scope: 'user' });
+  });
+
+  it('a stored override fills the form untouched; none means the agent\'s setting', () => {
+    expect(formFromTrigger(stored(), 'UTC').session).toBeNull();
+    const row = { ...stored(), session: { scope: 'key' as const, keyFrom: 'metadata.release_id', whenBusy: 'steer' as const } };
+    expect(formFromTrigger(row, 'UTC').session).toEqual(row.session);
   });
 });
 

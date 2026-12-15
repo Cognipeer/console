@@ -57,8 +57,10 @@ import { executeMcpToolLocal } from '@/lib/services/mcp/mcpService';
 import { McpToolInputError, McpUpstreamError } from '@/lib/services/mcp/errors';
 import { stdioCallTool } from '@/lib/services/mcp/stdioRunner';
 import { mcpSandboxRunner } from '@/enterprise/registry';
+import { ensureSandboxInstance, resolveSandboxRunner } from '@/lib/services/mcp/sandboxHost';
 import { sealAuthConfig, sealStdioEnv } from '@/lib/services/mcp/secretVault';
 import { LOG_SECRET_MASK } from '@/lib/services/logRedaction';
+import { ALL_MCP_OPTIONS } from '../helpers/mcp-capabilities';
 
 const TENANT_DB_NAME = 'mcp_exec_hardening_tenant';
 const USER_ID = 'user-1';
@@ -543,6 +545,127 @@ describe('tools/call — only tools the server advertises', () => {
 
     await executeMcpToolLocal(server, 'listed_tool', {});
     expect(runner.callTool).toHaveBeenCalledTimes(1);
+  });
+
+  describe('a sandbox server saved while it is provisioned at create (PR #199 review 3)', () => {
+    /** A runner whose listing is held until released; it reports the server it lists for. */
+    const heldRunner = () => {
+      let release!: () => void;
+      const hold = new Promise<void>((resolve) => { release = resolve; });
+      let listing!: (serverId: string) => void;
+      const listed = new Promise<string>((resolve) => { listing = resolve; });
+      const runner = {
+        ensureRunning: vi.fn(async () => ({ instanceId: 'inst-held' })),
+        listTools: vi.fn(async (ref: { serverId: string }) => {
+          listing(ref.serverId);
+          await hold;
+          return [tool('provisioned_tool')];
+        }),
+        callTool: vi.fn(),
+        status: vi.fn(),
+        release: vi.fn(),
+      };
+      return { runner, release, listed };
+    };
+    const create = (name: string) => createMcpServer(TENANT_DB_NAME, TENANT_ID, USER_ID, PROJECT_ID, {
+      name,
+      sourceType: 'stdio',
+      stdioConfig: { runtime: 'npx', packageName: 'some-mcp-package@1.0.0', executionMode: 'sandbox' },
+      upstreamAuth: { type: 'none' },
+    } as Parameters<typeof createMcpServer>[4], undefined, ALL_MCP_OPTIONS);
+
+    it('a save of something else meanwhile is kept, and the listed tools are stored into it', async () => {
+      const previous = mcpSandboxRunner.current;
+      const { runner, release, listed } = heldRunner();
+      mcpSandboxRunner.current = runner as never;
+      try {
+        const creating = create('Provisioned, renamed');
+        const serverId = await listed;
+        const db = await tenantDb();
+        await db.updateMcpServer(serverId, { name: 'Renamed while provisioning' });
+        release();
+        await creating;
+        const stored = (await db.findMcpServerById(serverId))!;
+        expect(stored.name).toBe('Renamed while provisioning');
+        expect(stored.tools.map((t) => t.name)).toEqual(['provisioned_tool']);
+        // The instance the listing started stays recorded.
+        expect(stored.stdioConfig?.sandbox?.instanceId).toBe('inst-held');
+      } finally {
+        mcpSandboxRunner.current = previous;
+      }
+    });
+
+    it('a package changed meanwhile is kept, and the tools listed for the old one are not stored', async () => {
+      const previous = mcpSandboxRunner.current;
+      const { runner, release, listed } = heldRunner();
+      mcpSandboxRunner.current = runner as never;
+      try {
+        const creating = create('Provisioned, repackaged');
+        const serverId = await listed;
+        const db = await tenantDb();
+        const current = (await db.findMcpServerById(serverId))!;
+        await db.updateMcpServer(serverId, { stdioConfig: { ...current.stdioConfig!, packageName: 'other-mcp-package@2.0.0' } });
+        release();
+        await creating;
+        const stored = (await db.findMcpServerById(serverId))!;
+        expect(stored.stdioConfig?.packageName).toBe('other-mcp-package@2.0.0');
+        expect(stored.tools).toEqual([]);
+        expect(stored.lastError ?? null).toBeNull();
+      } finally {
+        mcpSandboxRunner.current = previous;
+      }
+    });
+  });
+
+  it('a sandbox that starts while the server is saved records its instance id on the saved server, keeping the save (PR #199 review 3)', async () => {
+    const previous = mcpSandboxRunner.current;
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => { release = resolve; });
+    let starting!: () => void;
+    const started = new Promise<void>((resolve) => { starting = resolve; });
+    const runner = {
+      ensureRunning: vi.fn(async () => {
+        starting();
+        await hold;
+        return { instanceId: 'inst-started-late' };
+      }),
+      listTools: vi.fn(async () => [tool('sandboxed_tool')]),
+      callTool: vi.fn(),
+      status: vi.fn(),
+      release: vi.fn(),
+    };
+    mcpSandboxRunner.current = runner as never;
+    try {
+      const server = await insertServer({
+        name: 'Sandbox Started Late',
+        key: 'sandbox-started-late',
+        sourceType: 'stdio',
+        stdioConfig: { runtime: 'npx', packageName: 'some-mcp-package@1.0.0', executionMode: 'sandbox' },
+        tools: [tool('sandboxed_tool')],
+      });
+      const serverId = String(server._id);
+      const { ref, runnerConfig } = await resolveSandboxRunner(server);
+      const ensuring = ensureSandboxInstance(server, runner as never, ref, runnerConfig);
+      await started;
+
+      // Saved while the sandbox starts: another package and a new name.
+      const db = await tenantDb();
+      const current = (await db.findMcpServerById(serverId))!;
+      await db.updateMcpServer(serverId, {
+        name: 'Saved while starting',
+        stdioConfig: { ...current.stdioConfig!, packageName: 'other-mcp-package@2.0.0' },
+      });
+      release();
+      await ensuring;
+
+      const stored = (await db.findMcpServerById(serverId))!;
+      expect(stored.name).toBe('Saved while starting');
+      expect(stored.stdioConfig?.packageName).toBe('other-mcp-package@2.0.0');
+      expect(stored.stdioConfig?.sandbox?.instanceId).toBe('inst-started-late');
+      expect(runnerConfig.instanceId).toBe('inst-started-late');
+    } finally {
+      mcpSandboxRunner.current = previous;
+    }
   });
 
   it('a server whose tool list was never discovered calls nothing until it is refreshed', async () => {

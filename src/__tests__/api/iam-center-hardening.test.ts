@@ -28,6 +28,8 @@ import { holdPreviewForTests, MAX_PRINCIPALS as MAX_PREVIEW_PRINCIPALS } from '@
 import { encodeCursor, MAX_AUDIT_OFFSET, MAX_DIRECTORY_OFFSET } from '@/server/api/plugins/iam-directory';
 import { enqueueAuditLog } from '@/server/api/plugin';
 import { iamApiPlugin } from '@/server/api/plugins/iam';
+import * as iamMessaging from '@/enterprise/iam-messaging';
+import * as iamPortal from '@/enterprise/iam-portal';
 import { createFastifyApiTestApp, parseJsonBody } from '../helpers/fastify-api';
 import { describeForEachProvider } from '../integration/db-parity.helper';
 
@@ -186,11 +188,31 @@ describeForEachProvider('IAM center hardening', (getDb) => {
       const raw = await create('admin', { name: 'Raw', enabled: true, cedar: `forbid(principal, action == Action::"agent.delete", resource == Agent::"${A.agentId}");` });
       expect(raw.status).toBe(400);
 
-      const compile = await call('POST', '/api/iam/policies/compile', A, 'reader', {
+      // The allow rule is saved with a warning in every build, for the reason that holds in it. Without portals and
+      // Slack / Teams (the community edition) nothing asks for `agent.invoke` at all. Where they exist (the enterprise
+      // edition registers their resolvers) those runtimes ask for it, and only their access lists grant it: the managed
+      // boundary forbids refuse everyone a list does not name, whatever an allow rule says (iam-portal-policies,
+      // iam-messaging-channel). Both answers are pinned here, whichever edition runs the test.
+      const compileInvoke = () => call('POST', '/api/iam/policies/compile', A, 'reader', {
         spec: permitSpec({ actions: ['agent.invoke'], resources: { resources: [{ type: 'agent', id: A.agentId }] } }),
       });
-      expect(compile.body.ok).toBe(true);
-      expect(compile.body.warnings.map((w: any) => w.code).sort()).toEqual(['not_enforced_actions', 'not_enforced_resources']);
+      const editions = [
+        { runtimes: false, warnings: ['not_enforced_actions', 'not_enforced_resources'] },
+        { runtimes: true, warnings: ['portal_access_list_grants'] },
+      ];
+      for (const edition of editions) {
+        const spies = [
+          vi.spyOn(iamPortal, 'hasIamPortalResolver').mockReturnValue(edition.runtimes),
+          vi.spyOn(iamMessaging, 'hasIamMessagingResolver').mockReturnValue(edition.runtimes),
+        ];
+        try {
+          const compile = await compileInvoke();
+          expect(compile.body.ok, JSON.stringify(edition)).toBe(true);
+          expect(compile.body.warnings.map((w: any) => w.code).sort(), JSON.stringify(edition)).toEqual(edition.warnings);
+        } finally {
+          for (const spy of spies) spy.mockRestore();
+        }
+      }
     });
 
     it('warns when a hand-written rule depends on the caller\'s address and the server trusts no proxy', async () => {

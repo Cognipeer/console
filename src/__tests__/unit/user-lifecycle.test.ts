@@ -18,8 +18,28 @@ const h = vi.hoisted(() => ({
   recordAuditLog: vi.fn(),
   invalidateUserAuthState: vi.fn(),
   invalidateApiTokenAuthCache: vi.fn(),
+  /** What the portal seat check and the admission around it do (see "enabling an account that takes a portal seat"). */
+  assertSeats: vi.fn(),
+  admitted: vi.fn(),
+  steps: [] as string[],
 }));
 
+vi.mock('@/lib/limits/admission', () => ({
+  withPortalAdmission: async (tenantId: string, work: (scope: { written: (undo: () => Promise<void>) => void }) => Promise<unknown>) => {
+    h.admitted(tenantId);
+    h.steps.push('admission opened');
+    try {
+      return await work({ written: () => undefined });
+    } finally {
+      h.steps.push('admission closed');
+    }
+  },
+}));
+vi.mock('@/lib/limits/seats', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/limits/seats')>()),
+  assertSeats: h.assertSeats,
+  noteSeatsAfterChange: vi.fn().mockResolvedValue(undefined),
+}));
 vi.mock('@/lib/database', () => ({
   runWithTenantScope: vi.fn(async (_name: string, fn: (db: unknown) => unknown) => fn(h.db)),
 }));
@@ -60,8 +80,10 @@ const member = { _id: 'u2', tenantId: 't1', role: 'user', email: 'u2@acme.test' 
 
 beforeEach(() => {
   vi.clearAllMocks();
+  h.steps.length = 0;
+  h.assertSeats.mockImplementation(async () => { h.steps.push('seat check'); });
   h.db.findUserById.mockResolvedValue(member);
-  h.db.updateUser.mockImplementation(async (_id: string, patch: object) => ({ ...member, ...patch }));
+  h.db.updateUser.mockImplementation(async (_id: string, patch: object) => { h.steps.push('write'); return { ...member, ...patch }; });
   h.db.listGroupMembersByUser.mockResolvedValue([]);
   h.db.listUserProjectsByUser.mockResolvedValue([]);
   h.recordAuditLog.mockResolvedValue(undefined);
@@ -132,6 +154,8 @@ describe('setUserStatus writes', () => {
       disabledReason: 'left the company',
     });
     expect(patch.disabledAt).toBeInstanceOf(Date);
+    // written only while the account is still active: a change another writer made in between is not written over
+    expect(h.db.updateUser.mock.calls[0][2]).toEqual({ status: 'active' });
     if (res.ok) expect(res.user.status).toBe('disabled');
   });
 
@@ -152,7 +176,7 @@ describe('setUserStatus writes', () => {
       disabledAt: null,
       disabledBy: null,
       disabledReason: null,
-    });
+    }, { status: 'disabled', disabledBy: 'admin-1', disabledAt: null });
   });
 
   it('is idempotent: same status returns the current user with no write, audit, cache or notify', async () => {
@@ -175,15 +199,106 @@ describe('setUserStatus writes', () => {
   });
 
   it('404s when the row vanishes between the read and the write', async () => {
+    // (the write is refused, the account is read again and is gone)
+    h.db.findUserById.mockResolvedValueOnce(member).mockResolvedValueOnce(null);
     h.db.updateUser.mockResolvedValue(null);
     const res = await setUserStatus({ ...base, status: 'disabled' });
     expect(res).toMatchObject({ ok: false, httpStatus: 404 });
     expect(h.invalidateUserAuthState).not.toHaveBeenCalled();
   });
 
+  it('reads the account again and judges it as it is now when its write is refused (someone else changed it)', async () => {
+    // an administrator disabled the account between this one's read and write
+    h.db.findUserById
+      .mockResolvedValueOnce(member)
+      .mockResolvedValueOnce({ ...member, status: 'disabled', disabledBy: 'admin-2', disabledAt: new Date('2026-11-01T00:00:00Z') });
+    h.db.updateUser.mockResolvedValueOnce(null);
+    const res = await setUserStatus({ ...base, status: 'disabled' });
+    expect(res).toMatchObject({ ok: true, changed: false });
+    expect(h.db.updateUser).toHaveBeenCalledTimes(1);
+    expect(h.recordAuditLog).not.toHaveBeenCalled();
+  });
+
+  it('gives up with an error, not a success, when the account keeps changing under every attempt', async () => {
+    h.db.updateUser.mockResolvedValue(null);
+    await expect(setUserStatus({ ...base, status: 'disabled' })).rejects.toThrow('changed by someone else');
+    expect(h.db.updateUser).toHaveBeenCalledTimes(3);
+    expect(h.invalidateUserAuthState).not.toHaveBeenCalled();
+  });
+
   it('lets a database error throw rather than reporting success', async () => {
     h.db.updateUser.mockRejectedValue(new Error('write failed'));
     await expect(setUserStatus({ ...base, status: 'disabled' })).rejects.toThrow('write failed');
+  });
+});
+
+describe('setUserStatus: accounts the platform disabled on its own, and conditional changes', () => {
+  const SYSTEM = 'system:inactivity';
+  const system = { type: 'system' as const, userId: SYSTEM };
+  const disabledAt = new Date('2026-09-01T00:00:00Z');
+  const bySystem = { ...member, kind: 'external', status: 'disabled', disabledBy: SYSTEM, disabledAt };
+
+  it('a person\'s disable of an account the system disabled takes the disable over (guarded by the disable it saw), and says so in the audit row', async () => {
+    h.db.findUserById.mockResolvedValue(bySystem);
+    const res = await setUserStatus({ ...base, status: 'disabled', reason: 'abuse' });
+    expect(res).toMatchObject({ ok: true, changed: true });
+    const [id, patch, guard] = h.db.updateUser.mock.calls[0];
+    expect(id).toBe('u2');
+    expect(patch).toMatchObject({ disabledBy: 'admin-1', disabledReason: 'abuse' });
+    expect(patch.disabledAt).toBeInstanceOf(Date);
+    expect(patch.status).toBeUndefined(); // it is disabled already: only who disabled it, when and why change
+    expect(guard).toEqual({ status: 'disabled', disabledBy: SYSTEM, disabledAt });
+    expect(h.recordAuditLog).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ event: 'user.disable', actorUserId: 'admin-1', metadata: expect.objectContaining({ reason: 'abuse', tookOverFrom: SYSTEM }) }),
+    );
+  });
+
+  it('the system repeating its own disable, or a person repeating a person\'s disable, writes nothing', async () => {
+    h.db.findUserById.mockResolvedValue(bySystem);
+    expect(await setUserStatus({ ...base, actor: system, status: 'disabled', reason: 'inactive' })).toMatchObject({ ok: true, changed: false });
+    h.db.findUserById.mockResolvedValue({ ...bySystem, disabledBy: 'admin-2' });
+    expect(await setUserStatus({ ...base, status: 'disabled' })).toMatchObject({ ok: true, changed: false });
+    expect(h.db.updateUser).not.toHaveBeenCalled();
+    expect(h.recordAuditLog).not.toHaveBeenCalled();
+  });
+
+  it('ifDisabled: enables only the disable it names, by who and (when given) when', async () => {
+    h.db.findUserById.mockResolvedValue(bySystem);
+    const ok = await setUserStatus({ ...base, actor: system, status: 'active', ifDisabled: { by: SYSTEM, at: disabledAt } });
+    expect(ok).toMatchObject({ ok: true, changed: true });
+    expect(h.db.updateUser).toHaveBeenCalledWith('u2', expect.objectContaining({ status: 'active', disabledBy: null }), { status: 'disabled', disabledBy: SYSTEM, disabledAt });
+
+    h.db.updateUser.mockClear();
+    // an administrator disabled it (not the system's disable any more) ...
+    h.db.findUserById.mockResolvedValue({ ...bySystem, disabledBy: 'admin-2' });
+    expect(await setUserStatus({ ...base, actor: system, status: 'active', ifDisabled: { by: SYSTEM, at: disabledAt } })).toMatchObject({ ok: true, changed: false });
+    // ... or it is the system's disable of another moment
+    h.db.findUserById.mockResolvedValue({ ...bySystem, disabledAt: new Date('2026-10-01T00:00:00Z') });
+    expect(await setUserStatus({ ...base, actor: system, status: 'active', ifDisabled: { by: SYSTEM, at: disabledAt } })).toMatchObject({ ok: true, changed: false });
+    // without `at`, any disable of the system's will do
+    h.db.findUserById.mockResolvedValue({ ...bySystem, disabledAt: new Date('2026-10-01T00:00:00Z') });
+    expect(await setUserStatus({ ...base, actor: system, status: 'active', ifDisabled: { by: SYSTEM } })).toMatchObject({ ok: true, changed: true });
+    expect(h.db.updateUser).toHaveBeenCalledTimes(1);
+  });
+
+  it('ifInactiveSince: disables an external account unseen since then, guarded by it, and leaves a person seen since alone', async () => {
+    const cutoff = new Date('2026-08-22T00:00:00Z');
+    h.db.findUserById.mockResolvedValue({ ...member, kind: 'external', lastSeenAt: new Date('2026-06-01T00:00:00Z') });
+    const done = await setUserStatus({ ...base, actor: system, status: 'disabled', reason: 'inactive', ifInactiveSince: cutoff });
+    expect(done).toMatchObject({ ok: true, changed: true });
+    expect(h.db.updateUser.mock.calls[0][2]).toEqual({ status: 'active', kind: 'external', lastSeenBefore: cutoff });
+
+    h.db.updateUser.mockClear();
+    h.db.findUserById.mockResolvedValue({ ...member, kind: 'external', lastSeenAt: new Date('2026-11-19T00:00:00Z') });
+    expect(await setUserStatus({ ...base, actor: system, status: 'disabled', ifInactiveSince: cutoff })).toMatchObject({ ok: true, changed: false });
+    // no last-seen time: counted from when the account was made
+    h.db.findUserById.mockResolvedValue({ ...member, kind: 'external', createdAt: new Date('2026-11-01T00:00:00Z') });
+    expect(await setUserStatus({ ...base, actor: system, status: 'disabled', ifInactiveSince: cutoff })).toMatchObject({ ok: true, changed: false });
+    // a member is never disabled by the inactivity rule
+    h.db.findUserById.mockResolvedValue({ ...member, lastSeenAt: new Date('2026-01-01T00:00:00Z') });
+    expect(await setUserStatus({ ...base, actor: system, status: 'disabled', ifInactiveSince: cutoff })).toMatchObject({ ok: true, changed: false });
+    expect(h.db.updateUser).not.toHaveBeenCalled();
   });
 });
 
@@ -318,9 +433,11 @@ describe('revokeUserApiTokens', () => {
     h.db.deleteApiToken.mockRejectedValueOnce(new Error('boom')).mockResolvedValueOnce(true);
     await expect(revokeUserApiTokens('tenant_acme', 'u2')).resolves.toEqual({ revoked: 1, failed: 1, revokedIds: ['b'] });
     expect(h.invalidateApiTokenAuthCache).toHaveBeenCalledWith('hash-b');
-    // (only the token that was deleted loses its delegation)
-    expect(h.db.iamDocDelete).toHaveBeenCalledTimes(1);
+    // (only the token that was deleted loses its delegation and its trusted workloads)
+    expect(h.db.iamDocDelete).toHaveBeenCalledTimes(2);
     expect(h.db.iamDocDelete).toHaveBeenCalledWith('iam_delegations', 'b');
+    expect(h.db.iamDocDelete).toHaveBeenCalledWith('iam_meta', 'workload_trust:b');
+    expect(h.db.iamDocDelete).not.toHaveBeenCalledWith('iam_meta', 'workload_trust:a');
   });
 
   it('a user with no tokens is a no-op', async () => {
@@ -416,6 +533,55 @@ describe('cleanupDeletedUser', () => {
     h.db.listGroupMembersByUser.mockRejectedValue(new Error('db down'));
     await expect(cleanupDeletedUser('tenant_acme', 'u2')).resolves.toMatchObject({ removedGroupMemberships: 0 });
     expect(h.invalidateUserAuthState).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('setUserStatus: enabling an account that takes a portal seat', () => {
+  const disabled = (patch: Record<string, unknown>) => ({ ...member, status: 'disabled', disabledBy: 'admin-9', disabledAt: new Date('2026-11-01T00:00:00Z'), ...patch });
+
+  it('checks the portal seat and writes inside ONE admission of the workspace, the check before the write', async () => {
+    h.db.findUserById.mockResolvedValue(disabled({ role: 'portal_user' }));
+    const res = await setUserStatus({ ...base, status: 'active' });
+    expect(res).toMatchObject({ ok: true, changed: true });
+    expect(h.admitted).toHaveBeenCalledWith('t1');
+    expect(h.assertSeats).toHaveBeenCalledWith(expect.objectContaining({ tenantId: 't1', kind: 'portal', source: { type: 'user', id: 'admin-1' } }));
+    expect(h.steps.slice(0, 4)).toEqual(['admission opened', 'seat check', 'write', 'admission closed']);
+  });
+
+  it('does the same for an external person (the sign-in of a returning one: the system is the actor)', async () => {
+    h.db.findUserById.mockResolvedValue(disabled({ kind: 'external', canLogin: false, disabledBy: 'system:inactivity' }));
+    const res = await setUserStatus({ ...base, actor: { type: 'system', userId: 'system:inactivity' }, status: 'active' });
+    expect(res).toMatchObject({ ok: true, changed: true });
+    expect(h.assertSeats).toHaveBeenCalledWith(expect.objectContaining({ kind: 'portal', source: { type: 'portal', id: 'system:inactivity' } }));
+    expect(h.steps.slice(0, 4)).toEqual(['admission opened', 'seat check', 'write', 'admission closed']);
+  });
+
+  it('writes nothing when the ceiling refuses, and the refusal reaches the caller', async () => {
+    h.db.findUserById.mockResolvedValue(disabled({ role: 'portal_user' }));
+    const refusal = Object.assign(new Error('All 3 portal seats are in use.'), { name: 'PlanLimitError', code: 'seat_limit_reached' });
+    h.assertSeats.mockRejectedValue(refusal);
+    await expect(setUserStatus({ ...base, status: 'active' })).rejects.toBe(refusal);
+    expect(h.db.updateUser).not.toHaveBeenCalled();
+    expect(h.steps).toEqual(['admission opened', 'admission closed']);
+  });
+
+  it('asks no admission and no portal seat for a console member, a service account, or a disable', async () => {
+    h.db.findUserById.mockResolvedValue(disabled({ role: 'user' }));
+    expect(await setUserStatus({ ...base, status: 'active' })).toMatchObject({ ok: true, changed: true });
+    h.db.findUserById.mockResolvedValue(disabled({ role: 'user', canLogin: false }));
+    expect(await setUserStatus({ ...base, status: 'active' })).toMatchObject({ ok: true, changed: true });
+    h.db.findUserById.mockResolvedValue({ ...member, role: 'portal_user' });
+    expect(await setUserStatus({ ...base, status: 'disabled' })).toMatchObject({ ok: true, changed: true });
+    expect(h.admitted).not.toHaveBeenCalled();
+    expect(h.assertSeats).not.toHaveBeenCalled();
+  });
+
+  it('checks the seat again for the write of each new attempt when the account changed under it', async () => {
+    h.db.findUserById.mockResolvedValue(disabled({ role: 'portal_user' }));
+    h.db.updateUser.mockResolvedValueOnce(null).mockImplementation(async (_id: string, patch: object) => ({ ...member, ...patch }));
+    expect(await setUserStatus({ ...base, status: 'active' })).toMatchObject({ ok: true, changed: true });
+    expect(h.assertSeats).toHaveBeenCalledTimes(2);
+    expect(h.admitted).toHaveBeenCalledTimes(2);
   });
 });
 

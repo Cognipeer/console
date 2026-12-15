@@ -1,9 +1,11 @@
 'use client';
 
 /**
- * Where the agent's client tools are offered — one switch per surface, all on
- * by default. The list under the switches is the whole truth: no other surface
- * ever gets them.
+ * Where the agent's client tools are offered — one switch per surface the agent
+ * decides, all on by default. A page that embeds a portal is not one of them: the
+ * portal's administrator decides that per agent (the portal's Agents tab), since only
+ * the portal knows what its page runs. The list under the switches is the whole
+ * truth: no other surface ever gets them.
  */
 
 import { Stack, Switch, Text } from '@mantine/core';
@@ -16,15 +18,19 @@ export interface ClientToolsSurfacesProps {
     onChange: (next: IAgentClientToolSurfaces | undefined) => void;
 }
 
-const SURFACES = ['api', 'playground', 'portal'] as const;
+const SURFACES = ['api', 'playground'] as const;
 
-/** Only a surface switched OFF is stored; none off = no object at all. */
+/**
+ * Only a surface switched OFF is stored; none off = no object at all. A field the agent no longer has (`portal`, now
+ * the portal's) is not carried over.
+ */
 export function setSurface(
     value: IAgentClientToolSurfaces | undefined,
     surface: (typeof SURFACES)[number],
     on: boolean,
 ): IAgentClientToolSurfaces | undefined {
-    const next: IAgentClientToolSurfaces = { ...(value ?? {}) };
+    const next: IAgentClientToolSurfaces = {};
+    for (const known of SURFACES) if (value?.[known] === false) next[known] = false;
     if (on) delete next[surface];
     else next[surface] = false;
     return Object.keys(next).length > 0 ? next : undefined;
@@ -44,6 +50,7 @@ export default function ClientToolsSurfaces({ value, onChange }: ClientToolsSurf
                         onChange={(event) => onChange(setSurface(value, surface, event.currentTarget.checked))}
                     />
                 ))}
+                <Text size="xs" c="dimmed" data-testid="client-tools-portal-note">{t('surfacePortalNote')}</Text>
                 <Text size="xs" c="dimmed">{t('surfacesNever')}</Text>
             </Stack>
         </ConfigBlock>

@@ -18,6 +18,7 @@ import { MongoDBProvider } from '@/lib/database/mongodb.provider';
 import { SQLiteProvider } from '@/lib/database/sqlite.provider';
 import { keyPrefixUpperBound, normalizeFolderPrefix, walkFileEntries, type FileKeyProbe } from '@/lib/database/fileEntryWalk';
 import { describeForEachProvider } from './db-parity.helper';
+import { createConversationWithMessages } from '../helpers/conversationMessages';
 
 const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 4));
 
@@ -186,8 +187,8 @@ describeForEachProvider('Bucket folders and the session list', (getDb) => {
   // ── The session list ──────────────────────────────────────────────────
 
   const conversation = async (agentKey: string, overrides: Record<string, unknown> = {}) => {
-    const created = await getDb().createAgentConversation({
-      tenantId, projectId, agentKey, title: `${agentKey} chat`, messages: [], createdBy: 'u1', metadata: { source: 'api' }, ...overrides,
+    const created = await createConversationWithMessages(getDb(), {
+      tenantId, projectId, agentKey, title: `${agentKey} chat`, createdBy: 'u1', metadata: { source: 'api' }, ...overrides,
     } as never);
     await tick();
     return created;
@@ -200,7 +201,7 @@ describeForEachProvider('Bucket folders and the session list', (getDb) => {
     const a = await conversation('bot-a', { messages: [message('user', 'hi'), message('assistant', 'hello')] });
     const b = await conversation('bot-b');
     const c = await conversation('bot-a', { runtimeStatus: 'requires_action', budget: { maxCostUsd: 2, onReach: 'pause' }, spentUsd: 0.5, lastEventSeq: 7 });
-    await db.createAgentConversation({ tenantId, projectId: 'proj-2', agentKey: 'bot-a', title: 'elsewhere', messages: [], createdBy: 'u1' });
+    await db.createAgentConversation({ tenantId, projectId: 'proj-2', agentKey: 'bot-a', title: 'elsewhere', createdBy: 'u1' });
 
     const rows = await db.listAgentConversationPage({ projectId, limit: 10 });
     expect(ids(rows)).toEqual(ids([c, b, a]));

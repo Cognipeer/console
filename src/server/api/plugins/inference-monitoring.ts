@@ -4,11 +4,13 @@ import { createLogger } from '@/lib/core/logger';
 import { InferenceMonitoringService, InferenceServerDisabledError } from '@/lib/services/inferenceMonitoring';
 import { normalizeBaseUrl, sanitizeServer } from '@/lib/services/inferenceMonitoring/utils';
 import { parseDashboardDateFilterFromSearchParams } from '@/lib/utils/dashboardDateFilter';
+import { parseDateQueryRange } from '@/lib/utils/dateQueryParam';
 import {
   readJsonBody,
   requireSessionContext,
   withApiRequestContext,
 } from '../fastify-utils';
+import { queryLimit } from '../utils/pagingQuery';
 
 const logger = createLogger('api:inference-monitoring');
 const SUPPORTED_TYPES: Array<IInferenceServer['type']> = ['vllm', 'llamacpp'];
@@ -226,13 +228,15 @@ export const inferenceMonitoringApiPlugin: FastifyPluginAsync = async (app) => {
 
       const searchParams = new URLSearchParams(request.query as Record<string, string>);
       const filter = parseDashboardDateFilterFromSearchParams(searchParams);
+      const range = parseDateQueryRange({ from: searchParams.get('from'), to: searchParams.get('to') });
+      if ('error' in range) return reply.code(400).send({ error: range.error });
       const metrics = await InferenceMonitoringService.getMetrics(
         session.tenantDbName,
         serverKey,
         {
-          from: searchParams.get('from') || filter.from?.toISOString(),
-          limit: searchParams.get('limit') ? Number.parseInt(searchParams.get('limit')!, 10) : 500,
-          to: searchParams.get('to') || filter.to?.toISOString(),
+          from: range.from ?? filter.from?.toISOString(),
+          limit: queryLimit(searchParams.get('limit'), 500),
+          to: range.to ?? filter.to?.toISOString(),
         },
       );
 

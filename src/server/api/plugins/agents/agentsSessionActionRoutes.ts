@@ -40,7 +40,7 @@ import {
   openLazySseStream,
 } from '../../sseWire';
 import {
-  isOwnedAgent,
+  flowOwnerOf,
 } from '@/lib/utils/ownedAgents';
 import {
   getFlowsHost,
@@ -170,10 +170,11 @@ export function registerAgentsSessionActionRoutes(app: FastifyInstance): void {
       }
       if (outcome.kind === 'resumed') {
         // A flow step waiting on this agent's answer continues now (the sweeper would find it within a minute).
-        if (isOwnedAgent(scoped.agent)) {
+        const flowOwner = flowOwnerOf(scoped.agent);
+        if (flowOwner) {
           await getFlowsHost()?.wakeAgentActionWaits(
             { tenantDbName: scoped.session.tenantDbName, tenantId: scoped.session.tenantId, projectId: scoped.projectId },
-            { flowId: scoped.agent.owner.flowId, sessionId: conversationId },
+            { flowId: flowOwner.flowId, sessionId: conversationId },
           ).catch((error) => logger.warn('Could not wake the flow run waiting on the agent', { error: error instanceof Error ? error.message : String(error) }));
         }
         if (wantsStream) {

@@ -3,7 +3,10 @@
  */
 
 import type { IToolAction, IToolAuthConfig, ToolSourceType, ToolStatus } from '@/lib/database';
+import type { ConsoleIdentityCaller } from '@/lib/iam/consoleIdentity';
+import type { ToolConversationFiles } from '@/enterprise/tool-actions';
 import type { SpecFormatHint } from '@/lib/services/specImport';
+import type { ToolDefinitionReviewView } from './toolDefinitionTrust';
 
 // ── View types ──────────────────────────────────────────────────────────
 
@@ -21,8 +24,15 @@ export interface ToolView {
   mcpEndpoint?: string;
   mcpTransport?: string;
   metadata?: Record<string, unknown>;
+  /** How the tool signs in upstream, when it does (no secret): the agent builder reads whether a tool acts as someone. */
+  upstreamAuthType?: string;
   /** Set when another module owns the tool; it is then read-only through the Tools API. */
   managedBy?: { kind: 'connector'; id: string };
+  /**
+   * The actions of an MCP tool that wait for approval, and the ones a reviewer rejected. Present for a reviewed tool
+   * only (`buildToolDefinitionReviewView`).
+   */
+  definitionReview?: ToolDefinitionReviewView;
   createdBy: string;
   updatedBy?: string;
   createdAt?: Date;
@@ -97,6 +107,8 @@ export interface UpdateToolInput {
   status?: string;
   /** Opt-in policy for caller-supplied runtime header passthrough (null clears). */
   runtimeHeaders?: { allow?: boolean; allowedNames?: string[] } | null;
+  /** Trust the MCP server's own read-only hints (type `mcp` tools). Turning it on needs admin (the route checks). */
+  trustServerHints?: boolean;
 }
 
 export interface ExecuteToolActionResult {
@@ -112,6 +124,18 @@ export interface ExecuteToolActionOptions {
    * tool), so the caller's request log scrubs them like a static credential.
    */
   onSecrets?: (values: string[]) => void;
+  /**
+   * The VERIFIED identity the call is made for (the run's, or the signed-in
+   * person's): a connector-managed tool whose account is each person's own
+   * acts as that person. Never taken from a request body or the model.
+   */
+  caller?: ConsoleIdentityCaller;
+  /**
+   * The files of the agent conversation the call runs in: a connector action
+   * may store a file into it (an attachment it fetched) and read the files its
+   * arguments name. Absent outside a conversation.
+   */
+  conversationFiles?: ToolConversationFiles;
 }
 
 /**

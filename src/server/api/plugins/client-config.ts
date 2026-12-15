@@ -24,6 +24,7 @@ import {
   readJsonBody,
   withClientApiRequestContext,
 } from '../fastify-utils';
+import { queryLimit, querySkip } from '../utils/pagingQuery';
 import { sendRouteError } from '../routeErrors';
 import { authz } from '@/lib/iam/routeAuthz';
 
@@ -350,9 +351,9 @@ export const clientConfigApiPlugin: FastifyPluginAsync = async (app) => {
       const ctx = await getApiTokenContextForRequest(request);
       const { key } = request.params as { key: string };
       const query = (request.query ?? {}) as { limit?: string; skip?: string };
-      const limit = Math.min(Number.parseInt(query.limit ?? '50', 10), 100);
-      const skip = Number.parseInt(query.skip ?? '0', 10);
-      const logs = await listConfigAuditLogs(ctx.tenantDbName, ctx.tenantId, key, {
+      const limit = queryLimit(query.limit, 50, 100);
+      const skip = querySkip(query.skip);
+      const logs = await listConfigAuditLogs(ctx.tenantDbName, ctx.tenantId, ctx.projectId, key, {
         limit,
         skip,
       });

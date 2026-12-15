@@ -215,7 +215,10 @@ describe('the model forms', () => {
   });
 
   it('the edit form sends a cleared "Default max tokens" as null, so the key is removed', () => {
-    expect(edit).toContain('maxTokens: numberSettingOrNull(values.settings.maxTokens)');
+    // The update body (whole form or the Limits section alone) is built in one place.
+    const updateBody = read('src/components/models/modelUpdateBody.ts');
+    expect(updateBody.match(/maxTokens: numberSettingOrNull\(values\.settings\.maxTokens\)/g)?.length).toBe(2);
+    expect(edit).toContain('buildModelUpdate(section ?? \'all\'');
   });
 
   it('the update APIs read null as "remove the key" (what the edit form relies on)', () => {

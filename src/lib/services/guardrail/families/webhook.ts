@@ -42,6 +42,7 @@
 import crypto from 'node:crypto';
 
 import { createLogger } from '@/lib/core/logger';
+import { getConfig } from '@/lib/core/config';
 import { safeFetch } from '@/lib/security/outboundFetch';
 
 import {
@@ -148,7 +149,85 @@ export const WEBHOOK_CODES = {
   /** The remote returned a non-allow decision but no findings — see
    *  `parseVerdictBody`. */
   verdict: 'webhook_verdict',
+  /** The policy names a stored credential that is not approved for its URL
+   *  (`isWebhookCredentialBindingSealed`). Never dialled, and not the
+   *  endpoint's fault, so it never counts against the circuit breaker. */
+  credentialUnapproved: 'webhook_credential_unapproved',
 } as const;
+
+// ── Credential approval ─────────────────────────────────────────────────────
+/**
+ * `credentialProviderKey` and `signingSecretRef` name provider records, and
+ * deciding where their secrets go belongs to Providers administrators, not to
+ * guardrail writers. So a policy that names one is used only with
+ * `credentialSeal`: an HMAC over the URL and both references, keyed per tenant,
+ * which the guardrail write path computes when a Providers admin saves the
+ * policy. The run checks it before resolving either secret: a changed URL or
+ * reference, a row saved before approvals existed, or a value typed into a
+ * request does not verify, and the policy degrades with
+ * `webhook_credential_unapproved` without dialling.
+ */
+const CREDENTIAL_SEAL_LABEL = 'guardrail-webhook-credential-seal:v1';
+
+type CredentialBindingFields = {
+  url?: unknown;
+  credentialProviderKey?: unknown;
+  signingSecretRef?: unknown;
+  credentialSeal?: unknown;
+};
+
+/**
+ * What a seal covers, read exactly as `runWebhookPolicy` reads it (the trimmed
+ * URL, each reference as given), or null when the policy names no stored
+ * credential and so needs no seal.
+ */
+export function webhookCredentialBinding(policy: CredentialBindingFields): string | null {
+  const bearer = policy.credentialProviderKey ? String(policy.credentialProviderKey) : '';
+  const signing = policy.signingSecretRef ? String(policy.signingSecretRef) : '';
+  if (!bearer && !signing) return null;
+  const url = typeof policy.url === 'string' ? policy.url.trim() : '';
+  return JSON.stringify([url, bearer, signing]);
+}
+
+/** The same precedence as `encryptObject`: the JWT secret only outside production. */
+function credentialSealSecret(): string | undefined {
+  const cfg = getConfig();
+  const secret = cfg.nodeEnv === 'production'
+    ? cfg.auth.providerEncryptionSecret
+    : cfg.auth.providerEncryptionSecret || cfg.auth.jwtSecret;
+  return secret || undefined;
+}
+
+function computeCredentialSeal(secret: string, tenantId: string, binding: string): string {
+  const key = Buffer.from(crypto.hkdfSync('sha256', secret, CREDENTIAL_SEAL_LABEL, tenantId, 32));
+  return crypto.createHmac('sha256', key).update(binding).digest('hex');
+}
+
+/**
+ * The seal approving the policy's current URL and references in `tenantId`, or
+ * undefined when it names no stored credential. Only for a caller who may decide
+ * where provider credentials go. Throws when no encryption secret is configured.
+ */
+export function sealWebhookCredentialBinding(policy: CredentialBindingFields, tenantId: string): string | undefined {
+  const binding = webhookCredentialBinding(policy);
+  if (binding === null) return undefined;
+  const secret = credentialSealSecret();
+  if (!secret) throw new Error('Encryption secret is not configured. Set PROVIDER_ENCRYPTION_SECRET.');
+  return computeCredentialSeal(secret, tenantId, binding);
+}
+
+/** Whether `policy.credentialSeal` approves the policy's current URL and references in `tenantId`. */
+export function isWebhookCredentialBindingSealed(policy: CredentialBindingFields, tenantId: string): boolean {
+  const binding = webhookCredentialBinding(policy);
+  const seal: unknown = policy.credentialSeal;
+  if (binding === null || typeof seal !== 'string' || !/^[0-9a-f]{64}$/.test(seal)) return false;
+  const secret = credentialSealSecret();
+  if (!secret) return false;
+  return crypto.timingSafeEqual(
+    Buffer.from(seal, 'hex'),
+    Buffer.from(computeCredentialSeal(secret, tenantId, binding), 'hex'),
+  );
+}
 
 /**
  * ONE sentence for every abandonment — today only the caller walking away, but
@@ -918,6 +997,18 @@ export async function runWebhookPolicy(ctx: WebhookFamilyRunInput): Promise<Fami
     return fail(WEBHOOK_CODES.insecureUrl, 'Guardrail webhook URL must be an https:// endpoint.');
   }
 
+  // A stored credential is used only for the URL it was approved for. Checked
+  // before the circuit and before either `resolveProviderSecret` call below, so
+  // an unapproved policy neither resolves a secret nor dials.
+  const credentialBound = webhookCredentialBinding(cfg) !== null;
+  if (credentialBound && !isWebhookCredentialBindingSealed(cfg, ctx.scope.tenantId)) {
+    return fail(
+      WEBHOOK_CODES.credentialUnapproved,
+      'The stored credential this guardrail webhook names is not approved for its URL. '
+        + 'A Providers administrator approves it by saving the policy with "approveCredential": true.',
+    );
+  }
+
   const now = Date.now();
   const key = circuitKey(ctx.scope.tenantId, url);
   const permit = takeCircuitPermit(key, now);
@@ -1066,7 +1157,11 @@ export async function runWebhookPolicy(ctx: WebhookFamilyRunInput): Promise<Fami
         // Belt and braces: our controller covers the body read below, safeFetch's
         // own timer covers the redirect loop it runs internally, and without this
         // it would default to the 30s outbound timeout.
-        { timeoutMs: remaining },
+        //
+        // The approval covers the URL, not wherever it points next (another path
+        // of the same origin included), so a policy that sends a stored
+        // credential gets the 3xx back instead of following it.
+        { timeoutMs: remaining, ...(credentialBound ? { followRedirects: false } : {}) },
       );
 
       // A verdict is a synchronous answer. 201/202/204 are not answers, and
@@ -1077,7 +1172,10 @@ export async function runWebhookPolicy(ctx: WebhookFamilyRunInput): Promise<Fami
         // Drain so the socket returns to the pool instead of being torn down.
         await response.body?.cancel().catch(() => undefined);
         lastCode = WEBHOOK_CODES.status;
-        lastMessage = `The guardrail webhook answered with HTTP ${response.status}.`;
+        lastMessage = credentialBound && response.status >= 300 && response.status < 400
+          ? `The guardrail webhook answered with a redirect (HTTP ${response.status}). A webhook policy that sends a `
+            + 'stored credential does not follow redirects: set its URL to the final address.'
+          : `The guardrail webhook answered with HTTP ${response.status}.`;
         if (retryable && attempt < attempts - 1) continue;
         recordCircuitFailure(key, threshold, cooldownMs, Date.now());
         return fail(lastCode, lastMessage);

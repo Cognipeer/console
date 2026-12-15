@@ -72,7 +72,7 @@ export function ProjectMixin<TBase extends Constructor<SQLiteProviderBase>>(Base
 
     async listProjects(tenantId: string): Promise<IProject[]> {
       const db = this.getTenantDb();
-      const rows = db.prepare(`SELECT * FROM ${TABLES.projects} WHERE tenantId = @tenantId ORDER BY createdAt DESC`)
+      const rows = db.prepare(`SELECT * FROM ${TABLES.projects} WHERE tenantId = @tenantId ORDER BY createdAt DESC, rowid DESC`)
         .all({ tenantId }) as SqliteRow[];
       return rows.map((r) => this.mapProjectRow(r));
     }

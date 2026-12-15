@@ -62,6 +62,12 @@ export interface CacheProvider {
   releaseLock(key: string, token: string): Promise<void>;
 
   /**
+   * Renew a lock the owner token still holds: its TTL starts again from now. False when the token no longer holds it
+   * (it expired, or another owner took it); nothing changes then.
+   */
+  extendLock(key: string, token: string, ttlSeconds: number): Promise<boolean>;
+
+  /**
    * OPTIONAL (redis only): one GCRA step with a 1-minute burst, atomically.
    * `limitPerMinute` > 0. Memory/null providers do not implement it.
    */

@@ -57,7 +57,7 @@ export const agentChannelsSetupTr: typeof agentChannelsSetupEn = {
           meta: 'Yaklaşık 10 dakika · Slack çalışma alanında uygulama yükleme yetkisi gerekir',
         },
         teams: {
-          text: "Azure'da kendi botunuzu oluşturursunuz. Microsoft mesajları Console'un herkese açık adresine gönderir.",
+          text: "Azure'da kendi botunuzu oluşturursunuz. Microsoft mesajları Cognipeer'in herkese açık adresine gönderir.",
           meta: "Yaklaşık 15 dakika · Azure aboneliği ve Teams'e uygulama yükleme yetkisi gerekir",
           onPrem: 'Kurulumda (on-prem) yalnızca /api/public/channels/teams/… yolunun internetten erişilebilir olması gerekir.',
         },
@@ -119,7 +119,7 @@ export const agentChannelsSetupTr: typeof agentChannelsSetupEn = {
     manifest: {
       title: 'Uygulamayı manifestten oluşturun',
       check: 'Slack uygulaması oluşturuldu',
-      description: 'Manifesti Console üretir: ad, izinler, olaylar ve Socket Mode hazırdır. Siz yalnızca yapıştırırsınız.',
+      description: 'Manifesti Cognipeer üretir: ad, izinler, olaylar ve Socket Mode hazırdır. Siz yalnızca yapıştırırsınız.',
       steps: {
         open: '{link} adresini açın; **Create New App**, ardından **From a manifest** seçin.',
         paste: 'Çalışma alanınızı seçin, **JSON** sekmesine geçin ve aşağıdaki manifesti yapıştırın.',
@@ -135,10 +135,10 @@ export const agentChannelsSetupTr: typeof agentChannelsSetupEn = {
     appToken: {
       title: "App-level token'ı alın",
       check: 'App-level token oluşturuldu',
-      description: "Console, Slack'e Socket Mode ile bağlanır; bunun için bir app-level token gerekir. Manifestte yer almaz, bu yüzden Slack'te siz oluşturursunuz.",
+      description: "Cognipeer, Slack'e Socket Mode ile bağlanır; bunun için bir app-level token gerekir. Manifestte yer almaz, bu yüzden Slack'te siz oluşturursunuz.",
       steps: {
         open: 'Slack uygulamanızda **Basic Information** sayfasını açın ve **App-Level Tokens** bölümüne inin.',
-        generate: "**Generate Token and Scopes** düğmesine tıklayın, bir ad verin (örneğin `console`) ve `connections:write` iznini ekleyin.",
+        generate: "**Generate Token and Scopes** düğmesine tıklayın, bir ad verin (örneğin `cognipeer`) ve `connections:write` iznini ekleyin.",
         copy: "**Generate** düğmesine tıklayın ve `xapp-` ile başlayan token'ı kopyalayın. Bunu {step}. adımda yapıştıracaksınız.",
       },
       tick: "Token'ı kopyaladım",
@@ -146,7 +146,7 @@ export const agentChannelsSetupTr: typeof agentChannelsSetupEn = {
     install: {
       title: 'Uygulamayı çalışma alanına yükleyin',
       check: 'Uygulama çalışma alanına yüklendi',
-      description: "Uygulamayı yüklemek, Console'un yanıt göndermek için kullandığı bot token'ını oluşturur.",
+      description: "Uygulamayı yüklemek, Cognipeer'in yanıt göndermek için kullandığı bot token'ını oluşturur.",
       steps: {
         install: 'Sol menüden **Install App** sayfasını açın, **Install to Workspace**, ardından **Allow** düğmesine tıklayın.',
         copy: '**OAuth & Permissions** sayfasını açıp **Bot User OAuth Token** değerini kopyalayın. `xoxb-` ile başlar.',
@@ -157,7 +157,7 @@ export const agentChannelsSetupTr: typeof agentChannelsSetupEn = {
     credentials: {
       title: "Token'ları yapıştırıp doğrulayın",
       check: "Token'lar doğrulandı",
-      description: "Console iki token'ı da Slack'te kontrol eder ve çalıştığını kanıtlamak için bir Socket Mode bağlantısı açar.",
+      description: "Cognipeer iki token'ı da Slack'te kontrol eder ve çalıştığını kanıtlamak için bir Socket Mode bağlantısı açar.",
       appToken: {
         label: 'App-level token',
         hint: 'xapp- ile başlar. {step}. adımda oluşturdunuz.',
@@ -194,16 +194,16 @@ export const agentChannelsSetupTr: typeof agentChannelsSetupEn = {
       tick: 'Botu davet ettim',
     },
     done: {
-      sockets: "Slack, Socket Mode bağlantılarını birkaç saatte bir yeniler. Hiçbir mesaj kaçmasın diye Console her kanal için iki bağlantıyı açık tutar.",
+      sockets: "Slack, Socket Mode bağlantılarını birkaç saatte bir yeniler. Hiçbir mesaj kaçmasın diye Cognipeer her kanal için iki bağlantıyı açık tutar.",
     },
   },
 
   teams: {
-    intro: "Azure'da kendi botunuzu oluşturun, sonra Teams uygulama paketini Console'dan indirip Teams'e yükleyin. Her adımı Azure ya da Teams'te yapın, sonra burada işaretleyin.",
+    intro: "Azure'da kendi botunuzu oluşturun, sonra Teams uygulama paketini Cognipeer'den indirip Teams'e yükleyin. Her adımı Azure ya da Teams'te yapın, sonra burada işaretleyin.",
     azureBot: {
       title: 'Azure Bot oluşturun',
       check: 'Azure Bot oluşturuldu',
-      description: "Bot, Azure aboneliğinizde yaşar; arkasındaki akıl Console'dur.",
+      description: "Bot, Azure aboneliğinizde yaşar; arkasındaki akıl Cognipeer'dir.",
       steps: {
         create: '{link} adresini açın, **Create a resource** düğmesine tıklayın, **Azure Bot** diye arayın ve **Create** seçin.',
         type: '**Type of App** değerini **Single Tenant**, **Creation type** değerini **Create new Microsoft App ID** yapın.',
@@ -223,15 +223,15 @@ export const agentChannelsSetupTr: typeof agentChannelsSetupEn = {
       },
       onPrem: "Kurulumda (on-prem): bu adrese internetten HTTPS ile erişilebilmeli. Ters vekilde (reverse proxy) ya da WAF'ta yalnızca {path} yolunu açmanız yeterli.",
       warnings: {
-        insecure: "Bu adres HTTPS kullanmıyor, Azure ise yalnızca HTTPS adreslerini çağırır. Yöneticinizden Console'un herkese açık adresini ayarlamasını isteyin.",
-        local: "Bu adrese internetten erişilemez, bu yüzden Azure onu çağıramaz. Yöneticinizden Console'un herkese açık adresini ayarlamasını isteyin.",
+        insecure: "Bu adres HTTPS kullanmıyor, Azure ise yalnızca HTTPS adreslerini çağırır. Yöneticinizden Cognipeer'in herkese açık adresini ayarlamasını isteyin.",
+        local: "Bu adrese internetten erişilemez, bu yüzden Azure onu çağıramaz. Yöneticinizden Cognipeer'in herkese açık adresini ayarlamasını isteyin.",
       },
       tick: 'Uç noktayı girdim',
     },
     credentials: {
       title: 'Kimlik bilgilerini kopyalayıp doğrulayın',
       check: 'Kimlik bilgileri doğrulandı',
-      description: "Azure'dan üç değeri kopyalayıp buraya yapıştırın. Console, çalıştıklarını kanıtlamak için Azure'dan bir token ister.",
+      description: "Azure'dan üç değeri kopyalayıp buraya yapıştırın. Cognipeer, çalıştıklarını kanıtlamak için Azure'dan bir token ister.",
       steps: {
         ids: '**Configuration** sayfasında **Microsoft App ID** ve **App Tenant ID** değerlerini kopyalayın.',
         secret: "App ID'nin yanındaki **Manage Password** bağlantısına (**Certificates & secrets**) tıklayın, sonra **New client secret** ve **Add** seçin.",
@@ -274,7 +274,7 @@ export const agentChannelsSetupTr: typeof agentChannelsSetupEn = {
     firstMessage: {
       title: 'Bağlantıyı kontrol edin',
       check: 'İlk mesaj alındı',
-      description: "Console, Azure'ın kendisine ulaşabildiğini kanıtlar ve Teams'ten gelen ilk mesajı bekler.",
+      description: "Cognipeer, Azure'ın kendisine ulaşabildiğini kanıtlar ve Teams'ten gelen ilk mesajı bekler.",
       credentialsOk: 'Azure bot için bir token verdi.',
       credentialsPending: 'Önce {step}. adımda kimlik bilgilerini doğrulayın.',
       waiting: 'İlk mesaj bekleniyor…',
@@ -282,7 +282,7 @@ export const agentChannelsSetupTr: typeof agentChannelsSetupEn = {
       received: 'İlk mesaj alındı',
       receivedAt: 'Alındı: {time}',
       checkNow: 'Şimdi kontrol et',
-      disabled: 'Bu kanal kapalı, bu yüzden Console Teams mesajlarını yok sayar. Kanal sayfasından açın.',
+      disabled: 'Bu kanal kapalı, bu yüzden Cognipeer Teams mesajlarını yok sayar. Kanal sayfasından açın.',
       troubleTitle: 'Birkaç dakika sonra hâlâ bir şey yok mu?',
       trouble: {
         endpoint: "Mesajlaşma uç noktası Azure'da girilmiş mi ({step}. adım)?",
@@ -293,7 +293,7 @@ export const agentChannelsSetupTr: typeof agentChannelsSetupEn = {
     package: {
       title: "Uygulamayı Teams'e yükleyin",
       check: "Uygulama Teams'e yüklendi",
-      description: 'Teams, botunuzu bir uygulama olarak gösterir. Paketi Console üretir, siz yüklersiniz.',
+      description: 'Teams, botunuzu bir uygulama olarak gösterir. Paketi Cognipeer üretir, siz yüklersiniz.',
       download: 'Teams paketini indir (.zip)',
       caption: 'Manifest ve simgeler. Uygulama kimliği bot kimliğidir.',
       needsCredentials: 'Önce {step}. adımda kimlik bilgilerini girin: paket bot kimliğini içerir.',

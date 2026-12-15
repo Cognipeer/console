@@ -1,57 +1,36 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
+import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { Button, SegmentedControl, Tooltip } from '@mantine/core';
 import {
   IconActivity,
   IconAlertTriangle,
   IconClock,
+  IconGauge,
   IconRefresh,
   IconServer,
+  IconShieldOff,
 } from '@tabler/icons-react';
 import PageContainer, { PageHeader } from '@/components/common/ui/PageContainer';
 import StatTile from '@/components/common/ui/StatTile';
 import DataGrid, { type DataGridColumn } from '@/components/common/ui/DataGrid';
 import StatusBadge from '@/components/common/ui/StatusBadge';
-import type { McpServerView } from '@/lib/services/mcp';
+import McpGuardrailBadge from '@/components/mcp/McpGuardrailBadge';
+import { McpAuditPeerLine, McpAuditRequestCell } from '@/components/mcp/McpAuditTrace';
+import { useTranslations } from '@/lib/i18n';
+import { useMcpMonitor, type McpAuditRow, type McpMonitorEntry, type McpRequestLogRow, type McpToolStat } from '@/lib/api/queries/mcp';
 
-interface MonitorEntry {
-  server: McpServerView;
-  aggregate: {
-    totalRequests: number;
-    successCount: number;
-    errorCount: number;
-    avgLatencyMs: number | null;
-  };
-  runtime: {
-    kind: 'openapi' | 'remote' | 'stdio-subprocess' | 'stdio-sandbox';
-    state: 'ready' | 'disabled' | 'degraded' | 'unavailable';
-    detail?: string;
-  };
-}
+type ToolRow = McpToolStat & { rowId: string; serverId: string; serverName: string };
 
-interface RequestLogRow {
-  _id?: string;
-  serverKey: string;
-  toolName: string;
-  status: string;
-  latencyMs?: number;
-  errorMessage?: string;
-  callerType?: string;
-  transport?: string;
-  createdAt?: string;
-}
+type MonitorEntry = McpMonitorEntry;
+type RequestLogRow = McpRequestLogRow;
+type AuditRow = McpAuditRow;
 
-interface AuditRow {
-  _id?: string;
-  serverKey: string;
-  action: string;
-  performedBy: string;
-  ipAddress?: string;
-  changes?: Record<string, { from?: unknown; to?: unknown }>;
-  createdAt?: string;
-}
+const NO_ENTRIES: MonitorEntry[] = [];
+const NO_LOGS: RequestLogRow[] = [];
+const NO_AUDIT: AuditRow[] = [];
 
 const RUNTIME_LABELS: Record<string, string> = {
   'openapi': 'OpenAPI proxy',
@@ -77,35 +56,17 @@ function formatTime(value?: string): string {
 }
 
 export default function McpMonitorPage() {
-  const [entries, setEntries] = useState<MonitorEntry[]>([]);
-  const [recentLogs, setRecentLogs] = useState<RequestLogRow[]>([]);
-  const [recentAudit, setRecentAudit] = useState<AuditRow[]>([]);
-  const [loading, setLoading] = useState(true);
+  const tSecurity = useTranslations('mcpSecurity');
+  const monitorQuery = useMcpMonitor();
+  const entries = monitorQuery.data?.servers ?? NO_ENTRIES;
+  const recentLogs = monitorQuery.data?.recentLogs ?? NO_LOGS;
+  const recentAudit = monitorQuery.data?.recentAudit ?? NO_AUDIT;
+  const loading = monitorQuery.isPending;
   const [activityView, setActivityView] = useState<'requests' | 'audit'>('requests');
   const router = useRouter();
-
-  const load = useCallback(async () => {
-    setLoading(true);
-    try {
-      const res = await fetch('/api/mcp/monitor', { cache: 'no-store' });
-      if (res.ok) {
-        const data = await res.json();
-        setEntries(data.servers ?? []);
-        setRecentLogs(data.recentLogs ?? []);
-        setRecentAudit(data.recentAudit ?? []);
-      }
-    } catch (err) {
-      console.error('Failed to load MCP monitor snapshot', err);
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void load();
-    const interval = setInterval(() => void load(), 30_000);
-    return () => clearInterval(interval);
-  }, [load]);
+  const load = async () => {
+    await monitorQuery.refetch();
+  };
 
   const totals = useMemo(() => {
     const requests = entries.reduce((s, e) => s + e.aggregate.totalRequests, 0);
@@ -119,8 +80,95 @@ export default function McpMonitorPage() {
     const degraded = entries.filter(
       (e) => e.runtime.state === 'degraded' || e.runtime.state === 'unavailable',
     ).length;
-    return { requests, errors, avgLatency, degraded };
+    const blocked = entries.reduce((s, e) => s + (e.toolStats ?? []).reduce((n, t) => n + t.blocked, 0), 0);
+    const rateLimited = entries.reduce((s, e) => s + (e.toolStats ?? []).reduce((n, t) => n + t.rateLimited, 0), 0);
+    return { requests, errors, avgLatency, degraded, blocked, rateLimited };
   }, [entries]);
+
+  const toolRows = useMemo<ToolRow[]>(() => entries
+    .flatMap((e) => (e.toolStats ?? []).map((t) => ({
+      ...t,
+      rowId: `${e.server.id}:${t.toolName}`,
+      serverId: e.server.id,
+      serverName: e.server.name,
+    })))
+    .sort((a, b) => (b.blocked + b.rateLimited + b.errors) - (a.blocked + a.rateLimited + a.errors) || b.calls - a.calls), [entries]);
+
+  const logsHref = (row: ToolRow, outcome?: string) => {
+    const params = new URLSearchParams({ tab: 'logs', tool: row.toolName });
+    if (outcome) params.set('outcome', outcome);
+    return `/dashboard/mcp/${row.serverId}?${params.toString()}`;
+  };
+
+  const countLink = (row: ToolRow, count: number, outcome: string, color: string) => (
+    count > 0 ? (
+      <Link
+        href={logsHref(row, outcome)}
+        onClick={(event) => event.stopPropagation()}
+        aria-label={`${count} ${outcome.replace('_', ' ')} calls of ${row.toolName} on ${row.serverName}: open the request log`}
+        className="ds-mono"
+        style={{ fontSize: 12.5, fontVariantNumeric: 'tabular-nums', color }}
+      >
+        {count.toLocaleString()}
+      </Link>
+    ) : (
+      <span className="ds-mono ds-faint" style={{ fontSize: 12.5 }}>0</span>
+    )
+  );
+
+  const toolColumns: DataGridColumn<ToolRow>[] = [
+    {
+      key: 'server',
+      label: 'Server',
+      render: (r) => <span style={{ fontSize: 12.5 }}>{r.serverName}</span>,
+    },
+    {
+      key: 'tool',
+      label: 'Tool',
+      render: (r) => <span className="ds-mono" style={{ fontSize: 12 }}>{r.toolName}</span>,
+    },
+    {
+      key: 'calls',
+      label: 'Calls (24h)',
+      align: 'right',
+      render: (r) => <span className="ds-mono" style={{ fontSize: 12.5, fontVariantNumeric: 'tabular-nums' }}>{r.calls.toLocaleString()}</span>,
+    },
+    {
+      key: 'errorRate',
+      label: 'Error %',
+      align: 'right',
+      render: (r) => (
+        <span
+          className="ds-mono"
+          style={{ fontSize: 12.5, fontVariantNumeric: 'tabular-nums', color: r.errors > 0 ? 'var(--mantine-color-red-6)' : undefined }}
+        >
+          {r.calls > 0 ? `${((r.errors / r.calls) * 100).toFixed(1)}%` : '—'}
+        </span>
+      ),
+    },
+    {
+      key: 'blocked',
+      label: 'Blocked',
+      align: 'right',
+      render: (r) => countLink(r, r.blocked, 'blocked', 'var(--mantine-color-orange-7)'),
+    },
+    {
+      key: 'rateLimited',
+      label: 'Rate limited',
+      align: 'right',
+      render: (r) => countLink(r, r.rateLimited, 'rate_limited', 'var(--mantine-color-yellow-8)'),
+    },
+    {
+      key: 'latency',
+      label: 'Avg latency',
+      align: 'right',
+      render: (r) => (
+        <span className="ds-mono" style={{ fontSize: 12.5, fontVariantNumeric: 'tabular-nums' }}>
+          {r.avgLatencyMs != null ? `${Math.round(r.avgLatencyMs)} ms` : '—'}
+        </span>
+      ),
+    },
+  ];
 
   const serverColumns: DataGridColumn<MonitorEntry>[] = [
     {
@@ -194,6 +242,11 @@ export default function McpMonitorPage() {
           {e.aggregate.avgLatencyMs != null ? `${Math.round(e.aggregate.avgLatencyMs)} ms` : '—'}
         </span>
       ),
+    },
+    {
+      key: 'guardrail',
+      label: tSecurity('guardrail.column'),
+      render: (e) => <McpGuardrailBadge status={e.guardrail} />,
     },
     {
       key: 'access',
@@ -278,10 +331,18 @@ export default function McpMonitorPage() {
       key: 'actor',
       label: 'By',
       render: (a) => (
-        <span className="ds-mono ds-muted" style={{ fontSize: 11.5 }}>
-          {a.performedBy}{a.ipAddress ? ` · ${a.ipAddress}` : ''}
-        </span>
+        <>
+          <span className="ds-mono ds-muted" style={{ fontSize: 11.5 }}>
+            {a.performedBy}{a.ipAddress ? ` · ${a.ipAddress}` : ''}
+          </span>
+          <McpAuditPeerLine metadata={a.metadata} />
+        </>
       ),
+    },
+    {
+      key: 'request',
+      label: tSecurity('audit.requestColumn'),
+      render: (a) => <McpAuditRequestCell metadata={a.metadata} />,
     },
     {
       key: 'changes',
@@ -328,6 +389,8 @@ export default function McpMonitorPage() {
           value={totals.avgLatency != null ? `${totals.avgLatency} ms` : '—'}
           icon={<IconClock size={14} />}
         />
+        <StatTile label="Blocked (24h)" value={totals.blocked.toLocaleString()} icon={<IconShieldOff size={14} />} />
+        <StatTile label="Rate limited (24h)" value={totals.rateLimited.toLocaleString()} icon={<IconGauge size={14} />} />
         <StatTile label="Degraded" value={totals.degraded} />
       </div>
 
@@ -344,6 +407,25 @@ export default function McpMonitorPage() {
             description: 'Create an MCP server to see runtime health and traffic here.',
           }}
           footerLeft={`${entries.length} servers`}
+        />
+      </div>
+
+      <div style={{ marginBottom: 20 }}>
+        <span style={{ display: 'block', fontSize: 13, fontWeight: 600, color: 'var(--ds-text)', marginBottom: 8 }}>
+          Tools (last 24 hours)
+        </span>
+        <DataGrid<ToolRow>
+          records={toolRows}
+          loading={loading}
+          rowKey={(r) => r.rowId}
+          onRowClick={(r) => router.push(logsHref(r))}
+          columns={toolColumns}
+          empty={{
+            icon: <IconActivity size={26} stroke={1.7} />,
+            title: 'No tool calls in the last 24 hours',
+            description: 'Per-tool traffic, errors and refusals appear here once tools are called.',
+          }}
+          footerLeft={`${toolRows.length} tools`}
         />
       </div>
 

@@ -38,6 +38,7 @@ import {
 import { authz } from '@/lib/iam/routeAuthz';
 import {
   connectedConfigForUpdate,
+  connectedCredentialRefusal,
   prepareConnectedAgentIdentity,
   invalidAgentStatusBody,
   normalizeA2aUpdate,
@@ -52,6 +53,8 @@ import {
 import { requestCanNameBucket } from './files-permission';
 import { requestHasConfigRead } from './config-permission';
 import { requestHasSandboxWrite } from './sandbox-permission';
+import { requestMayUseProviderCredentials } from './providers-permission';
+import { requestMayUseWorkloadGrant } from './workload-grant-permission';
 import { resolveConfigGuardrailBindings } from './guardrail-bindings';
 import { advertisedModelsForRequest } from './agent-model-authz';
 import { sendAuthorizationUnavailable } from './agent-session-access';
@@ -86,6 +89,7 @@ import {
 } from './agent-invocation';
 import { sendAgentResponseObject } from './agent-response-object';
 import { streamAgentRunAsResponses, streamRunSnapshot } from './agent-responses-stream';
+import { answerBusySession, joinApiSessionRoom, readApiSessionOption } from './agent-session-option';
 import { sendModelResponse } from './model-responses';
 import { variablesToJsonSchema } from '@/lib/services/agents/agentVariables';
 
@@ -210,6 +214,12 @@ function createResponsesHandler(agentsOnly: boolean) {
       const sessionRef = readSessionReference(body);
       if ('error' in sessionRef) return openAiFail(reply, 400, sessionRef.error, 'invalid_request');
       const previousResponseId = typeof body.previous_response_id === 'string' ? body.previous_response_id : null;
+      // `session` (an extension): the scope of a session this request opens, and what its message does when the
+      // session is busy.
+      const sessionOption = readApiSessionOption(reply, 'openai', body.session, {
+        sessionNamed: previousResponseId !== null || sessionRef.id !== undefined,
+      });
+      if (!sessionOption) return reply;
       if (userInput.files.some((file) => file.fileId) && previousResponseId === null && sessionRef.id === undefined) {
         return openAiFail(
           reply,
@@ -254,6 +264,23 @@ function createResponsesHandler(agentsOnly: boolean) {
         if (!await checkSessionContinuable(request, reply, 'openai', ctx, agent, conversation)) return reply;
         sessionConversation = conversation;
         idempotencyConversationScope = resolvedConversationId;
+      }
+      // A request that names no session joins a room only when it asks for a shared scope (`session.scope`).
+      if (!sessionConversation && sessionOption.scope) {
+        const room = await joinApiSessionRoom(reply, 'openai', ctx, {
+          agent,
+          config: runConfig,
+          option: sessionOption,
+          byAgentScope: false,
+          metadata: metadata.metadata,
+          variables: variables.variables,
+        });
+        if (room === undefined) return reply;
+        if (room) {
+          if (!await checkSessionContinuable(request, reply, 'openai', ctx, agent, room)) return reply;
+          sessionConversation = room;
+          idempotencyConversationScope = String(room._id);
+        }
       }
 
       // A spend budget for the session this request starts; a follow-up turn ignores the field
@@ -356,7 +383,22 @@ function createResponsesHandler(agentsOnly: boolean) {
         limits,
       };
 
+      // A busy session: answered by `session.when_busy` (absent: 409, as always for this API).
+      const answerBusy = (busyConversation: IAgentConversation) => answerBusySession(reply, 'openai', ctx, {
+        conversation: busyConversation,
+        config: runConfig,
+        asked: sessionOption.whenBusy,
+        roomFollowsAgent: false,
+        text: userMessage,
+        hasFiles: userInput.files.length > 0,
+        metadata: metadata.metadata,
+        idempotencyKey,
+      });
+
       if (stream) {
+        // Asked to wait: a busy session answers 202 with the waiting message instead of a stream it cannot give. The
+        // run's own start decides that it is busy (another caller may take it at any moment): nothing is sent before.
+        const waits = sessionConversation && sessionOption.whenBusy && sessionOption.whenBusy !== 'reject' ? sessionConversation : null;
         return await streamAgentRunAsResponses(reply, base, {
           cancelOnDisconnect: !background,
           modelKey: modelChoice?.modelKey,
@@ -364,6 +406,7 @@ function createResponsesHandler(agentsOnly: boolean) {
           streamReasoning: objectOptions.includeReasoning && agentShowsReasoning(runConfig),
           object: objectOptions,
           newSession: prepared.created,
+          ...(waits ? { onBusy: () => answerBusy(waits) } : {}),
         });
       }
 
@@ -376,6 +419,7 @@ function createResponsesHandler(agentsOnly: boolean) {
           ...(reasoningRequest.value ? { requestReasoning: reasoningRequest.value } : {}),
           execution: { kind: 'inline', waitMs: limits.syncWaitMs, cancelOnDisconnect: false },
         }, session);
+      if (outcome.kind === 'conflict' && sessionConversation) return answerBusy(sessionConversation);
       const refusal = runOutcomeRefusal(outcome);
       if (refusal) return sendRunRefusal(reply, 'openai', refusal);
       if (outcome.kind === 'completed') {
@@ -550,6 +594,8 @@ export const clientAgentsApiPlugin: FastifyPluginAsync = async (app) => {
         canNameBucket: (bucketKey) => requestCanNameBucket(request, { tenantDbName: ctx.tenantDbName, tenantId: ctx.tenantId, projectId: ctx.projectId }, bucketKey),
         canReferenceConfig: () => requestHasConfigRead(request, ctx.projectId),
         canUseSandbox: () => requestHasSandboxWrite(request, ctx.projectId),
+        canUseProviderCredentials: () => requestMayUseProviderCredentials(request, ctx.projectId, ctx),
+        canUseWorkloadGrant: () => requestMayUseWorkloadGrant(request, 'agents', ctx.projectId),
       });
       if ('forbidden' in prepared) return reply.code(403).send(prepared.forbidden);
       if ('badRequest' in prepared) return reply.code(400).send(prepared.badRequest);
@@ -606,6 +652,13 @@ export const clientAgentsApiPlugin: FastifyPluginAsync = async (app) => {
               error: validationError instanceof Error ? validationError.message : 'Invalid agent config',
             });
           }
+          const credentialRefusal = await connectedCredentialRefusal(
+            externalConfig,
+            existing.config,
+            () => requestMayUseProviderCredentials(request, ctx.projectId, ctx),
+            () => requestMayUseWorkloadGrant(request, 'agents', ctx.projectId),
+          );
+          if (credentialRefusal) return reply.code(403).send(credentialRefusal);
           const bindings = await resolveConfigGuardrailBindings(
             ctx.tenantDbName,
             ctx.projectId,
@@ -615,7 +668,8 @@ export const clientAgentsApiPlugin: FastifyPluginAsync = async (app) => {
             return reply.code(400).send({ error: bindings.error });
           }
           if (bindings.patch) Object.assign(externalConfig, bindings.patch);
-          await prepareConnectedAgentIdentity(externalConfig, ctx.tenantDbName);
+          const identityError = await prepareConnectedAgentIdentity(externalConfig, ctx.tenantDbName);
+          if (identityError) return reply.code(400).send({ error: identityError });
           body.config = externalConfig;
         } else if (existing.config?.kind === 'external') {
           // Guard: never let a native-shaped config silently clobber a stored

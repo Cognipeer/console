@@ -1,9 +1,6 @@
 'use client';
 
-import PromptCachingSummary from '@/components/models/PromptCachingSummary';
-import ReasoningSummary from '@/components/models/ReasoningSummary';
-import UpstreamApiSummary from '@/components/models/UpstreamApiSummary';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useParams, useSearchParams } from 'next/navigation';
 import {
@@ -18,7 +15,6 @@ import {
   SegmentedControl,
   Stack,
   Text,
-  Tooltip,
 } from '@mantine/core';
 import { AreaChart } from '@mantine/charts';
 import { useDisclosure } from '@mantine/hooks';
@@ -40,7 +36,7 @@ import {
   IconCpu,
   IconDots,
   IconLayoutDashboard,
-  IconPinned,
+  IconPencil,
   IconPlayerPlay,
   IconRefresh,
   IconSettings,
@@ -48,7 +44,7 @@ import {
   IconTimeline,
   IconTrash,
 } from '@tabler/icons-react';
-import { useTranslations } from '@/lib/i18n';
+import { useLocale, useTranslations } from '@/lib/i18n';
 import { useConfirm, useDeleteResource, ResourceUsageSection } from '@/components/common/confirm';
 import { useDocsDrawer } from '@/components/docs/DocsDrawerContext';
 import ModelPlayground from '@/components/playground/ModelPlayground';
@@ -58,6 +54,7 @@ import OcrPlayground from '@/components/playground/OcrPlayground';
 import ImagePlayground from '@/components/playground/ImagePlayground';
 import EmbeddingPlayground from '@/components/playground/EmbeddingPlayground';
 import DecisionPlayground from '@/components/playground/DecisionPlayground';
+import { deciderLatencyShare, describeDeciderAnswer } from '@/components/models/detail/routingDecider';
 import ReplicaPoolPanel from '@/components/models/ReplicaPoolPanel';
 import { withoutPlatformProviders } from '@/components/models/catalog/platformProviders';
 import RoutingAnalyticsPanel from '@/components/models/RoutingAnalyticsPanel';
@@ -83,24 +80,34 @@ import {
 } from '@/lib/utils/dashboardDateFilter';
 import { calcCacheHitRate, formatPercent } from '@/lib/utils/tracingUtils';
 import { isAbnormalFinishReason } from '@/lib/shared/finishReason';
-import ModelGuardrailModal from '@/components/models/ModelGuardrailModal';
+import type { PlatformModelCredits } from '@/lib/shared/platformCredits';
 import EditModelModal from '@/components/models/EditModelModal';
 import CreateDynamicModelModal, { type CandidateModel } from '@/components/models/CreateDynamicModelModal';
+import type { GuardrailBindingOption, GuardrailBindingRow } from '@/components/guardrails/GuardrailBindingList';
+import type { ModelEditSection } from '@/components/models/modelUpdateBody';
+import ModelSettingsTab from '@/components/models/detail/ModelSettingsTab';
+import { ModelConfigCard, ModelSpecStrip } from '@/components/models/detail/ModelOverviewSummary';
 import {
-  bindingRowsFromStored,
-  effectiveHooks,
-  type GuardrailBindingOption,
-  type GuardrailBindingRow,
-} from '@/components/guardrails/GuardrailBindingList';
-// Safe from a client component: `hooks/binding` is pure and its only import is
-// a `import type` of the narrow domain-types path, so nothing of the database
-// barrel survives into the bundle. That is what separates it from
-// `hooks/legacy` and `hooks/engine`, which `GuardrailBindingList` may not touch.
-import { resolveBindings } from '@/lib/services/guardrail/hooks/binding';
-import { HOOK_IDS } from '@/lib/services/guardrail/hooks/contract';
-import type { HookId } from '@/lib/services/guardrail/hooks/contract';
+  chartBucketLabel,
+  initialDetailTab,
+  modelEndpointPath,
+  modelManagement,
+  type ModelDetailTab,
+  type ModelSettingsSectionId,
+} from '@/components/models/detail/modelSettingsPlan';
 import type { IDynamicRoutingConfig, IDynamicRoutingTarget } from '@/lib/database';
 import { modelTakesImages } from '@/components/models/inputModalities';
+import type { ServedInfo } from '@/enterprise/device-models';
+import {
+  PERSONAL_DEVICE_MODELS_HREF,
+  DeviceManagedNotice,
+  ServedAttempts,
+  ServedCell,
+  isDeviceManaged,
+  matchesServedFilter,
+  servedText,
+  type ServedFilter,
+} from '@/components/models/deviceServed';
 
 interface ModelPricing {
   currency?: string;
@@ -108,6 +115,13 @@ interface ModelPricing {
   outputTokenPer1M: number;
   cachedTokenPer1M?: number;
   cacheWriteTokenPer1M?: number;
+  inputSecondPer1K?: number;
+  outputSecondPer1K?: number;
+  inputCharacterPer1M?: number;
+  pagePer1K?: number;
+  imagePer1K?: number;
+  imageInputTokenPer1M?: number;
+  imageOutputTokenPer1M?: number;
 }
 
 interface SemanticCacheConfigDto {
@@ -130,8 +144,15 @@ interface ModelDetailDto {
   category: 'llm' | 'embedding' | 'rerank' | 'stt' | 'tts' | 'ocr' | 'image' | 'moderation' | 'decision';
   modelId: string;
   isMultimodal?: boolean;
-  /** What the model resolves to (an explicit choice, else detected from its id). */
-  capabilities?: { inputModalities?: string[] };
+  /** What the model resolves to (an explicit choice, else detected from its id or the catalog). */
+  capabilities?: {
+    contextWindow?: number;
+    maxOutputTokens?: number;
+    inputModalities?: string[];
+    supportsReasoning?: boolean;
+    supportsStructuredOutputs?: boolean;
+    supportsToolCalls?: boolean;
+  };
   supportsToolCalls?: boolean;
   pricing: ModelPricing;
   settings: Record<string, unknown>;
@@ -153,10 +174,12 @@ interface ModelDetailDto {
   inputGuardrailKey?: string;
   /** @deprecated See `inputGuardrailKey`. */
   outputGuardrailKey?: string;
+  /** The PII protection policy (`{ policyKey }`), when one protects the model. */
+  piiProtection?: unknown;
   metadata?: Record<string, unknown>;
   platform?: boolean;
   /** A platform model's credit price (the API reads it from the record); it has no USD pricing. */
-  credits?: { perCall?: number; perMillionTokens?: number };
+  credits?: PlatformModelCredits;
   createdAt?: string;
   updatedAt?: string;
 }
@@ -218,10 +241,11 @@ interface RoutingInfoDto {
   matchedRuleLabel?: string;
   deciderLabel?: string;
   deciderModelKey?: string;
-  deciderLatencyMs?: number;
-  deciderProbability?: number;
-  deciderConfidence?: number;
-  deciderMargin?: number;
+  // null on MongoDB when the route had no decider (see routingDecider.ts).
+  deciderLatencyMs?: number | null;
+  deciderProbability?: number | null;
+  deciderConfidence?: number | null;
+  deciderMargin?: number | null;
   reason: string;
   signals?: Record<string, unknown>;
   childRequestId?: string;
@@ -252,6 +276,12 @@ interface UsageLogDto {
   toolCalls?: number;
   cacheHit?: boolean;
   routing?: RoutingInfoDto;
+  /** Personal-device models: who answered the call (a device, or the fallback model). */
+  served?: ServedInfo;
+  /** A fallback row: the device model it was made for (this model's key, in its Logs tab). */
+  servedFor?: string;
+  /** The model the row was written for; on a fallback row it is the fallback model. */
+  modelKey?: string;
   providerRequest?: Record<string, unknown>;
   providerResponse?: Record<string, unknown>;
   /** The call carried knowledge base passages this viewer may not read: sent without its request, response or error. */
@@ -264,6 +294,10 @@ interface ModelProviderDto {
   label: string;
   driver: string;
   platform?: boolean;
+  /** The provider's own (non-secret) settings: the default Upstream API of a model depends on its base URL / api-version. */
+  settings?: Record<string, unknown>;
+  /** The driver's capability flags (the list adds them): what "Provider default" of a model feature is. */
+  driverCapabilities?: Record<string, unknown>;
 }
 
 interface UsageBreakdownEntryDto {
@@ -302,25 +336,6 @@ function fmtCurrency(amount: number, currency = 'USD') {
     minimumFractionDigits: 2,
     maximumFractionDigits: 4,
   });
-}
-
-/** "1 credit / call", "2 credits / 1M tokens": the same wording as the Model Hub list. */
-function platformCreditPrice(
-  credits: ModelDetailDto['credits'],
-  tCatalog: ReturnType<typeof useTranslations>,
-): string | undefined {
-  const parts: string[] = [];
-  if (credits?.perCall) {
-    parts.push(tCatalog(credits.perCall === 1 ? 'platform.creditsPerCallOne' : 'platform.creditsPerCall', { count: credits.perCall }));
-  }
-  if (credits?.perMillionTokens) {
-    parts.push(
-      tCatalog(credits.perMillionTokens === 1 ? 'platform.creditsPerMillionOne' : 'platform.creditsPerMillion', {
-        count: credits.perMillionTokens,
-      }),
-    );
-  }
-  return parts.length > 0 ? parts.join(' · ') : undefined;
 }
 
 function fmtNumber(n: number) {
@@ -364,7 +379,10 @@ function relativeDate(iso?: string) {
   return d.toLocaleDateString();
 }
 
-type DetailTab = 'overview' | 'playground' | 'routing' | 'replicas' | 'configure' | 'logs' | 'usage';
+type DetailTab = ModelDetailTab;
+
+/** Where the usage aggregate of the Performance card is: it loads apart from the model. */
+type UsageStatus = 'loading' | 'ready' | 'failed';
 
 interface ParsedToolCall {
   id?: string;
@@ -504,20 +522,26 @@ export default function ModelDetailPage() {
   const { openDocs } = useDocsDrawer();
   const t = useTranslations('modelDetail');
   const tConfirm = useTranslations('common.confirm');
+  const locale = useLocale();
   const deleteResource = useDeleteResource();
   const { confirmAction } = useConfirm();
 
   const [model, setModel] = useState<ModelDetailDto | null>(null);
-  // The editor opens in place (an overlay); `?edit=1` is how old /edit links arrive.
+  // The editor opens in place (an overlay); `?edit=1` is how old /edit links arrive (the whole editor).
   const searchParams = useSearchParams()!;
   const [editOpen, setEditOpen] = useState(searchParams.get('edit') === '1');
-  // Which section the edit overlay opens at (the Reasoning "Edit" shortcut); the top otherwise.
-  const [editSection, setEditSection] = useState<'reasoning' | 'promptCaching' | undefined>(undefined);
+  // The one section the edit overlay edits (a section's "Edit" on the Settings tab); undefined = every section.
+  const [editSection, setEditSection] = useState<ModelEditSection | undefined>(undefined);
+  // The Settings section an Overview row opens the tab at.
+  const [settingsFocus, setSettingsFocus] = useState<ModelSettingsSectionId | null>(null);
+  const clearSettingsFocus = useCallback(() => setSettingsFocus(null), []);
   const [routerCandidates, setRouterCandidates] = useState<{ llm: CandidateModel[]; decision: CandidateModel[] }>({
     llm: [],
     decision: [],
   });
   const [usage, setUsage] = useState<UsageAggregateDto | null>(null);
+  // The usage aggregate loads on its own: on a busy model it can take long or time out, and the page must not wait.
+  const [usageStatus, setUsageStatus] = useState<UsageStatus>('loading');
   const [logs, setLogs] = useState<UsageLogDto[]>([]);
   const [logsLoading, setLogsLoading] = useState(false);
   const [logsPage, setLogsPage] = useState(1);
@@ -531,18 +555,19 @@ export default function ModelDetailPage() {
   const [selectedLog, setSelectedLog] = useState<UsageLogDto | null>(null);
   const [logModalOpened, { open: openLogModal, close: closeLogModal }] =
     useDisclosure(false);
-  const [dateFilter, setDateFilter] = useDashboardDateFilterState();
+  // Opens on the last 24 hours: the all-time usage of a busy model takes long to add up. A link that names a period
+  // (`?period=total` for All) opens on that period.
+  const [dateFilter, setDateFilter] = useDashboardDateFilterState('last_day');
   // A link may open a tab directly (`?tab=logs`), e.g. from an alert incident.
-  const [tab, setTab] = useState<DetailTab>(() => {
-    const requested = searchParams.get('tab');
-    return requested === 'logs' || requested === 'usage' ? requested : 'overview';
-  });
+  const [tab, setTab] = useState<DetailTab>(() => initialDetailTab(searchParams.get('tab')));
   const [logFilter, setLogFilter] = useState('');
   const [logLevel, setLogLevel] = useState<'all' | 'error'>('all');
+  const [servedFilter, setServedFilter] = useState<ServedFilter>('all');
 
   const modelId = params?.id;
   // Latest request wins: a newer date range or refresh aborts the one in flight.
   const detailRequestRef = useRef<AbortController | null>(null);
+  const usageRequestRef = useRef<AbortController | null>(null);
   const logsRequestRef = useRef<AbortController | null>(null);
 
   // A different model: drop the previous model's data while rendering, so it
@@ -552,6 +577,7 @@ export default function ModelDetailPage() {
     setModelIdInView(modelId);
     setModel(null);
     setUsage(null);
+    setUsageStatus('loading');
     setLogs([]);
     setHasMoreLogs(false);
     setLoading(true);
@@ -586,11 +612,9 @@ export default function ModelDetailPage() {
     const { signal } = controller;
     setRefreshing(true);
     try {
-      const usageParams = buildDashboardDateSearchParams(dateFilter);
-      usageParams.set('groupBy', 'day');
-      const [modelResponse, usageResponse, providerResponse, guardrailResponse] = await Promise.all([
+      // The usage aggregate is not awaited here (`fetchUsage`): the page opens as soon as the model is read.
+      const [modelResponse, providerResponse, guardrailResponse] = await Promise.all([
         fetch(`/api/models/${modelId}`, { signal }),
-        fetch(`/api/models/${modelId}/usage?${usageParams.toString()}`, { signal }),
         fetch('/api/models/providers', { signal }),
         // Unfiltered: a guardrail disabled AFTER it was bound must still
         // resolve here. Filtered to enabled ones, such a binding rendered as
@@ -598,15 +622,13 @@ export default function ModelDetailPage() {
         fetch('/api/guardrails', { signal }),
       ]);
       if (!modelResponse.ok) throw new Error('modelFailed');
-      const [modelData, usageData, providerData, guardrailData] = await Promise.all([
+      const [modelData, providerData, guardrailData] = await Promise.all([
         modelResponse.json(),
-        usageResponse.ok ? usageResponse.json() : null,
         providerResponse.ok ? providerResponse.json() : null,
         guardrailResponse.ok ? guardrailResponse.json() : null,
       ]);
       if (signal.aborted) return;
       setModel(modelData.model);
-      setUsage(usageData ? usageData.usage : null);
       if (providerData) setProviders(providerData.providers ?? []);
       if (guardrailData) setGuardrails(guardrailData.guardrails ?? []);
       if (showNotifications) {
@@ -630,6 +652,37 @@ export default function ModelDetailPage() {
         setLoading(false);
         setRefreshing(false);
       }
+    }
+  };
+
+  /**
+   * The model's usage over the date range. Separate from `fetchDetail` because on a busy model the aggregate can take
+   * long or time out: the page is open meanwhile, and only the Performance card waits (or says it failed).
+   */
+  const fetchUsage = async () => {
+    if (!modelId) return;
+    usageRequestRef.current?.abort();
+    const controller = new AbortController();
+    usageRequestRef.current = controller;
+    const { signal } = controller;
+    setUsageStatus('loading');
+    try {
+      const usageParams = buildDashboardDateSearchParams(dateFilter);
+      usageParams.set('groupBy', 'day');
+      const response = await fetch(`/api/models/${modelId}/usage?${usageParams.toString()}`, { signal });
+      if (!response.ok) throw new Error('usageFailed');
+      const data = await response.json();
+      if (signal.aborted) return;
+      setUsage(data.usage ?? null);
+      setUsageStatus('ready');
+    } catch (error) {
+      if (signal.aborted) return;
+      console.error('Failed to load model usage', error);
+      // The previous range's numbers would read as this range's: show none.
+      setUsage(null);
+      setUsageStatus('failed');
+    } finally {
+      if (usageRequestRef.current === controller) usageRequestRef.current = null;
     }
   };
 
@@ -666,10 +719,15 @@ export default function ModelDetailPage() {
     }
   };
 
+  useEffect(() => {
+    void fetchDetail();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [modelId]);
+
   // Date range changes refresh in place: current content stays visible.
   useEffect(() => {
     setLogsPage(1);
-    void fetchDetail();
+    void fetchUsage();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [modelId, dateFilter]);
 
@@ -681,6 +739,7 @@ export default function ModelDetailPage() {
   useEffect(
     () => () => {
       detailRequestRef.current?.abort();
+      usageRequestRef.current?.abort();
       logsRequestRef.current?.abort();
     },
     [],
@@ -697,12 +756,13 @@ export default function ModelDetailPage() {
   const chartData = useMemo(() => {
     if (!usage?.timeseries || usage.timeseries.length === 0) return [];
     return usage.timeseries.map((entry) => ({
-      date: entry.period,
+      // "Nov 22" in the viewer's language, not the bucket's ISO timestamp.
+      date: chartBucketLabel(entry.period, locale),
       Cost: entry.totalCost ?? 0,
       Calls: entry.callCount,
       Tokens: entry.totalTokens,
     }));
-  }, [usage]);
+  }, [usage, locale]);
 
   const sparkData = useMemo(() => {
     if (!usage?.timeseries || usage.timeseries.length === 0) {
@@ -716,6 +776,7 @@ export default function ModelDetailPage() {
   const filteredLogs = useMemo(() => {
     return logs.filter((l) => {
       if (logLevel === 'error' && l.status !== 'error') return false;
+      if (!matchesServedFilter(l, servedFilter)) return false;
       if (logFilter) {
         const q = logFilter.toLowerCase();
         return (
@@ -726,7 +787,7 @@ export default function ModelDetailPage() {
       }
       return true;
     });
-  }, [logs, logLevel, logFilter]);
+  }, [logs, logLevel, logFilter, servedFilter]);
 
   const handleDelete = async () => {
     if (!model || deleting) return;
@@ -819,25 +880,17 @@ export default function ModelDetailPage() {
   }
 
   const endpointBase = typeof window !== 'undefined' ? window.location.origin : '';
-  const endpointPath =
-    model.category === 'llm'
-      ? '/api/client/v1/chat/completions'
-      : model.category === 'embedding'
-        ? '/api/client/v1/embeddings'
-        : model.category === 'stt'
-          ? '/api/client/v1/audio/transcriptions'
-          : model.category === 'tts'
-            ? '/api/client/v1/audio/speech'
-            : model.category === 'ocr'
-              ? '/api/client/v1/ocr'
-              : model.category === 'decision'
-                ? '/api/client/v1/decisions'
-                : '/api/client/v1/embeddings';
-  const endpointUrl = `${endpointBase}${endpointPath}`;
+  const endpointPath = modelEndpointPath(model.category);
+  const endpointUrl = endpointPath ? `${endpointBase}${endpointPath}` : undefined;
 
   const dynamic = dynamicConfigOf(model);
   const isDynamic = Boolean(dynamic);
-
+  // Who may change the model: the project (tenant / dynamic), Personal Devices (device) or the platform.
+  const management = modelManagement(model);
+  // A personal-device model is published and managed by Personal Devices: read-only here (use stays open).
+  const deviceManaged = isDeviceManaged(model.providerDriver);
+  // A model the project can edit here: not a device model, not a platform model.
+  const editable = management === 'tenant' || management === 'dynamic';
 
   // A Dynamic LLM has no real provider runtime, so its playground would error.
   const playgroundCategories = ['llm', 'stt', 'tts', 'ocr', 'image', 'embedding', 'decision'] as const;
@@ -845,22 +898,38 @@ export default function ModelDetailPage() {
     !isDynamic && (playgroundCategories as readonly string[]).includes(model.category);
 
   const tabs: Array<{ id: DetailTab; label: string; icon: React.ReactNode }> = [
-    { id: 'overview', label: 'Overview', icon: <IconLayoutDashboard size={14} stroke={1.7} /> },
+    { id: 'overview', label: t('tabs.overview'), icon: <IconLayoutDashboard size={14} stroke={1.7} /> },
     ...(hasPlayground
-      ? [{ id: 'playground' as const, label: 'Playground', icon: <IconPlayerPlay size={14} stroke={1.7} /> }]
+      ? [{ id: 'playground' as const, label: t('tabs.playground'), icon: <IconPlayerPlay size={14} stroke={1.7} /> }]
       : []),
     ...(isDynamic
-      ? [{ id: 'routing' as const, label: 'Routing', icon: <IconArrowsSplit size={14} stroke={1.7} /> }]
+      ? [{ id: 'routing' as const, label: t('tabs.routing'), icon: <IconArrowsSplit size={14} stroke={1.7} /> }]
       : []),
     // Pooling is wired on the chat path, so the tab appears where it does
     // something. A Dynamic LLM owns no provider of its own to pool.
-    ...(!isDynamic && model.category === 'llm'
-      ? [{ id: 'replicas' as const, label: 'Replicas', icon: <IconStack2 size={14} stroke={1.7} /> }]
+    ...(!isDynamic && !deviceManaged && model.category === 'llm'
+      ? [{ id: 'replicas' as const, label: t('tabs.replicas'), icon: <IconStack2 size={14} stroke={1.7} /> }]
       : []),
-    { id: 'configure', label: 'Configure', icon: <IconSettings size={14} stroke={1.7} /> },
-    { id: 'logs', label: 'Logs', icon: <IconTimeline size={14} stroke={1.7} /> },
-    { id: 'usage', label: 'Usage', icon: <IconBook size={14} stroke={1.7} /> },
+    { id: 'settings', label: t('tabs.settings'), icon: <IconSettings size={14} stroke={1.7} /> },
+    { id: 'logs', label: t('tabs.logs'), icon: <IconTimeline size={14} stroke={1.7} /> },
+    { id: 'api', label: t('tabs.api'), icon: <IconBook size={14} stroke={1.7} /> },
   ];
+
+  /** The whole editor (the ⋯ menu's "Edit all settings", and `?edit=1`). */
+  const openFullEditor = () => {
+    setEditSection(undefined);
+    setEditOpen(true);
+  };
+  /** The model edit form on one section alone. */
+  const openSectionEditor = (section: ModelEditSection) => {
+    setEditSection(section);
+    setEditOpen(true);
+  };
+  /** An Overview row: the Settings tab, at that section. */
+  const openSettingsSection = (section: ModelSettingsSectionId) => {
+    setSettingsFocus(section);
+    setTab('settings');
+  };
 
   return (
     <PageContainer>
@@ -876,13 +945,13 @@ export default function ModelDetailPage() {
       ) : (
         <EditModelModal
           modelId={model._id}
-          opened={editOpen}
+          opened={editOpen && editable}
           onClose={() => {
             setEditOpen(false);
             setEditSection(undefined);
           }}
           onSaved={() => void fetchDetail()}
-          initialSection={editSection}
+          section={editSection}
         />
       )}
       {/* Header */}
@@ -988,30 +1057,28 @@ export default function ModelDetailPage() {
             </div>
           </div>
         </div>
-        <div className="ds-row ds-gap-sm" style={{ flexShrink: 0, maxWidth: '100%' }}>
-          <Tooltip label="Pin to favorites" withArrow>
-            <ActionIcon variant="subtle" color="gray" radius="md" size="lg">
-              <IconPinned size={15} stroke={1.7} />
-            </ActionIcon>
-          </Tooltip>
-          <CopyButton value={endpointUrl} timeout={1500}>
-            {({ copied, copy }) => (
-              <Button
-                variant="default"
-                size="sm"
-                leftSection={
-                  copied ? (
-                    <IconCheck size={14} stroke={2} />
-                  ) : (
-                    <IconClipboard size={14} stroke={1.7} />
-                  )
-                }
-                onClick={copy}
-              >
-                {copied ? 'Copied' : 'Endpoint'}
-              </Button>
-            )}
-          </CopyButton>
+        <div className="ds-row ds-gap-sm" style={{ flexShrink: 0, maxWidth: '100%', flexWrap: 'wrap' }}>
+          {endpointUrl ? (
+            <CopyButton value={endpointUrl} timeout={1500}>
+              {({ copied, copy }) => (
+                <Button
+                  variant="default"
+                  size="sm"
+                  leftSection={
+                    copied ? (
+                      <IconCheck size={14} stroke={2} />
+                    ) : (
+                      <IconClipboard size={14} stroke={1.7} />
+                    )
+                  }
+                  onClick={copy}
+                  data-testid="model-header-endpoint"
+                >
+                  {copied ? t('header.copied') : t('header.endpoint')}
+                </Button>
+              )}
+            </CopyButton>
+          ) : null}
           {hasPlayground ? (
             <Button
               variant="default"
@@ -1019,50 +1086,82 @@ export default function ModelDetailPage() {
               leftSection={<IconPlayerPlay size={13} stroke={1.7} />}
               onClick={() => setTab('playground')}
             >
-              Test
+              {t('header.test')}
+            </Button>
+          ) : null}
+          {editable ? (
+            // A Dynamic LLM has one editor; any other model opens its Settings, where each section has its own Edit.
+            <Button
+              variant="default"
+              size="sm"
+              leftSection={<IconPencil size={13} stroke={1.7} />}
+              onClick={() => (isDynamic ? setEditOpen(true) : setTab('settings'))}
+              data-testid="model-header-edit"
+            >
+              {t('header.editSettings')}
             </Button>
           ) : null}
           <Menu withinPortal position="bottom-end" withArrow>
             <Menu.Target>
-              <ActionIcon variant="default" radius="md" size="lg">
+              <ActionIcon variant="default" radius="md" size="lg" aria-label={t('header.more')}>
                 <IconDots size={15} stroke={1.7} />
               </ActionIcon>
             </Menu.Target>
             <Menu.Dropdown>
-              <Menu.Item
-                onClick={() => setEditOpen(true)}
-                leftSection={<IconSettings size={14} />}
-              >
-                {t('actions.edit')}
-              </Menu.Item>
+              {deviceManaged ? (
+                <Menu.Item
+                  component={Link}
+                  href={PERSONAL_DEVICE_MODELS_HREF}
+                  leftSection={<IconSettings size={14} />}
+                >
+                  {t('device.manage')}
+                </Menu.Item>
+              ) : editable ? (
+                <Menu.Item
+                  onClick={() => (isDynamic ? setEditOpen(true) : openFullEditor())}
+                  leftSection={<IconSettings size={14} />}
+                  data-testid="model-menu-edit-all"
+                >
+                  {isDynamic ? t('actions.edit') : t('header.editAll')}
+                </Menu.Item>
+              ) : null}
               <Menu.Item
                 leftSection={<IconBook size={14} />}
                 onClick={() => openDocs('models-model-hub')}
               >
-                Docs
+                {t('header.docs')}
               </Menu.Item>
               <Menu.Item
                 leftSection={<IconRefresh size={14} />}
                 onClick={() => {
                   void fetchDetail(true);
+                  void fetchUsage();
                   void fetchLogs();
                 }}
               >
                 {t('actions.refresh')}
               </Menu.Item>
-              <Menu.Divider />
-              <Menu.Item
-                color="red"
-                leftSection={<IconTrash size={14} />}
-                disabled={deleting}
-                onClick={() => void handleDelete()}
-              >
-                {model?.platform ? t('actions.removeFromProject') : t('actions.delete')}
-              </Menu.Item>
+              {deviceManaged ? null : (
+                <>
+                  <Menu.Divider />
+                  <Menu.Item
+                    color="red"
+                    leftSection={<IconTrash size={14} />}
+                    disabled={deleting}
+                    onClick={() => void handleDelete()}
+                  >
+                    {model?.platform ? t('actions.removeFromProject') : t('actions.delete')}
+                  </Menu.Item>
+                </>
+              )}
             </Menu.Dropdown>
           </Menu>
         </div>
       </header>
+
+      {deviceManaged ? <DeviceManagedNotice /> : null}
+
+      <ModelSpecStrip model={model} providerSettings={selectedProvider?.settings} />
 
       <TabsBar
         items={tabs.map((t) => ({ id: t.id, label: (
@@ -1080,41 +1179,35 @@ export default function ModelDetailPage() {
         <OverviewTab
           model={model}
           usage={usage}
-          providerLabel={providerLabel}
           totalCost={totalCost}
           costCurrency={costCurrency}
           successRate={successRate}
           sparkData={sparkData}
           chartData={chartData}
           recentLogs={logs.slice(0, 6)}
-          endpointUrl={endpointUrl}
           dateFilter={dateFilter}
           setDateFilter={setDateFilter}
-          refreshing={refreshing}
+          refreshing={refreshing || usageStatus === 'loading'}
+          usageStatus={usageStatus}
           onRefresh={() => {
             void fetchDetail(true);
+            void fetchUsage();
             void fetchLogs();
           }}
-          onEditPromptCaching={
-            isDynamic
-              ? undefined
-              : () => {
-                setEditSection('promptCaching');
-                setEditOpen(true);
-              }
-          }
-          onEditReasoning={
-            isDynamic
-              ? undefined
-              : () => {
-                setEditSection('reasoning');
-                setEditOpen(true);
-              }
-          }
+          onRetryUsage={() => void fetchUsage()}
           onOpenLog={(l) => {
             setSelectedLog(l);
             openLogModal();
           }}
+          configCard={(
+            <ModelConfigCard
+              model={model}
+              providerLabel={providerLabel}
+              providerSettings={selectedProvider?.settings}
+              guardrails={guardrails}
+              onOpenSection={openSettingsSection}
+            />
+          )}
         />
         <div style={{ marginTop: 'var(--mantine-spacing-md)' }}>
           <ResourceUsageSection type="model" id={String(model._id)} />
@@ -1183,14 +1276,21 @@ export default function ModelDetailPage() {
         />
       ) : null}
 
-      {tab === 'configure' ? (
-        <ConfigureTab
+      {tab === 'settings' ? (
+        <ModelSettingsTab
           model={model}
+          providerLabel={providerLabel}
+          providerSettings={selectedProvider?.settings}
+          providerCapabilities={selectedProvider?.driverCapabilities}
           guardrails={guardrails}
-          onDelete={handleDelete}
+          focusSection={settingsFocus}
+          onFocusHandled={clearSettingsFocus}
+          onEditSection={openSectionEditor}
+          onEditDynamic={() => setEditOpen(true)}
+          onOpenRouting={isDynamic ? () => setTab('routing') : undefined}
+          onDelete={() => void handleDelete()}
           deleting={deleting}
           onGuardrailsSaved={() => void fetchDetail()}
-          onEdit={() => setEditOpen(true)}
         />
       ) : null}
 
@@ -1207,6 +1307,9 @@ export default function ModelDetailPage() {
           setQuery={setLogFilter}
           level={logLevel}
           setLevel={setLogLevel}
+          showServed={deviceManaged}
+          servedFilter={servedFilter}
+          setServedFilter={setServedFilter}
           onOpen={(l) => {
             setSelectedLog(l);
             openLogModal();
@@ -1216,7 +1319,7 @@ export default function ModelDetailPage() {
         />
       ) : null}
 
-      {tab === 'usage' ? <UsageTab model={model} /> : null}
+      {tab === 'api' ? <ApiTab model={model} /> : null}
 
       {/* Request Details Modal */}
       <LlmRequestDetailModal
@@ -1266,6 +1369,16 @@ export default function ModelDetailPage() {
               label: t('logs.modal.model'),
               value: <Text size="sm">{model?.key ?? '—'}</Text>,
             },
+            ...(selectedLog.served || selectedLog.servedFor ? [{
+              key: 'served',
+              label: t('device.servedBy'),
+              value: (
+                <Stack gap={4}>
+                  <Text size="sm" data-testid="model-log-served">{servedText(selectedLog, t)}</Text>
+                  <ServedAttempts log={selectedLog} />
+                </Stack>
+              ),
+            }] : []),
             ...(selectedLog.restricted ? [{
               key: 'restricted',
               label: t('logs.modal.restrictedLabel'),
@@ -1358,7 +1471,7 @@ export default function ModelDetailPage() {
                   ) : null}
                 </Text>
               ) : null}
-              {selectedLog.routing && selectedLog.routing.deciderLatencyMs !== undefined ? (() => {
+              {selectedLog.routing && typeof selectedLog.routing.deciderLatencyMs === 'number' ? (() => {
                 const routing = selectedLog.routing;
                 // The router row's latency is decider + child; a child row's is the child alone.
                 const isRouterRow = routing.role !== 'child' && routing.role !== 'decider';
@@ -1402,68 +1515,55 @@ export default function ModelDetailPage() {
 interface OverviewTabProps {
   model: ModelDetailDto;
   usage: UsageAggregateDto | null;
-  providerLabel: string;
   totalCost: number;
   costCurrency: string;
   successRate: number;
   sparkData: number[];
   chartData: Array<{ date: string; Cost: number; Calls: number; Tokens: number }>;
   recentLogs: UsageLogDto[];
-  endpointUrl: string;
   dateFilter: ReturnType<typeof defaultDashboardDateFilter>;
   setDateFilter: (v: ReturnType<typeof defaultDashboardDateFilter>) => void;
   refreshing: boolean;
+  /** `usage` is null until it is `ready`; `failed` shows a notice with a retry instead of zeros. */
+  usageStatus: UsageStatus;
   onRefresh: () => void;
-  /** Opens the edit overlay at its Reasoning section; undefined for a model with no such editor (Dynamic LLM). */
-  onEditReasoning?: () => void;
-  onEditPromptCaching?: () => void;
+  onRetryUsage: () => void;
   onOpenLog: (l: UsageLogDto) => void;
+  /** The summary of the model's settings beside the metrics; its rows open the Settings tab. */
+  configCard: React.ReactNode;
 }
 
+/**
+ * How the model is doing: calls, latency, spend, recent requests and who uses it. What the model is set to is one
+ * summary card beside them (`configCard`); reading it in full and editing it is the Settings tab's.
+ */
 function OverviewTab({
   model,
   usage,
-  providerLabel,
   totalCost,
   costCurrency,
   successRate,
   sparkData,
   chartData,
   recentLogs,
-  endpointUrl,
   dateFilter,
   setDateFilter,
   refreshing,
+  usageStatus,
   onRefresh,
-  onEditReasoning,
-  onEditPromptCaching,
+  onRetryUsage,
   onOpenLog,
+  configCard,
 }: OverviewTabProps) {
   const t = useTranslations('modelDetail');
-  const tCatalog = useTranslations('modelCatalog');
+  // Until the aggregate has arrived (or when it failed) a metric is unknown, not zero.
+  const known = usage !== null;
   const periods: Array<{ id: 'last_day' | 'last_7_days' | 'last_30_days' | 'total'; label: string }> = [
     { id: 'last_day', label: '24h' },
     { id: 'last_7_days', label: '7d' },
     { id: 'last_30_days', label: '30d' },
     { id: 'total', label: 'All' },
   ];
-
-  const curlSample =
-    model.category === 'llm'
-      ? `curl -X POST ${endpointUrl} \\
-  -H "Authorization: Bearer YOUR_API_TOKEN" \\
-  -H "Content-Type: application/json" \\
-  -d '{
-    "model": "${model.key}",
-    "messages": [{"role": "user", "content": "Hello"}]
-  }'`
-      : `curl -X POST ${endpointUrl} \\
-  -H "Authorization: Bearer YOUR_API_TOKEN" \\
-  -H "Content-Type: application/json" \\
-  -d '{
-    "model": "${model.key}",
-    "input": "The quick brown fox"
-  }'`;
 
   return (
     <div
@@ -1520,14 +1620,14 @@ function OverviewTab({
               flexWrap: 'wrap',
             }}
           >
-            <MetricBlock label="Total calls" value={fmtNumber(usage?.totalCalls ?? 0)} />
-            <MetricBlock label="Success rate" value={`${successRate}`} unit="%" />
+            <MetricBlock label="Total calls" value={known ? fmtNumber(usage?.totalCalls ?? 0) : '—'} />
+            <MetricBlock label="Success rate" value={known ? `${successRate}` : '—'} unit={known ? '%' : undefined} />
             <MetricBlock
               label="Avg latency"
               value={usage?.avgLatencyMs != null ? `${Math.round(usage.avgLatencyMs)}` : '—'}
               unit={usage?.avgLatencyMs != null ? 'ms' : undefined}
             />
-            <MetricBlock label="Tokens" value={fmtNumber(usage?.totalTokens ?? 0)} />
+            <MetricBlock label="Tokens" value={known ? fmtNumber(usage?.totalTokens ?? 0) : '—'} />
             {usage?.totalCachedInputTokens ? (
               <MetricBlock
                 label="Prompt cache hit rate"
@@ -1538,8 +1638,21 @@ function OverviewTab({
               label="Spend"
               value={totalCost > 0 ? fmtCurrency(totalCost, costCurrency) : '—'}
             />
-            <MetricBlock label="Errors" value={fmtNumber(usage?.errorCalls ?? 0)} />
+            <MetricBlock label="Errors" value={known ? fmtNumber(usage?.errorCalls ?? 0) : '—'} />
           </div>
+          {usageStatus === 'failed' ? (
+            <div
+              role="alert"
+              data-testid="model-usage-failed"
+              className="ds-row ds-gap-sm"
+              style={{ marginBottom: 14, fontSize: 12.5, flexWrap: 'wrap' }}
+            >
+              <span className="ds-muted">{t('usageLoad.failed')}</span>
+              <Button variant="subtle" size="xs" onClick={onRetryUsage}>
+                {t('usageLoad.retry')}
+              </Button>
+            </div>
+          ) : null}
           <div>
             <div className="ds-row-between" style={{ marginBottom: 8 }}>
               <span className="ds-muted" style={{ fontSize: 12 }}>
@@ -1549,14 +1662,16 @@ function OverviewTab({
                 {chartData.length} buckets
               </span>
             </div>
-            {chartData.length > 1 ? (
+            {chartData.length > 0 ? (
               <AreaChart
                 h={140}
                 data={chartData}
                 dataKey="date"
                 series={[{ name: 'Calls', color: 'teal.6' }]}
                 curveType="monotone"
-                withDots={false}
+                // A single bucket (all traffic on one day) has no line to draw,
+                // so show it as a point.
+                withDots={chartData.length === 1}
                 withGradient
                 gridAxis="x"
                 tickLine="x"
@@ -1566,34 +1681,6 @@ function OverviewTab({
               <Spark data={sparkData} height={120} color="var(--ds-accent)" />
             )}
           </div>
-        </div>
-
-        {/* Endpoint card */}
-        <div className="ds-card ds-card-pad-lg">
-          <div className="ds-row-between" style={{ marginBottom: 12 }}>
-            <div className="ds-h3">Endpoint</div>
-            <CopyButton value={curlSample} timeout={1500}>
-              {({ copied, copy }) => (
-                <Button
-                  variant="default"
-                  size="xs"
-                  leftSection={
-                    copied ? (
-                      <IconCheck size={12} stroke={2} />
-                    ) : (
-                      <IconCopy size={12} stroke={1.7} />
-                    )
-                  }
-                  onClick={copy}
-                >
-                  {copied ? 'Copied' : 'Copy curl'}
-                </Button>
-              )}
-            </CopyButton>
-          </div>
-          <Code block style={{ fontSize: 12, whiteSpace: 'pre' }}>
-            {curlSample}
-          </Code>
         </div>
 
         {/* Recent requests */}
@@ -1682,129 +1769,8 @@ function OverviewTab({
         <UsageBreakdownCard modelId={model._id} costCurrency={costCurrency} />
       </div>
 
-      {/* Right column */}
-      <div className="ds-col ds-gap-md">
-        <div className="ds-card ds-card-pad-lg">
-          <div className="ds-h4" style={{ marginBottom: 12 }}>
-            Details
-          </div>
-          {[
-            ['Model ID', <span key="mid" className="ds-mono" style={{ fontSize: 12 }}>{model.modelId}</span>],
-            ['Key', <span key="k" className="ds-mono" style={{ fontSize: 12 }}>{model.key}</span>],
-            ['Provider', <span key="p">{providerLabel}</span>],
-            ['Type', <span key="t" className="ds-badge">{model.category}</span>],
-            ['Status', <StatusBadge key="s" status="active" />],
-            ['Cache', <span key="c">{model.semanticCache?.enabled ? 'On' : 'Off'}</span>],
-            ['Created', <span key="cr" className="ds-faint" style={{ fontSize: 12.5 }}>{model.createdAt ? new Date(model.createdAt).toLocaleDateString() : '—'}</span>],
-            ['Updated', <span key="up" className="ds-faint" style={{ fontSize: 12.5 }}>{relativeDate(model.updatedAt)}</span>],
-          ].map(([k, v], i) => (
-            <div
-              key={k as string}
-              className="ds-row-between"
-              style={{
-                padding: '7px 0',
-                borderTop: i ? '1px solid var(--ds-border-soft)' : 'none',
-                fontSize: 12.5,
-              }}
-            >
-              <span className="ds-muted">{k}</span>
-              <span style={{ minWidth: 0, textAlign: 'right' }}>{v}</span>
-            </div>
-          ))}
-        </div>
-
-        <div className="ds-card ds-card-pad-lg">
-          <div className="ds-h4" style={{ marginBottom: 12 }}>
-            Pricing
-          </div>
-          {model.platform === true ? (
-            <div className="ds-row-between" style={{ fontSize: 12.5 }}>
-              <span className="ds-muted">{t('pricing.credits')}</span>
-              <span className="ds-mono">{platformCreditPrice(model.credits, tCatalog) ?? '—'}</span>
-            </div>
-          ) : (
-          <Stack gap="xs">
-            <div className="ds-row-between" style={{ fontSize: 12.5 }}>
-              <span className="ds-muted">Input</span>
-              <span className="ds-mono">
-                {model.pricing.inputTokenPer1M.toFixed(2)} {model.pricing.currency || 'USD'}/1M
-              </span>
-            </div>
-            <div className="ds-row-between" style={{ fontSize: 12.5 }}>
-              <span className="ds-muted">Output</span>
-              <span className="ds-mono">
-                {model.pricing.outputTokenPer1M.toFixed(2)} {model.pricing.currency || 'USD'}/1M
-              </span>
-            </div>
-            {([
-              ['Cache read', model.pricing.cachedTokenPer1M],
-              ['Cache write', model.pricing.cacheWriteTokenPer1M],
-            ] as const).map(([label, price]) => (
-              <div key={label} className="ds-row-between" style={{ fontSize: 12.5 }}>
-                <span className="ds-muted">{label}</span>
-                <span className="ds-mono">
-                  {price && price > 0
-                    ? `${price.toFixed(2)} ${model.pricing.currency || 'USD'}/1M`
-                    : 'input rate'}
-                </span>
-              </div>
-            ))}
-          </Stack>
-          )}
-        </div>
-
-        {model.category === 'llm' && !(model.platform === true) ? (
-          <ReasoningSummary
-            settings={model.settings}
-            driver={model.providerDriver}
-            modelId={model.modelId}
-            onEdit={onEditReasoning}
-          />
-        ) : null}
-
-        {model.category === 'llm' && onEditPromptCaching && !(model.platform === true) ? (
-          <PromptCachingSummary
-            settings={model.settings}
-            driver={model.providerDriver}
-            modelId={model.modelId}
-            onEdit={onEditPromptCaching}
-          />
-        ) : null}
-
-        {model.category === 'llm' && !(model.platform === true) ? (
-          <UpstreamApiSummary settings={model.settings} driver={model.providerDriver} />
-        ) : null}
-
-        {Object.keys(model.settings || {}).length > 0 ? (
-          <div className="ds-card ds-card-pad-lg">
-            <div className="ds-h4" style={{ marginBottom: 12 }}>
-              Settings
-            </div>
-            <Stack gap="xs">
-              {Object.entries(model.settings).map(([k, v]) => (
-                <div
-                  key={k}
-                  className="ds-row-between"
-                  style={{ fontSize: 12.5 }}
-                >
-                  <span className="ds-muted">{k}</span>
-                  <span
-                    className="ds-mono"
-                    style={{
-                      maxWidth: 150,
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                      whiteSpace: 'nowrap',
-                    }}
-                  >
-                    {typeof v === 'string' ? v : JSON.stringify(v)}
-                  </span>
-                </div>
-              ))}
-            </Stack>
-          </div>
-        ) : null}
-      </div>
+      {/* Right column: what the model is set to, one row per Settings section */}
+      <div className="ds-col ds-gap-md">{configCard}</div>
     </div>
   );
 }
@@ -2040,401 +2006,6 @@ function UsageBreakdownCard({
   );
 }
 
-/* ───────────────────────── Configure Tab ───────────────────────── */
-
-/**
- * The bindings this model runs, for either generation, as one list.
- *
- * A stored list is read through the binding control's own helpers, so a row
- * with an ABSENT `hooks` resolves the way the engine resolves it — wherever
- * that guardrail declares an enabled policy — instead of being rendered as
- * "everywhere" or, worse, as nothing.
- *
- * A model still on the two deprecated slots is lifted through
- * `resolveBindings`, the same function the gateway calls, rather than through a
- * local copy of the projection rule. That is what makes a legacy-bound model
- * render as a one-row list instead of an empty one, and it is why the output
- * slot shows `output.stream.delta` as well: an older row IS enforced on the
- * stream gate today, whatever a later migration chooses to seed.
- */
-function guardrailBindingRows(
-  model: ModelDetailDto,
-  byKey: Map<string, GuardrailLite>,
-): Array<{ key: string; hooks: HookId[] }> {
-  if (Array.isArray(model.guardrails)) {
-    return bindingRowsFromStored(model.guardrails).map((row) => ({
-      key: row.key,
-      hooks: effectiveHooks(row, byKey.get(row.key)),
-    }));
-  }
-
-  const lifted = new Map<string, HookId[]>();
-  for (const hook of HOOK_IDS) {
-    for (const key of resolveBindings(model, hook)) {
-      const hooks = lifted.get(key);
-      if (hooks) hooks.push(hook);
-      else lifted.set(key, [hook]);
-    }
-  }
-  return [...lifted.entries()].map(([key, hooks]) => ({ key, hooks }));
-}
-
-function ConfigureTab({
-  model,
-  guardrails,
-  onDelete,
-  deleting,
-  onGuardrailsSaved,
-  onEdit,
-}: {
-  model: ModelDetailDto;
-  guardrails: GuardrailLite[];
-  onDelete: () => void;
-  deleting: boolean;
-  onGuardrailsSaved: () => void;
-  onEdit: () => void;
-}) {
-  const [guardrailModalOpen, setGuardrailModalOpen] = useState(false);
-  const { openDocs } = useDocsDrawer();
-
-  const guardrailsByKey = useMemo(() => {
-    const map = new Map<string, GuardrailLite>();
-    for (const guardrail of guardrails) map.set(guardrail.key, guardrail);
-    return map;
-  }, [guardrails]);
-
-  const bindingRows = useMemo(
-    () => guardrailBindingRows(model, guardrailsByKey),
-    [model, guardrailsByKey],
-  );
-
-  /** On the deprecated slots AND actually bound — an unbound model is neither. */
-
-  return (
-    <div
-      style={{
-        display: 'grid',
-        gridTemplateColumns: 'minmax(0, 1fr) 280px',
-        gap: 16,
-      }}
-      className="ds-detail-grid"
-    >
-      <div className="ds-col ds-gap-md">
-        <div className="ds-card ds-card-pad-lg">
-          <div className="ds-h3" style={{ marginBottom: 4 }}>
-            General
-          </div>
-          <div
-            className="ds-muted"
-            style={{ fontSize: 12.5, marginBottom: 16 }}
-          >
-            Display name and routing identifier for this deployment.
-          </div>
-          <div className="ds-col ds-gap-md">
-            <div>
-              {/* eslint-disable-next-line jsx-a11y/label-has-associated-control */}
-              <label className="ds-eyebrow" style={{ display: 'block', marginBottom: 6 }}>
-                Display name
-              </label>
-              <input className="ds-input" defaultValue={model.name} readOnly />
-            </div>
-            <div
-              style={{
-                display: 'grid',
-                gridTemplateColumns: '1fr 1fr',
-                gap: 12,
-              }}
-            >
-              <div>
-                {/* eslint-disable-next-line jsx-a11y/label-has-associated-control */}
-              <label className="ds-eyebrow" style={{ display: 'block', marginBottom: 6 }}>
-                  Endpoint key
-                </label>
-                <input
-                  className="ds-input ds-mono"
-                  defaultValue={model.key}
-                  readOnly
-                />
-              </div>
-              <div>
-                {/* eslint-disable-next-line jsx-a11y/label-has-associated-control */}
-              <label className="ds-eyebrow" style={{ display: 'block', marginBottom: 6 }}>
-                  Model ID
-                </label>
-                <input
-                  className="ds-input ds-mono"
-                  defaultValue={model.modelId}
-                  readOnly
-                />
-              </div>
-            </div>
-            {model.description ? (
-              <div>
-                {/* eslint-disable-next-line jsx-a11y/label-has-associated-control */}
-              <label className="ds-eyebrow" style={{ display: 'block', marginBottom: 6 }}>
-                  Description
-                </label>
-                <textarea
-                  className="ds-input"
-                  rows={2}
-                  defaultValue={model.description}
-                  readOnly
-                />
-              </div>
-            ) : null}
-          </div>
-        </div>
-
-        {model.semanticCache?.enabled ? (
-          <div className="ds-card ds-card-pad-lg">
-            <div className="ds-h3" style={{ marginBottom: 4 }}>
-              Semantic cache
-            </div>
-            <div
-              className="ds-muted"
-              style={{ fontSize: 12.5, marginBottom: 16 }}
-            >
-              Reuses semantically similar prompts to reduce cost.
-            </div>
-            <Stack gap="xs">
-              <div className="ds-row-between" style={{ fontSize: 12.5 }}>
-                <span className="ds-muted">Vector provider</span>
-                <span className="ds-mono">{model.semanticCache.vectorProviderKey}</span>
-              </div>
-              <div className="ds-row-between" style={{ fontSize: 12.5 }}>
-                <span className="ds-muted">Vector index</span>
-                <span className="ds-mono">{model.semanticCache.vectorIndexKey}</span>
-              </div>
-              <div className="ds-row-between" style={{ fontSize: 12.5 }}>
-                <span className="ds-muted">Embedding model</span>
-                <span className="ds-mono">{model.semanticCache.embeddingModelKey}</span>
-              </div>
-              <div className="ds-row-between" style={{ fontSize: 12.5 }}>
-                <span className="ds-muted">Similarity threshold</span>
-                <span className="ds-mono">
-                  {model.semanticCache.similarityThreshold.toFixed(2)}
-                </span>
-              </div>
-              <div className="ds-row-between" style={{ fontSize: 12.5 }}>
-                <span className="ds-muted">TTL</span>
-                <span className="ds-mono">{model.semanticCache.ttlSeconds}s</span>
-              </div>
-            </Stack>
-          </div>
-        ) : null}
-
-        {model.category === 'llm' ? (
-          <div className="ds-card ds-card-pad-lg">
-            <div className="ds-row-between" style={{ marginBottom: 4 }}>
-              <div className="ds-h3">Guardrails</div>
-              <Button
-                onClick={() => setGuardrailModalOpen(true)}
-                variant="subtle"
-                size="xs"
-                leftSection={<IconSettings size={12} stroke={1.7} />}
-                style={{ paddingInline: 8 }}
-              >
-                Edit
-              </Button>
-            </div>
-            <div className="ds-muted" style={{ fontSize: 12.5, marginBottom: 16 }}>
-              Safety policies applied automatically on every request to this model, each one
-              covering the hooks named beside it.
-            </div>
-            <Stack gap="xs">
-              {bindingRows.length === 0 ? (
-                <span className="ds-faint" style={{ fontSize: 12.5 }}>
-                  No guardrails attached — every request to this model passes unchecked.
-                </span>
-              ) : null}
-              {bindingRows.map((row) => {
-                const guardrail = guardrailsByKey.get(row.key);
-                return (
-                  <div
-                    key={row.key}
-                    className="ds-row-between"
-                    style={{ fontSize: 12.5, alignItems: 'flex-start', gap: 12 }}
-                  >
-                    <span className="ds-row ds-gap-xs" style={{ flexWrap: 'wrap' }}>
-                      <span>{guardrail?.name ?? row.key}</span>
-                      {guardrail ? (
-                        <>
-                          {guardrail.action ? (
-                            <span
-                              className={`ds-badge ${guardrail.action === 'block' ? 'ds-badge-err' : guardrail.action === 'warn' ? 'ds-badge-warn' : 'ds-badge-info'}`}
-                            >
-                              {guardrail.action}
-                            </span>
-                          ) : null}
-                          {guardrail.enabled === false ? (
-                            <span className="ds-badge ds-badge-warn">disabled</span>
-                          ) : null}
-                        </>
-                      ) : (
-                        // Kept visible rather than dropped: a key with no
-                        // guardrail behind it was deleted or belongs to another
-                        // project, and hiding it loses a binding nobody removed.
-                        <span className="ds-badge ds-badge-warn">missing</span>
-                      )}
-                    </span>
-                    {/*
-                      * The hook ids verbatim, not a second set of friendly
-                      * labels: these are the exact values in the `guardrails`
-                      * payload and in the editor, and a display-only synonym
-                      * for them is one more vocabulary to keep in step.
-                      *
-                      * A tool hook is flagged but NOT explained here — a model
-                      * never calls a tool, so the binding is inert, and that
-                      * sentence is written once, in `GuardrailBindingList`
-                      * (`surface="model"`), which the Edit button opens. Two
-                      * wordings of the same rule is how they drift.
-                      */}
-                    <span
-                      className="ds-row ds-gap-xs"
-                      style={{ flexWrap: 'wrap', justifyContent: 'flex-end' }}
-                    >
-                      {row.hooks.length === 0 ? (
-                        <span className="ds-faint">runs nowhere</span>
-                      ) : (
-                        row.hooks.map((hook) => (
-                          <span
-                            key={hook}
-                            className={`ds-badge ds-mono${hook.startsWith('tool.') ? ' ds-badge-warn' : ''}`}
-                            title={
-                              hook.startsWith('tool.')
-                                ? 'Open the editor for what this hook does on a model.'
-                                : undefined
-                            }
-                          >
-                            {hook}
-                          </span>
-                        ))
-                      )}
-                    </span>
-                  </div>
-                );
-              })}
-            </Stack>
-
-            {/*
-              * The one editor for the model surface: a full-screen `FormShell`
-              * hosting the shared `GuardrailBindingList`, the same overlay the
-              * models list page opens. Reused rather than reimplemented here
-              * because two screens writing the `guardrails` column with
-              * different rules produce rows only one of them can round-trip —
-              * and because the per-hook warnings (a tool hook bound on a model
-              * runs nowhere; a stream binding on a guardrail with streaming off
-              * only audits after the fact) are worded once, inside it.
-              *
-              * It renders through a portal, so it sits in this card without
-              * being laid out by it.
-              */}
-            <ModelGuardrailModal
-              opened={guardrailModalOpen}
-              modelId={model._id}
-              modelName={model.name}
-              initialInputGuardrailKey={model.inputGuardrailKey}
-              initialOutputGuardrailKey={model.outputGuardrailKey}
-              onClose={() => setGuardrailModalOpen(false)}
-              onSaved={onGuardrailsSaved}
-            />
-          </div>
-        ) : null}
-
-        <div
-          className="ds-card ds-card-pad-lg"
-          style={{ borderColor: 'rgba(201, 59, 59, 0.2)' }}
-        >
-          <div
-            className="ds-h3"
-            style={{ marginBottom: 4, color: 'var(--ds-err)' }}
-          >
-            Danger zone
-          </div>
-          <div
-            className="ds-muted"
-            style={{ fontSize: 12.5, marginBottom: 16 }}
-          >
-            Irreversible actions for this deployment.
-          </div>
-          <div
-            className="ds-row-between"
-            style={{
-              padding: '12px 0',
-              borderTop: '1px solid var(--ds-border-soft)',
-            }}
-          >
-            <div>
-              <div style={{ fontSize: 13, fontWeight: 500 }}>
-                Delete deployment
-              </div>
-              <div className="ds-muted" style={{ fontSize: 12 }}>
-                This cannot be undone.
-              </div>
-            </div>
-            <Button
-              variant="default"
-              color="red"
-              size="sm"
-              loading={deleting}
-              onClick={onDelete}
-              leftSection={<IconTrash size={13} stroke={1.7} />}
-              style={{ color: 'var(--ds-err)' }}
-            >
-              Delete
-            </Button>
-          </div>
-        </div>
-      </div>
-
-      <div className="ds-col ds-gap-md">
-        <div className="ds-card ds-card-pad-lg">
-          <div className="ds-h4" style={{ marginBottom: 12 }}>
-            Save changes
-          </div>
-          <p
-            className="ds-muted"
-            style={{ fontSize: 12.5, marginBottom: 12 }}
-          >
-            Configuration is read-only here — apart from the guardrail bindings above,
-            which their own overlay saves. Use the editor for everything else.
-          </p>
-          <Button
-            onClick={onEdit}
-            color="teal"
-            fullWidth
-            leftSection={<IconSettings size={13} stroke={1.7} />}
-          >
-            Open editor
-          </Button>
-        </div>
-        <div className="ds-card ds-card-pad-lg">
-          <div className="ds-h4" style={{ marginBottom: 8 }}>
-            Help
-          </div>
-          <div
-            className="ds-muted"
-            style={{ fontSize: 12.5, lineHeight: 1.5 }}
-          >
-            Learn how routing, caching and guardrails interact for inference
-            endpoints.
-          </div>
-          <Button
-            onClick={() => openDocs('models-inference')}
-            variant="subtle"
-            size="xs"
-            mt="sm"
-            leftSection={<IconBook size={12} stroke={1.7} />}
-            style={{ paddingLeft: 0 }}
-          >
-            Read docs
-          </Button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
 /* ───────────────────────── Routing Tab (Dynamic LLM) ───────────────────────── */
 
 function describeTarget(spec: { target?: IDynamicRoutingTarget; targetModelKey?: string }): string {
@@ -2443,25 +2014,6 @@ function describeTarget(spec: { target?: IDynamicRoutingTarget; targetModelKey?:
     return `${spec.target?.policy ?? 'best-under-cap'}: ${pool.map((c) => c.modelKey).join(', ')}`;
   }
   return spec.target?.modelKey ?? spec.targetModelKey ?? '—';
-}
-
-/**
- * Share of a router row's end-to-end latency spent in the decider. The decider
- * runs before the child call, so on the router row (latency = decider + child)
- * the ratio is meaningful; on a child row it is not, so callers pass the router row only.
- */
-function deciderLatencyShare(deciderMs: number | undefined, totalMs: number | undefined): number | null {
-  if (deciderMs === undefined || !totalMs || totalMs <= 0) return null;
-  return Math.min(100, Math.round((deciderMs / totalMs) * 100));
-}
-
-/** Probability, confidence and margin of the decider's winning answer, for tooltips. */
-function describeDeciderAnswer(routing: RoutingInfoDto): string {
-  const parts: string[] = [];
-  if (routing.deciderProbability !== undefined) parts.push(`p ${routing.deciderProbability.toFixed(2)}`);
-  if (routing.deciderConfidence !== undefined) parts.push(`confidence ${routing.deciderConfidence.toFixed(2)}`);
-  if (routing.deciderMargin !== undefined) parts.push(`margin ${routing.deciderMargin.toFixed(2)}`);
-  return parts.join(' · ');
 }
 
 function RoutingTab({
@@ -2480,7 +2032,7 @@ function RoutingTab({
   const decisions = logs.filter((l) => l.routing);
   const guards = config.guards;
   // Rule-based routers without a complexity scorer never call a decider; keep their table as it was.
-  const hasDecider = decisions.some((l) => l.routing?.deciderLatencyMs !== undefined);
+  const hasDecider = decisions.some((l) => typeof l.routing?.deciderLatencyMs === 'number');
 
   return (
     <>
@@ -2566,7 +2118,7 @@ function RoutingTab({
                         style={{ textAlign: 'right', fontSize: 12, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}
                         title={l.routing ? describeDeciderAnswer(l.routing) || undefined : undefined}
                       >
-                        {l.routing?.deciderLatencyMs !== undefined ? (
+                        {typeof l.routing?.deciderLatencyMs === 'number' ? (
                           <>
                             {Math.round(l.routing.deciderLatencyMs)}ms
                             {deciderLatencyShare(l.routing.deciderLatencyMs, l.latencyMs) !== null ? (
@@ -2751,6 +2303,10 @@ interface LogsTabProps {
   setQuery: (v: string) => void;
   level: 'all' | 'error';
   setLevel: (v: 'all' | 'error') => void;
+  /** A personal-device model: adds the "Served by" column and its filter. */
+  showServed?: boolean;
+  servedFilter?: ServedFilter;
+  setServedFilter?: (v: ServedFilter) => void;
   onOpen: (l: UsageLogDto) => void;
   tLogs: ReturnType<typeof useTranslations>;
   costCurrency: string;
@@ -2768,6 +2324,9 @@ function LogsTab({
   setQuery,
   level,
   setLevel,
+  showServed = false,
+  servedFilter = 'all',
+  setServedFilter,
   onOpen,
   tLogs,
 }: LogsTabProps) {
@@ -2787,6 +2346,19 @@ function LogsTab({
           <option value="all">All levels</option>
           <option value="error">Errors only</option>
         </select>
+        {showServed ? (
+          <select
+            className="ds-select"
+            aria-label={tLogs('device.filterLabel')}
+            value={servedFilter}
+            onChange={(e) => setServedFilter?.(e.target.value as ServedFilter)}
+            style={{ minWidth: 140 }}
+          >
+            <option value="all">{tLogs('device.filterAll')}</option>
+            <option value="device">{tLogs('device.filterDevice')}</option>
+            <option value="fallback">{tLogs('device.filterFallback')}</option>
+          </select>
+        ) : null}
         <div style={{ flex: 1 }} />
         <div className="ds-row ds-gap-xs">
           {PAGE_SIZE_OPTIONS.map((s) => (
@@ -2823,6 +2395,7 @@ function LogsTab({
                 <th>{tLogs('logs.timestamp')}</th>
                 <th>{tLogs('logs.route')}</th>
                 <th>{tLogs('logs.status')}</th>
+                {showServed ? <th>{tLogs('device.servedBy')}</th> : null}
                 <th>{tLogs('logs.finishReason')}</th>
                 <th style={{ textAlign: 'right' }}>{tLogs('logs.latency')}</th>
                 <th style={{ textAlign: 'right' }}>{tLogs('logs.tokens')}</th>
@@ -2850,6 +2423,11 @@ function LogsTab({
                       ) : null}
                     </div>
                   </td>
+                  {showServed ? (
+                    <td style={{ fontSize: 12 }}>
+                      <ServedCell log={l} />
+                    </td>
+                  ) : null}
                   <td style={{ fontSize: 12 }}>
                     {l.finishReason ? (
                       <span
@@ -2938,12 +2516,20 @@ function LogsTab({
   );
 }
 
-/* ───────────────────────── Usage (code samples) Tab ───────────────────────── */
+/* ───────────────────────── API (endpoint and code samples) Tab ───────────────────────── */
 
-function UsageTab({ model }: { model: ModelDetailDto }) {
+/**
+ * How to call the model: its endpoint and key for every category, and code samples where there is one shape of
+ * request to show (chat, in both dialects, and embeddings). The other categories take files or their own bodies; their
+ * endpoint and key are what a caller needs from this page, and the docs have the rest.
+ */
+function ApiTab({ model }: { model: ModelDetailDto }) {
+  const t = useTranslations('modelDetail');
   const base =
     typeof window !== 'undefined' ? window.location.origin : 'https://your-host';
   const isLlm = model.category === 'llm';
+  const isEmbedding = model.category === 'embedding';
+  const endpointPath = modelEndpointPath(model.category);
   // Only LLMs have two dialects: `/v1/messages` serves chat, nothing else.
   const [dialect, setDialect] = useState<'openai' | 'anthropic'>('openai');
   const showAnthropic = isLlm && dialect === 'anthropic';
@@ -3099,7 +2685,15 @@ export ANTHROPIC_AUTH_TOKEN="YOUR_API_TOKEN"
 export ANTHROPIC_MODEL="${model.key}"`;
 
   return (
-    <div className="ds-col ds-gap-md">
+    <div className="ds-col ds-gap-md" data-testid="model-api-tab">
+      {!isLlm && endpointPath ? (
+        <div className="ds-card ds-card-pad-lg">
+          <div className="ds-h4">{t('api.endpoint')}</div>
+          <p className="ds-muted" style={{ fontSize: 12.5, margin: '4px 0 10px' }}>{t('api.endpointHint')}</p>
+          <Code style={{ fontSize: 12 }} data-testid="model-api-endpoint">{`POST ${base}${endpointPath}`}</Code>
+        </div>
+      ) : null}
+
       {isLlm ? (
         <div className="ds-card ds-card-pad-lg">
           <div className="ds-row-between" style={{ marginBottom: 10, gap: 16, flexWrap: 'wrap' }}>
@@ -3162,7 +2756,7 @@ export ANTHROPIC_MODEL="${model.key}"`;
           <CodeBlock title="Python — anthropic SDK" code={anthropicPython} />
           <CodeBlock title="TypeScript — @anthropic-ai/sdk" code={anthropicTs} />
         </>
-      ) : (
+      ) : isLlm || isEmbedding ? (
         <>
           <CodeBlock title={`cURL — ${isLlm ? 'Chat completion' : 'Embeddings'}`} code={curl} />
           <CodeBlock
@@ -3175,7 +2769,7 @@ export ANTHROPIC_MODEL="${model.key}"`;
           />
           {openai ? <CodeBlock title="Python — OpenAI compatible" code={openai} /> : null}
         </>
-      )}
+      ) : null}
     </div>
   );
 }

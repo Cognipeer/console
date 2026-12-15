@@ -12,6 +12,11 @@ import { randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { PostgresVectorProviderContract } from '@/lib/providers/contracts/postgresVector.contract';
 import type { VectorIndexHandle, VectorProviderRuntime } from '@/lib/providers/domains/vector';
+import { ONPREM, restoreDeployment, useDeployment } from '../helpers/providerNetworks';
+
+// The database is usually on this machine, which a hosted deployment does not let a provider connect to.
+beforeAll(() => useDeployment(ONPREM));
+afterAll(restoreDeployment);
 
 const URL_ = process.env.PGVECTOR_TEST_URL ?? '';
 const run = `it${randomBytes(3).toString('hex')}`;
@@ -140,4 +145,45 @@ describe.runIf(Boolean(URL_))('postgres vector driver against pgvector', () => {
     await a.deleteIndex({ externalId: euclid.externalId });
     expect((await a.listIndexes()).map((i) => i.name).sort()).toEqual(['Small Docs', 'big']);
   });
+});
+
+describe.runIf(Boolean(URL_))('postgres vector metadata: an own `__proto__` key next to a cleaned key (both layouts)', () => {
+  const protoSchema = `${run}_proto`;
+  const sharedTable = `${run}_shared`;
+  const opened: VectorProviderRuntime[] = [];
+
+  afterAll(async () => {
+    const pg = await import('pg');
+    const pool = new pg.Pool({ connectionString: URL_, max: 1 });
+    try {
+      await pool.query(`DROP SCHEMA IF EXISTS "${protoSchema}" CASCADE`);
+      await pool.query(`DROP TABLE IF EXISTS "${sharedTable}"`);
+    } finally {
+      await pool.end();
+    }
+    for (const rt of opened) await rt.close?.();
+  });
+
+  for (const layout of ['table-per-index', 'shared-table'] as const) {
+    it(`${layout}: the stored metadata keeps \`__proto__\`, with and without a sibling key cleaned`, async () => {
+      const rt = await PostgresVectorProviderContract.createRuntime({
+        tenantId: 't', providerKey: 'k', credentials: { connectionString: URL_ }, logger: noop,
+        settings: layout === 'table-per-index' ? { indexLayout: layout, schema: protoSchema } : { indexLayout: layout, tableName: sharedTable },
+      } as any) as VectorProviderRuntime;
+      opened.push(rt);
+      const index = await rt.createIndex({ name: 'proto', dimension: 3, metric: 'cosine' });
+      await rt.upsertVectors(index, [
+        { id: 'dirty', values: [1, 0, 0], metadata: JSON.parse('{"__proto__":{"keep":true},"bad\\u0000key":1}') },
+        { id: 'clean', values: [0, 1, 0], metadata: JSON.parse('{"__proto__":{"keep":true},"good":1}') },
+        { id: 'renamed', values: [0, 0, 1], metadata: JSON.parse('{"__pro\\u0000to__":{"keep":true},"good":1}') },
+      ]);
+      const stored = new Map((await rt.existingVectors!(index, ['dirty', 'clean', 'renamed'])).map((v) => [v.id, v.metadata ?? {}]));
+      for (const [id, other] of [['dirty', 'badkey'], ['clean', 'good'], ['renamed', 'good']] as const) {
+        const metadata = stored.get(id)!;
+        expect(Object.hasOwn(metadata, '__proto__'), id).toBe(true);
+        expect(Object.getOwnPropertyDescriptor(metadata, '__proto__')?.value, id).toEqual({ keep: true });
+        expect(metadata[other], id).toBe(1);
+      }
+    });
+  }
 });

@@ -72,6 +72,8 @@ const model = (overrides: object = {}) => ({
 
 const BASE = { tenantDbName: 'tenant_acme', tenantId: 'tenant-1', projectId: 'proj-1', modelKey: 'm' };
 const ASK = { messages: [{ role: 'user' as const, content: 'hello there' }] };
+/** The gateway's estimate of ASK's prompt: 11 characters, chars/4 rounded up. */
+const ASK_ESTIMATE = 3;
 const stubModel = (m: object) => (getModelByKey as ReturnType<typeof vi.fn>).mockResolvedValue(m);
 const nativeUsage = { inputTokens: 40, outputTokens: 12, totalTokens: 52, cachedInputTokens: 0, cachedWriteTokens: 0, cachedOutputTokens: 0, reasoningTokens: 0 };
 
@@ -86,6 +88,7 @@ const ROUTE_B: ManagedRoute = { id: 'route-b', connectionId: 'conn-b', driver: '
 
 function installHost(options: {
   cap?: number;
+  promptCacheTtl?: '5m';
   refuse?: Error;
   managed?: (ref: { driver?: string; key?: string }) => boolean;
   routes?: ManagedRoute[];
@@ -96,6 +99,7 @@ function installHost(options: {
     const lease: Lease = {
       id: `lease-${leases.length + 1}`,
       ...(options.cap !== undefined ? { maxOutputTokens: options.cap } : {}),
+      ...(options.promptCacheTtl ? { promptCacheTtl: options.promptCacheTtl } : {}),
       settle: vi.fn(async () => {}),
       release: vi.fn(async () => {}),
     };
@@ -113,13 +117,19 @@ const completeResult = (extra: Record<string, unknown> = {}) => ({
   id: 'r1', model: 'gpt-4o', content: 'hi', toolCalls: [], usage: nativeUsage, finishReason: 'stop', raw: null, ...extra,
 });
 
-/** A native client with scripted answers, wired in as the runtime of every replica (the `record` says which provider it is). */
+/**
+ * A native client with scripted answers, wired in as the runtime of every replica (the `record` says which provider it
+ * is). Like the real transport, it reports a request reaching the network (`NativeTransport.onDispatch`): `complete`
+ * and the default stream do so first; a scripted stream or `complete` entry decides itself (`dispatch`).
+ */
 function wire(script: {
-  complete?: Array<Record<string, unknown> | Error>;
-  stream?: (signal?: AbortSignal) => AsyncGenerator<Chunk, void, unknown>;
+  complete?: Array<Record<string, unknown> | Error | ((dispatch: () => void) => Promise<Record<string, unknown>>)>;
+  stream?: (signal?: AbortSignal, dispatch?: () => void) => AsyncGenerator<Chunk, void, unknown>;
   record?: Record<string, unknown> | null;
 } = {}) {
   const completes = [...(script.complete ?? [])];
+  let transport: { onDispatch?: () => void } | undefined;
+  const dispatch = () => transport?.onDispatch?.();
   const client = {
     driver: 'openai',
     modelId: 'gpt-4o',
@@ -128,15 +138,23 @@ function wire(script: {
     prepare: vi.fn(async (request: unknown) => request),
     complete: vi.fn(async () => {
       const next = completes.length > 1 ? completes.shift() : completes[0];
+      if (typeof next === 'function') return next(dispatch);
+      dispatch();
       if (next instanceof Error) throw next;
       return completeResult(next as Record<string, unknown> | undefined);
     }),
     stream: vi.fn((request: { signal?: AbortSignal }) => (script.stream ?? (async function* () {
+      dispatch();
       yield { id: 'c1', model: 'gpt-4o', delta: { content: 'hi' } };
       yield { id: 'c1', model: 'gpt-4o', delta: {}, finishReason: 'stop', rawFinishReason: 'stop', usage: nativeUsage };
-    }))(request.signal)),
+    }))(request.signal, dispatch)),
   };
-  const createNativeChatClient = vi.fn().mockResolvedValue(client);
+  // The config is read loosely by the assertions (`mock.calls[0][0].modelSettings...`), as the untyped mock was.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const createNativeChatClient = vi.fn(async (_config: Record<string, any>, t?: { onDispatch?: () => void }) => {
+    transport = t;
+    return client;
+  });
   (buildModelRuntime as ReturnType<typeof vi.fn>).mockResolvedValue({
     runtime: { createNativeChatClient },
     ...(script.record === null ? {} : { record: script.record ?? { key: 'prov', driver: 'openai', type: 'model' } }),
@@ -341,6 +359,103 @@ describe('managed chat call', () => {
   });
 });
 
+// ── the credit policy's call rules ───────────────────────────────────────
+
+describe('managed credit rules', () => {
+  // User messages: the OpenAI-schema client test double sends a system message as plain text.
+  const CACHED_ASK = {
+    messages: [
+      { role: 'user' as const, content: [{ type: 'text' as const, text: 'long system prompt', cacheControl: { type: 'ephemeral' as const, ttl: '1h' as const } }] },
+      { role: 'user' as const, content: [{ type: 'text' as const, text: 'hello', cacheControl: { type: 'ephemeral' as const } }] },
+    ],
+  };
+  const sentParts = (client: { complete: ReturnType<typeof vi.fn>; stream: ReturnType<typeof vi.fn> }) =>
+    (sentRequest(client).messages as Array<{ content: Array<Record<string, unknown>> }>).map((m) => m.content[0]);
+
+  it('sends a client\'s cache marks at the 5-minute lifetime when the lease says so: the mark stays, its ttl goes', async () => {
+    installHost({ promptCacheTtl: '5m' });
+    const { client } = wire();
+    await executeModelCall({ ...BASE, request: CACHED_ASK as never });
+    await flush();
+    expect(sentParts(client)).toEqual([
+      { type: 'text', text: 'long system prompt', cacheControl: { type: 'ephemeral' } },
+      { type: 'text', text: 'hello', cacheControl: { type: 'ephemeral' } },
+    ]);
+    // The caller's request is not mutated.
+    expect(CACHED_ASK.messages[0].content[0].cacheControl).toEqual({ type: 'ephemeral', ttl: '1h' });
+  });
+
+  it('leaves the marks as written when the lease does not limit the cache, and for a model that is not managed', async () => {
+    installHost();
+    let { client } = wire();
+    await executeModelCall({ ...BASE, request: CACHED_ASK as never });
+    await flush();
+    expect(sentParts(client)[0]).toMatchObject({ cacheControl: { type: 'ephemeral', ttl: '1h' } });
+    installHost({ promptCacheTtl: '5m', managed: () => false });
+    ({ client } = wire());
+    await executeModelCall({ ...BASE, request: CACHED_ASK as never });
+    await flush();
+    expect(sentParts(client)[0]).toMatchObject({ cacheControl: { type: 'ephemeral', ttl: '1h' } });
+  });
+
+  it('drops the caller\'s prompt-cache lifetime fields on a managed call and keeps the routing key; an unmanaged call keeps all three', async () => {
+    const cacheFields = {
+      prompt_cache_key: 'tenant-session-1',
+      prompt_cache_retention: '24h',
+      prompt_cache_options: { ttl: '12h' },
+    };
+    const body = { messages: [{ role: 'user', content: 'hello there' }], ...cacheFields };
+    installHost({ promptCacheTtl: '5m' });
+    let { createNativeChatClient } = wire();
+    await executeModelCall({ ...BASE, request: ASK, wire: body });
+    await flush();
+    expect(createNativeChatClient.mock.calls[0][0].modelSettings.extraBody).toEqual({ prompt_cache_key: 'tenant-session-1' });
+
+    installHost({ promptCacheTtl: '5m', managed: () => false });
+    ({ createNativeChatClient } = wire());
+    await executeModelCall({ ...BASE, request: ASK, wire: body });
+    await flush();
+    expect(createNativeChatClient.mock.calls[0][0].modelSettings.extraBody).toEqual(cacheFields);
+  });
+
+  it('refuses a provider-hosted tool on a managed model before anything is reserved or sent', async () => {
+    const host = installHost();
+    const { client } = wire();
+    const hosted = { messages: [{ role: 'user', content: 'search the web' }], tools: [{ type: 'web_search_preview' }] };
+    const outcome = await executeModelCall({ ...BASE, request: ASK, wire: hosted }).catch((error: unknown) => ({ error }));
+    await flush();
+    const error = 'error' in outcome ? outcome.error : (outcome as { error?: unknown }).error;
+    expect(normalizeInferenceError(error).status).toBe(400);
+    expect(host.reserve).not.toHaveBeenCalled();
+    expect(client.complete).not.toHaveBeenCalled();
+  });
+
+  it('lets function tools through, and hosted tools on a model that is not managed', async () => {
+    const host = installHost();
+    wire();
+    const functions = { messages: [{ role: 'user', content: 'x' }], tools: [{ type: 'function', function: { name: 'f', parameters: {} } }] };
+    await executeModelCall({ ...BASE, request: ASK, wire: functions });
+    await flush();
+    expect(host.reserve).toHaveBeenCalledTimes(1);
+    installHost({ managed: () => false });
+    const { client } = wire();
+    await executeModelCall({ ...BASE, request: ASK, wire: { messages: [{ role: 'user', content: 'x' }], tools: [{ type: 'web_search_preview' }] } });
+    await flush();
+    expect(client.complete).toHaveBeenCalledTimes(1);
+  });
+
+  it('settles with the cache-write and reasoning counts, and reserves with the calling user', async () => {
+    installHost();
+    wire({ complete: [{ usage: { ...nativeUsage, cachedInputTokens: 10, cachedWriteTokens: 5, reasoningTokens: 4 } }] });
+    await executeModelCall({ ...BASE, request: ASK, context: { attribution: { userId: 'user-7', actorType: 'user' } } as never });
+    await flush();
+    expect(reserveCalls[0].attribution).toMatchObject({ userId: 'user-7', source: 'dashboard' });
+    expect(leases[0].settle).toHaveBeenCalledWith({
+      inputTokens: 40, outputTokens: 12, cachedInputTokens: 10, cachedWriteTokens: 5, reasoningTokens: 4,
+    });
+  });
+});
+
 // ── the output cap ───────────────────────────────────────────────────────
 
 describe('managed output cap', () => {
@@ -431,7 +546,7 @@ describe('managed streamed call', () => {
     expect(leases[0].settle.mock.calls[0][0]).toMatchObject({ estimated: true });
   });
 
-  it('a stream cancelled before anything was generated releases the hold ("no_usage") and settles nothing', async () => {
+  it('a stream cancelled after it opened, before its first token, settles at the estimated prompt, never as free', async () => {
     installHost();
     const controller = new AbortController();
     wire({
@@ -445,9 +560,114 @@ describe('managed streamed call', () => {
     const events = await collect(outcome.stream!);
     await flush();
     expect(events.some((event) => event.type === 'cancelled')).toBe(true);
-    expect(leases[0].release).toHaveBeenCalledTimes(1);
-    expect(leases[0].release).toHaveBeenCalledWith('no_usage');
+    expect(leases[0].settle).toHaveBeenCalledTimes(1);
+    expect(leases[0].settle).toHaveBeenCalledWith({ inputTokens: ASK_ESTIMATE, outputTokens: 0, estimated: true });
+    expect(leases[0].release).not.toHaveBeenCalled();
+  });
+
+  it('a stream cancelled while its first event is awaited (the request was sent) settles at the estimated prompt, with one cancelled row', async () => {
+    installHost();
+    const controller = new AbortController();
+    wire({
+      stream: async function* (_signal, dispatch) {
+        dispatch!();
+        controller.abort();
+        throw new Error('aborted');
+      },
+    });
+    await expect(executeModelCall({ ...BASE, request: ASK, stream: true, context: { signal: controller.signal } })).rejects.toBeTruthy();
+    await flush();
+    expect(leases[0].settle).toHaveBeenCalledTimes(1);
+    expect(leases[0].settle).toHaveBeenCalledWith({ inputTokens: ASK_ESTIMATE, outputTokens: 0, estimated: true });
+    expect(leases[0].release).not.toHaveBeenCalled();
+    const rows = (logModelUsage as ReturnType<typeof vi.fn>).mock.calls.map((call) => call[2]);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ status: 'cancelled', usage: { inputTokens: ASK_ESTIMATE, outputTokens: 0 } });
+  });
+
+  it('a stream cancelled before its request was sent gives the hold back, and a failover attempt after a cancel leaks no hold', async () => {
+    installHost({ routes: [ROUTE_A, ROUTE_B] });
+    const controller = new AbortController();
+    wire({
+      stream: async function* (_signal, dispatch) {
+        dispatch!();
+        controller.abort();
+        throw new Error('aborted');
+      },
+    });
+    await expect(executeModelCall({ ...BASE, request: ASK, stream: true, context: { signal: controller.signal } })).rejects.toBeTruthy();
+    await flush();
+    // The first attempt sent its request: booked. The failover attempt is refused before it sends: its hold goes back.
+    expect(leases).toHaveLength(2);
+    expect(leases[0].settle).toHaveBeenCalledTimes(1);
+    expect(leases[0].release).not.toHaveBeenCalled();
+    expect(leases[1].release).toHaveBeenCalledWith('cancelled');
+    expect(leases[1].settle).not.toHaveBeenCalled();
+  });
+
+  it('a stream cancelled while the client still prepares its request (nothing reached the network) gives the hold back', async () => {
+    installHost();
+    const controller = new AbortController();
+    wire({
+      // The client was called and its generator started, but the transport never was (PR Master's repro, sev 4).
+      stream: async function* () {
+        controller.abort();
+        throw new Error('aborted');
+      },
+    });
+    await expect(executeModelCall({ ...BASE, request: ASK, stream: true, context: { signal: controller.signal } })).rejects.toBeTruthy();
+    await flush();
+    expect(leases).toHaveLength(1);
     expect(leases[0].settle).not.toHaveBeenCalled();
+    expect(leases[0].release).toHaveBeenCalledWith('cancelled');
+  });
+
+  it('a stream served by one non-streamed request (replay) books a cancel only once that request was sent', async () => {
+    const tools = [{ type: 'function', function: { name: 'f', parameters: {} } }];
+    const request = { ...ASK, tools };
+    const wireBody = { messages: ASK.messages, tools };
+    stubModel(model({ settings: { maxTokens: 512, disableStreamingWithTools: true } }));
+    for (const sent of [false, true]) {
+      installHost();
+      leases = [];
+      const controller = new AbortController();
+      const { client } = wire({
+        complete: [async (dispatch) => {
+          if (sent) dispatch();
+          controller.abort();
+          throw new Error('aborted');
+        }],
+      });
+      await expect(executeModelCall({ ...BASE, request, wire: wireBody, stream: true, context: { signal: controller.signal } } as never)).rejects.toBeTruthy();
+      await flush();
+      expect(client.complete, String(sent)).toHaveBeenCalledTimes(1);
+      expect(client.stream, String(sent)).not.toHaveBeenCalled();
+      expect(leases, String(sent)).toHaveLength(1);
+      if (sent) {
+        expect(leases[0].settle).toHaveBeenCalledWith(expect.objectContaining({ outputTokens: 0, estimated: true }));
+        expect(leases[0].release).not.toHaveBeenCalled();
+      } else {
+        expect(leases[0].settle).not.toHaveBeenCalled();
+        expect(leases[0].release).toHaveBeenCalledWith('cancelled');
+      }
+    }
+  });
+
+  it('a stream that is not managed books nothing on a cancel before its first token (no hold)', async () => {
+    installHost({ managed: () => false });
+    const controller = new AbortController();
+    wire({
+      stream: async function* () {
+        controller.abort();
+        throw new Error('aborted');
+      },
+    });
+    await expect(executeModelCall({ ...BASE, request: ASK, stream: true, context: { signal: controller.signal } })).rejects.toBeTruthy();
+    await flush();
+    expect(leases).toHaveLength(0);
+    const rows = (logModelUsage as ReturnType<typeof vi.fn>).mock.calls.map((call) => call[2]);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ status: 'cancelled', usage: {} });
   });
 
   it('a stream cancelled after output settles on the estimate', async () => {
@@ -655,6 +875,116 @@ describe('managed embeddings', () => {
 
 // ── follow-up hardening ──────────────────────────────────────────────────
 
+describe('managed usage: one reading for every consumer', () => {
+  /** What the SDK hands on for a cached call: the whole prompt, the cache reads and writes as its subsets. */
+  const mappedNative = { ...nativeUsage, inputTokens: 4500, cachedInputTokens: 1000, cachedWriteTokens: 500, outputTokens: 500, totalTokens: 5000 };
+  const whole = { inputTokens: 4500, outputTokens: 500, cachedInputTokens: 1000, cachedWriteTokens: 500 };
+  const usageRows = () => (logModelUsage as ReturnType<typeof vi.fn>).mock.calls.map((callArgs) => callArgs[2] as { usage?: Record<string, unknown> });
+  /** A 16000-character prompt: 4000 tokens by the gateway's estimate. */
+  const LONG_ASK = { messages: [{ role: 'user' as const, content: 'x'.repeat(16_000) }] };
+
+  it('the SDK\'s usage is taken as it is, once: settlement, budget callback, usage row and response agree', async () => {
+    installHost();
+    wire({ complete: [{ usage: mappedNative }] });
+    const budget: unknown[] = [];
+    const outcome = await executeModelCall({
+      ...BASE, request: ASK, context: { onUsageSettled: (_cost: unknown, usage: unknown) => budget.push(usage) } as never,
+    });
+    await flush();
+    expect(leases[0].settle).toHaveBeenCalledWith(whole);
+    expect(outcome.usage).toMatchObject({ ...whole, totalTokens: 5000 });
+    expect(budget).toEqual([expect.objectContaining(whole)]);
+    expect(usageRows().at(-1)?.usage).toMatchObject(whole);
+    expect(outcome.wire?.usage).toMatchObject({ prompt_tokens: 4500, completion_tokens: 500, total_tokens: 5000 });
+  });
+
+  it('a managed route\'s usageCounting reaches the native client; other calls are built as before', async () => {
+    installHost({ routes: [{ ...ROUTE_A, usageCounting: 'exclusive' }] });
+    const { createNativeChatClient } = wire();
+    await executeModelCall({ ...BASE, request: ASK });
+    expect(createNativeChatClient.mock.calls[0][0].options).toEqual({ maxRetries: 0, usageCounting: 'exclusive' });
+    expect(createNativeChatClient.mock.calls[0][1]).toBeUndefined();
+
+    installHost();
+    createNativeChatClient.mockClear();
+    await executeModelCall({ ...BASE, request: ASK });
+    expect(createNativeChatClient.mock.calls[0][0].options).toEqual({ maxRetries: 0 });
+
+    resetManagedCreditsHostForTests();
+    createNativeChatClient.mockClear();
+    await executeModelCall({ ...BASE, request: ASK });
+    expect(createNativeChatClient.mock.calls[0][0].options).toEqual({ maxRetries: 0 });
+    expect(createNativeChatClient.mock.calls[0][1]).toBeUndefined();
+  });
+
+  it('a prompt the SDK says was not reported is settled at the estimate even when the cache made it look measured', async () => {
+    const cacheOnly = { ...nativeUsage, inputTokens: 1500, cachedInputTokens: 1000, cachedWriteTokens: 500, outputTokens: 500, totalTokens: 2000 };
+    installHost();
+    wire({ complete: [{ usage: { ...cacheOnly, inputTokensReported: false } }] });
+    await executeModelCall({ ...BASE, request: LONG_ASK });
+    await flush();
+    expect(leases[0].settle).toHaveBeenCalledWith({ inputTokens: 4000, outputTokens: 500, cachedInputTokens: 1000, cachedWriteTokens: 500, estimated: true });
+
+    // A reported uncached 0 with cache counts is a real count.
+    wire({ complete: [{ usage: { ...cacheOnly, inputTokensReported: true } }] });
+    await executeModelCall({ ...BASE, request: LONG_ASK });
+    await flush();
+    expect(leases[1].settle).toHaveBeenCalledWith({ inputTokens: 1500, outputTokens: 500, cachedInputTokens: 1000, cachedWriteTokens: 500 });
+
+    wire({
+      stream: async function* () {
+        yield { id: 'c1', model: 'gpt-4o', delta: { content: 'hi' } };
+        yield { id: 'c1', model: 'gpt-4o', delta: {}, finishReason: 'stop', rawFinishReason: 'stop', usage: { ...cacheOnly, inputTokensReported: false } };
+      },
+    });
+    const outcome = await executeModelCall({ ...BASE, request: LONG_ASK, stream: true });
+    await collect(outcome.stream!);
+    await flush();
+    expect(leases[2].settle).toHaveBeenCalledWith({ inputTokens: 4000, outputTokens: 500, cachedInputTokens: 1000, cachedWriteTokens: 500, estimated: true });
+  });
+
+  it('a non-streamed upstream that reports no prompt count is settled at the estimated prompt, flagged; the output stays measured', async () => {
+    installHost();
+    wire({ complete: [{ usage: { outputTokens: 500, totalTokens: 500 } }] });
+    const outcome = await executeModelCall({ ...BASE, request: LONG_ASK });
+    await flush();
+    expect(reserveCalls[0].estimate.inputTokens).toBe(4000);
+    expect(leases[0].settle).toHaveBeenCalledWith({ inputTokens: 4000, outputTokens: 500, estimated: true });
+    expect(outcome.usage).toMatchObject({ inputTokens: 4000, outputTokens: 500, totalTokens: 4500 });
+  });
+
+  it('a streamed upstream whose usage has no prompt count is settled at the estimated prompt, flagged', async () => {
+    installHost();
+    wire({
+      stream: async function* () {
+        yield { id: 'c1', model: 'gpt-4o', delta: { content: 'hi' } };
+        yield { id: 'c1', model: 'gpt-4o', delta: {}, finishReason: 'stop', rawFinishReason: 'stop', usage: { ...nativeUsage, inputTokens: 0, outputTokens: 500, totalTokens: 500 } };
+      },
+    });
+    const outcome = await executeModelCall({ ...BASE, request: LONG_ASK, stream: true });
+    const events = await collect(outcome.stream!);
+    await flush();
+    expect(leases[0].settle).toHaveBeenCalledWith({ inputTokens: 4000, outputTokens: 500, estimated: true });
+    const done = events.find((event) => event.type === 'done') as Extract<ModelStreamEvent, { type: 'done' }>;
+    expect(done.usage).toMatchObject({ inputTokens: 4000, outputTokens: 500 });
+    expect(done.usageEstimated).toBe(true);
+  });
+
+  it('measured counts stay as they are, and a call that is not managed is never filled in', async () => {
+    installHost();
+    wire({ complete: [{ usage: { ...nativeUsage, inputTokens: 1000, outputTokens: 500, totalTokens: 1500 } }] });
+    await executeModelCall({ ...BASE, request: LONG_ASK });
+    await flush();
+    expect(leases[0].settle).toHaveBeenCalledWith({ inputTokens: 1000, outputTokens: 500 });
+
+    resetManagedCreditsHostForTests();
+    wire({ complete: [{ usage: { outputTokens: 500, totalTokens: 500 } }] });
+    const outcome = await executeModelCall({ ...BASE, request: LONG_ASK });
+    await flush();
+    expect(outcome.usage).toMatchObject({ inputTokens: 0, outputTokens: 500 });
+  });
+});
+
 describe('managed accounting hardening', () => {
   it('a non-streamed upstream that sends no usage is settled at an estimate, flagged estimated', async () => {
     installHost();
@@ -685,14 +1015,15 @@ describe('managed accounting hardening', () => {
     expect(extra).not.toHaveProperty('custom_flag');
   });
 
-  it('a streamed outcome dropped before its first read gives the hold back', async () => {
+  it('a streamed outcome dropped before its first read settles the hold at the estimated prompt (never frozen, never free)', async () => {
     installHost();
     wire();
     const outcome = await executeModelCall({ ...BASE, request: ASK, stream: true });
     await outcome.stream!.return();
     await flush();
-    expect(leases[0].release).toHaveBeenCalledTimes(1);
-    expect(leases[0].settle).not.toHaveBeenCalled();
+    expect(leases[0].settle).toHaveBeenCalledTimes(1);
+    expect(leases[0].settle).toHaveBeenCalledWith({ inputTokens: ASK_ESTIMATE, outputTokens: 0, estimated: true });
+    expect(leases[0].release).not.toHaveBeenCalled();
   });
 });
 

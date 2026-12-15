@@ -58,10 +58,10 @@ describe('tool definition scan', () => {
     }
   });
 
-  it('says so when a definition is larger than the scan reads', () => {
+  it('rates a definition larger than the scan reads high: the part it did not read is where a payload would sit', () => {
     const properties = Object.fromEntries(Array.from({ length: 500 }, (_, i) => [`p${i}`, { type: 'string', description: `field ${i}` }]));
-    expect(rules(tool('wide', 'Wide', { type: 'object', properties }))).toContain('scan-truncated:medium');
-    expect(rules(tool('long', 'x '.repeat(15_000)))).toContain('scan-truncated:medium');
+    expect(rules(tool('wide', 'Wide', { type: 'object', properties }))).toContain('scan-truncated:high');
+    expect(rules(tool('long', 'x '.repeat(15_000)))).toContain('scan-truncated:high');
   });
 });
 

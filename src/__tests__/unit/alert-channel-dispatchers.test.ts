@@ -320,7 +320,7 @@ describe('slack dispatcher', () => {
       '*Version change*\n1.4.0 → 1.5.0', '*Top error*\nUpstream timeout (12x)',
     ]);
     expect(blocks[3].elements[0]).toMatchObject({ type: 'button', url: ctx.incidentUrl, text: { text: 'View incident' } });
-    expect(blocks[4].elements[0].text).toBe('Acme · Cognipeer Console');
+    expect(blocks[4].elements[0].text).toBe('Acme · Cognipeer');
   });
 
   it('escapes mrkdwn control characters and chunks fields per section', () => {

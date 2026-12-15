@@ -15,7 +15,8 @@ import { createLogger } from '@/lib/core/logger';
 import { getDashboardData } from '@/lib/services/dashboard/dashboardService';
 import { getSpendEntityBreakdown, getSpendReport, type SpendGroupByEntity } from '@/lib/services/spend';
 import { getUsageServiceBreakdown, parseMetadataGroupByKey } from '@/lib/services/usage/usageBreakdown';
-import { sendApiTokenError, withClientApiRequestContext } from '../fastify-utils';
+import { RbacAuthorizationError, sendApiTokenError, withClientApiRequestContext } from '../fastify-utils';
+import { hideUnreadableOverviewSections } from '../utils/overviewAccess';
 
 const logger = createLogger('api:client-analytics');
 
@@ -231,6 +232,8 @@ export const clientAnalyticsApiPlugin: FastifyPluginAsync = async (app) => {
           to: parseDate(query.to, 'to'),
         },
       );
+      // The same per-section read checks as the dashboard overview (tracing, vector, models).
+      await hideUnreadableOverviewSections(request, null, data);
 
       return reply.code(200).send({
         object: 'analytics.overview',
@@ -242,6 +245,8 @@ export const clientAnalyticsApiPlugin: FastifyPluginAsync = async (app) => {
       if (error instanceof AnalyticsRequestError) {
         return reply.code(400).send({ error: error.message });
       }
+      // A section decision the engine could not make is answered as the gate answers it (503, code, decision id, Retry-After).
+      if (error instanceof RbacAuthorizationError) throw error;
       logger.error('Client analytics overview error', { error });
       return sendApiTokenError(reply, error)
         ?? reply.code(500).send({ error: error instanceof Error ? error.message : 'Internal error' });

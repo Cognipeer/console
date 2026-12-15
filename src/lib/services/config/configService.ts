@@ -510,11 +510,13 @@ export async function resolveConfigValues(
 export async function listConfigAuditLogs(
   tenantDbName: string,
   _tenantId: string,
+  projectId: string,
   configKey: string,
   options?: { limit?: number; skip?: number; from?: Date; to?: Date },
 ) {
+  // History is only ever read for the caller's project: the key alone is not unique across projects.
   return runWithTenantScope(tenantDbName, async (db) => {
-    return db.listConfigAuditLogs(configKey, options);
+    return db.listConfigAuditLogs(configKey, { ...options, projectId });
   });
 }
 

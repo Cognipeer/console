@@ -44,7 +44,17 @@ import {
 import { readJsonBody } from '../fastify-utils';
 import { configReadRequiredBody } from './config-permission';
 import { sandboxWriteRequiredBody } from './sandbox-permission';
+import {
+  providerCredentialRefusal,
+  providerCredentialUseForbiddenBody,
+  sameEndpointOrigin,
+  workloadGrantRefusal,
+  workloadGrantUseForbiddenBody,
+} from '@/lib/services/agents/connectionCredentialUse';
 import { CONSOLE_IDENTITY_AUTH_TYPE, ensureConsoleIdentityKey } from '@/lib/iam/consoleIdentity';
+import { WORKLOAD_GRANT_AUTH_TYPE } from '@/lib/iam/workloadGrant';
+import { ensureWorkloadGrantKey } from '@/lib/iam/workloadGrantIssuer';
+import { WorkloadGrantExchangeError, pinWorkloadGrantConnection } from '@/lib/oauth/workloadGrantClient';
 import { carriedGuardrailFields, resolveConfigGuardrailBindings } from './guardrail-bindings';
 import { FILES_WRITE_REQUIRED_MESSAGE } from './files-permission';
 
@@ -111,7 +121,7 @@ export function redactVersion<T extends { snapshot?: { config?: IAgentConfig } }
  * the connected-agent enforcement branch unreachable: the binding list saved
  * with a 200 and `resolveBindings` read `{ kind, connection }` as "nothing bound".
  */
-function normalizeAgentConfig(rawConfig: unknown): IAgentConfig {
+function normalizeAgentConfig(rawConfig: unknown, storedApiKeyEnc?: string): IAgentConfig {
   if (!rawConfig || typeof rawConfig !== 'object') {
     throw new Error('Agent config is required');
   }
@@ -120,7 +130,7 @@ function normalizeAgentConfig(rawConfig: unknown): IAgentConfig {
   if (cfg.kind === 'external') {
     return {
       kind: 'external',
-      connection: prepareConnectionForStorage(cfg.connection),
+      connection: prepareConnectionForStorage(cfg.connection, { storedApiKeyEnc }),
       ...carriedGuardrailFields(cfg),
     };
   }
@@ -204,6 +214,17 @@ export interface AgentConfigWriteScope {
    * so choosing it is a Sandbox decision. Absent = such a write is refused (fails closed).
    */
   canUseSandbox?: () => Promise<boolean>;
+  /**
+   * May the caller decide where the project's provider credentials are sent (Providers admin)? Asked only when a
+   * connected agent's write names a provider the stored config did not, or moves the endpoint to another origin
+   * while one is named. Absent = such a write is refused (fails closed).
+   */
+  canUseProviderCredentials?: () => Promise<boolean>;
+  /**
+   * May the caller choose where Console's workload grants go (Agents admin)? Asked only when a connected agent's
+   * write turns `workload_grant` on, changes its settings or moves its endpoint while it uses them. Absent = refused.
+   */
+  canUseWorkloadGrant?: () => Promise<boolean>;
 }
 
 /** `canReferenceConfig` answered once per write: it is asked before the lookups and again after them. */
@@ -373,12 +394,25 @@ async function sandboxInstanceRefusal(
 }
 
 /**
- * A connected agent set up for Console identity: make sure the workspace's signing key exists, so
- * its key set is published before the first call (that call creates it otherwise).
+ * A connected agent set up for Console identity or workload grants: make sure the workspace's signing key exists, so
+ * its key set is published before the first call (that call creates it otherwise). For workload grants the
+ * authorization server is also chosen now and stored in the config (`pinWorkloadGrantConnection`): a call never asks
+ * the agent's endpoint where to fetch a token. Answers a message for a 400 when it cannot be chosen, else null.
  */
-export async function prepareConnectedAgentIdentity(config: IAgentConfig, tenantDbName: string): Promise<void> {
-  if (config.kind !== 'external' || config.connection?.authType !== CONSOLE_IDENTITY_AUTH_TYPE) return;
-  await ensureConsoleIdentityKey(tenantDbName).catch(() => undefined);
+export async function prepareConnectedAgentIdentity(config: IAgentConfig, tenantDbName: string): Promise<string | null> {
+  if (config.kind !== 'external') return null;
+  if (config.connection?.authType === CONSOLE_IDENTITY_AUTH_TYPE) {
+    await ensureConsoleIdentityKey(tenantDbName).catch(() => undefined);
+  } else if (config.connection?.authType === WORKLOAD_GRANT_AUTH_TYPE) {
+    try {
+      config.connection.workloadGrant = await pinWorkloadGrantConnection(config.connection.url, config.connection.workloadGrant);
+    } catch (error) {
+      if (error instanceof WorkloadGrantExchangeError) return error.message;
+      throw error;
+    }
+    await ensureWorkloadGrantKey(tenantDbName).catch(() => undefined);
+  }
+  return null;
 }
 
 /**
@@ -398,6 +432,8 @@ export async function prepareNewAgentConfig(
       badRequest: { error: validationError instanceof Error ? validationError.message : 'Invalid agent config' },
     };
   }
+  const credentialRefusal = await connectedCredentialRefusal(config, undefined, scope.canUseProviderCredentials, scope.canUseWorkloadGrant);
+  if (credentialRefusal) return { forbidden: credentialRefusal };
   const bindingError = await applyConfigGuardrailBindings(config, scope.tenantDbName, scope.projectId, scope.user);
   if (bindingError) return { badRequest: { error: bindingError } };
   const refsError = await normalizeSandboxConfigRefs(config, undefined, scope);
@@ -405,7 +441,8 @@ export async function prepareNewAgentConfig(
   // Before validation, whose lookup would tell a caller without Sandbox access which sandboxes exist.
   const instanceRefusal = await sandboxInstanceRefusal(config, undefined, scope);
   if (instanceRefusal) return instanceRefusal;
-  await prepareConnectedAgentIdentity(config, scope.tenantDbName);
+  const identityError = await prepareConnectedAgentIdentity(config, scope.tenantDbName);
+  if (identityError) return { badRequest: { error: identityError } };
 
   const validation = await validateAgentConfig({
     tenantDbName: scope.tenantDbName,
@@ -418,18 +455,40 @@ export async function prepareNewAgentConfig(
   if (refusal) return refusal;
   const configRefusal = await configReferenceRefusal(config, undefined, scope);
   if (configRefusal) return configRefusal;
+  // A new model-backed agent cites its sources unless the request said otherwise (stored agents are left as they are).
+  if (config.kind !== 'external' && config.kind !== 'flow' && config.citations === undefined) config.citations = true;
   return { config, warnings: validation.warnings };
 }
 
 /**
  * Connected-agent config: validate connection & preserve the stored API key
- * when the client edits without resending it. Throws like `normalizeAgentConfig`.
+ * when the client edits without resending it. The stored key stays only while the
+ * endpoint stays on the same origin: a key typed for one server is never sent to
+ * another, so moving the endpoint elsewhere needs the key again.
+ * Throws like `normalizeAgentConfig`.
  */
 export function connectedConfigForUpdate(cfg: Record<string, unknown>, existing: IAgent): IAgentConfig {
-  const connection = { ...((cfg.connection as Record<string, unknown>) ?? {}) };
-  const stored = existing.config?.connection?.apiKeyEnc;
-  if (!connection.apiKey && !connection.apiKeyEnc && stored) connection.apiKeyEnc = stored;
-  return normalizeAgentConfig({ ...cfg, connection });
+  const connection = (cfg.connection && typeof cfg.connection === 'object' ? cfg.connection : {}) as Record<string, unknown>;
+  const storedConnection = existing.config?.kind === 'external' ? existing.config.connection : undefined;
+  const stored = storedConnection?.apiKeyEnc;
+  const keepStoredKey = Boolean(stored) && sameEndpointOrigin(connection.url, storedConnection?.url);
+  return normalizeAgentConfig(cfg, keepStoredKey ? stored : undefined);
+}
+
+/**
+ * The 403 body when a connected agent's write decides where a provider's stored credentials are sent and the
+ * caller may not (see `connectionCredentialUse.ts`), else null.
+ */
+export async function connectedCredentialRefusal(
+  next: IAgentConfig,
+  previous: IAgentConfig | undefined,
+  canUseProviderCredentials: (() => Promise<boolean>) | undefined,
+  canUseWorkloadGrant: (() => Promise<boolean>) | undefined,
+): Promise<Record<string, unknown> | null> {
+  const field = await providerCredentialRefusal(next, previous, canUseProviderCredentials);
+  if (field) return providerCredentialUseForbiddenBody(field);
+  const workloadField = await workloadGrantRefusal(next, previous, canUseWorkloadGrant);
+  return workloadField ? workloadGrantUseForbiddenBody(workloadField) : null;
 }
 
 /** A native config sent on update: guardrail bindings, then validation; a 409 (`conflict`) when it cannot be saved over what is stored. */
@@ -467,6 +526,7 @@ export async function validateNativeConfigUpdate(
     projectId: scope.projectId,
     config,
     agentKey,
+    previous,
   });
   if (validation.errors.length > 0) return { badRequest: invalidConfigBody(validation) };
   if (sandboxSecretsConflict(config.sandbox, previous?.sandbox)) return { conflict: sandboxSecretsUnreadableBody() };
@@ -475,6 +535,23 @@ export async function validateNativeConfigUpdate(
   const configRefusal = await configReferenceRefusal(config, previous, scope);
   if (configRefusal) return configRefusal;
   return { warnings: validation.warnings };
+}
+
+/** The 400 body for publishing a stored draft that would not run as configured, else null. */
+export async function storedDraftRefusal(
+  scope: Pick<AgentConfigWriteScope, 'tenantDbName' | 'tenantId' | 'projectId'>,
+  agent: Pick<IAgent, 'config' | 'key'>,
+): Promise<ReturnType<typeof invalidConfigBody> | null> {
+  const validation = await validateAgentConfig({
+    tenantDbName: scope.tenantDbName,
+    tenantId: scope.tenantId,
+    projectId: scope.projectId,
+    config: agent.config,
+    agentKey: agent.key,
+    // The stored draft: publishing it raises no retention setting.
+    previous: agent.config,
+  });
+  return validation.errors.length > 0 ? invalidConfigBody(validation) : null;
 }
 
 /**
@@ -489,14 +566,8 @@ export async function publishValidatedAgent(
   agentId: string,
   userId: string,
 ): Promise<{ badRequest: Record<string, unknown> } | { version: IAgentVersion }> {
-  const validation = await validateAgentConfig({
-    tenantDbName: scope.tenantDbName,
-    tenantId: scope.tenantId,
-    projectId: scope.projectId,
-    config: agent.config,
-    agentKey: agent.key,
-  });
-  if (validation.errors.length > 0) return { badRequest: invalidConfigBody(validation) };
+  const refusal = await storedDraftRefusal(scope, agent);
+  if (refusal) return { badRequest: refusal };
   const body = readJsonBody<Record<string, unknown>>(request);
   return {
     version: await publishAgent(

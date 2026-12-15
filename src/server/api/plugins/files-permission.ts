@@ -134,12 +134,14 @@ export async function requestCanNameBucket(
   request: FastifyRequest,
   scope: { tenantDbName: string; tenantId: string; projectId: string },
   bucketKey: string,
+  /** A preview's question: a "no" shapes the answer and is not audited as a refusal. */
+  quiet = false,
 ): Promise<{ allowed: boolean; decisionId?: string }> {
   const record = await runWithTenantScope(
     scope.tenantDbName,
     (db) => db.findFileBucketByKey(scope.tenantId, bucketKey, scope.projectId),
   );
   if (!record) return { allowed: true };
-  return askAboutBucket(request, 'file-bucket.update', { id: String(record._id), key: record.key }, scope.projectId, false);
+  return askAboutBucket(request, 'file-bucket.update', { id: String(record._id), key: record.key }, scope.projectId, quiet);
 }
 

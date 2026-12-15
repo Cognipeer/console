@@ -2,7 +2,7 @@ import type { ProviderContract } from '../types';
 import type { ModelProviderRuntime, NativeProviderSpec } from '../domains/model';
 import { isOpenAiSchemaDriver, resolveUnsupportedParamNames } from '../unsupportedParams';
 import { ProviderSettingsError } from '../errors';
-import { resolveRuleForDriver } from '@/lib/services/models/modelRules';
+import { SERVER_TYPES, normalizeServerType, resolveRuleForDriver, type ServerType } from '@/lib/services/models/modelRules';
 import { type NormalizedReasoning, normalizeReasoning } from '@/lib/services/models/reasoning';
 import { ANTHROPIC_DEFAULT_MAX_TOKENS, buildNativeChatClient, buildNativeEmbedder } from './nativeClients';
 import { createOpenAiImageRuntime } from './openaiImageHelpers';
@@ -42,7 +42,26 @@ interface OpenAiCompatibleCredentials {
 interface OpenAiCompatibleSettings {
   baseUrl: string;
   organization?: string;
+  /** What answers the base URL (the agent-sdk's SERVER_TYPES); unset or unknown = generic. */
+  serverType?: string;
 }
+
+/**
+ * The Server type choices of an OpenAI-compatible provider, one per server type the agent-sdk knows (a type a newer
+ * SDK adds fails the type check here until it has its label). The description says how a reasoning setting is sent.
+ */
+const SERVER_TYPE_OPTIONS: Readonly<Record<ServerType, { label: string; description: string }>> = {
+  generic: { label: 'Generic OpenAI-compatible', description: 'Reasoning is sent as reasoning_effort.' },
+  openai: { label: 'OpenAI (or a proxy to it)', description: 'reasoning_effort.' },
+  vllm: { label: 'vLLM', description: 'chat_template_kwargs; reasoning text needs --reasoning-parser.' },
+  sglang: { label: 'SGLang', description: 'chat_template_kwargs; reasoning text needs --reasoning-parser.' },
+  mlx: { label: 'MLX (mlx_lm.server)', description: 'chat_template_kwargs.' },
+  llamacpp: { label: 'llama.cpp (llama-server)', description: 'chat_template_kwargs (--jinja).' },
+  ollama: { label: 'Ollama', description: 'reasoning_effort (none turns thinking off).' },
+  lmstudio: { label: 'LM Studio', description: 'reasoning_effort.' },
+  dashscope: { label: 'Alibaba Model Studio (DashScope)', description: 'enable_thinking.' },
+  openrouter: { label: 'OpenRouter', description: 'reasoning object (enabled / effort).' },
+};
 
 interface TogetherCredentials {
   apiKey: string;
@@ -250,11 +269,15 @@ function nativeClientMethods(
 }
 
 /**
- * The model's explicit "Upstream API" choice (Chat Completions unless the operator
- * picked Responses). Never inferred from the model id.
+ * The model's "Upstream API": its saved choice, else the default of where this provider serves it (Responses on
+ * OpenAI itself and on an Azure deployment of a family Azure serves over Responses, Chat Completions elsewhere; see
+ * `defaultUpstreamApi`, where the model id narrows the default).
  */
-function upstreamApiOf(config: { modelSettings?: unknown }): 'chat' | 'responses' {
-  return resolveUpstreamApi(config.modelSettings);
+function upstreamApiOf(
+  config: { modelSettings?: unknown; modelId?: string },
+  target: { driver: string; baseUrl?: string; apiVersion?: string; modelId?: string },
+): 'chat' | 'responses' {
+  return resolveUpstreamApi(config.modelSettings, { modelId: config.modelId, ...target });
 }
 
 function resolveMaxRetries(config: { options?: { maxRetries?: number } }): number {
@@ -361,6 +384,11 @@ export const OpenAiModelProviderContract: ProviderContract<ModelProviderRuntime,
     'tts.voices': ['alloy', 'ash', 'ballad', 'coral', 'echo', 'fable', 'onyx', 'nova', 'sage', 'shimmer', 'verse'],
     'tts.formats.output': ['mp3', 'opus', 'aac', 'flac', 'wav', 'pcm'],
     'ocr.modes': ['vlm'],
+    // `output_format` is forwarded as given (`openaiImageHelpers`); the gpt-image models return these.
+    'image.formats.output': ['png', 'jpeg', 'webp'],
+    // /images/edits, with a mask; only the GPT image models edit (dall-e-3 does not): switch it off per model there.
+    'image.supports.edit': true,
+    'image.supports.mask': true,
   },
   form: {
     sections: [
@@ -402,7 +430,12 @@ export const OpenAiModelProviderContract: ProviderContract<ModelProviderRuntime,
           provider: 'openai',
           apiKey,
           ...(settings.organization ? { organization: settings.organization } : {}),
-          api: upstreamApiOf(config),
+          // The driver has no base URL field of its own; a record that carries one (set through the API) is
+          // respected: anything but api.openai.com is a server of the operator's, which may not serve Responses.
+          api: upstreamApiOf(config, {
+            driver: 'openai',
+            baseUrl: (settings as { baseUrl?: unknown }).baseUrl as string | undefined,
+          }),
           retry: { maxRetries: resolveMaxRetries(config) },
         },
       }),
@@ -509,6 +542,8 @@ export const OpenAiCompatibleModelProviderContract: ProviderContract<ModelProvid
     'model.supports.streaming': true,
     'model.supports.reasoning': true,
     'ocr.modes': ['vlm'],
+    // `output_format` is forwarded as given (`openaiImageHelpers`); the gpt-image models return these.
+    'image.formats.output': ['png', 'jpeg', 'webp'],
   },
   form: {
     sections: [
@@ -544,6 +579,17 @@ export const OpenAiCompatibleModelProviderContract: ProviderContract<ModelProvid
             scope: 'settings',
             description: 'Optional organization or workspace identifier.',
           },
+          {
+            name: 'serverType',
+            label: 'Server type',
+            type: 'select',
+            required: false,
+            scope: 'settings',
+            defaultValue: 'generic',
+            description:
+              'What answers the base URL. It decides how a model\'s reasoning setting (Off / On, effort) is sent: a self-hosted Qwen3 is switched through its chat template, which only the matching server type reaches.',
+            options: SERVER_TYPES.map((value) => ({ value, ...SERVER_TYPE_OPTIONS[value] })),
+          },
         ],
       },
     ],
@@ -560,8 +606,11 @@ export const OpenAiCompatibleModelProviderContract: ProviderContract<ModelProvid
           apiKey,
           baseURL: baseUrl,
           ...(settings.organization ? { organization: settings.organization } : {}),
-          api: upstreamApiOf(config),
+          api: upstreamApiOf(config, { driver: 'openai-compatible', baseUrl }),
           retry: { maxRetries: resolveMaxRetries(config) },
+          // What answers the base URL: the SDK sends each model's reasoning in the form that server reads (a
+          // self-hosted Qwen3's chat template), and drops the blank line a template server leaves after the thinking.
+          serverType: normalizeServerType(settings.serverType),
         },
         // Same reason `createChatModel` below wraps its fetch: an upstream that
         // leaks a reasoning block into `content` breaks structured output.
@@ -658,7 +707,7 @@ export const TogetherModelProviderContract: ProviderContract<ModelProviderRuntim
           provider: 'openai-compatible',
           apiKey,
           baseURL: TOGETHER_BASE_URL,
-          api: upstreamApiOf(config),
+          api: upstreamApiOf(config, { driver: 'together', baseUrl: TOGETHER_BASE_URL }),
           retry: { maxRetries: resolveMaxRetries(config) },
         },
       }),
@@ -978,6 +1027,11 @@ export const AzureModelProviderContract: ProviderContract<ModelProviderRuntime, 
     'model.supports.tool_calls': true,
     'model.supports.streaming': true,
     'ocr.modes': ['vlm'],
+    // `output_format` is forwarded as given (`openaiImageHelpers`); the gpt-image models return these.
+    'image.formats.output': ['png', 'jpeg', 'webp'],
+    // /images/edits, with a mask; only the GPT image models edit (dall-e-3 does not): switch it off per model there.
+    'image.supports.edit': true,
+    'image.supports.mask': true,
   },
   form: {
     sections: [
@@ -1070,7 +1124,8 @@ export const AzureModelProviderContract: ProviderContract<ModelProviderRuntime, 
           // Per DEPLOYMENT, not per resource: see `deploymentFor` / `apiVersionFor`.
           deploymentName: deploymentFor(config.modelId),
           apiVersion: apiVersionFor(config.modelSettings),
-          api: upstreamApiOf(config),
+          // The deployment this request goes to (the provider's default one when the model names none) decides the family.
+          api: upstreamApiOf(config, { driver: 'azure', apiVersion, modelId: deploymentFor(config.modelId) }),
           retry: { maxRetries: resolveMaxRetries(config) },
         },
       }),

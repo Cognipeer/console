@@ -50,9 +50,9 @@ describe('counts and lists', () => {
     expect(countOf(2, 'entry', 'entries')).toBe('2 entries');
     expect(peopleText(1)).toBe('1 person');
     expect(peopleText(24)).toBe('24 people');
-    expect(consolePeopleText(0)).toBe('no console person yet');
-    expect(consolePeopleText(1)).toBe('1 console person');
-    expect(consolePeopleText(14)).toBe('14 console people');
+    expect(consolePeopleText(0)).toBe('no Cognipeer person yet');
+    expect(consolePeopleText(1)).toBe('1 Cognipeer person');
+    expect(consolePeopleText(14)).toBe('14 Cognipeer people');
   });
 
   it('joins names the way a sentence does, and cuts a long list', () => {
@@ -106,7 +106,7 @@ describe('the second line of an entry', () => {
     expect(entryDetail('group:g1', audience({ kind: 'group', people: 24 })).text).toBe('Group · 24 people');
     expect(entryDetail('group:g1', audience({ kind: 'group', people: 1 })).text).toBe('Group · 1 person');
     expect(entryDetail('token:t1', audience({ kind: 'token' })).text).toBe('API token · for calls without a person');
-    expect(entryDetail('email:legal@example.com', audience({ kind: 'email', people: 0 })).text).toBe('E-mail · no console person with this address yet');
+    expect(entryDetail('email:legal@example.com', audience({ kind: 'email', people: 0 })).text).toBe('E-mail · no Cognipeer person with this address yet');
     expect(entryDetail('email:legal@example.com', audience({ kind: 'email', people: 2 })).text).toBe('E-mail · 2 people');
     expect(entryDetail('everyone').text).toBe('Everyone · including calls without a person');
   });
@@ -120,9 +120,9 @@ describe('the second line of an entry', () => {
   it('says what a directory key reaches, and that guests are not members', () => {
     const directory = 'SharePoint · contoso';
     expect(entryDetail('x:sp:g:grp-1', audience({ kind: 'external_group', detail: directory, people: 14 })).text)
-      .toBe('SharePoint · contoso group · matches 14 console people');
+      .toBe('SharePoint · contoso group · matches 14 Cognipeer people');
     expect(entryDetail('x:sp:u:42', audience({ kind: 'external_user', detail: directory, people: 0 })).text)
-      .toBe('SharePoint · contoso user · matches no console person yet');
+      .toBe('SharePoint · contoso user · matches no Cognipeer person yet');
     expect(entryDetail('x:sp:all', audience({ kind: 'external_all', detail: directory })).text)
       .toBe('SharePoint · contoso · guests not included');
     // Not a workspace admin: nothing is counted, nothing is claimed.
@@ -273,8 +273,8 @@ describe('matching rules', () => {
   });
 
   it('describes both sides of a rule', () => {
-    expect(ruleText({ console: 'email', external: 'email' })).toBe('console e-mail = directory e-mail');
-    expect(ruleText({ console: 'externalId', external: 'upn' })).toBe('console external ID (SSO / LDAP) = directory UPN');
+    expect(ruleText({ console: 'email', external: 'email' })).toBe('Cognipeer e-mail = directory e-mail');
+    expect(ruleText({ console: 'externalId', external: 'upn' })).toBe('Cognipeer external ID (SSO / LDAP) = directory UPN');
     expect(externalSideText('id')).toBe('ID');
     expect(externalSideText('attr:employeeId')).toBe('attribute "employeeId"');
   });
@@ -282,10 +282,10 @@ describe('matching rules', () => {
   it('describes how a directory matched a person', () => {
     const directory = { label: 'HR SharePoint', userMatch: [] };
     expect(describeMatch({ domain: 'sp', via: 'rule', rule: { console: 'email', external: 'email' }, externalIds: ['1'] }, directory))
-      .toBe('HR SharePoint, rule 1: console e-mail = directory e-mail');
+      .toBe('HR SharePoint, rule 1: Cognipeer e-mail = directory e-mail');
     // The second default rule is rule 2.
     expect(describeMatch({ domain: 'sp', via: 'rule', rule: { console: 'email', external: 'upn' }, externalIds: ['1'] }, directory))
-      .toBe('HR SharePoint, rule 2: console e-mail = directory UPN');
+      .toBe('HR SharePoint, rule 2: Cognipeer e-mail = directory UPN');
     // Stored rules are numbered by their own order.
     const stored = { label: 'HR SharePoint', userMatch: [{ console: 'externalId', external: 'id' }, { console: 'email', external: 'email' }] as const };
     expect(describeMatch({ domain: 'sp', via: 'rule', rule: { console: 'email', external: 'email' }, externalIds: ['1'] }, stored))
@@ -297,8 +297,8 @@ describe('matching rules', () => {
 
   it('falls back to the directory key, and leaves the number out, when the directory is not known', () => {
     expect(describeMatch({ domain: 'sp', via: 'rule', rule: { console: 'email', external: 'email' }, externalIds: [] }))
-      .toBe('sp: console e-mail = directory e-mail');
+      .toBe('sp: Cognipeer e-mail = directory e-mail');
     expect(describeMatch({ domain: 'sp', via: 'rule', rule: { console: 'email', external: 'attr:badge' }, externalIds: [] }))
-      .toBe('sp: console e-mail = directory attribute "badge"');
+      .toBe('sp: Cognipeer e-mail = directory attribute "badge"');
   });
 });

@@ -12,6 +12,7 @@
 import { decryptObject, encryptObject } from '@/lib/utils/crypto';
 import { createLogger } from '@/lib/core/logger';
 import type { IAgentCallbackConfig, IAgentConfig } from '@/lib/database';
+import { withoutRetiredAgentConfigFields } from './retiredAgentConfig';
 
 const logger = createLogger('agent:callback-config');
 
@@ -70,7 +71,7 @@ export function agentDefaultCallback(agentConfig?: Pick<IAgentConfig, 'callback'
  * is listed here (otherwise saves would silently drop it).
  */
 const AGENT_CONFIG_KEYS: Record<keyof IAgentConfig, true> = {
-  modelKey: true, reasoningEffort: true, reasoningBudgetTokens: true, showReasoning: true,
+  modelKey: true, reasoningEffort: true, reasoningBudgetTokens: true, showReasoning: true, citations: true,
   additionalModels: true, systemPrompt: true, promptKey: true, promptVariables: true,
   temperature: true, topP: true, maxTokens: true, knowledgeEngineKey: true,
   knowledgeBindings: true, knowledgeToolMode: true, guardrails: true,
@@ -78,8 +79,8 @@ const AGENT_CONFIG_KEYS: Record<keyof IAgentConfig, true> = {
   connection: true, runtime: true, structuredOutput: true, subagents: true,
   subagentPolicy: true, skills: true, skillPolicy: true, memory: true, sandbox: true,
   callback: true, budget: true, variables: true, humanInTheLoop: true,
-  attachments: true, clientTools: true, clientToolSurfaces: true, reminders: true,
-  flow: true,
+  attachments: true, clientTools: true, clientToolSurfaces: true, reminders: true, backgroundSubagents: true, canvas: true, cowork: true,
+  flow: true, session: true, busy: true,
 };
 
 /**
@@ -88,14 +89,20 @@ const AGENT_CONFIG_KEYS: Record<keyof IAgentConfig, true> = {
  * the never-shipped `inputs` / `routine(s)` blobs, and any stray key a client
  * sent. Nothing reads them; keeping them only made them round-trip through
  * exports. Stored agents may still carry such keys; the next save removes them.
+ * The same goes for the settings the agent no longer has inside a section
+ * (`RETIRED_AGENT_CONFIG_FIELDS`: `session.rotate`, `session.convert`,
+ * `clientToolSurfaces.portal`); a section left empty goes too.
  */
 export function stripLegacyExecutionConfig<T extends IAgentConfig>(config: T): T {
   if (!config || typeof config !== 'object') return config;
   const keys = Object.keys(config);
-  if (keys.every((key) => Object.prototype.hasOwnProperty.call(AGENT_CONFIG_KEYS, key))) return config;
-  const kept: Record<string, unknown> = {};
-  for (const key of keys) {
-    if (Object.prototype.hasOwnProperty.call(AGENT_CONFIG_KEYS, key)) kept[key] = (config as Record<string, unknown>)[key];
+  let next = config;
+  if (!keys.every((key) => Object.prototype.hasOwnProperty.call(AGENT_CONFIG_KEYS, key))) {
+    const kept: Record<string, unknown> = {};
+    for (const key of keys) {
+      if (Object.prototype.hasOwnProperty.call(AGENT_CONFIG_KEYS, key)) kept[key] = (config as Record<string, unknown>)[key];
+    }
+    next = kept as T;
   }
-  return kept as T;
+  return withoutRetiredAgentConfigFields(next);
 }

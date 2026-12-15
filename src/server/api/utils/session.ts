@@ -2,6 +2,7 @@ import { createLogger } from '@/lib/core/logger';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { getConfig } from '@/lib/core/config';
 import { runWithTenantScope, type IGroup, type IUser } from '@/lib/database';
+import { TenantClosedError } from '@/lib/database/tenantClosure';
 import type { LicenseType } from '@/lib/license/license-manager';
 import { patchRequestContext } from '@/lib/core/requestContext';
 import type { GroupTenantGrant } from '@/lib/security/rbac';
@@ -151,6 +152,12 @@ export async function rejectInactiveSessionAccount(
   try {
     state = await getUserAuthState(session.tenantDbName, session.tenantId, session.userId);
   } catch (error) {
+    // A workspace being deleted (offboarding) ends its sessions.
+    if (error instanceof TenantClosedError) {
+      clearSessionCookies(reply);
+      reply.code(401).send({ error: 'Unauthorized', message: error.message, code: error.code });
+      return true;
+    }
     logger.warn('Could not verify session account state; refusing the request', {
       userId: session.userId,
       error: error instanceof Error ? error.message : String(error),
@@ -158,6 +165,7 @@ export async function rejectInactiveSessionAccount(
     reply.code(503).send({
       error: 'Service Unavailable',
       message: 'Unable to verify session',
+      code: 'session_unverifiable',
     });
     return true;
   }
@@ -210,6 +218,7 @@ async function applyCurrentRole(
     reply.code(503).send({
       error: 'Service Unavailable',
       message: 'Unable to verify session',
+      code: 'session_unverifiable',
     });
     return true;
   }

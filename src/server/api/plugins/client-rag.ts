@@ -21,6 +21,7 @@ import {
   shapeRagQueryResponse,
 } from '@/lib/services/rag/ragService';
 import { clientGone } from '../clientGone';
+import { ragSafetyProblem, sameRagSafety } from '@/lib/services/rag/ragSafety';
 import { RagDocumentGoneError, RagModuleInactiveError, RagOcrIncompleteError, RagOriginalMissingError, RagReextractIncompleteError, RagStoredTextUnavailableError } from '@/lib/services/rag/errors';
 import type { CreateRagModuleRequest, UpdateRagModuleRequest } from '@/lib/services/rag/types';
 import {
@@ -40,6 +41,8 @@ import {
   readRagModuleCreateFields,
   readRagModuleUpdateFields,
   refuseAccessChange,
+  refuseSafetyChange,
+  sendRagSafetyRefusal,
   sendInvalidRequest,
   withoutSourceText,
 } from './rag';
@@ -98,6 +101,8 @@ export const clientRagApiPlugin: FastifyPluginAsync = async (app) => {
       if (refusal) return reply.code(403).send(refusal);
       const modelProblem = await ocrModelProblem(ctx, fields.extraction?.ocr);
       if (modelProblem) return reply.code(400).send({ error: modelProblem });
+      const safetyProblem = await ragSafetyProblem({ tenantDbName: ctx.tenantDbName, projectId: ctx.projectId }, fields.safety);
+      if (safetyProblem) return reply.code(400).send({ error: safetyProblem });
 
       const ragModule = await createRagModule(ctx.tenantDbName, ctx.tenantId, ctx.projectId, {
         ...fields,
@@ -173,6 +178,11 @@ export const clientRagApiPlugin: FastifyPluginAsync = async (app) => {
       if (refusal) return reply.code(403).send(refusal);
       const modelProblem = await ocrModelProblem(ctx, fields.extraction?.ocr);
       if (modelProblem) return reply.code(400).send({ error: modelProblem });
+      if (fields.safety !== undefined && !sameRagSafety(existing.safety, fields.safety)) {
+        if (await refuseSafetyChange(request, reply)) return reply;
+        const safetyProblem = await ragSafetyProblem({ tenantDbName: ctx.tenantDbName, projectId: ctx.projectId }, fields.safety);
+        if (safetyProblem) return reply.code(400).send({ error: safetyProblem });
+      }
 
       const ragModule = await updateRagModule(ctx.tenantDbName, String(existing._id), {
         ...fields,
@@ -331,6 +341,8 @@ export const clientRagApiPlugin: FastifyPluginAsync = async (app) => {
       const accessRefusal = sendRagAccessError(reply, error);
       if (accessRefusal) return accessRefusal;
       if (isQuotaExceededError(error)) return reply.code(429).send(quotaExceededBody(error));
+      const safetyRefusal = sendRagSafetyRefusal(reply, error);
+      if (safetyRefusal) return safetyRefusal;
       return sendRouteError(reply, error, { logger, log: 'Ingest client RAG document error' });
     }
   }));
@@ -383,6 +395,9 @@ export const clientRagApiPlugin: FastifyPluginAsync = async (app) => {
 
       return reply.code(200).send(result);
     } catch (error) {
+      // The client API reads the screened text: a refusal of the module's screening is a 422, not a 500.
+      const safetyRefusal = sendRagSafetyRefusal(reply, error);
+      if (safetyRefusal) return safetyRefusal;
       return sendRouteError(reply, error, { logger, log: 'Get client RAG document full text error' });
     }
   }));
@@ -413,6 +428,9 @@ export const clientRagApiPlugin: FastifyPluginAsync = async (app) => {
 
       return reply.code(200).send(result);
     } catch (error) {
+      // The client API reads the screened text: a refusal of the module's screening is a 422, not a 500.
+      const safetyRefusal = sendRagSafetyRefusal(reply, error);
+      if (safetyRefusal) return safetyRefusal;
       return sendRouteError(reply, error, { logger, log: 'Get client RAG document lines error' });
     }
   }));
@@ -521,6 +539,8 @@ export const clientRagApiPlugin: FastifyPluginAsync = async (app) => {
       const accessRefusal = sendRagAccessError(reply, error);
       if (accessRefusal) return accessRefusal;
       if (isQuotaExceededError(error)) return reply.code(429).send(quotaExceededBody(error));
+      const safetyRefusal = sendRagSafetyRefusal(reply, error);
+      if (safetyRefusal) return safetyRefusal;
       return sendRouteError(reply, error, { logger, log: 'Reingest client RAG document error' });
     }
   }));
@@ -559,6 +579,8 @@ export const clientRagApiPlugin: FastifyPluginAsync = async (app) => {
       if (error instanceof RagModuleInactiveError) {
         return reply.code(error.statusCode).send({ error: error.message });
       }
+      const safetyRefusal = sendRagSafetyRefusal(reply, error);
+      if (safetyRefusal) return safetyRefusal;
       if (isQuotaExceededError(error)) return reply.code(429).send(quotaExceededBody(error));
       return sendRouteError(reply, error, { logger, log: 'Query client RAG module error' });
     }

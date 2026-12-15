@@ -31,7 +31,9 @@ import { maskAgentSandboxConfig, sealAgentConfigSecrets } from './agentSandboxSe
 import { maskAgentCallbackConfig, stripLegacyExecutionConfig } from './agentCallbackConfig';
 import { validateVariableDeclaration } from './agentVariables';
 import { assertMayNameBucket, type CanNameBucket } from './attachmentsBucketAccess';
+import { assertMayUseProviderCredentials, assertMayUseWorkloadGrant } from './connectionCredentialUse';
 import type { ManifestResources } from './manifestResources';
+import { flowOwnerOf, personOwnerOf } from '@/lib/utils/ownedAgents';
 
 
 const logger = createLogger('agent-manifest');
@@ -239,7 +241,11 @@ export function parseAgentManifest(text: string, format?: AgentManifestFormat): 
     return parsed as AgentManifest;
 }
 
-export function validateAgentManifest(input: unknown): string[] {
+/**
+ * `flowTools`: the manifest's flow tool bindings point at flows of the target project that the caller made and checked
+ * itself (an agent import that turns Copilot Studio topics into flows). A manifest from anywhere else may not carry them.
+ */
+export function validateAgentManifest(input: unknown, opts: { flowTools?: boolean } = {}): string[] {
     const issues: string[] = [];
     if (!input || typeof input !== 'object') return ['Manifest must be an object'];
     const manifest = input as Partial<AgentManifest>;
@@ -277,7 +283,7 @@ export function validateAgentManifest(input: unknown): string[] {
         issues.push('spec.kind "flow" (FlowBase agents) cannot be imported: export the flow and its agent separately');
     }
     (spec.toolBindings ?? []).forEach((binding, index) => {
-        if (binding?.source === 'flow') issues.push(`spec.toolBindings[${index}]: flow tools cannot be imported (flows are not part of an agent manifest)`);
+        if (binding?.source === 'flow' && !opts.flowTools) issues.push(`spec.toolBindings[${index}]: flow tools cannot be imported (flows are not part of an agent manifest)`);
     });
 
     const names = new Set<string>();
@@ -319,6 +325,24 @@ export interface AgentImportPreview {
     missing: ManifestDependencyStatus[];
 }
 
+/**
+ * The agent an import addresses by key in the project, as the dashboard sees it. A person's own agent (made in a
+ * portal) does not exist for the dashboard - its agent routes answer 404 for it - so an import never updates, reports
+ * or uses one (`agent` is null), and never reads it into an answer. The same holds for a flow's hidden agent (only
+ * the flows service changes it). `taken`: some agent holds the key, so no agent can
+ * be created under it.
+ */
+export async function findImportTarget(
+    db: Pick<DatabaseProvider, 'findAgentByKey'>,
+    key: string,
+    projectId: string,
+): Promise<{ agent: IAgent | null; taken: boolean }> {
+    const found = await db.findAgentByKey(key, projectId);
+    // A flow's hidden agent is changed through the flow (flows write), never by an import: like a person's own agent it is
+    // not an import target, and its key is taken.
+    return { agent: found && !personOwnerOf(found) && !flowOwnerOf(found) ? found : null, taken: Boolean(found) };
+}
+
 async function dependencyExists(
     db: Awaited<ReturnType<typeof getDatabase>>,
     projectId: string,
@@ -339,7 +363,7 @@ async function dependencyExists(
             case 'guardrail':
                 return Boolean(await db.findGuardrailByKey(dep.key, projectId));
             case 'agent':
-                return Boolean(await db.findAgentByKey(dep.key, projectId));
+                return Boolean((await findImportTarget(db, dep.key, projectId)).agent);
             case 'skill':
                 return Boolean(await db.findSkillByKey(dep.key, projectId));
             default:
@@ -375,7 +399,7 @@ export async function previewAgentImport(
         dependencies.push({ ...dep, present: await dependencyExists(db, projectId, dep) });
     }
 
-    const existing = await db.findAgentByKey(manifest.metadata.key, projectId);
+    const { agent: existing } = await findImportTarget(db, manifest.metadata.key, projectId);
 
     return {
         manifest,
@@ -593,9 +617,24 @@ export async function applyAgentManifest(
          * `ConfigReferenceForbiddenError`. A caller that passes none cannot add references (it fails closed).
          */
         canReferenceConfig?: () => Promise<boolean>;
+        /**
+         * May the caller decide where the project's provider credentials are sent? Asked only when the manifest
+         * makes a connected agent name a provider the agent it overwrites did not, or move its endpoint to another
+         * origin while one is named; a refusal throws `ProviderCredentialUseForbiddenError`. A caller that passes
+         * none cannot do either (it fails closed).
+         */
+        canUseProviderCredentials?: () => Promise<boolean>;
+        /**
+         * May the caller choose where Console's workload grants go (Agents admin)? Asked only when the manifest makes a
+         * connected agent use `workload_grant`, changes its grant settings or moves its endpoint while it uses them; a
+         * refusal throws `WorkloadGrantUseForbiddenError`. A caller that passes none cannot (it fails closed).
+         */
+        canUseWorkloadGrant?: () => Promise<boolean>;
+        /** Allow flow tool bindings: see `validateAgentManifest`. Only for flows the caller created in this project. */
+        flowTools?: boolean;
     },
 ): Promise<AgentImportResult> {
-    const issues = validateAgentManifest(manifest);
+    const issues = validateAgentManifest(manifest, { flowTools: options.flowTools });
     if (issues.length > 0) throw new AgentManifestError('Manifest failed validation', issues);
 
     const preview = await previewAgentImport(tenantDbName, projectId, manifest);
@@ -623,11 +662,15 @@ async function importManifest(
     const key = options.key?.trim() || manifest.metadata.key;
     const name = options.name?.trim() || manifest.metadata.name;
     const mode = options.mode ?? 'upsert';
-    const existing = await db.findAgentByKey(key, projectId);
+    // A person's own agent is not one an import sees (`findImportTarget`): updating it answers "does not exist",
+    // creating under its key a key clash, and nothing of it is read into the answer.
+    const { agent: existing, taken } = await findImportTarget(db, key, projectId);
 
     if (existing) {
         if (mode === 'create') throw new AgentManifestError(`Agent key "${key}" already exists`, [], 'agent_key_conflict');
         const spec = sanitizeConfig(manifest.spec);
+        await assertMayUseProviderCredentials(spec, existing.config, options.canUseProviderCredentials);
+        await assertMayUseWorkloadGrant(spec, existing.config, options.canUseWorkloadGrant);
         await assertMayReferenceConfigRaw(spec, existing.config, options.canReferenceConfig);
         const storedSecretNames = Object.keys(maskAgentSandboxConfig(existing.config?.sandbox)?.secrets ?? {});
         const rebound = await rebindSandboxConfigRefs(db, projectId, spec, storedSecretNames);
@@ -647,8 +690,11 @@ async function importManifest(
     }
 
     if (mode === 'update') throw new AgentManifestError(`Agent "${key}" does not exist`, [], 'agent_not_found');
+    if (taken) throw new AgentManifestError(`Agent key "${key}" already exists`, [], 'agent_key_conflict');
 
     const spec = sanitizeConfig(manifest.spec);
+    await assertMayUseProviderCredentials(spec, undefined, options.canUseProviderCredentials);
+    await assertMayUseWorkloadGrant(spec, undefined, options.canUseWorkloadGrant);
     await assertMayReferenceConfigRaw(spec, undefined, options.canReferenceConfig);
     const rebound = await rebindSandboxConfigRefs(db, projectId, spec);
     const incoming = keepStoredSandboxInstance(rebound.config, undefined, rebound.warnings);

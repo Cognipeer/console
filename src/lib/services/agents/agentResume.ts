@@ -2,6 +2,7 @@
  * Agent resume: continuing a paused turn (approvals and questions answered) or a budget-stopped session.
  */
 
+import { randomUUID } from 'node:crypto';
 import { channelFromSource, noteRoutingRun, runWithRoutingCaller, type RoutingCallerContext } from '@/lib/services/models/routingCallerContext';
 import type { AgentInvokeResult as AgentSdkInvokeResult, Message as AgentSdkMessage, SmartAgentEvent as AgentSdkEvent } from '@cognipeer/agent-sdk';
 import { assertAgentsEnabled } from './agentServiceAvailability';
@@ -10,7 +11,7 @@ import {
     type AgentResponseFormat,
     type IAgent,
     type IAgentConfig,
-    type IAgentConversation,
+    type IAgentConversationMessage,
     type IAgentPendingAction,
     type IAgentPendingActionResolution,
 } from '@/lib/database';
@@ -36,6 +37,7 @@ import { startSessionTurnEvents, type SessionTurnEvents } from './sessionTurnEve
 import { resumedDelegationIds } from './subagentEvents';
 import { createTurnFlowTracker, subagentTargets } from './turnFlowTracker';
 import { type AgentCompactionEvent, type AgentPlanEvent, type AgentSubagentEvent } from '@/lib/shared/agentTurnFlow';
+import type { CanvasChange } from '@/enterprise/canvas';
 import { resolveAgentConfig } from './agentConfigResolution';
 import { activeSubagentEntries } from './subagentRoster';
 import {
@@ -46,6 +48,7 @@ import {
     resolveClientToolState,
     type EmbeddedRunContext,
 } from './agentClientTools';
+import { isSubagentPendingEntry, mcpOAuthPendingMeta, mcpOAuthSubagentAnswer, resolveMcpOAuthState } from './agentMcpOAuth';
 import { additionalModelKeys, applyAgentModelChoice } from './agentModelSelection';
 import { agentShowsReasoning, applyModelToConfig } from './agentReasoning';
 import {
@@ -76,12 +79,24 @@ import { budgetAwareOutcome, priceAgentTurn } from './agentCost';
 import { bindKnowledgeExposure } from './agentKnowledgeTools';
 import { guardrailBlockedError } from './agentGuardrails';
 import { runBoundToolCleanup } from './agentBoundTools';
+import { deliverRoomTurnSoon, roomSteeringTap, type RoomSteeringTap } from '@/enterprise/agent-rooms';
+import { roomInputRefsOfTurn } from './agentRoomTurn';
 import { describeRunOutcome } from './agentRecords';
 import { answeredWithMetadata, createReasoningTap, liveStreamOptions, createTurnFlowSink, turnFlowRecord, turnReasoning } from './agentStreamTaps';
 import { outputFileEvents, mergeSessionRuntimeContext } from './agentAttachments';
-import { buildLocalAgentRun, agentMayStreamAnswer, sessionStopReason, toAgentChatResponse } from './agentChatRun';
+import { runWithCitations, createCitationStreamFilter } from './citations';
+import { citationFieldsOf, citationRegistryFor, citeAnswer } from './agentCitationRun';
+import { buildLocalAgentRun, agentMayStreamAnswer, sessionStopReason, storeTurnMessages, toAgentChatResponse } from './agentChatRun';
+import { findConversationWithMessages } from './conversationMessages';
+import { createRunCheckpointer, runLeaseHolds, settleInterruptedToolCalls, stampRunTurn, type CheckpointTurn, type DurableTurn, type LoadedCheckpoint } from './runCheckpoint';
+import { stepsOfTurnInProgress } from './agentRuntimeConfig';
 import { extractPlaygroundSteps, describeStructuredOutputError } from './agentPlaygroundSteps';
+import type { AgentRunPlace } from './agentRunPlace';
 import { createLogger } from '@/lib/core/logger';
+import { getConfig } from '@/lib/core/config';
+import { applyInlineSubagentTarget, type InlineSubagentTarget } from './agentInlineSubagentRun';
+import { backgroundGroupsAfterTurn } from './agentBackgroundSubagents';
+import { resolveBackgroundSubagentsConfig } from './agentBackgroundSubagentsConfig';
 
 const logger = createLogger('agents');
 
@@ -114,6 +129,8 @@ export interface AgentResumeRequest {
     trigger: 'resume' | 'timeout';
     /** The background run executing this continuation, when there is one. */
     runId?: string;
+    /** See `AgentChatRequest.inlineSubagent`: every leg of an inline sub-agent's run runs its pinned config. */
+    inlineSubagent?: InlineSubagentTarget;
     runtimeContext?: AgentRuntimeContext;
     /**
      * The turn's per-request structured output / variables (the run row's, for a queued
@@ -133,6 +150,10 @@ export interface AgentResumeRequest {
     onCompaction?: (compaction: AgentCompactionEvent) => void;
     onPlan?: (plan: AgentPlanEvent) => void;
     onSubagent?: (event: AgentSubagentEvent) => void;
+    /** Each canvas write of the leg (src/lib/canvas), as it lands. */
+    onCanvas?: (change: CanvasChange) => void;
+    /** Where the agent's model runs (a personal-device model) — see `AgentPlaygroundChatRequest.onRunPlace`. */
+    onRunPlace?: (place: AgentRunPlace) => void;
     /** Called right before the SDK loop is invoked — after this the answers are spent. */
     onInvokeStart?: () => void;
     /** The host page this continuation answers for, when the chat is embedded — see `AgentPlaygroundChatRequest.embedded`. */
@@ -152,7 +173,16 @@ export interface AgentResumeRequest {
         source: 'agent' | 'agent-playground';
         usePublished?: boolean;
         version?: number;
+        /**
+         * Durable runs: continue a turn that was cut off on another node, from its
+         * checkpoint instead of the stored conversation state. The session is still
+         * marked running (that turn never ended) and the transcript does not have
+         * the turn yet: a chat turn's user message is written with the answer.
+         */
+        recovery?: LoadedCheckpoint;
     };
+    /** Durable runs: set for a run that writes checkpoints (see runCheckpoint.ts). */
+    durable?: DurableTurn;
 }
 
 export interface AgentResumeResult {
@@ -166,9 +196,9 @@ export interface AgentResumeResult {
 /** What a continuation reads back about the pause it continues. */
 async function loadPausedRun(
     db: Awaited<ReturnType<typeof getDatabase>>,
-    request: Pick<AgentResumeRequest, 'projectId' | 'agentKey' | 'conversationId'>,
+    request: Pick<AgentResumeRequest, 'projectId' | 'agentKey' | 'conversationId' | 'inlineSubagent'>,
 ) {
-    const conversation = await db.findAgentConversationById(request.conversationId);
+    const conversation = await findConversationWithMessages(db, request.conversationId);
     if (!conversation || conversation.projectId !== request.projectId || conversation.agentKey !== request.agentKey) {
         throw new Error(`Conversation "${request.conversationId}" not found`);
     }
@@ -198,6 +228,7 @@ async function loadPausedRun(
         if (!snapshot) throw new Error(`Version ${version} not found for agent "${request.agentKey}"`);
         config = snapshot.snapshot.config;
     }
+    config = applyInlineSubagentTarget(config, request.inlineSubagent);
     return { conversation, agent, config, version, paused, approvals, questions, bySdkId };
 }
 
@@ -209,12 +240,33 @@ async function loadPausedRun(
  */
 async function loadContinuationRun(
     db: Awaited<ReturnType<typeof getDatabase>>,
-    request: Pick<AgentResumeRequest, 'tenantDbName' | 'projectId' | 'agentKey' | 'conversationId'>,
+    request: Pick<AgentResumeRequest, 'tenantDbName' | 'projectId' | 'agentKey' | 'conversationId' | 'inlineSubagent'>,
     continuation: NonNullable<AgentResumeRequest['continuation']>,
 ) {
-    const conversation = await db.findAgentConversationById(request.conversationId);
+    const conversation = await findConversationWithMessages(db, request.conversationId);
     if (!conversation || conversation.projectId !== request.projectId || conversation.agentKey !== request.agentKey) {
         throw new Error(`Conversation "${request.conversationId}" not found`);
+    }
+    // A recovered turn never ended: the session still says it is running, and the
+    // state to go on from is the turn's checkpoint, not the session's last state.
+    const recovery = continuation.recovery;
+    if (recovery) {
+        const { agent, config, version } = await continuationConfig(db, request, continuation);
+        const settled = settleInterruptedToolCalls((recovery.carried.messages ?? []) as AgentSdkMessage[]);
+        if (settled.interrupted.length > 0) {
+            logger.info('Recovered turn: tool calls with an unknown outcome', {
+                conversationId: request.conversationId,
+                tools: settled.interrupted,
+            });
+        }
+        return {
+            conversation,
+            agent,
+            config,
+            version,
+            carried: { ...recovery.carried, messages: settled.messages },
+            recoveredTurn: recovery.turn,
+        };
     }
     if (conversation.runtimeStatus === 'requires_action') {
         throw new AgentResumeError('This session is waiting for an approval or an answer. Resolve it first.');
@@ -236,21 +288,23 @@ async function loadContinuationRun(
         throw new AgentResumeError('This session already ended with an answer, so there is nothing to continue.');
     }
 
-    let agent: IAgent;
-    let config: IAgentConfig;
-    let version: number | null = null;
+    const { agent, config, version } = await continuationConfig(db, request, continuation);
+    return { conversation, agent, config, version, carried, recoveredTurn: undefined as CheckpointTurn | undefined };
+}
+
+/** The agent and the config a continuation runs with: the published version asked for, else the draft. */
+async function continuationConfig(
+    db: Awaited<ReturnType<typeof getDatabase>>,
+    request: Pick<AgentResumeRequest, 'tenantDbName' | 'projectId' | 'agentKey' | 'inlineSubagent'>,
+    continuation: NonNullable<AgentResumeRequest['continuation']>,
+): Promise<{ agent: IAgent; config: IAgentConfig; version: number | null }> {
     if (continuation.usePublished || continuation.version !== undefined) {
         const resolved = await resolveAgentConfig(request.tenantDbName, request.agentKey, request.projectId, continuation.version);
-        agent = resolved.agent;
-        config = resolved.config;
-        version = resolved.resolvedVersion;
-    } else {
-        const found = await db.findAgentByKey(request.agentKey, request.projectId);
-        if (!found) throw new Error(`Agent "${request.agentKey}" not found`);
-        agent = found;
-        config = found.config;
+        return { agent: resolved.agent, config: applyInlineSubagentTarget(resolved.config, request.inlineSubagent), version: resolved.resolvedVersion };
     }
-    return { conversation, agent, config, version, carried };
+    const found = await db.findAgentByKey(request.agentKey, request.projectId);
+    if (!found) throw new Error(`Agent "${request.agentKey}" not found`);
+    return { agent: found, config: applyInlineSubagentTarget(found.config, request.inlineSubagent), version: null };
 }
 
 /**
@@ -396,6 +450,7 @@ async function runAgentResumeTurn(
     }
     const loaded = (pausedRun ?? continued)!;
     const { conversation, agent, version } = loaded;
+    const recoveredTurn = continued?.recoveredTurn;
     // A turn that paused resumes on the model it ran with (stored on the session when the request was authorized).
     const config: IAgentConfig = additionalModelKeys(loaded.config).length > 0
         ? applyModelToConfig(loaded.config, applyAgentModelChoice(loaded.config, { sessionMetadata: conversation.metadata, background: true }).modelKey)
@@ -441,7 +496,31 @@ async function runAgentResumeTurn(
         })
         : undefined;
 
-    const { sdkAgent, model, systemPrompt, cleanupTasks, warnings, hitl, costEstimator, toolGuard, tappedUsd, routedModel, outputLimit, collectOutputs, reconcileTrace, failTrace, noteSdkEvent, identity, hitlLog } = await buildLocalAgentRun({
+    // Durable runs: the continuation checkpoints itself like a first turn (runCheckpoint.ts).
+    // A recovered chat turn keeps recording the user message it still owes the transcript.
+    const checkpointer = request.durable && request.runId
+        ? createRunCheckpointer({
+            db,
+            runId: request.runId,
+            tenantId,
+            conversationId,
+            generation: request.durable.generation,
+            deadlineAt: request.cancellationCell?.deadlineAt ?? Date.now() + getConfig().agent.backgroundMaxDurationMs,
+            intervalMs: getConfig().agent.checkpointIntervalMs,
+            turn: () => recoveredTurn ?? { kind: 'resume' },
+            onFenced: () => {
+                if (request.cancellationCell) request.cancellationCell.cancelled = true;
+            },
+            leaseHolds: () => runLeaseHolds(request.cancellationCell),
+        })
+        : undefined;
+    if (checkpointer && request.cancellationCell) request.cancellationCell.checkpointer = checkpointer;
+
+    // The sources this leg's tools can hand to the model (an agent with `config.citations` on).
+    const citationRegistry = citationRegistryFor(config, conversation.messages);
+    // The session log of this leg opens below; a canvas tool only runs once it has.
+    let logCanvasChange: ((change: CanvasChange) => void) | undefined;
+    const { sdkAgent, model, systemPrompt, cleanupTasks, warnings, hitl, costEstimator, toolGuard, tappedUsd, routedModel, answeredBy, coworkDeviceOf, coworkRanOn, outputLimit, collectOutputs, reconcileTrace, failTrace, noteSdkEvent, identity, hitlLog, notePausedActions } = await buildLocalAgentRun({
         db,
         tenantDbName,
         tenantId,
@@ -450,6 +529,7 @@ async function runAgentResumeTurn(
         agent,
         config,
         runtimeContext,
+        ...(request.onRunPlace ? { onRunPlace: request.onRunPlace } : {}),
         ...(request.embedded ? { embedded: request.embedded } : {}),
         ...(request.unattended ? { unattended: true } : {}),
         ...(request.answersClientTools ? { answersClientTools: true } : {}),
@@ -457,6 +537,7 @@ async function runAgentResumeTurn(
         source,
         route: source === 'agent' ? 'agent.chat' : 'agent.playground',
         userId: request.userId,
+        ...(citationRegistry?.labels ? { citations: true } : {}),
         ...(request.accountableUserId ? { accountableUserId: request.accountableUserId } : {}),
         ...(pausedFor ? { identity: pausedFor } : {}),
         version,
@@ -468,6 +549,8 @@ async function runAgentResumeTurn(
         ...(turnOptions.variables ? { variables: turnOptions.variables } : {}),
         ...(turnOptions.variablesInPrompt === false ? { variablesInPrompt: false } : {}),
         ...(turnOptions.literalVariables ? { literalVariables: turnOptions.literalVariables } : {}),
+        ...(checkpointer ? { checkpointer } : {}),
+        ...(recoveredTurn && continued ? { recoveredTurnSteps: stepsOfTurnInProgress(continued.carried.messages ?? []) } : {}),
         // A continued turn already holds tool results and answers from outside.
         reminders: {
             ...(request.runId ? { runId: request.runId } : {}),
@@ -475,8 +558,17 @@ async function runAgentResumeTurn(
             ...(version != null ? { version, usePublished: true } : { usePublished: false }),
             startsTainted: true,
         },
+        canvas: {
+            ...(request.runId ? { runId: request.runId } : {}),
+            onChange: (change) => {
+                logCanvasChange?.(change);
+                request.onCanvas?.(change);
+            },
+        },
     });
 
+    // Steered messages a turn took in but did not store go back to the room inbox (see `release`).
+    let steeringTap: RoomSteeringTap | undefined;
     try {
         const turnEvents = startSessionTurnEvents({
             db,
@@ -487,8 +579,12 @@ async function runAgentResumeTurn(
             conversationId,
             ...(request.runId ? { runId: request.runId } : {}),
             trigger: request.trigger,
+            storeReasoning: agentShowsReasoning(config),
             superseded: () => request.cancellationCell?.abandoned === true,
+            // Background sub-agents whose group ended while the turn ran or waited report once it is over.
+            afterSettled: backgroundGroupsAfterTurn(resolveBackgroundSubagentsConfig(config.backgroundSubagents), { tenantDbName, tenantId, projectId }, conversationId),
         });
+        logCanvasChange = (change) => turnEvents.emitInTurn('agent.canvas', { ...change });
         scope.events = turnEvents;
         noteRoutingRun({ conversationId, turnId: turnEvents.turnId });
         await bindKnowledgeExposure(db, conversation);
@@ -536,6 +632,28 @@ async function runAgentResumeTurn(
             for (const entry of questions) {
                 const action = bySdkId.get(entry.id)!;
                 const resolution = action.resolution ?? {};
+                // An MCP call that waited for the person's own account: connected, it runs again; else it fails.
+                const oauthMeta = mcpOAuthPendingMeta(entry as { metadata?: Record<string, unknown> });
+                if (oauthMeta && isSubagentPendingEntry(entry as { metadata?: Record<string, unknown> })) {
+                    // A sub-agent's call: the SDK resumes the child with this answer, which the child's model reads.
+                    const answer = mcpOAuthSubagentAnswer(oauthMeta, resolution);
+                    state = sdkAgent.resolveUserQuestion(state, {
+                        id: entry.id,
+                        answers: {},
+                        cancelled: answer.cancelled,
+                        notes: answer.notes,
+                        ...(action.resolvedBy ? { answeredBy: action.resolvedBy } : {}),
+                    });
+                    continue;
+                }
+                if (oauthMeta) {
+                    state = resolveMcpOAuthState(state, {
+                        sdkId: entry.id,
+                        resolution,
+                        ...(action.resolvedBy ? { answeredBy: action.resolvedBy } : {}),
+                    });
+                    continue;
+                }
                 const clientTool = clientToolMeta(entry as { metadata?: Record<string, unknown> });
                 if (clientTool) {
                     // A tool the host page ran: its result (or its failure) is the tool's result.
@@ -572,31 +690,54 @@ async function runAgentResumeTurn(
             onCompaction: request.onCompaction,
             onPlan: request.onPlan,
             onSubagent: request.onSubagent,
+            ...(coworkDeviceOf ? { toolDevice: coworkDeviceOf } : {}),
         });
         const streamed = captureStreamedText(onTextChunk);
+        const citationFilter = citationRegistry?.labels && streamed.onTextChunk ? createCitationStreamFilter(streamed.onTextChunk) : undefined;
+        const streamedText = citationFilter ? citationFilter.push : streamed.onTextChunk;
         const reasoningTap = createReasoningTap(onReasoningChunk, agentKey, agentShowsReasoning(config) || source === 'agent-playground');
         const cancellationBridge = bridgeCancellationCell(request.cancellationCell, request.signal);
+        // Room steering: messages written into this session while the continuation works are taken in between steps.
+        const steering = roomSteeringTap({
+            db,
+            tenantId,
+            conversation,
+            claimId: request.runId ?? `turn_${randomUUID()}`,
+            config,
+            onTaken: (items) => {
+                for (const item of items) turnEvents.emitInTurn('user.message', { message_id: item.id, content: item.content, injected: true, inputId: item.id, from: item.from });
+            },
+        });
+        steeringTap = steering;
         const invokeConfig = {
             onEvent: (event: AgentSdkEvent) => {
                 reasoningTap.onEvent(event);
                 noteSdkEvent(event);
                 flowSink(event);
             },
-            ...liveStreamOptions(agentMayStreamAnswer(config) ? streamed.onTextChunk : undefined, reasoningTap, agentKey),
+            ...steering.invokeOptions,
+            ...liveStreamOptions(agentMayStreamAnswer(config) ? streamedText : undefined, reasoningTap, agentKey),
             ...(cancellationBridge.signal ? { cancellationToken: cancellationBridge.signal } : {}),
             ...(request.cancellationCell?.deadlineAt !== undefined
                 ? { timeoutMs: Math.max(0, request.cancellationCell.deadlineAt - Date.now()) }
                 : {}),
             ...sessionBudgetInvokeOptions(budgetPlan),
+            ...(checkpointer ? { onStateChange: checkpointer.onStateChange } : {}),
         };
 
+        // A resume goes straight to the approved tools: the SDK reports no step before they run.
+        // The checkpointer starts from this one, so the step that asked for them is stored before
+        // one runs, and a node that stops then does not run an approved tool again elsewhere.
+        checkpointer?.onStateChange(state);
         request.onInvokeStart?.();
-        const settled: AgentSdkInvokeResult | null = await runWithTurnSignal(cancellationBridge.signal, () => sdkAgent.invoke(state, invokeConfig))
+        const invokeTurn = () => runWithTurnSignal(cancellationBridge.signal, () => sdkAgent.invoke(state, invokeConfig));
+        const settled: AgentSdkInvokeResult | null = await (citationRegistry ? runWithCitations(citationRegistry, invokeTurn) : invokeTurn())
             .catch((error: unknown) => {
                 if (request.signal?.aborted) return null;
                 throw annotateAgentRunError(error, { modelKey: model.key, providerKey: model.providerKey });
             })
             .finally(() => cancellationBridge.stop());
+        citationFilter?.flush();
 
         const messageCountBefore = conversation.messages?.length ?? 0;
         if (!settled) {
@@ -634,7 +775,8 @@ async function runAgentResumeTurn(
         const turnOutcome = endedByCallerAbort(describeRunOutcome(result, inputMessageCount, outputLimit), request.signal);
         const usage = normalizePlaygroundUsage(result.metadata?.usage)?.usage;
         const flowRecord = turnFlowRecord(flow, () => compactedToolResults(state.messages as AgentSdkMessage[], result.state?.messages as AgentSdkMessage[] | undefined));
-        const steps = extractPlaygroundSteps(result, priorExecutionIds, hitlLog);
+        const steps = extractPlaygroundSteps(result, priorExecutionIds, hitlLog, flow, coworkRanOn);
+        const producedBy = answeredBy();
         const costUsd = await priceAgentTurn({ plan: budgetPlan, result, costEstimator, pricing: model.pricing, model, usage });
         if (costUsd !== undefined && usage) usage.costUsd = costUsd;
         // The usage the turn reports (response, run result, `agent.message` event) is every leg of it —
@@ -647,6 +789,8 @@ async function runAgentResumeTurn(
             ? settleSessionBudget(budgetPlan, costUsd, isSessionBudgetBreach(budgetPlan, turnOutcome), turnOutcome.stopReason)
             : undefined;
         let outcome = budgetAwareOutcome(turnOutcome, budget);
+        const cited = citeAnswer(outcome.content, citationRegistry);
+        const answerText = cited?.text ?? outcome.content;
 
         const superseded = isCancellationCellTripped(request.cancellationCell);
         let pause: OpenedPause | null = null;
@@ -674,6 +818,8 @@ async function runAgentResumeTurn(
                 warnings.add(PAUSE_UNAVAILABLE_WARNING);
                 outcome = pauseUnavailableOutcome(outcome);
                 await failTrace(PAUSE_UNAVAILABLE_WARNING);
+            } else {
+                await notePausedActions(pause.actions);
             }
         }
 
@@ -681,13 +827,17 @@ async function runAgentResumeTurn(
         const outputFiles = superseded ? { attachments: [], warnings: [] } : await collectOutputs();
         for (const warning of outputFiles.warnings) warnings.add(warning);
 
-        const assistantMessage: IAgentConversation['messages'][number] = {
+        const assistantMessage: IAgentConversationMessage = {
             role: 'assistant',
-            content: outcome.content,
+            content: answerText,
+            ...citationFieldsOf(cited),
             timestamp: new Date(),
             ...answeredWithMetadata(model.key, additionalModelKeys(config).length > 0, routedModel()),
+            ...(producedBy ? { producedBy } : {}),
             ...(assistantReasoning ? { reasoning: assistantReasoning } : {}),
             ...(steps.length > 0 ? { steps } : {}),
+            // The words before its calls streamed as the agent wrote them: a reload may show them where the live view did.
+            ...(steps.length > 0 && agentMayStreamAnswer(config) ? { textStreamed: true as const } : {}),
             ...(outputFiles.attachments.length > 0 ? { attachments: outputFiles.attachments } : {}),
             ...(outcome.stopReason !== 'completed'
                 ? { stopReason: outcome.stopReason, ...(outcome.stopDetail ? { stopDetail: outcome.stopDetail } : {}) }
@@ -701,10 +851,37 @@ async function runAgentResumeTurn(
             latencyMs: Date.now() - startedAt,
             version,
         };
-        const messages = [...(conversation.messages ?? []), assistantMessage];
+        // A recovered chat turn writes the user message its first execution never got to write.
+        const recoveredUser = recoveredTurn?.kind === 'chat' && recoveredTurn.userMessage
+            ? [{ ...recoveredTurn.userMessage, timestamp: new Date(recoveredTurn.userMessage.timestamp ?? Date.now()) }]
+            : [];
+        if (request.durable) stampRunTurn(assistantMessage, request.durable.turnKey);
+        const turnMessages: IAgentConversationMessage[] = [
+            ...recoveredUser,
+            ...steering.transcriptMessages(result.state?.messages as unknown[] | undefined),
+            assistantMessage,
+        ];
+        let messages: IAgentConversationMessage[] = [...conversation.messages, ...turnMessages];
 
         if (!superseded) {
-            await db.updateAgentConversation(conversationId, { messages });
+            // The messages this turn answers: what it took in itself, and what the turns before it (the paused one)
+            // stored, or a recovered turn's own user message (not stored until now). A turn that pauses again delivers
+            // nothing; the one that finishes does.
+            if (!pause) {
+                deliverRoomTurnSoon(db, {
+                    tenantDbName,
+                    tenantId,
+                    conversation,
+                    text: outcome.content,
+                    items: [...roomInputRefsOfTurn([...conversation.messages, ...recoveredUser]), ...steering.taken],
+                    runId: request.runId ?? null,
+                });
+            }
+            // Appended to the transcript; a recovered first turn names the conversation as it would have.
+            ({ messages } = recoveredUser.length > 0
+                ? await storeTurnMessages(db, conversation, turnMessages, { userText: recoveredUser[0].content, attachments: recoveredUser[0].attachments })
+                : { messages: [...conversation.messages, ...await db.appendAgentConversationMessages(conversationId, turnMessages)] });
+            steering.keep();
             await addSessionTurnSpend({ db, conversationId, plan: spendAccount, spentUsd: budget?.turnCostUsd ?? costUsd ?? 0 });
             await saveConversationState(db, {
                 conversationId,
@@ -723,13 +900,15 @@ async function runAgentResumeTurn(
             ...(outcome.stopReason !== 'completed' ? { stopReason: outcome.stopReason, stopDetail: outcome.stopDetail } : {}),
         });
 
-        for (const event of outputFileEvents(conversationId, outputFiles.attachments)) turnEvents.emitInTurn('agent.output_file', event);
+        for (const event of outputFileEvents(conversationId, outputFiles.attachments, steps)) turnEvents.emitInTurn('agent.output_file', event);
         for (const action of pause?.actions ?? []) turnEvents.emitInTurn('action.required', actionRequiredEventData(action));
         const stopReason: SessionStopReason = superseded ? 'cancelled' : sessionStopReason(outcome.stopReason, pause, budget);
         await turnEvents.finish({
             stopReason,
             ...(pause ? { pendingActionIds: pause.actions.map((action) => String(action._id)) } : {}),
-            content: outcome.content,
+            content: answerText,
+            ...(cited?.citations.length ? { citations: cited.citations, citationMarks: cited.citationMarks } : {}),
+            ...(cited?.retrievedSources?.length ? { retrievedSources: cited.retrievedSources } : {}),
             messageIndex: messages.length - 1,
             ...(turnUsage ? { usage: { ...turnUsage } } : {}),
             ...(outcome.stopDetail ? { detail: outcome.stopDetail } : {}),
@@ -745,7 +924,7 @@ async function runAgentResumeTurn(
                 priorMessageCount: messageCountBefore,
                 agentName: agent.name,
                 version,
-                content: outcome.content,
+                content: answerText,
                 messages,
                 reasoning: assistantReasoning,
                 outcome: budget?.reached ? { stopReason: 'budget_reached', stopDetail: outcome.stopDetail } : outcome,
@@ -758,6 +937,7 @@ async function runAgentResumeTurn(
             stopReason,
         };
     } finally {
+        await steeringTap?.release();
         await recordSessionTurnSpend({ db, conversationId, plan: spendAccount, tappedUsd: tappedUsd() });
         await runBoundToolCleanup(cleanupTasks, { agentKey, mode: source === 'agent' ? 'chat' : 'playground' });
     }

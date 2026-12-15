@@ -8,12 +8,19 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import Fastify, { type FastifyInstance, type FastifyPluginAsync } from 'fastify';
 import { registerBodyParsers } from '@/server/app';
+import { admitMcpHeaderCredential } from '@/server/api/mcpHeaderCredential';
 
 export interface McpTestAppOptions {
   /** Fastify's `trustProxy`; `true` lets a test pick the client address with X-Forwarded-For. */
   trustProxy?: boolean;
   /** Fastify's global body limit; the server's own default (`NEXT_BODY_SIZE_LIMIT`) is 10 MiB. */
   bodyLimit?: number;
+  /**
+   * Register `admitMcpHeaderCredential` as an `onRequest` hook, as the global hook of the real API does: a request
+   * without `Authorization` whose token sits in a custom header is admitted on the three MCP protocol routes. Off by
+   * default (the app built here has no global authentication hook).
+   */
+  admitHeaderCredential?: boolean;
 }
 
 /** The plugin under test, registered under `/api` with the server's own body parsers and limit. */
@@ -31,6 +38,11 @@ export async function buildMcpTestApp(
     request.apiRequestId = 'test-request';
     request.apiContextHeaders = { 'x-request-id': 'test-request' };
   });
+  if (options.admitHeaderCredential) {
+    app.addHook('onRequest', async (request) => {
+      admitMcpHeaderCredential(request);
+    });
+  }
   await app.register(plugin, { prefix: '/api' });
   return app;
 }

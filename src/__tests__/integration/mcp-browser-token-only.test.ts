@@ -4,6 +4,10 @@
  * composite that includes it, and an internal server that becomes a browser
  * server while a public composite includes it. Real SQLiteProvider, no
  * Chromium (the browser provider only reads the browser row here).
+ *
+ * Serving a browser over MCP needs the MCP admin capability (`services/mcp/capabilityGate.ts`), so the setup here
+ * creates and switches browser servers as an MCP admin would (`ALL_MCP_OPTIONS`); the refusal itself is proven in
+ * `mcp-capability-gate-parity.test.ts` and `api/mcp-capability-gate-routes.test.ts`.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -27,6 +31,7 @@ import {
   reachesTokenOnlyServer,
   updateMcpServer,
 } from '@/lib/services/mcp';
+import { ALL_MCP_OPTIONS } from '../helpers/mcp-capabilities';
 import { McpServerConfigError } from '@/lib/services/mcp/errors';
 
 const TENANT_DB_NAME = 'mcp_browser_token_only_tenant';
@@ -47,7 +52,7 @@ async function createBrowserServer(name: string, exposure?: IMcpExposureConfig):
     upstreamAuth: { type: 'none' },
     internalConfig: { provider: 'browser', instanceKey: browserKey, config: {} },
     exposure,
-  });
+  }, undefined, ALL_MCP_OPTIONS);
 }
 
 async function createAgentObsServer(name: string, exposure?: IMcpExposureConfig): Promise<IMcpServer> {
@@ -67,7 +72,7 @@ async function createComposite(name: string, members: IMcpServer[], exposure?: I
     upstreamAuth: { type: 'none' },
     compositeConfig: { members: members.map((m) => ({ serverId: String(m._id) })) },
     exposure,
-  });
+  }, undefined, ALL_MCP_OPTIONS);
 }
 
 const tokenOnly = (promise: Promise<unknown>) => expect(promise).rejects.toThrow(McpServerConfigError);
@@ -117,7 +122,7 @@ describe('a browser server', () => {
     const server = await createAgentObsServer('Public observability', PUBLIC);
     await tokenOnly(updateMcpServer(TENANT_DB_NAME, String(server._id), USER_ID, {
       internalConfig: { provider: 'browser', instanceKey: browserKey, config: {} },
-    }));
+    }, undefined, ALL_MCP_OPTIONS));
     expect(isTokenOnlyServer((await getMcpServer(TENANT_DB_NAME, String(server._id)))!)).toBe(false);
   });
 
@@ -148,7 +153,7 @@ describe('a composite with a browser member', () => {
     expect(await reachesTokenOnlyServer(await getDatabase(), composite)).toBe(false);
     await tokenOnly(updateMcpServer(TENANT_DB_NAME, String(composite._id), USER_ID, {
       compositeConfig: { members: [{ serverId: String(member._id) }, { serverId: String(browserServer._id) }] },
-    }));
+    }, undefined, ALL_MCP_OPTIONS));
   });
 
   it('cannot be formed by a member of a public composite becoming a browser server', async () => {
@@ -156,7 +161,7 @@ describe('a composite with a browser member', () => {
     await createComposite('Public observability composite', [member], PUBLIC);
     await expect(updateMcpServer(TENANT_DB_NAME, String(member._id), USER_ID, {
       internalConfig: { provider: 'browser', instanceKey: browserKey, config: {} },
-    })).rejects.toThrow(/public composite server "Public observability composite"/);
+    }, undefined, ALL_MCP_OPTIONS)).rejects.toThrow(/public composite server "Public observability composite"/);
     expect(isTokenOnlyServer((await getMcpServer(TENANT_DB_NAME, String(member._id)))!)).toBe(false);
   });
 
@@ -165,7 +170,7 @@ describe('a composite with a browser member', () => {
     await createComposite('Token observability composite', [member]);
     const updated = await updateMcpServer(TENANT_DB_NAME, String(member._id), USER_ID, {
       internalConfig: { provider: 'browser', instanceKey: browserKey, config: {} },
-    });
+    }, undefined, ALL_MCP_OPTIONS);
     expect(isTokenOnlyServer(updated!)).toBe(true);
   });
 });

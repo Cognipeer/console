@@ -143,7 +143,7 @@ on it, rather than only reporting after the fact.
 *July 2026*
 
 Managing your own GPU hosts and the models deployed onto them. See the
-[GPU Fleet guide](/guide/gpu-fleet/overview).
+[GPU Fleet guide](/guide/device-center/overview).
 
 - **Host agent lifecycle** — build-time agent versioning so you can see which
   version a host is running, a reinstall flow that generates the command for

@@ -49,6 +49,14 @@ export interface CatalogAction {
    * preview evaluate it, but no request is held to the answer.
    */
   enforcedIn?: IamChannel[];
+  /**
+   * Is a request in this build ever decided on this action (`enforcedIn` is not empty)? `false` for a resource action
+   * that only the Access check evaluates (`mcp-server.call`, `tool.execute`, `rag-module.query`, `model.infer`, the
+   * CRUD verbs of a type): a deny rule about it is refused by the policy compiler and an allow rule changes nothing, so
+   * the policy editor labels it "not enforced by a runtime check". A level group (`Read`, `Write`, `Admin`) is never
+   * asked itself: it carries `true` so that a label for `enforced === false` leaves it alone.
+   */
+  enforced: boolean;
 }
 
 export interface CatalogResourceType {
@@ -104,6 +112,7 @@ export function buildCatalog(): IamCatalog {
         labelKey: apiLabelKey(a.labelKey),
         labelParams: a.labelParams,
         ...(enforcedIn.length > 0 ? { enforcedIn } : {}),
+        enforced: a.kind === 'group' || enforcedIn.length > 0,
       };
     }),
     resourceTypes: listIamResourceTypes().filter((t) => offered(t.type)).map((t) => ({

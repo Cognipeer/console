@@ -92,9 +92,12 @@ export function QuotaMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: 
       let where = 'id = @id AND tenantId = @tenantId';
       if (projectId) { where += ' AND projectId = @projectId'; params.projectId = projectId; }
 
-      db.prepare(`UPDATE ${TABLES.quotaPolicies} SET ${sets.join(', ')} WHERE ${where}`).run(params);
+      const result = db.prepare(`UPDATE ${TABLES.quotaPolicies} SET ${sets.join(', ')} WHERE ${where}`).run(params);
+      // Another tenant's or project's policy (or none) was not updated: null, as on MongoDB, never the untouched row.
+      if (result.changes === 0) return null;
 
-      const row = db.prepare(`SELECT * FROM ${TABLES.quotaPolicies} WHERE id = @id`).get({ id }) as SqliteRow | undefined;
+      const row = db.prepare(`SELECT * FROM ${TABLES.quotaPolicies} WHERE id = @id AND tenantId = @tenantId`)
+        .get({ id, tenantId }) as SqliteRow | undefined;
       return row ? this.mapQuotaRow(row) : null;
     }
 

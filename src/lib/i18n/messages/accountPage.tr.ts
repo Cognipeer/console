@@ -30,7 +30,7 @@ export const accountPageTr: typeof accountPageEn = {
   },
   profile: {
     title: 'Profil',
-    hint: 'Konsolda nasıl göründüğünüz.',
+    hint: 'Cognipeer\'de nasıl göründüğünüz.',
     name: 'Ad',
     email: 'E-posta adresi',
     emailHint: 'E-posta adresinizi bir çalışma alanı yöneticisi değiştirir.',

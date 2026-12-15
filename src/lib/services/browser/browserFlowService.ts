@@ -60,6 +60,7 @@ import {
   runBrowserAction,
 } from './browserSessionService';
 import { matchesProjectScope } from './internals';
+import { maskSessionConfig, mergeSessionConfigUpdate, openSessionConfig } from './sessionConfigSecrets';
 import type {
   BrowserAction,
   BrowserFlowRunView,
@@ -95,8 +96,12 @@ interface FlowContext {
 }
 
 function serializeFlow(record: IBrowserFlow): BrowserFlowView {
-  const { _id, ...rest } = record;
-  return { ...rest, id: typeof _id === 'string' ? _id : _id?.toString() ?? '' };
+  const { _id, sessionConfig, ...rest } = record;
+  return {
+    ...rest,
+    ...(sessionConfig ? { sessionConfig: maskSessionConfig(sessionConfig) } : {}),
+    id: typeof _id === 'string' ? _id : _id?.toString() ?? '',
+  };
 }
 
 function serializeRun(record: IBrowserFlowRun): BrowserFlowRunView {
@@ -152,7 +157,7 @@ export async function createBrowserFlow(
       inputs: input.inputs,
       outputs: input.outputs,
       steps: normalizeSteps(input.steps ?? []),
-      sessionConfig: input.sessionConfig,
+      sessionConfig: input.sessionConfig ? mergeSessionConfigUpdate(undefined, input.sessionConfig) : undefined,
       recordedFromSessionId: input.recordedFromSessionId,
       version: 1,
       metadata: input.metadata,
@@ -178,7 +183,9 @@ export async function updateBrowserFlow(
       status: input.status,
       inputs: input.inputs,
       outputs: input.outputs,
-      sessionConfig: input.sessionConfig,
+      sessionConfig: input.sessionConfig
+        ? mergeSessionConfigUpdate(existing.sessionConfig, input.sessionConfig)
+        : undefined,
       metadata: input.metadata,
       updatedBy: input.updatedBy,
     };
@@ -590,7 +597,7 @@ async function executeFlowRun(
     const session = await createBrowserSession(ctx, {
       browserId: flow.browserId,
       name: `flow:${flow.key}`,
-      config: flow.sessionConfig,
+      config: flow.sessionConfig ? openSessionConfig(flow.sessionConfig) : undefined,
       metadata: { source: 'browser-flow', flowKey: flow.key, runId },
       createdBy: input.createdBy,
     });

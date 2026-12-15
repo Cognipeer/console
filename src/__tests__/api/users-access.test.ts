@@ -20,6 +20,12 @@ vi.mock('@/lib/database', () => {
 vi.mock('@/lib/quota/quotaGuard', () => ({
   checkResourceQuota: vi.fn().mockResolvedValue({ allowed: true }),
 }));
+// (the portal seat an external person takes: soft, refused only at the licence's ceiling - decided in lib/limits, tested there)
+const seats = vi.hoisted(() => ({ assertSeats: vi.fn(async (_input: unknown) => undefined) }));
+vi.mock('@/lib/limits/seats', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/limits/seats')>()),
+  assertSeats: seats.assertSeats,
+}));
 vi.mock('@/lib/services/projects/projectService', () => ({
   ensureDefaultProject: vi.fn().mockResolvedValue({ _id: 'proj-1', key: '__default__' }),
   DEFAULT_PROJECT_KEY: '__default__',
@@ -41,6 +47,7 @@ vi.mock('bcryptjs', () => ({
 
 import { getDatabase } from '@/lib/database';
 import { sendEmail } from '@/lib/email/mailer';
+import { PlanLimitError } from '@/lib/limits/errors';
 import { checkResourceQuota } from '@/lib/quota/quotaGuard';
 import { recordPeopleAudit } from '@/lib/services/users/peopleAudit';
 import { usersApiPlugin } from '@/server/api/plugins/users';
@@ -279,8 +286,19 @@ describe('users access endpoints', () => {
       expect(db.deleteUser).toHaveBeenCalledWith('new-1');
     });
 
-    it('counts toward the user quota', async () => {
+    it('takes a PORTAL seat, not a place in the workspace\'s user limit', async () => {
+      // the user limit is full: it is not asked of an external person
       (checkResourceQuota as ReturnType<typeof vi.fn>).mockResolvedValue({ allowed: false, reason: 'users limit reached' });
+      const res = await create();
+      expect(res.statusCode).toBe(201);
+      expect(seats.assertSeats).toHaveBeenCalledWith(expect.objectContaining({ tenantId: 'tenant-1', kind: 'portal' }));
+      expect(checkResourceQuota).not.toHaveBeenCalledWith(expect.anything(), 'users', expect.anything());
+    });
+
+    it('is refused (429) when the licence\'s portal seat ceiling is reached, and creates nobody', async () => {
+      seats.assertSeats.mockRejectedValueOnce(new PlanLimitError({
+        code: 'seat_limit_reached', message: 'All 12 portal seats are in use.', kind: 'seats', dimension: 'portal', limit: 12, used: 12,
+      }));
       const res = await create();
       expect([res.statusCode, json<{ code: string }>(res).code]).toEqual([429, 'quota_exceeded']);
       expect(db.createUser).not.toHaveBeenCalled();
@@ -320,7 +338,8 @@ describe('users access endpoints', () => {
       ) as never);
       const res = await create({ ...body, active: false });
       expect(res.statusCode).toBe(201);
-      expect(db.updateUser).toHaveBeenCalledWith('new-1', expect.objectContaining({ status: 'disabled' }));
+      // (written only while the new account is still active)
+      expect(db.updateUser).toHaveBeenCalledWith('new-1', expect.objectContaining({ status: 'disabled' }), { status: 'active' });
     });
   });
 

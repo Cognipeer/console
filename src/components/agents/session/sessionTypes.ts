@@ -81,4 +81,6 @@ export interface SessionRecord {
     spentUsd?: number;
     /** Highest event-log seq written when the last turn ended — where a follower resumes from. */
     lastEventSeq?: number;
+    /** Set when the session is a room shared by scope (`config.session`); who may write is the room's rule. */
+    scopeKind?: string | null;
 }

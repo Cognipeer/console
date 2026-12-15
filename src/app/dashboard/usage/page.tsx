@@ -3,21 +3,23 @@
 import { Suspense, useCallback, type ReactNode } from 'react';
 import { useSearchParams } from 'next/navigation';
 import { Alert, Button, Group, Loader, Tabs } from '@mantine/core';
-import { IconCoins, IconHistory, IconLayoutDashboard, IconLock } from '@tabler/icons-react';
+import { IconCoins, IconHistory, IconLayoutDashboard, IconLock, IconReceipt } from '@tabler/icons-react';
 import PageContainer, { PageHeader } from '@/components/common/ui/PageContainer';
 import UsageCreditsTab from '@/components/usage/UsageCreditsTab';
+import UsageEmailsCard from '@/components/usage/UsageEmailsCard';
 import UsageEventsTab from '@/components/usage/UsageEventsTab';
 import UsageOverviewTab from '@/components/usage/UsageOverviewTab';
-import { isUsageTabId, parseUsageTab, usageHref, type UsageTabId } from '@/components/usage/links';
+import UsagePricesTab from '@/components/usage/UsagePricesTab';
+import { CREDIT_TAB_IDS, isUsageTabId, parseUsageTab, usageHref, type UsageTabId } from '@/components/usage/links';
 import { useUsageSummary, type UsageSummaryState } from '@/components/usage/useUsageSummary';
 import { useTranslations } from '@/lib/i18n';
 
 const POLL_MS = 10_000;
 
 /**
- * The usage page: plan, capacity, monthly allowances, credits and limit events.
- * The active tab lives in the URL (`?tab=`), like the IAM center. The credits
- * tab exists only when the summary carries credits.
+ * The usage page: plan, capacity, monthly allowances, credits, credit prices and
+ * limit events. The active tab lives in the URL (`?tab=`), like the IAM center.
+ * The credits and prices tabs exist only when the summary carries credits.
  */
 function UsageCenter() {
   const t = useTranslations('usage');
@@ -27,7 +29,7 @@ function UsageCenter() {
 
   const hasCredits = summary?.credits != null;
   // A link to a tab that is not there lands on the overview.
-  const active: UsageTabId = requested === 'credits' && summary && !hasCredits ? 'overview' : requested;
+  const active: UsageTabId = CREDIT_TAB_IDS.includes(requested) && summary && !hasCredits ? 'overview' : requested;
 
   const select = useCallback(
     (next: string | null) => {
@@ -75,6 +77,11 @@ function UsageCenter() {
             {t('tabs.credits')}
           </Tabs.Tab>
         ) : null}
+        {hasCredits ? (
+          <Tabs.Tab value="prices" leftSection={<IconReceipt size={15} />} style={{ whiteSpace: 'nowrap' }}>
+            {t('tabs.prices')}
+          </Tabs.Tab>
+        ) : null}
         <Tabs.Tab value="events" leftSection={<IconHistory size={15} />} style={{ whiteSpace: 'nowrap' }}>
           {t('tabs.events')}
         </Tabs.Tab>
@@ -82,10 +89,16 @@ function UsageCenter() {
 
       <Tabs.Panel value="overview">
         {body((data) => <UsageOverviewTab summary={data} onOpenCredits={() => select('credits')} />)}
+        {summary ? <UsageEmailsCard /> : null}
       </Tabs.Panel>
       {hasCredits ? (
         <Tabs.Panel value="credits">
           {body((data) => <UsageCreditsTab summary={data} onRedeemed={refetch} />)}
+        </Tabs.Panel>
+      ) : null}
+      {hasCredits ? (
+        <Tabs.Panel value="prices">
+          <UsagePricesTab />
         </Tabs.Panel>
       ) : null}
       <Tabs.Panel value="events">

@@ -5,6 +5,7 @@ import {
   limitsFromCatalogFill,
   parseModelCapabilityOverrides,
   resolveModelCapabilities,
+  resolveModelFeature,
 } from '@/lib/services/models/modelCapabilities';
 
 function makeModel(overrides: Partial<IModel> = {}): IModel {
@@ -181,5 +182,40 @@ describe('model capabilities', () => {
       { owner: 'platform', capabilities: { supportsReasoning: true } },
       null,
     )).toEqual({ owner: 'platform' });
+  });
+});
+
+describe('per-model features (capabilities.features)', () => {
+  it('stores the features it is given, checked', () => {
+    expect(parseModelCapabilityOverrides({
+      features: { 'image.supports.edit': true, 'image.supports.mask': false },
+    })?.features).toEqual({ 'image.supports.edit': true, 'image.supports.mask': false });
+  });
+
+  it('leaves `features` out when none are given, instead of an undefined key (Mongo stores that as null)', () => {
+    expect(parseModelCapabilityOverrides({ supportsReasoning: true })).not.toHaveProperty('features');
+    expect(parseModelCapabilityOverrides({ features: {} })).not.toHaveProperty('features');
+  });
+
+  it('refuses a wrong type and an unknown key', () => {
+    expect(() => parseModelCapabilityOverrides({ features: { 'image.supports.edit': 'yes' } })).toThrow(/true or false/);
+    expect(() => parseModelCapabilityOverrides({ features: { 'image.supports.mask': 1 } })).toThrow(/true or false/);
+    expect(() => parseModelCapabilityOverrides({ features: { 'image.supports.tiling': true } })).toThrow(/not a model feature/);
+    expect(() => parseModelCapabilityOverrides({ features: ['image.supports.edit'] })).toThrow(/must be an object/);
+  });
+
+  it("resolves the model's own value first, then its provider's flag", () => {
+    const provider = { 'image.supports.edit': true, 'image.supports.mask': true };
+    const own = { metadata: { capabilities: { features: { 'image.supports.edit': false } } } };
+    expect(resolveModelFeature(own, provider, 'image.supports.edit')).toBe(false);
+    expect(resolveModelFeature(own, provider, 'image.supports.mask')).toBe(true);
+    expect(resolveModelFeature({ metadata: {} }, provider, 'image.supports.edit')).toBe(true);
+    expect(resolveModelFeature({ metadata: {} }, {}, 'image.supports.mask')).toBeUndefined();
+    // A value of the wrong type, on the model or the provider, counts as not stated.
+    expect(resolveModelFeature(
+      { metadata: { capabilities: { features: { 'image.supports.edit': 'yes' } } } },
+      { 'image.supports.edit': 1 },
+      'image.supports.edit',
+    )).toBeUndefined();
   });
 });

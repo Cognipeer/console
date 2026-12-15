@@ -18,10 +18,12 @@ import { getConfig } from '../config';
 import { createLogger } from '../logger';
 import { MemoryQueueProvider } from './memoryQueueProvider';
 import type { QueueProvider } from './queueProvider.interface';
+import { gateSuspendedTenants } from './suspensionGate';
 
 export type { QueueProvider } from './queueProvider.interface';
 export type {
   JobOptions,
+  JobRetention,
   InvokeOptions,
   JobHandler,
   JobContext,
@@ -76,7 +78,8 @@ export async function getQueue(): Promise<QueueProvider> {
   if (instance) return instance;
   if (!initPromise) {
     initPromise = (async () => {
-      const provider = await createProvider();
+      // Every consumer runs behind the suspension gate: a suspended tenant's jobs wait (suspensionGate.ts).
+      const provider = gateSuspendedTenants(await createProvider());
       await provider.init();
       instance = provider;
       log.info(`Queue provider initialized: ${provider.name}`);
@@ -84,6 +87,12 @@ export async function getQueue(): Promise<QueueProvider> {
     })();
   }
   return initPromise;
+}
+
+/** Shutdown: this node stops taking queued jobs; the ones in progress go on. */
+export async function pauseQueueConsumers(): Promise<void> {
+  if (!instance) return;
+  await instance.pauseConsumers();
 }
 
 /** Tear down the queue provider (for graceful shutdown / tests). */

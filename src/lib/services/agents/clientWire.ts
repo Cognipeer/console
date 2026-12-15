@@ -10,6 +10,7 @@
  * Dashboard endpoints do not use any of this — they keep their own shape.
  */
 
+import { canvasOutputsOfSteps, type CanvasOutput, type CanvasStepLike } from '@/enterprise/canvas';
 import type { AgentRunErrorBody } from './agentErrors';
 
 /** `toolCallId` → `tool_call_id`. Already-snake keys pass through. */
@@ -86,9 +87,9 @@ export function toClientPendingAction(action: PendingActionLike): ClientPendingA
         // ask-user tool) is an internal detail and stays off the wire.
         ...(action.toolName && action.kind !== 'user_question' ? { tool_name: action.toolName } : {}),
         ...(action.subagent ? { subagent: action.subagent } : {}),
-        ...(action.args !== undefined ? { args: action.args } : {}),
+        ...(action.args != null ? { args: action.args } : {}),
         ...(action.questions ? { questions: toSnakeCaseDeep<unknown[]>(action.questions) } : {}),
-        ...(action.allowFreeText !== undefined ? { allow_free_text: action.allowFreeText } : {}),
+        ...(action.allowFreeText != null ? { allow_free_text: action.allowFreeText } : {}),
         ...(action.timeoutSeconds !== undefined ? { timeout_seconds: action.timeoutSeconds } : {}),
         status: action.status,
         ...(action.expiresAt ? { expires_at: action.expiresAt } : {}),
@@ -100,23 +101,27 @@ export function toClientPendingAction(action: PendingActionLike): ClientPendingA
 // ── Session events ───────────────────────────────────────────────────────
 
 /**
- * Log rows only the dashboard and the portal read: the plan and the sub-agents
- * of a turn are not part of the client API's event vocabulary, and a summarization
- * pass a sub-agent made of its own context is none of the session's.
+ * Log rows only the dashboard and the portal read: the plan, the sub-agents, the
+ * canvas writes and the stored text parts of a turn are not part of the client API's
+ * event vocabulary, and a summarization pass a sub-agent made of its own context is
+ * none of the session's.
  */
 export function isClientSessionEvent(type: string, data: Record<string, unknown> | undefined): boolean {
-    if (type === 'agent.plan' || type === 'agent.subagent') return false;
+    if (type === 'agent.plan' || type === 'agent.subagent' || type === 'agent.canvas') return false;
+    if (type === 'agent.message.part' || type === 'agent.reasoning.part') return false;
     if (type === 'agent.compaction' && data?.subagent !== undefined && data.subagent !== null) return false;
     return true;
 }
 
 /**
  * Fields the dashboard's session view adds to a row and a client never saw: which
- * sub-agent and delegation a tool call belongs to, and where a summarization pass
- * stands in the turn. Stripped so the client's rows keep the shape they were
- * documented with.
+ * sub-agent and delegation a tool call belongs to, where a summarization pass
+ * stands in the turn, and where a delta stands in its text. Stripped so the
+ * client's rows keep the shape they were documented with.
  */
 const DASHBOARD_ONLY_FIELDS: Record<string, readonly string[]> = {
+    'agent.message.delta': ['offset', 'afterSeq'],
+    'agent.reasoning.delta': ['offset', 'afterSeq'],
     'agent.tool_use': ['subagentId', 'parentToolCallId', 'parallel'],
     'agent.tool_result': ['subagentId', 'parentToolCallId', 'parallel'],
     'agent.compaction': ['id', 'index', 'afterToolCallId', 'trigger', 'compactedTools'],
@@ -187,19 +192,39 @@ export function toClientErrorBody(error: AgentRunErrorBody): Record<string, unkn
 
 // ── Files the agent produced ─────────────────────────────────────────────
 
-/** A file the agent produced (sandbox `/outputs/` or `session_files_create`), as a client sees it. */
+/**
+ * A file the agent produced (sandbox `/outputs/` or `session_files_create`), or a canvas it wrote (`type: "canvas"`),
+ * as a client sees it.
+ */
 export interface ClientOutputFile {
     id: string;
     name: string;
     mime_type: string;
     size: number;
-    /** Relative to the server origin, `/api` included: the session file content route. */
+    /** Relative to the server origin, `/api` included: the session file (or canvas) content route. */
     download_url: string;
+    /** `canvas` for a canvas the agent wrote (its id is `cnv_…`); absent for a session file. */
+    type?: 'canvas';
+    /** A canvas: its kind (`markdown`, `slides`, `code`, `html`, `svg`, …). */
+    kind?: string;
+    /** A canvas: the version the answer wrote. `download_url` serves the canvas's current version. */
+    version?: number;
+    /**
+     * A canvas: its own link (absolute), for a person. It opens the canvas full page after they sign in: in the portal
+     * it was made in (on the portal's own address when it has one), else at the Console. Only its owner can open it;
+     * `download_url` stays the token-authorized raw content.
+     */
+    view_url?: string;
 }
 
 /** Where a session file's bytes are served (the URL every client surface and the agent's tools report). */
 export function sessionFileDownloadUrl(conversationId: string, fileId: string): string {
     return `/api/client/v1/agents/sessions/${encodeURIComponent(conversationId)}/files/${encodeURIComponent(fileId)}/content`;
+}
+
+/** Where a canvas of a session is served as a file: its current version. */
+export function sessionCanvasDownloadUrl(conversationId: string, canvasId: string): string {
+    return `/api/client/v1/agents/sessions/${encodeURIComponent(conversationId)}/canvases/${encodeURIComponent(canvasId)}/content`;
 }
 
 /** An `output_text` annotation pointing at an output file (OpenAI `container_file_citation` / `file_path` compatible). */
@@ -230,13 +255,56 @@ export function toClientOutputFiles(conversationId: string, attachments: Readonl
         }));
 }
 
+/** The canvases an answer wrote, as `output_files` entries (`type: "canvas"`). */
+export function toClientOutputCanvases(conversationId: string, canvases: ReadonlyArray<CanvasOutput>): ClientOutputFile[] {
+    return canvases.map((canvas) => ({
+        id: canvas.canvasId,
+        type: 'canvas' as const,
+        kind: canvas.kind,
+        version: canvas.version,
+        name: canvas.name,
+        mime_type: canvas.mimeType,
+        size: canvas.sizeBytes,
+        download_url: sessionCanvasDownloadUrl(conversationId, canvas.canvasId),
+        view_url: canvas.viewUrl,
+    }));
+}
+
+/** An answer as far as its outputs go: the files attached to it and the stored steps its canvas writes are read from. */
+export interface AnswerOutputsLike {
+    attachments?: ReadonlyArray<OutputAttachmentLike>;
+    steps?: ReadonlyArray<CanvasStepLike>;
+}
+
+/** Everything an answer produced, as its `output_files`: the files, then the canvases it wrote (`type: "canvas"`). */
+export function toClientAnswerOutputs(conversationId: string, answer: AnswerOutputsLike | undefined): ClientOutputFile[] {
+    if (!answer) return [];
+    return [
+        ...toClientOutputFiles(conversationId, answer.attachments),
+        ...toClientOutputCanvases(conversationId, canvasOutputsOfSteps(answer.steps)),
+    ];
+}
+
+/** `file_path` annotations of the session files among `files` (a canvas is not a session file: it has none). */
 export function toFileAnnotations(files: ReadonlyArray<ClientOutputFile>): ClientFileAnnotation[] {
-    return files.map((file) => ({ type: 'file_path', file_id: file.id, filename: file.name }));
+    return files
+        .filter((file) => file.type !== 'canvas')
+        .map((file) => ({ type: 'file_path', file_id: file.id, filename: file.name }));
 }
 
 /** Data of the `agent.output_file` session event (the client wire snake-cases it). */
 export function outputFileEventData(file: ClientOutputFile): Record<string, unknown> {
-    return { fileId: file.id, name: file.name, mimeType: file.mime_type, size: file.size, downloadUrl: file.download_url };
+    return {
+        fileId: file.id,
+        ...(file.type ? { type: file.type } : {}),
+        ...(file.kind ? { kind: file.kind } : {}),
+        ...(file.version !== undefined ? { version: file.version } : {}),
+        name: file.name,
+        mimeType: file.mime_type,
+        size: file.size,
+        downloadUrl: file.download_url,
+        ...(file.view_url ? { viewUrl: file.view_url } : {}),
+    };
 }
 
 /** A file attached to a transcript message, as a client sees it (uploads and agent outputs alike). */
@@ -268,12 +336,18 @@ export function toClientTranscriptMessage(
         content: string;
         timestamp: Date | string;
         attachments?: ReadonlyArray<OutputAttachmentLike>;
+        steps?: ReadonlyArray<CanvasStepLike>;
         warnings?: string[];
         metadata?: { origin?: string; reminder?: { runId: string; message: string; setAt?: string } };
     },
     id: string,
 ) {
     const files = toClientMessageAttachments(conversationId, message.attachments);
+    // `output_files`: the files the agent produced, then the canvases this answer wrote (not attachments: not files)
+    const outputs = [
+        ...files.filter((f) => f.origin === 'agent_output'),
+        ...(message.role === 'assistant' ? toClientOutputCanvases(conversationId, canvasOutputsOfSteps(message.steps)) : []),
+    ];
     const at = message.timestamp instanceof Date ? message.timestamp : new Date(message.timestamp);
     return {
         id,
@@ -284,7 +358,7 @@ export function toClientTranscriptMessage(
         created_at: Number.isNaN(at.getTime()) ? null : at.toISOString(),
         attachments: files,
         ...(message.warnings?.length ? { warnings: message.warnings } : {}),
-        ...(files.some((f) => f.origin === 'agent_output') ? { output_files: files.filter((f) => f.origin === 'agent_output') } : {}),
+        ...(outputs.length > 0 ? { output_files: outputs } : {}),
         // A reminder's wake turn: `content` is the note as the model read it; show `reminder.message`.
         ...(message.metadata?.origin === 'reminder' && message.metadata.reminder
             ? {

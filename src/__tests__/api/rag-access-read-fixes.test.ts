@@ -484,7 +484,7 @@ describe('pointing a knowledge base at an index with access control', () => {
 describe('a document is judged by the knowledge base that owns it', () => {
   it('a row without a project is hidden when its knowledge base, in another project, has access control', async () => {
     const id = docs.legacyInB;
-    for (const suffix of ['', '/content', '/lines']) {
+    for (const suffix of ['', '/content', '/lines', '/file']) {
       const res = await send('member', 'GET', `/rag/modules/bonly/documents/${id}${suffix}`);
       expect(res.statusCode, suffix).toBe(404);
       expect(body(res)).toEqual({ error: 'Document not found' });
@@ -512,10 +512,24 @@ describe('a document is judged by the knowledge base that owns it', () => {
     expect(body(text).text).toBe('text of free.md');
   });
 
+  it('/file serves the indexed text of a document without a stored original, as Markdown, and only as an attachment on request', async () => {
+    const inline = await send('member', 'GET', `/rag/modules/nokey/documents/${docs.legacyFree}/file`);
+    expect(inline.statusCode, inline.body).toBe(200);
+    expect(inline.headers['content-type']).toBe('text/markdown');
+    expect(inline.headers['content-disposition']).toMatch(/^inline; filename="free\.md"/);
+    expect(inline.headers['x-content-type-options']).toBe('nosniff');
+    expect(inline.headers['content-security-policy']).toBe('sandbox');
+    expect(inline.body).toBe('text of free.md');
+
+    const saved = await send('member', 'GET', `/rag/modules/nokey/documents/${docs.legacyFree}/file?disposition=attachment`);
+    expect(saved.statusCode, saved.body).toBe(200);
+    expect(saved.headers['content-disposition']).toMatch(/^attachment; filename="free\.md"/);
+  });
+
   it('a manager who gave up the admin exception does not read the document text, in its own project or from another', async () => {
     const id = docs.lockedBPrivate;
     for (const project of [projectA, projectB]) {
-      for (const suffix of ['/content', '/lines']) {
+      for (const suffix of ['/content', '/lines', '/file']) {
         const res = await send('admin', 'GET', `/rag/modules/lockedb/documents/${id}${suffix}`, undefined, project);
         expect(res.statusCode, `${suffix} from ${project}`).toBe(404);
       }

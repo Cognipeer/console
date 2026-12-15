@@ -15,7 +15,7 @@
  * reach portal users when the agent is published.
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import Link from 'next/link';
 import {
     Alert,
@@ -36,6 +36,7 @@ import type { ComboboxItem, ComboboxLikeRenderOptionInput } from '@mantine/core'
 import { IconAlertTriangle, IconCheck, IconFolder, IconInfoCircle } from '@tabler/icons-react';
 import OcrSettingsFields from '@/components/extraction/OcrSettingsFields';
 import { useTranslations } from '@/lib/i18n';
+import { useAttachmentBucketsQuery } from '@/lib/api/queries/agents';
 import { FILE_OUTPUT_EXTENSIONS, SESSION_FILES_DEFAULTS } from '@/lib/services/agents/sessionFilesConfig';
 import { ConfigBlock } from './ConfigSection';
 import {
@@ -83,34 +84,19 @@ export interface AgentFilesPanelViewProps {
     onRetryBuckets?: () => void;
     /** Show "Choose a bucket" even before the field was touched (a save was refused). */
     showErrors?: boolean;
+    /** Media saves what it makes in the bucket too (`AgentMediaPanel`): the picker shows, and its absence is warned about. */
+    mediaUsesBucket?: boolean;
 }
 
 /** The project's buckets for the picker, loaded while files are on (uploads or the agent's own). */
 export function useAttachmentBuckets(enabled: boolean): { state: BucketsState; reload: () => void } {
-    const [state, setState] = useState<BucketsState>({ status: 'loading' });
-    const [attempt, setAttempt] = useState(0);
+    const query = useAttachmentBucketsQuery<AttachmentBucketOption>(enabled);
+    const { refetch } = query;
 
-    useEffect(() => {
-        if (!enabled) return;
-        let cancelled = false;
-        setState({ status: 'loading' });
-        fetch('/api/agents/attachments/buckets', { cache: 'no-store' })
-            .then(async (res) => {
-                if (res.status === 403) {
-                    // Not an outage: the viewer has no access to the Document Store. The server says why.
-                    const body = await res.json().catch(() => ({})) as { error?: unknown };
-                    if (!cancelled) setState({ status: 'forbidden', ...(typeof body.error === 'string' && body.error ? { message: body.error } : {}) });
-                    return;
-                }
-                if (!res.ok) throw new Error(`HTTP ${res.status}`);
-                const data = await res.json() as { buckets?: AttachmentBucketOption[] };
-                if (!cancelled) setState({ status: 'ready', buckets: Array.isArray(data.buckets) ? data.buckets : [] });
-            })
-            .catch(() => { if (!cancelled) setState({ status: 'error' }); });
-        return () => { cancelled = true; };
-    }, [enabled, attempt]);
-
-    const reload = useCallback(() => setAttempt((n) => n + 1), []);
+    // Disabled, or waiting for the first answer: loading. A 403 is a result (the viewer has no access to the
+    // Document Store; the server says why), not an outage.
+    const state: BucketsState = query.data ?? (query.isError && !query.isFetching ? { status: 'error' } : { status: 'loading' });
+    const reload = useCallback(() => { void refetch(); }, [refetch]);
     return { state, reload };
 }
 
@@ -119,8 +105,9 @@ export default function AgentFilesPanel({
     onChange,
     agentKey,
     showErrors,
+    mediaUsesBucket,
 }: Omit<AgentFilesPanelViewProps, 'buckets' | 'onRetryBuckets'>) {
-    const { state, reload } = useAttachmentBuckets(filesNeedBucket(value));
+    const { state, reload } = useAttachmentBuckets(filesNeedBucket(value) || Boolean(mediaUsesBucket));
     return (
         <AgentFilesPanelView
             value={value}
@@ -129,18 +116,20 @@ export default function AgentFilesPanel({
             buckets={state}
             onRetryBuckets={reload}
             showErrors={showErrors}
+            mediaUsesBucket={mediaUsesBucket}
         />
     );
 }
 
-export function AgentFilesPanelView({ value, onChange, agentKey, buckets, onRetryBuckets, showErrors }: AgentFilesPanelViewProps) {
+export function AgentFilesPanelView({ value, onChange, agentKey, buckets, onRetryBuckets, showErrors, mediaUsesBucket }: AgentFilesPanelViewProps) {
     const t = useTranslations('agents.attachments');
+    const tMedia = useTranslations('agents.media');
     const [bucketTouched, setBucketTouched] = useState(false);
     const current = value ?? {};
     const set = (patch: Partial<AttachmentsSettings>) => onChange(patchAttachments(value, patch));
     const on = filesEnabled(value);
     const writesFiles = outputsEnabled(value);
-    const needsBucket = filesNeedBucket(value);
+    const needsBucket = filesNeedBucket(value) || Boolean(mediaUsesBucket);
 
     const list = buckets.status === 'ready' ? buckets.buckets : null;
     const labels: BucketReasonLabels & { notFound: (key: string) => string } = {
@@ -245,6 +234,11 @@ export function AgentFilesPanelView({ value, onChange, agentKey, buckets, onRetr
                 <>
                     <ConfigBlock title={t('storageTitle')} icon={<IconFolder size={14} />}>
                         <Stack gap="sm">
+                            {mediaUsesBucket && !current.bucketKey ? (
+                                <Alert variant="light" color="yellow" icon={<IconAlertTriangle size={16} />} p="sm" title={tMedia('filesNoBucket.title')} data-testid="files-media-no-bucket">
+                                    <Text size="sm">{tMedia('filesNoBucket.text')}</Text>
+                                </Alert>
+                            ) : null}
                             {buckets.status === 'error' ? (
                                 <Alert variant="light" color="red" icon={<IconAlertTriangle size={16} />} p="sm">
                                     <Group justify="space-between" wrap="nowrap" gap="sm">

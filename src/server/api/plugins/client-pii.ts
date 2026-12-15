@@ -39,6 +39,8 @@ import {
 import type { PiiScanResult, PiiVault } from '@/lib/services/pii';
 import { parseCustomPatternsInput } from '@/lib/services/pii';
 import { parsePiiLanguages, parsePiiLocale } from '@/lib/services/pii/categories';
+import { logPiiDetokenize, logPiiScan } from '@/lib/services/pii/scanLog';
+import { DEFAULT_PII_ENGINE, PII_ENGINES, isPiiEngine } from '@/lib/services/pii/types';
 import {
   getApiTokenContextForRequest,
   readJsonBody,
@@ -50,6 +52,7 @@ const logger = createLogger('api:client-pii');
 
 const VALID_ACTIONS: PiiAction[] = ['detect', 'redact', 'mask', 'block', 'tokenize'];
 const ACTIONS_HINT = 'detect, redact, mask, block, or tokenize';
+const ENGINES_HINT = PII_ENGINES.join(' or ');
 /** Shape the internal (camelCase) scan result into the snake_case client response. */
 function toClientResult(result: PiiScanResult): Record<string, unknown> {
   const body: Record<string, unknown> = {
@@ -103,6 +106,7 @@ export const clientPiiApiPlugin: FastifyPluginAsync = async (app) => {
           { domain: 'guardrail', resourceKey: policyKey, cost: { requests: 1 } },
         );
 
+        const startedAt = Date.now();
         const result = await scanWithPolicy({
           tenantDbName: ctx.tenantDbName,
           policyKey,
@@ -111,6 +115,12 @@ export const clientPiiApiPlugin: FastifyPluginAsync = async (app) => {
           actionOverride,
           locale: parsePiiLocale(body.locale),
         });
+        logPiiScan(
+          { tenantDbName: ctx.tenantDbName, tenantId: ctx.tenantId, projectId: ctx.projectId, source: 'api' },
+          op,
+          result,
+          startedAt,
+        );
 
         return reply.code(200).send({
           policy_key: result.policyKey,
@@ -130,7 +140,7 @@ export const clientPiiApiPlugin: FastifyPluginAsync = async (app) => {
   // ── Detokenize: reverse a prior tokenize using its vault (no policy needed) ──
   app.post('/client/v1/pii/detokenize', withClientApiRequestContext(async (request, reply) => {
     try {
-      await getApiTokenContextForRequest(request);
+      const ctx = await getApiTokenContextForRequest(request);
       const body = readJsonBody<Record<string, unknown>>(request);
       if (typeof body.text !== 'string') {
         return reply.code(400).send({ error: 'text is required' });
@@ -138,7 +148,13 @@ export const clientPiiApiPlugin: FastifyPluginAsync = async (app) => {
       if (typeof body.vault !== 'object' || body.vault === null || Array.isArray(body.vault)) {
         return reply.code(400).send({ error: 'vault is required (object returned by /client/v1/pii/tokenize)' });
       }
+      const startedAt = Date.now();
       const result = detokenizePii({ text: body.text, vault: body.vault as PiiVault });
+      logPiiDetokenize(
+        { tenantDbName: ctx.tenantDbName, tenantId: ctx.tenantId, projectId: ctx.projectId, source: 'api' },
+        { inputLength: body.text.length, vaultSize: Object.keys(body.vault).length },
+        startedAt,
+      );
       return reply.code(200).send({ output_text: result.outputText });
     } catch (error) {
       logger.error('Client PII detokenize error', { error });
@@ -160,8 +176,12 @@ export const clientPiiApiPlugin: FastifyPluginAsync = async (app) => {
       if (!VALID_ACTIONS.includes(defaultAction)) {
         return reply.code(400).send({ error: `defaultAction must be ${ACTIONS_HINT}` });
       }
+      if (body.engine !== undefined && !isPiiEngine(body.engine)) {
+        return reply.code(400).send({ error: `engine must be ${ENGINES_HINT}` });
+      }
+      const engine = isPiiEngine(body.engine) ? body.engine : DEFAULT_PII_ENGINE;
       const categories = (body.categories as Record<string, boolean> | undefined)
-        ?? buildDefaultPolicyCategories();
+        ?? buildDefaultPolicyCategories(engine);
       const customPatterns = parseCustomPatternsInput(body.customPatterns);
       if (customPatterns.error) return reply.code(400).send({ error: customPatterns.error });
 
@@ -169,6 +189,7 @@ export const clientPiiApiPlugin: FastifyPluginAsync = async (app) => {
         name: body.name.trim(),
         description: typeof body.description === 'string' ? body.description.trim() : undefined,
         defaultAction,
+        engine,
         categories,
         customPatterns: customPatterns.patterns ?? [],
         languages: parsePiiLanguages(body.languages),
@@ -197,6 +218,9 @@ export const clientPiiApiPlugin: FastifyPluginAsync = async (app) => {
       if (body.defaultAction !== undefined && !VALID_ACTIONS.includes(body.defaultAction as PiiAction)) {
         return reply.code(400).send({ error: `defaultAction must be ${ACTIONS_HINT}` });
       }
+      if (body.engine !== undefined && !isPiiEngine(body.engine)) {
+        return reply.code(400).send({ error: `engine must be ${ENGINES_HINT}` });
+      }
 
       const existing = await getPiiPolicyByKey(ctx.tenantDbName, key, ctx.projectId);
       if (!existing) {
@@ -209,6 +233,7 @@ export const clientPiiApiPlugin: FastifyPluginAsync = async (app) => {
         name: body.name as string | undefined,
         description: body.description as string | undefined,
         defaultAction: body.defaultAction as PiiAction | undefined,
+        engine: isPiiEngine(body.engine) ? body.engine : undefined,
         categories: body.categories as Record<string, boolean> | undefined,
         customPatterns: customPatterns.patterns,
         languages: parsePiiLanguages(body.languages),

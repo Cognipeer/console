@@ -31,6 +31,18 @@ export function isNonRetryableJobError(error: unknown): boolean {
   return typeof error === 'object' && error !== null && (error as { retryable?: unknown }).retryable === false;
 }
 
+/**
+ * How long a finished job stays in the queue store, in seconds. For a queue whose jobs carry call data (a routed MCP
+ * call: ids, the tool name and ciphertext) a short time keeps that data from lingering. A driver without a store
+ * (memory) keeps nothing and ignores it.
+ */
+export interface JobRetention {
+  /** A completed job (default: 1 hour). */
+  completeAgeSeconds?: number;
+  /** A failed job, kept for diagnostics (default: 24 hours). */
+  failAgeSeconds?: number;
+}
+
 export interface JobOptions {
   /** Target node name. Omit or pass 'auto' to load-balance across nodes. */
   targetNode?: string;
@@ -42,6 +54,8 @@ export interface JobOptions {
   delayMs?: number;
   /** Dedup key: jobs with the same key are deduplicated. */
   dedupKey?: string;
+  /** How long the store keeps the job once it has finished. Omit for the driver's default. */
+  retention?: JobRetention;
 }
 
 export interface InvokeOptions extends JobOptions {
@@ -52,7 +66,10 @@ export interface InvokeOptions extends JobOptions {
 export interface JobContext<T = QueuePayload> {
   name: string;
   data: T;
+  /** Attempts that FINISHED before this one (0 on the first run), as BullMQ counts them. */
   attemptsMade: number;
+  /** The attempts the job was published with, when the driver knows them. */
+  attempts?: number;
   /** Underlying job id assigned by the driver. */
   id: string;
 }
@@ -74,6 +91,12 @@ export interface QueueProvider {
 
   init(): Promise<void>;
   destroy(): Promise<void>;
+
+  /**
+   * Shutdown: every local consumer stops taking new jobs; jobs in progress go
+   * on. A paused node's jobs are taken by the other nodes.
+   */
+  pauseConsumers(): Promise<void>;
 
   /** Fire-and-forget. Returns the job id. */
   publish<T extends QueuePayload>(
@@ -121,4 +144,24 @@ export interface QueueProvider {
     payload: T,
     opts: { everyMs: number },
   ): Promise<void>;
+
+  /**
+   * Read-only counts for the diagnostics page: the queues this process publishes to or consumes, with their job
+   * counts and the most recent failures. Never job payloads. Optional: a driver without it reports no queues.
+   */
+  describe?(options?: { failedSample?: number }): Promise<QueueDiagnostics>;
+}
+
+export interface QueueDiagnostics {
+  provider: 'memory' | 'bullmq';
+  queues: Array<{
+    /** The driver's queue name (for BullMQ, with the node channel suffix). */
+    name: string;
+    /** This process consumes it. */
+    localConsumer: boolean;
+    counts: Partial<Record<'waiting' | 'active' | 'delayed' | 'failed' | 'completed' | 'paused', number>>;
+    /** The newest failed jobs: name, when, attempts and the failure reason (scrubbed by the caller). */
+    recentFailures?: Array<{ jobName: string; failedAt: string | null; attemptsMade: number; reason: string }>;
+    error?: string;
+  }>;
 }

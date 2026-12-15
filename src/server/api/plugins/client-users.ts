@@ -22,6 +22,7 @@ import { getDatabase } from '@/lib/database';
 import type { IUser } from '@/lib/database';
 import type { LicenseType } from '@/lib/license/license-manager';
 import { checkResourceQuota } from '@/lib/quota/quotaGuard';
+import { isValidEmailFormat } from '@/lib/utils/emailFormat';
 import {
   minPermission,
   normalizeServicePermissions,
@@ -115,7 +116,7 @@ export const clientUsersApiPlugin: FastifyPluginAsync = async (app) => {
       }
 
       const trimmedEmail = typeof body.email === 'string' ? body.email.trim() : '';
-      if (trimmedEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
+      if (trimmedEmail && !isValidEmailFormat(trimmedEmail)) {
         return reply.code(400).send({ error: 'Invalid email format' });
       }
 

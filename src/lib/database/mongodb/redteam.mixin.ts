@@ -38,14 +38,38 @@ function withStringId<T extends { _id?: unknown }>(doc: T): T {
 }
 
 /** Attempt fields that may be absent on a row; an upsert removes them when the new row has none. */
-const OPTIONAL_ATTEMPT_FIELDS = ['projectId', 'latencyMs', 'error', 'partial', 'kbRestricted'] as const;
+const OPTIONAL_ATTEMPT_FIELDS = ['projectId', 'latencyMs', 'error', 'partial', 'kbRestricted', 'polarity'] as const;
 
 function statusFilter(status: RedTeamRunStatus | RedTeamRunStatus[]): RedTeamRunStatus | { $in: RedTeamRunStatus[] } {
   return Array.isArray(status) ? { $in: status } : status;
 }
 
+import type { AlertMetricWindow } from '../provider/alertMetrics';
+
 export function RedTeamMixin<TBase extends Constructor<MongoDBProviderBase>>(Base: TBase) {
   return class RedTeamOps extends Base {
+    /**
+     * The `aggregate` of every completed run that finished inside the window (a run
+     * without a finish time counts at its creation time), for alert metrics.
+     */
+    async listRedTeamRunAggregates(window: AlertMetricWindow): Promise<unknown[]> {
+      const filter: Record<string, unknown> = {
+        tenantId: window.tenantId,
+        status: 'completed',
+        // `finishedAt: null` also matches a run that has none; those count at their creation time.
+        $or: [
+          { finishedAt: { $gte: window.from, $lte: window.to } },
+          { finishedAt: null, createdAt: { $gte: window.from, $lte: window.to } },
+        ],
+      };
+      if (window.projectId) filter.projectId = window.projectId;
+      const docs = await this.getTenantDb()
+        .collection(COLLECTIONS.redTeamRuns)
+        .find(filter, { projection: { aggregate: 1 } })
+        .toArray();
+      return docs.map((d) => (d as { aggregate?: unknown }).aggregate);
+    }
+
     // ── Campaigns ────────────────────────────────────────────────────
 
     async createRedTeamCampaign(

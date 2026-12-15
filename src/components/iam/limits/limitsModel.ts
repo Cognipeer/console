@@ -255,6 +255,8 @@ export interface LimitAmount {
   group: 'rate' | 'budget' | 'perRequest' | 'quotas';
   /** `-1` is "unlimited". */
   value: number;
+  /** A spend limit counted per calendar day / month rather than a rolling window. */
+  calendar?: { timeZone: string };
 }
 
 const finite = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
@@ -270,8 +272,9 @@ export function limitAmounts(limits: QuotaLimits | undefined): LimitAmount[] {
     }
   }
   const budget = limits?.budget;
-  if (finite(budget?.dailySpendLimit)) out.push({ path: 'budget.dailySpendLimit', group: 'budget', value: budget.dailySpendLimit });
-  if (finite(budget?.monthlySpendLimit)) out.push({ path: 'budget.monthlySpendLimit', group: 'budget', value: budget.monthlySpendLimit });
+  const calendar = budget?.window === 'calendar' ? { calendar: { timeZone: budget.timeZone || 'UTC' } } : {};
+  if (finite(budget?.dailySpendLimit)) out.push({ path: 'budget.dailySpendLimit', group: 'budget', value: budget.dailySpendLimit, ...calendar });
+  if (finite(budget?.monthlySpendLimit)) out.push({ path: 'budget.monthlySpendLimit', group: 'budget', value: budget.monthlySpendLimit, ...calendar });
   for (const [name, value] of Object.entries(limits?.perRequest ?? {})) {
     if (finite(value)) out.push({ path: `perRequest.${name}`, group: 'perRequest', value });
   }

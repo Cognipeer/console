@@ -71,6 +71,34 @@ describe('AgentMemoryPanel', () => {
         expect(el.textContent).toContain('b are no longer read or written');
     });
 
+    it('turns conversation history on without a store', () => {
+        const { el, onChange } = mount({});
+        expect(el.textContent).toContain('Conversation history');
+        expect(inputByLabel(el, 'Where it searches')).toBeUndefined();
+        act(() => inputByLabel(el, 'Search past conversations')!.click());
+        expect(onChange).toHaveBeenLastCalledWith({ history: { enabled: true } });
+    });
+
+    it('searches the person’s conversations by default and offers recent titles only there', () => {
+        const { el } = mount({ history: { enabled: true } });
+        expect(inputByLabel(el, 'Where it searches')?.value).toBe('All of the person’s conversations with this agent');
+        expect(inputByLabel(el, 'Show recent conversations')).toBeDefined();
+        act(() => root?.unmount());
+        container?.remove();
+
+        const { el: narrow } = mount({ history: { enabled: true, scope: 'conversation' } });
+        expect(inputByLabel(narrow, 'Where it searches')?.value).toBe('This conversation only');
+        expect(inputByLabel(narrow, 'Show recent conversations')).toBeUndefined();
+    });
+
+    it('keeps the store settings when history changes', () => {
+        const { el, onChange } = mount({ enabled: true, memoryStoreKey: 'a', scope: 'user', history: { enabled: true } });
+        act(() => inputByLabel(el, 'Show recent conversations')!.click());
+        expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({
+            enabled: true, memoryStoreKey: 'a', scope: 'user', history: { enabled: true, recentConversations: true },
+        }));
+    });
+
     it('the first edit saves a single store and keeps the shared workspace', () => {
         const { el, onChange } = mount({ enabled: true, mounts: [{ storeKey: 'a' }, { storeKey: 'b' }] });
         const toggle = el.querySelector('input[type="checkbox"]') as HTMLInputElement;

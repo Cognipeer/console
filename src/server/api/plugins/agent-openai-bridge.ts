@@ -99,7 +99,7 @@ export function pausedMessage(actions: ReadonlyArray<ClientPendingAction>, conve
     return [
         'The agent is paused and waiting for:',
         ...lines,
-        `Answer in the Console (session ${conversationId}) or with POST /client/v1/agents/sessions/${conversationId}/actions/{action id}; the turn then carries on.`,
+        `Answer in Cognipeer (session ${conversationId}) or with POST /client/v1/agents/sessions/${conversationId}/actions/{action id}; the turn then carries on.`,
     ].join('\n');
 }
 
@@ -287,13 +287,17 @@ export function toChatCompletion(input: {
     toolCalls?: ChatToolCall[];
     /** The agent's thinking text, when the agent and the request let it out (`reasoning_content`, as the model gateway names it). */
     reasoning?: string;
-    /** Files the agent produced this turn: `output_files` on the body, `file_path` annotations on the message. */
+    /**
+     * Files the agent produced this turn and the canvases it wrote (`type: "canvas"`): `output_files` on the body;
+     * the files (not the canvases) are also `file_path` annotations on the message.
+     */
     outputFiles?: ClientOutputFile[];
     /** The open approvals / questions of a paused turn, as the Responses API names them (`required_action`). */
     requiredAction?: { type: 'agent_actions'; actions: ClientPendingAction[] };
 }) {
     const calling = (input.toolCalls?.length ?? 0) > 0;
     const files = input.outputFiles?.length ? input.outputFiles : undefined;
+    const annotations = files ? toFileAnnotations(files) : [];
     const thinking = input.reasoning ? { reasoning_content: input.reasoning } : {};
     return {
         id: input.id,
@@ -308,7 +312,7 @@ export function toChatCompletion(input: {
                     role: 'assistant' as const,
                     content: input.content,
                     ...thinking,
-                    ...(files ? { annotations: toFileAnnotations(files) } : {}),
+                    ...(annotations.length > 0 ? { annotations } : {}),
                 },
             finish_reason: calling ? ('tool_calls' as const) : agentFinishReason(input.stopReason),
         }],

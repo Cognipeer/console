@@ -7,6 +7,9 @@ import { delegatedSubagentName, delegationFailure } from './subagentEvents';
 import { type HitlCallLog } from './agentHitlExceptions';
 import { type AgentPlaygroundStep } from './agentChatTypes';
 import { agentMessageText } from './agentGuardrails';
+import { thinCanvasToolArgs } from '@/enterprise/canvas';
+import type { TurnFlowTracker } from './turnFlowTracker';
+import type { IAgentRunDevice } from '@/lib/database/provider/types.domain';
 
 /**
  * Flattens the SDK's tool history into the playground's step list.
@@ -40,9 +43,20 @@ export function extractPlaygroundSteps(
     priorExecutionIds?: ReadonlySet<string>,
     /** What the approval gates decided: a call an exception let through or refused names the rule. */
     hitlLog?: Pick<HitlCallLog, 'ruleFor'>,
+    /**
+     * The leg's `TurnFlowTracker`: when each call began, by its call id (the SDK records only when it ended), and the
+     * order the calls began in (see the ordering below).
+     */
+    calls?: Pick<TurnFlowTracker, 'callStartedAt' | 'callStartOrder'>,
+    /**
+     * The person's device a Cowork call ran on, by its tool name and call id (`coworkDispatchLookup`): only a
+     * call the run sent to the device, never one refused before it ran.
+     */
+    deviceOf?: (toolName: string, callId: string | undefined) => IAgentRunDevice | undefined,
 ): AgentPlaygroundStep[] {
     const history = (result.state as { toolHistory?: Array<Record<string, unknown>> } | undefined)?.toolHistory;
     if (!Array.isArray(history)) return [];
+    const callStartedAt = calls?.callStartedAt;
 
     // Calls an approval answered "deny" (the SDK marks the approval `rejected` and the call
     // `rejected` too): a decision, not a failure. A call a guardrail blocked is also `rejected`
@@ -65,8 +79,8 @@ export function extractPlaygroundSteps(
         if (text && typeof firstId === 'string') narrations.set(firstId, text);
     }
 
-    return history
-        .filter((entry) => !(priorExecutionIds && typeof entry.executionId === 'string' && priorExecutionIds.has(entry.executionId)))
+    const own = history.filter((entry) => !(priorExecutionIds && typeof entry.executionId === 'string' && priorExecutionIds.has(entry.executionId)));
+    return inStartOrder(own, calls?.callStartOrder)
         .map((entry) => {
         const output = entry.output;
         const status = typeof entry.status === 'string'
@@ -117,11 +131,14 @@ export function extractPlaygroundSteps(
         const blockedText = approvalRule?.action === 'deny' && typeof output === 'string'
             ? output.replace(/^Error executing tool:\s*/, '')
             : undefined;
+        const startedAt = callId ? callStartedAt?.(callId) : undefined;
+        const device = deviceOf && typeof entry.toolName === 'string' ? deviceOf(entry.toolName, callId) : undefined;
 
         return {
             id: callId ?? (typeof entry.executionId === 'string' ? entry.executionId : undefined),
             name: typeof entry.toolName === 'string' ? entry.toolName : 'tool',
-            args: entry.args,
+            // A canvas call's text lives in the canvas (canvas/transcript.ts).
+            args: thinCanvasToolArgs(entry.toolName, entry.args) as typeof entry.args,
             output,
             ...(rawDiffers ? { rawOutput } : {}),
             ...(errorText ? { error: blockedText ?? errorText } : {}),
@@ -132,17 +149,42 @@ export function extractPlaygroundSteps(
             // count all agree with the error text above.
             ...(failed ? { status: 'error' as const } : status ? { status } : {}),
             ...(deniedByUser ? { deniedByUser: true } : {}),
+            ...(device ? { device: { id: device.id, name: device.name } } : {}),
             ...(entry.fromCache === true ? { fromCache: true } : {}),
             ...(entry.summarized === true ? { summarized: true } : {}),
             ...(typeof entry.originalTokenCount === 'number'
                 ? { originalTokenCount: entry.originalTokenCount }
                 : {}),
             ...(typeof entry.timestamp === 'string' ? { timestamp: entry.timestamp } : {}),
+            ...(startedAt ? { startedAt } : {}),
             ...(typeof entry.tool_call_id === 'string' && narrations.has(entry.tool_call_id)
                 ? { narration: narrations.get(entry.tool_call_id) }
                 : {}),
         };
     });
+}
+
+/**
+ * The SDK appends a call to its history when the call ENDS, so parallel calls (`maxParallelTools` > 1) that end out of
+ * order are listed in the order they finished. The live stream showed them in the order they BEGAN, and the words the
+ * model wrote before them stand on the first call it made (`narration`), so a turn stored in finishing order replays
+ * those words in the wrong place and splits one live row of calls in two. The calls whose start the leg saw
+ * are put back in the order they began, within the places they hold; a call it never saw begin (refused before it ran)
+ * keeps its place.
+ */
+function inStartOrder(
+    entries: Array<Record<string, unknown>>,
+    startOrder: ((toolCallId: string) => number | undefined) | undefined,
+): Array<Record<string, unknown>> {
+    if (!startOrder) return entries;
+    const orderOf = (entry: Record<string, unknown>) =>
+        typeof entry.tool_call_id === 'string' && entry.tool_call_id ? startOrder(entry.tool_call_id) : undefined;
+    const started = entries
+        .map((entry) => ({ entry, order: orderOf(entry) }))
+        .filter((item): item is { entry: Record<string, unknown>; order: number } => item.order !== undefined)
+        .sort((a, b) => a.order - b.order);
+    let next = 0;
+    return entries.map((entry) => (orderOf(entry) === undefined ? entry : started[next++].entry));
 }
 
 export function describeStructuredOutputError(error: unknown): string {

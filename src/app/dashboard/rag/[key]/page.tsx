@@ -35,6 +35,24 @@ import { useDebouncedValue } from '@mantine/hooks';
 import { notifications } from '@mantine/notifications';
 import { ResourceUsageSection, useConfirm, useDeleteResource } from '@/components/common/confirm';
 import { useTranslations } from '@/lib/i18n';
+import { ApiError, errorMessage } from '@/lib/api/client';
+import {
+  useDeleteRagDocument,
+  useDeleteRagModule,
+  useImportRagBatch,
+  useIngestRagDocument,
+  useQueryRagModule,
+  useRagDocuments,
+  useRagInsights,
+  useRagModule,
+  useRagQueryHistory,
+  useRagUsage,
+  useReingestRagDocument,
+  type RagDocumentView,
+  type RagQueryLogView,
+  type RagQueryResult,
+  type UsageTotals,
+} from '@/lib/api/queries/rag';
 import PageContainer, { PageHeader } from '@/components/common/ui/PageContainer';
 import DataGrid, { type DataGridColumn, type DataGridRowAction } from '@/components/common/ui/DataGrid';
 import {
@@ -45,6 +63,7 @@ import {
   IconCopy,
   IconDatabase,
   IconEdit,
+  IconEye,
   IconFileText,
   IconFilter,
   IconLock,
@@ -61,11 +80,19 @@ import {
   IconDownload,
   IconUpload,
   IconAlertTriangle,
+  IconTable,
+  IconTableImport,
 } from '@tabler/icons-react';
 import EditRagModuleModal from '@/components/rag/EditRagModuleModal';
 import ChunkConfigFields from '@/components/rag/ChunkConfigFields';
 import RagReindexBanner, { useRagReindex } from '@/components/rag/RagReindexBanner';
+import DocumentPreviewModal, { documentFileUrl } from '@/components/rag/DocumentPreviewModal';
+import RagTableImportForm, { type RagTableImportFlow } from '@/components/rag/tables/RagTableImportForm';
+import RagTableRecordsModal from '@/components/rag/tables/RagTableRecordsModal';
+import { tableSheetLabel } from '@/components/rag/tables/tableForm';
 import ScoreDistributionChart, { type ScoreBucket } from '@/components/rag/ScoreDistributionChart';
+import { RagQueryLogDrawer } from '@/components/rag/RagQueryLogDrawer';
+import { formatScore, queryLogAskerLabel, queryLogOutcome } from '@/components/rag/queryLogDetail';
 import {
   CHUNK_STRATEGIES,
   DEFAULT_CHUNK_FORM_VALUES,
@@ -77,7 +104,7 @@ import {
   type ChunkFormValues,
 } from '@/components/rag/ragModuleForm';
 import { englishOcrText } from '@/components/extraction/ocrEnglish';
-import { describeOcr, ocrIsOn, type OcrSettings } from '@/components/extraction/ocrForm';
+import { describeOcr, ocrIsOn } from '@/components/extraction/ocrForm';
 import { replaceUrlParams } from '@/components/iam/principals/urlState';
 import { RagAccessChip } from '@/components/rag/access/RagAccessChip';
 import { RagAccessTab } from '@/components/rag/access/RagAccessTab';
@@ -99,117 +126,25 @@ const IMAGE_ACCEPT = '.png,.jpg,.jpeg,.gif,.webp,.bmp,.tif,.tiff';
 const IMPORT_BATCH_SIZE = 1000;
 const IMPORT_FORMAT_NAME = 'cognipeer.rag-module';
 
-/** Which busy indicator a reload drives — 'silent' drives none, for polling. */
-type LoadIndicator = 'initial' | 'refresh' | 'silent';
-
 /* ── Types ─────────────────────────────────────────────────────────────── */
-
-interface RagModuleView {
-  _id: string;
-  key: string;
-  name: string;
-  description?: string;
-  embeddingModelKey: string;
-  vectorProviderKey: string;
-  vectorIndexKey: string;
-  fileBucketKey?: string;
-  fileProviderKey?: string;
-  chunkConfig: IRagChunkConfig;
-  extraction?: { ocr?: OcrSettings | null } | null;
-  /** Document-level access control; absent or null = off. */
-  access?: { enabled: boolean; adminBypass?: boolean } | null;
-  status: string;
-  hybrid?: { enabled: boolean; mode?: 'rrf' | 'weighted'; alpha?: number; k?: number } | null;
-  isolateByModule?: boolean | null;
-  reindexRequired?: boolean;
-  rerankerKey?: string | null;
-  rerankerOversample?: number | null;
-  defaultTopK?: number | null;
-  defaultMinScore?: number | null;
-  defaultFilter?: Record<string, unknown> | null;
-  filterableFields?: string[] | null;
-  responseDetail?: 'full' | 'text' | null;
-  totalDocuments?: number;
-  totalChunks?: number;
-  createdAt?: string;
-  updatedAt?: string;
-  lastReindexAt?: string;
-}
-
-interface RagDocumentView {
-  _id: string;
-  ragModuleKey: string;
-  fileKey?: string;
-  fileName: string;
-  status: string;
-  chunkCount?: number;
-  errorMessage?: string;
-  lastIndexedAt?: string;
-  createdAt?: string;
-  /** The folder the document sits in; absent = the top level. */
-  folderId?: string;
-  /** The document has permissions of its own (absent = it follows its folder). */
-  aclMode?: 'own';
-  /** A connected source owns the document's folder and permissions. */
-  aclManaged?: 'sync';
-  /** How the text was read (OCR pages) and, while the file is still being read, where that stands. */
-  extraction?: {
-    sourceType?: string;
-    pageCount?: number;
-    ocrPages?: number;
-    ocrImages?: number;
-    stage?: 'queued' | 'running';
-    progress?: { completed: number; total: number };
-    warnings?: string[];
-  };
-}
 
 /** What the Status column says about the OCR of a document: the finished run, or the one in flight. */
 const extractionNote = (doc: RagDocumentView): string | undefined => documentExtractionNote(doc.extraction);
 
 /** The list while the documents of another place are still on their way. */
 const NO_DOCUMENTS: RagDocumentView[] = [];
+const NO_QUERY_LOGS: RagQueryLogView[] = [];
+const HISTORY_PAGE_SIZES = [10, 25, 50, 100];
+const NO_BUCKETS: ScoreBucket[] = [];
 
-/**
- * A match as the query endpoint returns it — not as the service produced it.
- * A module set to `responseDetail: 'text'` has every field but `content`
- * stripped by shapeRagQueryResponse, so nothing here may be assumed present.
- */
-interface RagQueryMatch {
-  id?: string;
-  score?: number;
-  content?: string;
-  fileName?: string;
-  chunkIndex?: number;
-  metadata?: Record<string, unknown>;
+/** What a failed read of `what` says (the status of a refused request, as the page always did). */
+function failureText(error: unknown, fallback: string, what: string): string {
+  if (error instanceof ApiError) return `Failed to load ${what} (HTTP ${error.status})`;
+  return errorMessage(error, fallback);
 }
 
-interface RagQueryResult {
-  matches: RagQueryMatch[];
-  query: string;
-  latencyMs: number;
-}
-
-interface RagQueryLogView {
-  _id: string;
-  query: string;
-  topK: number;
-  matchCount: number;
-  /** Matches the store returned before the minScore filter, when it was recorded. */
-  preFilterMatchCount?: number;
-  topScore?: number;
-  minScoreApplied?: number;
-  /** Absent on logs written before latency was recorded. */
-  latencyMs?: number;
-  createdAt?: string;
-}
-
-interface UsageTotals {
-  total: number;
-  avgLatencyMs: number;
-  zeroMatchCount: number;
-  minScoreFilteredCount: number;
-}
+/** What a failed action says: the page showed `String(error)`, i.e. `Error: <message>`. */
+const actionFailure = (error: unknown, fallback = 'Unknown error') => String(new Error(errorMessage(error, fallback)));
 
 /* ── Helpers ─────────────────────────────────────────────────────────────── */
 
@@ -360,20 +295,17 @@ export default function RagModuleDetailPage() {
   const moduleKey = Array.isArray(params.key) ? params.key[0] : params.key;
 
   /* state */
-  const [mod, setMod] = useState<RagModuleView | null>(null);
-  const [loading, setLoading] = useState(true);
+  const moduleQuery = useRagModule(moduleKey);
+  const mod = moduleQuery.data ?? null;
+  const loading = moduleQuery.isPending && Boolean(moduleKey);
   const [refreshing, setRefreshing] = useState(false);
 
   /* documents */
-  const [documents, setDocuments] = useState<RagDocumentView[]>([]);
-  const [docTotal, setDocTotal] = useState(0);
   const [docPage, setDocPage] = useState(1);
   const [docPageSize, setDocPageSize] = useState(25);
   const [docSearch, setDocSearch] = useState('');
   const [docStatus, setDocStatus] = useState('all');
   const [debouncedDocSearch] = useDebouncedValue(docSearch.trim(), 300);
-  const [docsLoading, setDocsLoading] = useState(false);
-  const [docsError, setDocsError] = useState<string | null>(null);
   const [ingesting, setIngesting] = useState(false);
   const [ingestFileName, setIngestFileName] = useState('');
   const [ingestContent, setIngestContent] = useState('');
@@ -405,23 +337,42 @@ export default function RagModuleDetailPage() {
 
   /* playground */
   const [queryResult, setQueryResult] = useState<RagQueryResult | null>(null);
-  const [queryLoading, setQueryLoading] = useState(false);
 
-  /* usage */
-  const [queryLogs, setQueryLogs] = useState<RagQueryLogView[]>([]);
-  const [usageLoading, setUsageLoading] = useState(false);
-  const [usageTotals, setUsageTotals] = useState<UsageTotals | null>(null);
-  const [usageError, setUsageError] = useState<string | null>(null);
-  /** 'own' when the caller does not administer the module: the logs are only their queries (the counters are not). */
-  const [queryLogScope, setQueryLogScope] = useState<'all' | 'own'>('all');
+  /* usage and insight panels */
+  const usageQuery = useRagUsage(moduleKey);
+  const insightsQuery = useRagInsights(moduleKey);
+  const usageTotals: UsageTotals | null = usageQuery.data?.totals ?? null;
 
-  /* insight panels */
-  const [scoreBuckets, setScoreBuckets] = useState<ScoreBucket[]>([]);
-  const [zeroQueries, setZeroQueries] = useState<RagQueryLogView[]>([]);
+  /* query history: one page at a time, searched and filtered by the server */
+  const [historyPage, setHistoryPage] = useState(1);
+  const [historyPageSize, setHistoryPageSize] = useState(25);
+  const [historySearch, setHistorySearch] = useState('');
+  const [debouncedHistorySearch] = useDebouncedValue(historySearch.trim(), 300);
+  const [historyOutcome, setHistoryOutcome] = useState<'all' | 'zero'>('all');
+  const historyQuery = useRagQueryHistory(
+    moduleKey,
+    {
+      limit: historyPageSize,
+      offset: (historyPage - 1) * historyPageSize,
+      ...(debouncedHistorySearch ? { search: debouncedHistorySearch } : {}),
+      ...(historyOutcome === 'zero' ? { zeroOnly: true } : {}),
+    },
+    activeTab === 'history',
+  );
+  const queryLogs = historyQuery.data?.logs ?? NO_QUERY_LOGS;
+  const queryLogTotal = historyQuery.data?.total ?? 0;
+  /** 'own' when the caller does not administer the module: the history is only their queries (the counters are not). */
+  const queryLogScope = historyQuery.data?.scope ?? (accessLevel.canAdmin ? 'all' : 'own');
+  const historyLoading = historyQuery.isFetching;
+  const historyError = historyQuery.isError ? failureText(historyQuery.error, 'Failed to load the query history', 'the query history') : null;
+  /** The query whose detail is open, and whose list it was opened from (the history, or the zero-result panel). */
+  const [openLog, setOpenLog] = useState<{ log: RagQueryLogView; scope: 'all' | 'own' } | null>(null);
+  const scoreBuckets = insightsQuery.data?.buckets ?? NO_BUCKETS;
+  const zeroQueries = insightsQuery.data?.zeroQueries ?? NO_QUERY_LOGS;
   /** The zero-result feed's own answer: it is fetched apart from the history and may come back on its own. */
-  const [zeroQueriesScope, setZeroQueriesScope] = useState<'all' | 'own'>('all');
-  const [insightsLoading, setInsightsLoading] = useState(false);
-  const [insightsError, setInsightsError] = useState<string | null>(null);
+  const zeroQueriesScope = insightsQuery.data?.zeroQueriesScope ?? 'all';
+  const insightsLoading = insightsQuery.isFetching;
+  const insightsError = insightsQuery.isError ? failureText(insightsQuery.error, 'Failed to load insights', 'insights') : null;
 
   const queryForm = useForm({
     initialValues: { query: '', topK: 5, minScore: 0, filter: '' },
@@ -463,165 +414,95 @@ export default function RagModuleDetailPage() {
 
   /* ── Data loading ────────────────────────────────────────────────────── */
 
+  // A missing module sends the user back to the list; a first read that fails otherwise is told (a poll that fails
+  // must not stack up toasts behind the user's back).
+  const moduleFailure = moduleQuery.data === undefined ? moduleQuery.error : null;
+  useEffect(() => {
+    if (!moduleFailure) return;
+    if (moduleFailure instanceof ApiError && moduleFailure.status === 404) {
+      router.push('/dashboard/rag');
+      return;
+    }
+    console.error(moduleFailure);
+    notifications.show({ color: 'red', title: 'Error', message: actionFailure(null, 'Failed to load Knowledge Engine module') });
+  }, [moduleFailure, router]);
+
+  /** 'refresh' drives the Refresh button and tells a failure; 'silent' (polling, after an action) drives nothing. */
+  const { refetch: refetchModule } = moduleQuery;
   const loadModule = useCallback(
-    async (indicator: LoadIndicator = 'initial') => {
-      if (!moduleKey) return;
+    async (indicator: 'refresh' | 'silent' = 'silent') => {
       if (indicator === 'refresh') setRefreshing(true);
-      else if (indicator === 'initial') setLoading(true);
       try {
-        const res = await fetch(`/api/rag/modules/${encodeURIComponent(moduleKey)}`, { cache: 'no-store' });
-        if (!res.ok) {
-          if (res.status === 404) { router.push('/dashboard/rag'); return; }
-          throw new Error('Failed to load Knowledge Engine module');
-        }
-        const data = await res.json();
-        setMod(data.module ?? null);
-      } catch (error) {
-        console.error(error);
-        // A poll that fails must not stack up toasts behind the user's back.
-        if (indicator !== 'silent') {
-          notifications.show({ color: 'red', title: 'Error', message: String(error) });
+        const result = await refetchModule();
+        if (indicator === 'refresh' && result.isError) {
+          if (result.error instanceof ApiError && result.error.status === 404) {
+            router.push('/dashboard/rag');
+          } else {
+            console.error(result.error);
+            notifications.show({ color: 'red', title: 'Error', message: actionFailure(null, 'Failed to load Knowledge Engine module') });
+          }
         }
       } finally {
-        if (indicator !== 'silent') {
-          setLoading(false);
-          setRefreshing(false);
-        }
+        if (indicator === 'refresh') setRefreshing(false);
       }
     },
-    [moduleKey, router],
+    [refetchModule, router],
   );
 
   // The list is the open folder's documents (`root` = the top level), or every folder's while a search is in force.
   const folderParam = folderParamOf(debouncedDocSearch !== '', openFolderId);
   const locationKey = folderParam ?? '*';
-  /** Which place the documents in state were read for: the list shows them only while that is still the place on screen. */
-  const [docsLocation, setDocsLocation] = useState(locationKey);
-  /** Requests issued, the one whose answer is on screen, and the query the person asks for now. */
-  const docsIssued = useRef(0);
-  const docsShown = useRef(0);
-  const docsWanted = useRef('');
+  const docsQuery = useRagDocuments(
+    moduleKey,
+    locationKey,
+    {
+      limit: docPageSize,
+      offset: (docPage - 1) * docPageSize,
+      search: debouncedDocSearch || undefined,
+      status: docStatus !== 'all' ? docStatus : undefined,
+      folderId: folderParam,
+    },
+    DOC_POLL_INTERVAL_MS,
+  );
+  // The rows shown are those of the place on screen only: another place's rows never stand in while it loads.
+  const documents = docsQuery.data?.documents ?? NO_DOCUMENTS;
+  const docTotal = docsQuery.data?.total ?? 0;
+  const [docsRefreshing, setDocsRefreshing] = useState(false);
+  const docsLoading = docsQuery.isPending || docsQuery.isPlaceholderData || docsRefreshing;
+  // A failed load must not be mistaken for "zero documents" -- the table below only renders its empty state when
+  // the error is also cleared.
+  const docsError = docsQuery.isError ? failureText(docsQuery.error, 'Failed to load documents', 'documents') : null;
 
-  const loadDocuments = useCallback(async (silent = false) => {
-    if (!moduleKey) return;
-    const params = new URLSearchParams({
-      limit: String(docPageSize),
-      offset: String((docPage - 1) * docPageSize),
-    });
-    if (debouncedDocSearch) params.set('search', debouncedDocSearch);
-    if (docStatus !== 'all') params.set('status', docStatus);
-    if (folderParam) params.set('folderId', folderParam);
-    const query = params.toString();
-    const request = ++docsIssued.current;
-    docsWanted.current = query;
-    // An answer is shown only while it is still what the person asks for (not a place, page or search they have left)
-    // and never after a newer answer for it. A slow answer with no newer one behind it still lands, so a server slower
-    // than the poll interval does not starve the list.
-    const isCurrent = () => query === docsWanted.current && request >= docsShown.current;
-    if (!silent) setDocsLoading(true);
-    try {
-      const res = await fetch(
-        `/api/rag/modules/${encodeURIComponent(moduleKey)}/documents?${query}`,
-        { cache: 'no-store' },
-      );
-      if (!res.ok) {
-        throw new Error(`Failed to load documents (HTTP ${res.status})`);
+  const { refetch: refetchDocuments } = docsQuery;
+  /** Rereads the page on screen; `silent` drives no busy indicator. */
+  const loadDocuments = useCallback(
+    async (silent = false) => {
+      if (!silent) setDocsRefreshing(true);
+      try {
+        await refetchDocuments();
+      } finally {
+        if (!silent) setDocsRefreshing(false);
       }
-      const data = await res.json();
-      if (!isCurrent()) return;
-      const total = typeof data.total === 'number' ? data.total : (data.documents ?? []).length;
-      // Deleting the last row of the last page leaves that page empty; step back
-      // instead of showing "no documents" over a module that still has some.
-      if ((data.documents ?? []).length === 0 && total > 0 && docPage > 1) {
-        setDocPage(Math.max(1, Math.ceil(total / docPageSize)));
-        return;
-      }
-      docsShown.current = request;
-      setDocuments(data.documents ?? []);
-      setDocTotal(total);
-      setDocsLocation(locationKey);
-      setDocsError(null);
-    } catch (e) {
-      if (!isCurrent()) return;
-      console.error('[rag docs]', e);
-      // A failed load must not be mistaken for "zero documents" -- the table
-      // below only renders its empty state when docsError is also cleared.
-      setDocsError(e instanceof Error ? e.message : 'Failed to load documents');
-    } finally {
-      if (query === docsWanted.current) setDocsLoading(false);
-    }
-  }, [moduleKey, docPage, docPageSize, debouncedDocSearch, docStatus, folderParam, locationKey]);
+    },
+    [refetchDocuments],
+  );
 
-  const loadUsage = useCallback(async () => {
-    if (!moduleKey) return;
-    setUsageLoading(true);
-    try {
-      const res = await fetch(`/api/rag/modules/${encodeURIComponent(moduleKey)}/usage?limit=50`, { cache: 'no-store' });
-      if (!res.ok) {
-        throw new Error(`Failed to load usage (HTTP ${res.status})`);
-      }
-      const data = await res.json();
-      setQueryLogs(data.logs ?? []);
-      setQueryLogScope(data.scope === 'own' ? 'own' : 'all');
-      setUsageTotals(
-        typeof data.total === 'number' && typeof data.avgLatencyMs === 'number'
-          ? {
-            total: data.total,
-            avgLatencyMs: data.avgLatencyMs,
-            zeroMatchCount: data.zeroMatchCount ?? 0,
-            minScoreFilteredCount: data.minScoreFilteredCount ?? 0,
-          }
-          : null,
-      );
-      setUsageError(null);
-    } catch (e) {
-      console.error('[rag usage]', e);
-      setUsageError(e instanceof Error ? e.message : 'Failed to load usage');
-    } finally {
-      setUsageLoading(false);
-    }
-  }, [moduleKey]);
-
-  const loadInsights = useCallback(async () => {
-    if (!moduleKey) return;
-    setInsightsLoading(true);
-    const base = `/api/rag/modules/${encodeURIComponent(moduleKey)}`;
-    try {
-      const [distributionRes, zeroRes] = await Promise.all([
-        fetch(`${base}/score-distribution`, { cache: 'no-store' }),
-        fetch(`${base}/queries?zeroOnly=true&limit=25`, { cache: 'no-store' }),
-      ]);
-      if (!distributionRes.ok || !zeroRes.ok) {
-        const failedStatus = !distributionRes.ok ? distributionRes.status : zeroRes.status;
-        throw new Error(`Failed to load insights (HTTP ${failedStatus})`);
-      }
-      const [distributionData, zeroData] = await Promise.all([distributionRes.json(), zeroRes.json()]);
-      setScoreBuckets(distributionData.buckets ?? []);
-      setZeroQueries(zeroData.logs ?? []);
-      setZeroQueriesScope(zeroData.scope === 'own' ? 'own' : 'all');
-      setInsightsError(null);
-    } catch (e) {
-      console.error('[rag insights]', e);
-      setInsightsError(e instanceof Error ? e.message : 'Failed to load insights');
-    } finally {
-      setInsightsLoading(false);
-    }
-  }, [moduleKey]);
-
+  // Deleting the last row of the last page leaves that page empty; step back instead of showing "no documents"
+  // over a module that still has some.
+  const docsPage = docsQuery.isPlaceholderData ? undefined : docsQuery.data;
   useEffect(() => {
-    void loadModule('initial');
-  }, [loadModule]);
+    if (docsPage && docsPage.documents.length === 0 && docsPage.total > 0 && docPage > 1) {
+      setDocPage(Math.max(1, Math.ceil(docsPage.total / docPageSize)));
+    }
+  }, [docsPage, docPage, docPageSize]);
 
-  // Paging and searching refetch only the document list; usage and insights
-  // describe the whole module and do not change with the page.
+  const docsLoadError = docsQuery.error;
   useEffect(() => {
-    void loadDocuments();
-  }, [loadDocuments]);
+    if (docsLoadError) console.error('[rag docs]', docsLoadError);
+  }, [docsLoadError]);
 
-  useEffect(() => {
-    void loadUsage();
-    void loadInsights();
-  }, [loadUsage, loadInsights]);
+  const loadHistory = () => historyQuery.refetch();
+  const loadInsights = () => insightsQuery.refetch();
 
   // A folder that is no longer in the list (deleted, or moved out of sight) cannot stay open.
   useEffect(() => {
@@ -640,20 +521,24 @@ export default function RagModuleDetailPage() {
 
   const reindex = useRagReindex(moduleKey, onReindexSettled);
 
-  // A document sits in `pending`/`processing` until the ingest job finishes with
-  // it. Without this the row stayed at its initial status until the user
-  // happened to press Refresh, which read as an ingest that had hung.
+  const deleteModule = useDeleteRagModule();
+  const ingestDocument = useIngestRagDocument(moduleKey ?? '');
+  const deleteDocument = useDeleteRagDocument(moduleKey ?? '');
+  const reingestDocument = useReingestRagDocument(moduleKey ?? '');
+  const importBatch = useImportRagBatch(moduleKey ?? '');
+  const queryModule = useQueryRagModule(moduleKey ?? '');
+  const queryLoading = queryModule.isPending;
+
+  // A document sits in `pending`/`processing` until the ingest job finishes with it; the list rereads itself every
+  // few seconds meanwhile (see `useRagDocuments`), and the module's counters follow it.
   const documentsSettling = documents.some(
     (doc) => doc.status === 'pending' || doc.status === 'processing' || Boolean(doc.extraction?.stage),
   );
+  const documentsReadAt = docsQuery.dataUpdatedAt;
   useEffect(() => {
-    if (!documentsSettling) return undefined;
-    const timer = setInterval(() => {
-      void loadDocuments(true);
-      void loadModule('silent');
-    }, DOC_POLL_INTERVAL_MS);
-    return () => clearInterval(timer);
-  }, [documentsSettling, loadDocuments, loadModule]);
+    if (documentsSettling) void loadModule('silent');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [documentsReadAt]);
 
   /* ── Actions ──────────────────────────────────────────────────────────── */
 
@@ -666,8 +551,11 @@ export default function RagModuleDetailPage() {
       id: mod._id,
       extraWarning: tSafe('ragModuleExtra'),
       action: async () => {
-        const res = await fetch(`/api/rag/modules/${encodeURIComponent(mod.key)}`, { method: 'DELETE' });
-        if (!res.ok) throw new Error('Failed to delete module');
+        try {
+          await deleteModule.mutateAsync(mod.key);
+        } catch {
+          throw new Error('Failed to delete module');
+        }
         notifications.show({ color: 'green', title: 'Deleted', message: `${mod.name} removed.` });
         router.push('/dashboard/rag');
       },
@@ -688,28 +576,18 @@ export default function RagModuleDetailPage() {
     }
     setIngesting(true);
     try {
-      const res = await fetch(`/api/rag/modules/${encodeURIComponent(moduleKey!)}/documents`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          fileName: ingestFileName.trim(),
-          content: ingestContent,
-          chunkConfig: ingestChunkConfig(),
-          ...(ingestFolderId ? { folderId: ingestFolderId } : {}),
-        }),
+      await ingestDocument.mutateAsync({
+        fileName: ingestFileName.trim(),
+        content: ingestContent,
+        chunkConfig: ingestChunkConfig(),
+        ...(ingestFolderId ? { folderId: ingestFolderId } : {}),
       });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({ error: 'Unknown error' }));
-        throw new Error(err.error ?? 'Failed to ingest document');
-      }
       notifications.show({ color: 'green', title: 'Document ingested', message: `${ingestFileName} is being processed.` });
       setIngestFileName('');
       setIngestContent('');
-      await loadDocuments();
-      await loadModule('refresh');
       void reloadFolders();
     } catch (error) {
-      notifications.show({ color: 'red', title: 'Ingest failed', message: String(error) });
+      notifications.show({ color: 'red', title: 'Ingest failed', message: actionFailure(error) });
     } finally {
       setIngesting(false);
     }
@@ -729,28 +607,18 @@ export default function RagModuleDetailPage() {
         reader.readAsDataURL(ingestFile);
       });
 
-      const res = await fetch(`/api/rag/modules/${encodeURIComponent(moduleKey!)}/documents`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          fileName: ingestFile.name,
-          data: dataUrl,
-          contentType: ingestFile.type || undefined,
-          chunkConfig: ingestChunkConfig(),
-          ...(ingestFolderId ? { folderId: ingestFolderId } : {}),
-        }),
+      await ingestDocument.mutateAsync({
+        fileName: ingestFile.name,
+        data: dataUrl,
+        contentType: ingestFile.type || undefined,
+        chunkConfig: ingestChunkConfig(),
+        ...(ingestFolderId ? { folderId: ingestFolderId } : {}),
       });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({ error: 'Unknown error' }));
-        throw new Error(err.error ?? 'Failed to ingest file');
-      }
       notifications.show({ color: 'green', title: 'File ingested', message: `${ingestFile.name} is being processed.` });
       setIngestFile(null);
-      await loadDocuments();
-      await loadModule('refresh');
       void reloadFolders();
     } catch (error) {
-      notifications.show({ color: 'red', title: 'Ingest failed', message: String(error) });
+      notifications.show({ color: 'red', title: 'Ingest failed', message: actionFailure(error) });
     } finally {
       setIngesting(false);
     }
@@ -762,20 +630,37 @@ export default function RagModuleDetailPage() {
       name: doc.fileName,
       extraWarning: tSafe('ragDocumentExtra'),
       action: async () => {
-        const res = await fetch(
-          `/api/rag/modules/${encodeURIComponent(moduleKey!)}/documents/${encodeURIComponent(doc._id)}`,
-          { method: 'DELETE' },
-        );
-        if (!res.ok) throw new Error('Failed to delete document');
+        try {
+          await deleteDocument.mutateAsync(doc._id);
+        } catch {
+          throw new Error('Failed to delete document');
+        }
         notifications.show({ color: 'green', title: 'Document deleted', message: `${doc.fileName} removed.` });
-        await loadDocuments();
-        await loadModule('refresh');
         void reloadFolders();
       },
     });
   };
 
   const [reingestingDocId, setReingestingDocId] = useState<string | null>(null);
+  const [previewDoc, setPreviewDoc] = useState<{ _id: string; fileName: string } | null>(null);
+  /* tables: a spreadsheet imported one row per record */
+  const tTables = useTranslations('ragTables');
+  const [tableFlow, setTableFlow] = useState<RagTableImportFlow | null>(null);
+  const [recordsDoc, setRecordsDoc] = useState<RagDocumentView | null>(null);
+  // The row as the documents list has it now, so the records view follows an import's progress.
+  const recordsDocument = recordsDoc
+    ? (docsQuery.data?.documents.find((doc) => doc._id === recordsDoc._id) ?? recordsDoc)
+    : null;
+  const downloadDocument = (doc: RagDocumentView) => {
+    if (!moduleKey) return;
+    const link = document.createElement('a');
+    link.href = documentFileUrl(moduleKey, doc._id, 'attachment');
+    link.download = doc.fileName;
+    link.rel = 'noopener';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  };
   const [exporting, setExporting] = useState(false);
   const [importing, setImporting] = useState(false);
   const [importProgress, setImportProgress] = useState<{ file: number; files: number } | null>(null);
@@ -785,6 +670,7 @@ export default function RagModuleDetailPage() {
     if (!moduleKey) return;
     setExporting(true);
     try {
+      // Raw on purpose: the answer is a zip that is saved as a file (a blob download), not JSON.
       const res = await fetch(`/api/rag/modules/${encodeURIComponent(moduleKey)}/export`, { cache: 'no-store' });
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
@@ -810,7 +696,6 @@ export default function RagModuleDetailPage() {
     // sort imports them in order whatever order the file picker returned.
     const files = [...selected].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
     setImporting(true);
-    const url = `/api/rag/modules/${encodeURIComponent(moduleKey)}/import`;
     let total = 0;
     let imported = 0;
     let failed = 0;
@@ -825,15 +710,14 @@ export default function RagModuleDetailPage() {
 
         for (let start = 0; start < lines.length; start += IMPORT_BATCH_SIZE) {
           const batch = lines.slice(start, start + IMPORT_BATCH_SIZE).join('\n');
-          const res = await fetch(url, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ data: batch }),
-          });
-          const body = await res.json().catch(() => ({}));
-          if (!res.ok) {
-            const batchError = body.error || `Import failed (${res.status}) at document ${start + 1}`;
-            throw new Error(`${file.name}: ${batchError}. ${imported} document(s) were queued before it.`);
+          let body: { imported: number; failed: number };
+          try {
+            body = await importBatch.mutateAsync(batch);
+          } catch (batchFailure) {
+            const detail = batchFailure instanceof ApiError && !batchFailure.message
+              ? `Import failed (${batchFailure.status}) at document ${start + 1}`
+              : errorMessage(batchFailure, `Import failed at document ${start + 1}`);
+            throw new Error(`${file.name}: ${detail}. ${imported} document(s) were queued before it.`);
           }
           imported += body.imported;
           failed += body.failed;
@@ -868,39 +752,17 @@ export default function RagModuleDetailPage() {
       key: 'why',
       label: 'Why',
       align: 'center',
+      // A content gap (nothing retrieved) and a tuning problem (the threshold emptied it) want opposite fixes.
       render: (log) => {
-        // A query the store answered and the threshold emptied is a
-        // tuning problem; one the store never answered is a content gap.
-        // Logs written before the count existed can say neither: absent
-        // is not zero, and calling it a content gap sends the user
-        // looking for documents that may well be there.
-        const preFilter = log.preFilterMatchCount;
-        const recorded = typeof preFilter === 'number';
-        const filtered = recorded && preFilter > 0;
-        return (
-          <Badge
-            variant="light"
-            color={!recorded ? 'gray' : filtered ? 'yellow' : 'red'}
-            size="sm"
-          >
-            {!recorded
-              ? 'reason not recorded'
-              : filtered
-                ? `${preFilter} below min score`
-                : 'nothing retrieved'}
-          </Badge>
-        );
+        const outcome = queryLogOutcome(log);
+        return <Badge variant="light" color={outcome.color} size="sm">{outcome.label}</Badge>;
       },
     },
     {
       key: 'bestScore',
       label: 'Best score',
       align: 'center',
-      render: (log) => (
-        <Text size="xs" c="dimmed" ff="monospace">
-          {typeof log.topScore === 'number' ? log.topScore.toFixed(3) : '—'}
-        </Text>
-      ),
+      render: (log) => <Text size="xs" c="dimmed" ff="monospace">{formatScore(log.topScore)}</Text>,
     },
     {
       key: 'time',
@@ -916,16 +778,25 @@ export default function RagModuleDetailPage() {
       render: (log) => <Text size="sm" lineClamp={2} maw={400}>{log.query}</Text>,
     },
     {
+      key: 'result',
+      label: 'Result',
+      align: 'center',
+      render: (log) => {
+        const outcome = queryLogOutcome(log);
+        return <Badge variant="light" color={outcome.color} size="sm">{outcome.label}</Badge>;
+      },
+    },
+    {
       key: 'topK',
       label: 'Top K',
       align: 'center',
       render: (log) => <Badge variant="light" color="gray" size="sm">{log.topK}</Badge>,
     },
     {
-      key: 'matches',
-      label: 'Matches',
+      key: 'bestScore',
+      label: 'Best score',
       align: 'center',
-      render: (log) => <Badge variant="filled" color="violet" size="sm">{log.matchCount}</Badge>,
+      render: (log) => <Text size="xs" c="dimmed" ff="monospace">{formatScore(log.topScore)}</Text>,
     },
     {
       key: 'latency',
@@ -937,6 +808,14 @@ export default function RagModuleDetailPage() {
         </Badge>
       ),
     },
+    // Only the whole log has more than one asker.
+    ...(queryLogScope === 'all'
+      ? [{
+        key: 'askedBy',
+        label: 'Asked by',
+        render: (log: RagQueryLogView) => <Text size="sm" lineClamp={1} maw={180}>{queryLogAskerLabel(log)}</Text>,
+      }]
+      : []),
     {
       key: 'time',
       label: 'Time',
@@ -950,10 +829,15 @@ export default function RagModuleDetailPage() {
       label: 'File Name',
       render: (doc) => (
         <Group gap="sm" wrap="nowrap">
-          <ThemeIcon size={28} radius="md" variant="light" color="cyan">
-            <IconFileText size={15} />
+          <ThemeIcon size={28} radius="md" variant="light" color={doc.tableSchema ? 'teal' : 'cyan'}>
+            {doc.tableSchema ? <IconTable size={15} /> : <IconFileText size={15} />}
           </ThemeIcon>
           <Text size="sm" fw={500} lineClamp={1}>{doc.fileName}</Text>
+          {doc.tableSchema ? (
+            <Badge size="xs" variant="light" color="teal" style={{ flexShrink: 0 }}>
+              {[tTables('badge'), tableSheetLabel(doc.fileName, doc.tableSchema)].filter(Boolean).join(' · ')}
+            </Badge>
+          ) : null}
         </Group>
       ),
     },
@@ -1039,19 +923,10 @@ export default function RagModuleDetailPage() {
     if (!ok) return;
     setReingestingDocId(doc._id);
     try {
-      const res = await fetch(
-        `/api/rag/modules/${encodeURIComponent(moduleKey!)}/documents/${encodeURIComponent(doc._id)}`,
-        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ reextract: true }) },
-      );
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({ error: 'Unknown error' }));
-        throw new Error(err.error ?? 'Re-extract failed');
-      }
+      await reingestDocument.mutateAsync({ documentId: doc._id, reextract: true });
       notifications.show({ color: 'green', title: 'Re-extract complete', message: `${doc.fileName} was read again.` });
-      await loadDocuments();
-      await loadModule('refresh');
     } catch (error) {
-      notifications.show({ color: 'red', title: 'Re-extract failed', message: String(error) });
+      notifications.show({ color: 'red', title: 'Re-extract failed', message: actionFailure(error) });
     } finally {
       setReingestingDocId(null);
     }
@@ -1067,19 +942,10 @@ export default function RagModuleDetailPage() {
     if (!ok) return;
     setReingestingDocId(doc._id);
     try {
-      const res = await fetch(
-        `/api/rag/modules/${encodeURIComponent(moduleKey!)}/documents/${encodeURIComponent(doc._id)}`,
-        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' },
-      );
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({ error: 'Unknown error' }));
-        throw new Error(err.error ?? 'Re-ingest failed');
-      }
+      await reingestDocument.mutateAsync({ documentId: doc._id });
       notifications.show({ color: 'green', title: 'Re-ingest complete', message: `${doc.fileName} re-processed.` });
-      await loadDocuments();
-      await loadModule('refresh');
     } catch (error) {
-      notifications.show({ color: 'red', title: 'Re-ingest failed', message: String(error) });
+      notifications.show({ color: 'red', title: 'Re-ingest failed', message: actionFailure(error) });
     } finally {
       setReingestingDocId(null);
     }
@@ -1087,6 +953,39 @@ export default function RagModuleDetailPage() {
 
   /** The page's own actions of a document row; the library puts its permission and move items around them. */
   const documentActions = (doc: RagDocumentView): DataGridRowAction<RagDocumentView>[] => [
+    {
+      id: 'preview',
+      label: 'Preview',
+      icon: <IconEye size={14} />,
+      // An unfinished document has no text to show yet; a table has no file, and its Records show what it holds.
+      hidden: doc.status === 'pending' || doc.status === 'failed' || Boolean(doc.tableSchema),
+      onClick: () => setPreviewDoc({ _id: doc._id, fileName: doc.fileName }),
+    },
+    ...(doc.tableSchema
+      ? [
+        {
+          id: 'table-records',
+          label: tTables('actions.records'),
+          icon: <IconTable size={14} />,
+          onClick: () => setRecordsDoc(doc),
+        },
+        {
+          id: 'table-reimport',
+          label: tTables('actions.reimport'),
+          icon: <IconTableImport size={14} />,
+          hidden: !accessLevel.canWrite || doc.aclManaged === 'sync',
+          onClick: () => setTableFlow({ kind: 'reimport', document: doc }),
+        },
+      ]
+      : []),
+    {
+      id: 'download',
+      label: 'Download',
+      icon: <IconDownload size={14} />,
+      // A table keeps its records, not the file it was imported from.
+      hidden: doc.status === 'pending' || doc.status === 'failed' || Boolean(doc.tableSchema),
+      onClick: () => downloadDocument(doc),
+    },
     {
       id: 'reingest',
       label: 'Re-ingest',
@@ -1162,34 +1061,36 @@ export default function RagModuleDetailPage() {
 
   const handleQuery = queryForm.onSubmit(async (values) => {
     if (!moduleKey) return;
-    setQueryLoading(true);
     setQueryResult(null);
     try {
-      const res = await fetch(`/api/rag/modules/${encodeURIComponent(moduleKey)}/query`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      setQueryResult(
+        await queryModule.mutateAsync({
           query: values.query,
           topK: values.topK,
           minScore: values.minScore || undefined,
           filter: values.filter.trim() ? JSON.parse(values.filter) : undefined,
         }),
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({ error: 'Unknown error' }));
-        throw new Error(err.error ?? 'Query failed');
-      }
-      const data = await res.json();
-      setQueryResult(data.result ?? null);
-      // refresh usage after query
-      void loadUsage();
-      void loadInsights();
+      );
     } catch (error) {
-      notifications.show({ color: 'red', title: 'Query failed', message: String(error) });
-    } finally {
-      setQueryLoading(false);
+      notifications.show({ color: 'red', title: 'Query failed', message: actionFailure(error) });
     }
   });
+
+  /**
+   * A logged query back in the Playground's form — its text, top K and the min score that was in force — to see what it
+   * finds now. The filter it may have had is not logged, so the form's is cleared.
+   */
+  const openInPlayground = (log: RagQueryLogView) => {
+    queryForm.setValues({
+      query: log.query,
+      topK: log.topK,
+      minScore: typeof log.minScoreApplied === 'number' ? log.minScoreApplied : 0,
+      filter: '',
+    });
+    setQueryResult(null);
+    setOpenLog(null);
+    changeTab('playground');
+  };
 
   /* ── Render Guards ──────────────────────────────────────────────────── */
 
@@ -1313,7 +1214,7 @@ export default function RagModuleDetailPage() {
   /* ── Documents tab: the list is one place at a time ──────────────────── */
 
   // Documents read for another place (a folder just opened) are not shown under this one.
-  const docsHere = docsLocation === locationKey;
+  const docsHere = docsQuery.data !== undefined;
   const listedDocuments = docsHere ? documents : NO_DOCUMENTS;
   const listedTotal = docsHere ? docTotal : 0;
   /** The folder path and the line under it replace the module-wide count once there are folders. */
@@ -1423,6 +1324,17 @@ export default function RagModuleDetailPage() {
       />
 
       <RagReindexBanner {...reindex} reindexRequired={Boolean(mod.reindexRequired)} />
+      {moduleKey ? <DocumentPreviewModal moduleKey={moduleKey} document={previewDoc} onClose={() => setPreviewDoc(null)} /> : null}
+      <RagTableImportForm
+        flow={tableFlow}
+        moduleKey={mod.key}
+        moduleName={mod.name}
+        onClose={() => setTableFlow(null)}
+        onImported={async () => {
+          await Promise.all([reloadFolders(), loadDocuments(true)]);
+        }}
+      />
+      <RagTableRecordsModal moduleKey={mod.key} document={recordsDocument} onClose={() => setRecordsDoc(null)} />
 
       <Tabs value={activeTab} onChange={(value) => { if (value) changeTab(value); }} keepMounted={false}>
         <Tabs.List mb="md">
@@ -1550,6 +1462,7 @@ export default function RagModuleDetailPage() {
                   rowKey={(log) => log._id}
                   columns={zeroQueryColumns}
                   loading={insightsLoading}
+                  onRowClick={(log) => setOpenLog({ log, scope: zeroQueriesScope })}
                   empty={{
                     title: zeroQueriesScope === 'own'
                       ? 'None of your queries came back empty.'
@@ -1710,6 +1623,16 @@ export default function RagModuleDetailPage() {
                     <Text fw={600} size="lg">Ingest Document</Text>
                     <Text size="sm" c="dimmed">Add a new document to this Knowledge Engine module. Upload a file or paste text content.</Text>
                   </div>
+                  <Tooltip label={tTables('importButtonHint')} multiline w={280} withArrow>
+                    <Button
+                      variant="light"
+                      color="teal"
+                      leftSection={<IconTableImport size={16} />}
+                      onClick={() => setTableFlow({ kind: 'new', folderId: ingestFolderId })}
+                    >
+                      {tTables('importButton')}
+                    </Button>
+                  </Tooltip>
                 </Group>
                 <Stack gap="sm">
                   <SegmentedControl
@@ -2100,40 +2023,81 @@ export default function RagModuleDetailPage() {
         <Tabs.Panel value="history">
           <Stack gap="md">
             <Paper withBorder radius="lg" p="lg">
-              <Group justify="space-between" mb="md">
-                <div>
-                  <Text fw={600} size="lg">Query History</Text>
-                  <Text size="sm" c="dimmed">
-                    {queryLogScope === 'own'
-                      ? 'Your recent queries against this module (last 50). Knowledge base administrators see everyone\'s.'
-                      : 'Recent queries against this module (last 50)'}
-                  </Text>
-                </div>
-                <Button
-                  variant="light"
-                  size="xs"
-                  leftSection={usageLoading ? <Loader size={12} /> : <IconRefresh size={14} />}
-                  onClick={() => void loadUsage()}
-                  disabled={usageLoading}
-                >
-                  Refresh
-                </Button>
-              </Group>
+              <Stack gap={2} mb="md">
+                <Text fw={600} size="lg">Query History</Text>
+                <Text size="sm" c="dimmed">
+                  {queryLogScope === 'own'
+                    ? 'Your queries against this module, newest first. Knowledge base administrators see everyone\'s. Select a query to see its details.'
+                    : 'Queries against this module, newest first. Select a query to see its details.'}
+                </Text>
+              </Stack>
 
-              {usageError ? (
-                <InlineLoadError message={usageError} onRetry={() => void loadUsage()} />
+              {historyError ? (
+                <InlineLoadError message={historyError} onRetry={() => void loadHistory()} />
               ) : (
                 <DataGrid<RagQueryLogView>
                   records={queryLogs}
                   rowKey={(log) => log._id}
                   columns={historyColumns}
-                  loading={usageLoading}
-                  empty={{
-                    icon: <IconActivity size={32} />,
-                    title: queryLogScope === 'own'
-                      ? 'You have not queried this module yet.'
-                      : 'No queries logged yet. Use the Playground or SDK to run queries.',
+                  loading={historyLoading}
+                  onRowClick={(log) => setOpenLog({ log, scope: queryLogScope })}
+                  search={{
+                    value: historySearch,
+                    onChange: (value) => {
+                      setHistorySearch(value);
+                      setHistoryPage(1);
+                    },
+                    placeholder: 'Search queries…',
                   }}
+                  filters={[
+                    {
+                      value: historyOutcome,
+                      onChange: (value) => {
+                        setHistoryOutcome(value === 'zero' ? 'zero' : 'all');
+                        setHistoryPage(1);
+                      },
+                      ariaLabel: 'Filter by result',
+                      width: 190,
+                      options: [
+                        { value: 'all', label: 'All queries' },
+                        { value: 'zero', label: 'Without results' },
+                      ],
+                    },
+                  ]}
+                  onRefresh={() => void loadHistory()}
+                  refreshing={historyLoading}
+                  pagination={{
+                    page: historyPage,
+                    onPageChange: setHistoryPage,
+                    pageSize: historyPageSize,
+                    onPageSizeChange: (size) => {
+                      setHistoryPageSize(size);
+                      setHistoryPage(1);
+                    },
+                    pageSizeOptions: HISTORY_PAGE_SIZES,
+                    total: queryLogTotal,
+                    hasMore: historyPage * historyPageSize < queryLogTotal,
+                  }}
+                  footerLeft={
+                    queryLogTotal === 0
+                      ? undefined
+                      : debouncedHistorySearch
+                        ? `${queryLogTotal.toLocaleString()} ${queryLogTotal === 1 ? 'query matches' : 'queries match'} "${debouncedHistorySearch}"`
+                        : `${queryLogTotal.toLocaleString()} ${queryLogTotal === 1 ? 'query' : 'queries'}`
+                  }
+                  empty={
+                    debouncedHistorySearch || historyOutcome !== 'all'
+                      ? {
+                        icon: <IconSearchOff size={32} />,
+                        title: 'No queries match these filters.',
+                      }
+                      : {
+                        icon: <IconActivity size={32} />,
+                        title: queryLogScope === 'own'
+                          ? 'You have not queried this module yet.'
+                          : 'No queries logged yet. Use the Playground or SDK to run queries.',
+                      }
+                  }
                 />
               )}
             </Paper>
@@ -2156,6 +2120,13 @@ export default function RagModuleDetailPage() {
         ) : null}
       </Tabs>
 
+      <RagQueryLogDrawer
+        log={openLog?.log ?? null}
+        scope={openLog?.scope ?? 'all'}
+        onClose={() => setOpenLog(null)}
+        onOpenInPlayground={openInPlayground}
+      />
+
       <RagPermissionEditor
         moduleKey={mod.key}
         moduleName={mod.name}
@@ -2170,8 +2141,8 @@ export default function RagModuleDetailPage() {
         opened={editModalOpen}
         onClose={() => setEditModalOpen(false)}
         module={mod}
-        onUpdated={(updated) => {
-          setMod(updated as unknown as RagModuleView);
+        onUpdated={() => {
+          // The save already put the updated module into the cache.
           setEditModalOpen(false);
           // Changing the chunking or the embedding model enqueues a run
           // server-side; pick it up so the progress banner appears at once.

@@ -11,18 +11,37 @@
  * hand on (`noteRestrictedKnowledge`) in the exposure the work runs in (AsyncLocalStorage, like the turn signal), and
  * the writers read the marks from there. An agent run stores each new mark on its conversation before the passage
  * goes back to the model; a scope inside another one (an agent turn inside an evaluation item) marks both.
+ *
+ * Content from a person's own device (Cowork: a folder listing, a file, a command's output) is marked the same way,
+ * with `DEVICE_CONTENT_TAG`. That mark names no knowledge base, so no administrator exception reads it: a copy that
+ * carries it is read only by the person it was made for.
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks';
+
+/**
+ * The mark of content that came from a person's own device. It travels with the knowledge base marks (the
+ * conversation, its traces and logs, memory) but is never one: `parseRestrictedKnowledgeTag` names no knowledge base
+ * for it, so the admin exception never opens it (restrictedKnowledgeRequest.ts).
+ */
+export const DEVICE_CONTENT_TAG = 'device:cowork';
+
+/** Whether these marks (a record's `kbRestricted`, or an exposure's list) hold content from a person's own device. */
+export function hasDeviceContent(tags: unknown): boolean {
+  return Array.isArray(tags) && tags.includes(DEVICE_CONTENT_TAG);
+}
 
 /** One knowledge base on a restricted record: its project ('' when tenant-wide) and its key. */
 export function restrictedKnowledgeTag(module: { key: string; projectId?: string | null }): string {
   return `${module.projectId ?? ''}:${module.key}`;
 }
 
-/** The knowledge base a tag names; null for something that is not a tag. Project ids never hold ':'. */
+/**
+ * The knowledge base a tag names; null for something that is not a tag, and for the device mark (it names none).
+ * Project ids never hold ':'.
+ */
 export function parseRestrictedKnowledgeTag(tag: unknown): { key: string; projectId?: string } | null {
-  if (typeof tag !== 'string') return null;
+  if (typeof tag !== 'string' || tag === DEVICE_CONTENT_TAG) return null;
   const at = tag.indexOf(':');
   if (at < 0) return null;
   const key = tag.slice(at + 1);
@@ -31,10 +50,10 @@ export function parseRestrictedKnowledgeTag(tag: unknown): { key: string; projec
   return projectId ? { key, projectId } : { key };
 }
 
-/** The tags of a stored record, cleaned (a record from before the marks has none). */
+/** The tags of a stored record, cleaned (a record from before the marks has none). The device mark is kept. */
 export function restrictedKnowledgeTagsOf(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
-  return [...new Set(value.filter((tag): tag is string => parseRestrictedKnowledgeTag(tag) !== null))].sort();
+  return [...new Set(value.filter((tag): tag is string => tag === DEVICE_CONTENT_TAG || parseRestrictedKnowledgeTag(tag) !== null))].sort();
 }
 
 export interface KnowledgeExposureBinding {

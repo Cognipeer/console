@@ -6,7 +6,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { executeModelCall, handleChatCompletion } from '@/lib/services/models/inferenceService';
 import type { ModelProviderRuntime } from '@/lib/providers/domains/model';
-import { anthropicRuntime, completion, json, openAiRuntime, stubUpstream } from '../helpers/nativeGateway';
+import { anthropicRuntime, completion, json, openAiDefaultRuntime, stubUpstream } from '../helpers/nativeGateway';
 import { validateUpstreamApi, resolveUpstreamApi } from '@/lib/services/models/upstreamApi';
 import { withReasoningVisibility } from '@/lib/services/models/reasoning';
 
@@ -85,7 +85,7 @@ const responsesAnswer = () => json({
 let openai: ModelProviderRuntime;
 let anthropic: ModelProviderRuntime;
 beforeAll(async () => {
-  openai = await openAiRuntime({});
+  openai = await openAiDefaultRuntime({});
   anthropic = await anthropicRuntime();
 });
 beforeEach(() => {
@@ -123,7 +123,10 @@ describe('upstreamApi setting', () => {
   it('is handed to the native provider as `api`, and never picked from the model id', () => {
     const spec = (modelId: string, modelSettings: Record<string, unknown>) =>
       openai.createNativeProviderSpec!({ modelId, category: 'llm', modelSettings } as never).provider as { api?: string };
-    expect(spec('gpt-5-codex', {}).api).toBe('chat');
+    // OpenAI itself defaults to Responses, whatever the model id; a saved choice always wins.
+    expect(spec('gpt-5-codex', {}).api).toBe('responses');
+    expect(spec('gpt-4o', {}).api).toBe('responses');
+    expect(spec('gpt-4o', { upstreamApi: 'chat' }).api).toBe('chat');
     expect(spec('gpt-4o', { upstreamApi: 'responses' }).api).toBe('responses');
   });
 });
@@ -158,11 +161,33 @@ describe('a chat-completions request over a Responses upstream', () => {
     expect(body.choices[0].message.reasoning_content).toBeUndefined();
   });
 
-  it('calls /chat/completions when the setting is unset, even for a model id that is Responses-first', async () => {
-    stubModel(model({ modelId: 'gpt-5-codex', settings: {} }));
+  it('calls /chat/completions when the model pins Chat Completions, even for a model id that is Responses-first', async () => {
+    stubModel(model({ modelId: 'gpt-5-codex', settings: { upstreamApi: 'chat' } }));
     const upstream = stubUpstream(() => json(completion()));
     await executeModelCall({ ...BASE, request: ASK });
     expect(upstream.calls[0].url).toMatch(/\/chat\/completions$/);
+  });
+
+  it('calls /responses with store:false when the model saves no choice (OpenAI)', async () => {
+    stubModel(model({ modelId: 'gpt-5', settings: {} }));
+    const upstream = stubUpstream(() => responsesAnswer());
+    await executeModelCall({ ...BASE, request: ASK });
+    expect(upstream.calls[0].url).toMatch(/\/responses$/);
+    expect(upstream.calls[0].body.store).toBe(false);
+  });
+
+  it('keeps a Chat Completions call free of the store field', async () => {
+    stubModel(model({ modelId: 'gpt-5', settings: { upstreamApi: 'chat' } }));
+    const upstream = stubUpstream(() => json(completion()));
+    await executeModelCall({ ...BASE, request: ASK });
+    expect(upstream.calls[0].body).not.toHaveProperty('store');
+  });
+
+  it('lets the operator\'s own extra-body store win', async () => {
+    stubModel(model({ modelId: 'gpt-5', settings: { extraBody: { store: true } } }));
+    const upstream = stubUpstream(() => responsesAnswer());
+    await executeModelCall({ ...BASE, request: ASK });
+    expect(upstream.calls[0].body.store).toBe(true);
   });
 });
 

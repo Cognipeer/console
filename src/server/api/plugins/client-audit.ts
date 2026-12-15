@@ -15,6 +15,7 @@ import { createLogger } from '@/lib/core/logger';
 import type { IAuditLog } from '@/lib/database';
 import { listAuditLogs, sanitizeAuditLog } from '@/lib/services/audit';
 import { sendApiTokenError, withClientApiRequestContext } from '../fastify-utils';
+import { queryLimit, querySkip } from '../utils/pagingQuery';
 
 const logger = createLogger('api:client-audit');
 
@@ -36,10 +37,8 @@ export const clientAuditApiPlugin: FastifyPluginAsync = async (app) => {
         limit?: string; skip?: string;
       };
 
-      const rawLimit = query.limit ? Number(query.limit) : 100;
-      const rawSkip = query.skip ? Number(query.skip) : 0;
-      const limit = Number.isFinite(rawLimit) ? Math.min(rawLimit, MAX_LIMIT) : 100;
-      const skip = Number.isFinite(rawSkip) ? rawSkip : 0;
+      const limit = queryLimit(query.limit, 100, MAX_LIMIT);
+      const skip = querySkip(query.skip);
 
       const outcome = query.outcome === 'success'
         || query.outcome === 'failure'

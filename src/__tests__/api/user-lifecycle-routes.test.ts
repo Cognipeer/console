@@ -143,7 +143,7 @@ describe('user lifecycle routes (/api/users)', () => {
         status: 'disabled',
         disabledBy: 'admin-1',
         disabledReason: 'offboarded',
-      }));
+      }), { status: 'active' }); // (written only while the account is still active)
       expect(h.cacheDel).toHaveBeenCalledWith('user-auth-state:tenant_acme:member-1');
       await vi.waitFor(() => expect(h.recordAuditLog).toHaveBeenCalledTimes(1));
       expect(h.recordAuditLog.mock.calls[0][1]).toMatchObject({
@@ -183,7 +183,7 @@ describe('user lifecycle routes (/api/users)', () => {
       expect(res.statusCode).toBe(200);
       expect(db.updateUser).toHaveBeenCalledWith('off-1', {
         status: 'active', disabledAt: null, disabledBy: null, disabledReason: null,
-      });
+      }, { status: 'disabled', disabledBy: 'admin-1', disabledAt: new Date('2026-10-01T00:00:00Z') }); // (only the disable that was read)
       expect(parseJsonBody<UserReply>(res.body).user).toMatchObject({
         status: 'active', disabledAt: null, disabledBy: null, disabledReason: null,
       });

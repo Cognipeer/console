@@ -9,6 +9,8 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createElement as h, type ReactNode } from 'react';
+import { QueryClientProvider } from '@tanstack/react-query';
+import { newTestQueryClient } from '../helpers/renderWithQuery';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { buttonByText, click, installApiMock, installDomStubs, mount, q, qa, settle, text, type Mounted } from '../helpers/iamCenterUi';
 
@@ -39,7 +41,7 @@ afterEach(async () => {
 });
 
 async function render(node: ReactNode) {
-  mounted = await mount(node);
+  mounted = await mount(h(QueryClientProvider, { client: newTestQueryClient() }, node));
   await settle(50);
 }
 
@@ -299,6 +301,73 @@ describe('Overview: needs attention', () => {
     }));
     await settle(100);
     expect(q('[data-testid="agent-attention"]')?.textContent).toContain('Not published yet');
+  });
+});
+
+describe('Overview: report window', () => {
+  const agent = { key: 'support', name: 'Support', status: 'active', publishedVersion: 4, config: { kind: 'native' as const } };
+  const body = {
+    analytics: {
+      totals: { sessionsCount: 3, totalInputTokens: 10, totalOutputTokens: 5, averageDurationMs: 100 },
+      tools: { items: [] },
+      statuses: [{ status: 'completed', count: 3 }],
+      models: [],
+      daily: [],
+      hourly: [{ hour: new Date(Math.floor(Date.now() / 3_600_000) * 3_600_000).toISOString(), sessionsCount: 3, totalTokens: 15 }],
+    },
+    agent: { latestSessionAt: null },
+  };
+  const props = { agent, isConnected: false, sessionCount: 0, onStartSession: () => {}, onGoToTab: () => {} };
+
+  it('opens on the last day, read by the hour; 7 and 30 days still switch', async () => {
+    const api = installApiMock([['GET', /\/api\/tracing\/agents\/.+\/overview$/, () => body]]);
+    await render(h(AgentOverviewPanel, props));
+    await settle(100);
+
+    const overviewCalls = () => api.calls.filter((c) => c.path.endsWith('/overview'));
+    const first = overviewCalls()[0];
+    expect(first.query.bucket).toBe('hour');
+    expect(Date.now() - Date.parse(first.query.from)).toBeLessThan(25 * 60 * 60 * 1000);
+    expect(q('input[type="radio"]:checked')?.getAttribute('value')).toBe('1');
+    expect(text()).toContain('Runs per hour, last day.');
+
+    for (const [label, days] of [['7 days', 7], ['30 days', 30]] as const) {
+      await click(qa('label').find((l) => l.textContent === label));
+      await settle(100);
+      const last = overviewCalls().at(-1)!;
+      expect(last.query.bucket).toBeUndefined();
+      expect(Date.now() - Date.parse(last.query.from)).toBeGreaterThan((days - 1) * 24 * 60 * 60 * 1000);
+    }
+  });
+});
+
+describe('Overview: one-day chart covers the whole requested range', () => {
+  const agent = { key: 'support', name: 'Support', status: 'active', publishedVersion: 4, config: { kind: 'native' as const } };
+
+  it('a run in the earliest partial hour of the rolling 24h shows in the chart', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2025-01-12T12:30:00Z'));
+      // In the response (from = 2025-01-11T12:30Z), but before the first full hour of a 24-bar chart.
+      const body = {
+        analytics: {
+          totals: { sessionsCount: 1, totalInputTokens: 1, totalOutputTokens: 1, averageDurationMs: 1 },
+          tools: { items: [] },
+          statuses: [{ status: 'completed', count: 1 }],
+          models: [],
+          daily: [],
+          hourly: [{ hour: '2025-01-11T12:00:00.000Z', sessionsCount: 1, totalTokens: 2 }],
+        },
+        agent: { latestSessionAt: null },
+      };
+      installApiMock([['GET', /\/api\/tracing\/agents\/.+\/overview$/, () => body]]);
+      await render(h(AgentOverviewPanel, { agent, isConnected: false, sessionCount: 0, onStartSession: () => {}, onGoToTab: () => {} }));
+      await settle(100);
+      const bars = qa('[class*="bar"]').filter((b) => b.getAttribute('data-empty') === null && b.getAttribute('style')?.includes('height'));
+      expect(bars.length).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

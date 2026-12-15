@@ -52,6 +52,7 @@ import { createTool } from '@cognipeer/agent-sdk';
 import { getDatabase } from '@/lib/database';
 import type { IAgentConfig, IAgentConversation } from '@/lib/database';
 import { SQLiteProvider } from '@/lib/database/sqlite.provider';
+import { readConversation } from '../helpers/conversationMessages';
 import { reloadConfig } from '@/lib/core/config';
 import {
   createConversation,
@@ -137,7 +138,6 @@ async function newConversation(extra: Partial<IAgentConversation> = {}): Promise
     projectId: PROJECT_ID,
     agentKey: AGENT_KEY,
     title: 'New conversation',
-    messages: [],
     metadata: { source: 'console' },
     createdBy: OWNER,
     ...extra,
@@ -161,7 +161,7 @@ const raise = (conversationId: string, budget: unknown) => updateSessionBudget({
   tenantDbName: DB_NAME, projectId: PROJECT_ID, conversationId, budget,
 });
 
-const stored = async (id: string) => (await db.findAgentConversationById(id))!;
+const stored = async (id: string) => readConversation(db, id);
 const eventTypes = async (id: string) => (await db.listAgentSessionEvents(id)).map((event) => event.type);
 
 /** Settles are fire-and-forget; let them land. */

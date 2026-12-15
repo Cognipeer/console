@@ -251,8 +251,9 @@ describe('reasoning_effort + function tools — upstream 400s the combination', 
   });
 
   it('replaces the caller\'s reasoning_effort with "none" when tools are present', () => {
+    // Chat Completions pinned: the rule is a Chat limit, and OpenAI's default is Responses.
     const config = resolveModelInvocationConfig(
-      { settings: {}, modelId: 'gpt-5.6-luna', providerDriver: 'openai' },
+      { settings: { upstreamApi: 'chat' }, modelId: 'gpt-5.6-luna', providerDriver: 'openai' },
       {
         messages: [],
         reasoning_effort: 'high',

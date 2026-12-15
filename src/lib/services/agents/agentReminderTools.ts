@@ -19,6 +19,18 @@ import type { TraceToolDefinition } from '@/lib/services/tracingToolDefinitions'
 import type { ResolvedHitlConfig } from './agentHumanInTheLoop';
 import { REMINDER_MESSAGE_MAX_CHARS, REMINDER_REASON_MAX_CHARS, type ResolvedRemindersConfig } from './agentRemindersConfig';
 import type { ReminderScope } from './agentReminders';
+import {
+  describeRecurrence,
+  encodeRecurrence,
+  formatLocal,
+  localParts,
+  resolveRepeat,
+  wantsRepeat,
+  type RepeatArgs,
+} from './agentReminderRecurrence';
+
+const localTimeOf = (at: Date, timezone: string) => localParts(at, timezone).time;
+const localDateOf = (at: Date, timezone: string) => localParts(at, timezone).date;
 
 export const REMINDER_SET_TOOL = 'reminder_set';
 export const REMINDER_LIST_TOOL = 'reminder_list';
@@ -56,6 +68,13 @@ export function remindersPrompt(settings: ResolvedRemindersConfig, wake?: Remind
     `Write the message as an instruction to your future self, with everything you will need (ids, what to check, what to tell the user). Allowed times: ${formatDuration(settings.minDelaySeconds)} to ${settings.maxHorizonHours} hour(s) ahead. At most ${settings.maxActivePerSession} waiting reminder(s) per session.`,
     `Call ${REMINDER_LIST_TOOL} before setting a new one so you do not schedule the same check twice; ${REMINDER_CANCEL_TOOL}({ id }) removes one that is no longer needed. Nobody is waiting on a reminder turn: finish the check, say what you found, and set another reminder only if the thing is still not done.`,
   ];
+  if (settings.recurring.available) {
+    const r = settings.recurring;
+    lines.push(
+      `When the person asks for something on a schedule ("every morning at 9", "weekdays at 08:30"), set a repeating reminder: ${REMINDER_SET_TOOL}({ repeat: "daily" | "weekdays" | "weekly" | a 5-field cron, time: "HH:MM", days?, until? | count?, message }). Times are the person's local time; leave timezone empty unless they name another one. It repeats at most once an hour, for at most ${r.maxDurationDays} days or ${r.maxOccurrences} times (${r.defaultDurationDays} days when no end is given), and only when the person asked for it.`,
+      `After setting one, tell the person the schedule exactly as the tool returns it (days, time, timezone, end) so they can correct it. ${REMINDER_CANCEL_TOOL} on its waiting reminder stops the whole series.`,
+    );
+  }
   if (wake) {
     lines.push(`This turn was started by your reminder ${wake.runId}. To check again later, call ${REMINDER_SET_TOOL} with the same message.`);
   }
@@ -100,6 +119,8 @@ export interface ReminderToolDeps {
     via?: RequestVia;
     /** The wake reads only what is open to everyone (see `kbReaderOfFollowUp`). */
     kbReader?: 'anonymous';
+    /** The portal the reminder is set in (`ReminderCreator.portalId`). */
+    portalId?: string;
     runId?: string;
     version?: number;
     usePublished?: boolean;
@@ -110,6 +131,25 @@ export interface ReminderToolDeps {
   /** The run starts having read outside content (external message, resumed pause). */
   startsTainted: boolean;
   approvalMode: ReminderApprovalMode;
+  /** Nobody is in the conversation (a trigger, a background API run): no repeating reminder is set. */
+  unattended?: boolean;
+  /** The person's IANA timezone, from their device (`runtimeContext.timezone`). */
+  timezone?: string;
+}
+
+/** Run owners that are not a person (a trigger fire, public A2A): they cannot hold a repeating reminder. */
+function isSyntheticActor(userId: string): boolean {
+  return !userId || userId.startsWith('system:') || userId === 'a2a-public';
+}
+
+/** Why a repeating reminder cannot be set from this run, or null. */
+export function repeatRefusal(deps: Pick<ReminderToolDeps, 'settings' | 'wake' | 'unattended' | 'creator'>): string | null {
+  if (!deps.settings.recurring.available) return 'Not set: this agent cannot set repeating reminders. Set a one-time reminder instead, or tell the person.';
+  if (deps.wake) return 'Not set: a repeating reminder can only be set in a turn the person started, not from a reminder turn.';
+  if (deps.unattended || isSyntheticActor(deps.creator.userId) || deps.creator.kbReader === 'anonymous') {
+    return 'Not set: a repeating reminder can only be set for the person you are talking with, in their own conversation.';
+  }
+  return null;
 }
 
 export interface ReminderTools {
@@ -173,11 +213,92 @@ export function buildReminderTools(deps: ReminderToolDeps): ReminderTools {
   /** A reminder that may carry outside content into a later turn (and is not the re-arm of this one). */
   const followsOutsideContent = (message: string) => taint.tainted && !(wakeMessage && message === wakeMessage);
 
+  /** `reminder_set` with `repeat`: the first occurrence of a new series. */
+  const setRepeating = async (args: RepeatArgs, message: string, reason: string): Promise<string> => {
+    const refused = repeatRefusal(deps);
+    if (refused) return refused;
+    const now = new Date();
+    const resolved = resolveRepeat(args, {
+      settings: settings.recurring,
+      ...(deps.timezone ? { deviceTimezone: deps.timezone } : {}),
+      earliest: new Date(now.getTime() + settings.minDelaySeconds * 1000),
+      now,
+    });
+    if (!resolved.ok) return resolved.error;
+    // A schedule built from outside content follows the same rule as a one-time reminder (see the module header).
+    if (followsOutsideContent(message)) {
+      if (settings.afterUntrustedContent === 'deny') {
+        return 'Not set: this agent does not set reminders after reading tool results or outside content in the same turn.';
+      }
+      if (settings.afterUntrustedContent === 'approve' && deps.approvalMode === 'deny') {
+        return 'Not set: a reminder after reading tool results or outside content needs a person to approve it, and nobody can approve in this run.';
+      }
+    }
+    const { scheduleReminder } = await import('./agentReminders');
+    const { newReminderSeriesId } = await import('./agentReminderSeries');
+    const seriesId = newReminderSeriesId();
+    const outcome = await scheduleReminder({
+      scope,
+      agentKey: deps.agentKey,
+      conversationId: deps.conversationId,
+      agentConfig: deps.agentConfig,
+      settings,
+      fireAt: resolved.firstFireAt,
+      message,
+      ...(reason ? { reason } : {}),
+      creator: { ...deps.creator },
+      ...(deps.licenseType ? { licenseType: deps.licenseType } : {}),
+      series: {
+        stamp: { id: seriesId, repeat: encodeRecurrence(resolved.recurrence), occurrence: 1, slot: resolved.firstSlot },
+        maxActiveSeriesPerUser: settings.recurring.maxActiveSeriesPerUser,
+      },
+    });
+    if (!outcome.ok) return outcome.reason;
+    const { recurrence } = resolved;
+    const schedule = describeRecurrence(recurrence, { firstFireAt: resolved.firstFireAt, endDefaulted: resolved.endDefaulted });
+    const zone = recurrence.timezone;
+    const confirm = [
+      `Before you finish, tell the person this schedule in plain words, in their language, with the times in 24 hours and the timezone named: "${schedule}"`,
+      'Tell them they can pause or stop it at any time.',
+      ...(resolved.timezoneSource === 'default'
+        ? [`Their timezone is not known, so ${zone} was used: say the times as "${localTimeOf(resolved.firstFireAt, zone)} ${zone}", ask which timezone they are in, and if it is another one, cancel this reminder with ${REMINDER_CANCEL_TOOL} and set it again with that timezone.`]
+        : []),
+    ].join(' ');
+    return JSON.stringify({
+      id: `run_${String(outcome.run._id)}`,
+      series_id: seriesId,
+      status: 'scheduled',
+      schedule,
+      first_fire_at: resolved.firstFireAt.toISOString(),
+      next_local_times: resolved.upcoming.map((at) => `${formatLocal(at, zone)} ${zone}`),
+      timezone: zone,
+      timezone_source: resolved.timezoneSource,
+      until: localDateOf(recurrence.until, zone),
+      ...(recurrence.count !== undefined ? { count: recurrence.count } : {}),
+      confirm_with_person: confirm,
+    });
+  };
+
+  const recurring = settings.recurring;
+  const repeatFields: Record<string, import('zod').ZodTypeAny> = recurring.available
+    ? {
+      repeat: zod.string().optional().describe('Only for a repeating reminder the person asked for: "daily", "weekdays", "weekly" or a 5-field cron (minute hour day-of-month month day-of-week). Leave empty for a one-time reminder.'),
+      time: zod.string().optional().describe('With daily / weekdays / weekly: the local time as HH:MM (24 hours), e.g. "09:00".'),
+      days: zod.string().optional().describe('With weekly: the days, e.g. "mon,thu".'),
+      timezone: zod.string().optional().describe('IANA timezone. Leave empty: the person\'s own timezone is used. Set it only when they name another one.'),
+      until: zod.string().optional().describe(`Last day (YYYY-MM-DD, local) or an ISO 8601 date-time. At most ${recurring.maxDurationDays} days ahead; with neither until nor count it runs ${recurring.defaultDurationDays} days.`),
+      count: zod.number().int().optional().describe(`Stop after this many occurrences (at most ${recurring.maxOccurrences}).`),
+    }
+    : {};
+
   const set = createToolFn({
     name: REMINDER_SET_TOOL,
     description: [
       'Schedule a one-time reminder for yourself in this session. When it comes due, the session continues with a turn that starts with your message.',
       `Give delay_seconds (${settings.minDelaySeconds} to ${settings.maxHorizonHours * 3600}) or at (ISO 8601); when both are given, at is used.`,
+      ...(recurring.available
+        ? ['For a reminder the person wants repeated, give repeat (+ time, days, until or count) instead; delay_seconds is then ignored and at only delays the first occurrence. Then repeat the returned schedule to the person in plain words, with its timezone and end.']
+        : []),
       'Returns { id, fire_at, status } or a sentence saying why it was not set.',
     ].join(' '),
     schema: zod.object({
@@ -185,14 +306,16 @@ export function buildReminderTools(deps: ReminderToolDeps): ReminderTools {
       at: zod.string().optional().describe('An ISO 8601 date-time with a time zone, e.g. 2026-10-19T15:30:00Z.'),
       message: zod.string().describe(`Your note to your future self: what to check and what to do (at most ${REMINDER_MESSAGE_MAX_CHARS} characters).`),
       reason: zod.string().optional().describe(`A short label shown to people looking at the session (at most ${REMINDER_REASON_MAX_CHARS} characters).`),
+      ...repeatFields,
     }),
     func: guard.protect(
       { name: 'agent.reminders.set', requestedName: REMINDER_SET_TOOL },
-      (args: { delay_seconds?: unknown; at?: unknown; message?: unknown; reason?: unknown }) => serial(async () => {
+      (args: { delay_seconds?: unknown; at?: unknown; message?: unknown; reason?: unknown } & RepeatArgs) => serial(async () => {
         const message = trimmed(args.message);
         if (!message) return 'message is required.';
         if (message.length > REMINDER_MESSAGE_MAX_CHARS) return `message is too long (at most ${REMINDER_MESSAGE_MAX_CHARS} characters).`;
         const reason = trimmed(args.reason).slice(0, REMINDER_REASON_MAX_CHARS);
+        if (wantsRepeat(args)) return setRepeating(args, message, reason);
         const when = resolveFireAt(args, settings);
         if ('error' in when) return when.error;
         if (followsOutsideContent(message)) {
@@ -230,15 +353,19 @@ export function buildReminderTools(deps: ReminderToolDeps): ReminderTools {
     func: guard.protect(
       { name: 'agent.reminders.list', requestedName: REMINDER_LIST_TOOL },
       async () => {
-        const { listReminders, reminderFireAt, REMINDER_META } = await import('./agentReminders');
+        const { listReminders, reminderFireAt, serializeReminderSeriesRef, REMINDER_META } = await import('./agentReminders');
         const runs = await listReminders(scope, { agentKey: deps.agentKey, conversationId: deps.conversationId, active: true, limit: 50 });
         return JSON.stringify(runs
-          .map((run) => ({
-            id: `run_${String(run._id)}`,
-            fire_at: reminderFireAt(run)?.toISOString() ?? null,
-            message: run.userMessage,
-            reason: run.metadata?.[REMINDER_META.reason] ?? null,
-          }))
+          .map((run) => {
+            const series = serializeReminderSeriesRef(run);
+            return {
+              id: `run_${String(run._id)}`,
+              fire_at: reminderFireAt(run)?.toISOString() ?? null,
+              message: run.userMessage,
+              reason: run.metadata?.[REMINDER_META.reason] ?? null,
+              ...(series ? { repeats: series.schedule, series_id: series.id } : {}),
+            };
+          })
           .sort((a, b) => String(a.fire_at).localeCompare(String(b.fire_at))));
       },
     ),
@@ -246,7 +373,7 @@ export function buildReminderTools(deps: ReminderToolDeps): ReminderTools {
 
   const cancel = createToolFn({
     name: REMINDER_CANCEL_TOOL,
-    description: 'Cancel a reminder of this session that has not fired yet, by the id reminder_set or reminder_list returned.',
+    description: 'Cancel a reminder of this session that has not fired yet, by the id reminder_set or reminder_list returned. For a repeating reminder this stops the whole series.',
     schema: zod.object({ id: zod.string().describe('The reminder id (run_…).') }),
     func: guard.protect(
       { name: 'agent.reminders.cancel', requestedName: REMINDER_CANCEL_TOOL },
@@ -278,6 +405,16 @@ export function buildReminderTools(deps: ReminderToolDeps): ReminderTools {
           at: { type: 'string', description: 'ISO 8601 date-time.' },
           message: { type: 'string', description: 'The note the wake turn starts with.' },
           reason: { type: 'string', description: 'A short label for people.' },
+          ...(recurring.available
+            ? {
+              repeat: { type: 'string', description: 'daily, weekdays, weekly or a 5-field cron: a repeating reminder.' },
+              time: { type: 'string', description: 'HH:MM local time.' },
+              days: { type: 'string', description: 'Days of a weekly reminder.' },
+              timezone: { type: 'string', description: 'IANA timezone (default: the person\'s).' },
+              until: { type: 'string', description: 'Last day or date-time.' },
+              count: { type: 'integer', description: 'Occurrences.' },
+            }
+            : {}),
         },
         required: ['message'],
       },

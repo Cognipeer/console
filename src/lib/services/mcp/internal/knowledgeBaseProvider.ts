@@ -42,6 +42,9 @@ import {
   type RagAccessScope,
 } from '@/lib/services/rag/access';
 import { RagModuleInactiveError } from '@/lib/services/rag/errors';
+import { describableFieldGuide } from '@/lib/services/rag/table/fieldGuide';
+import { searchFilterDescription } from './knowledgeFilterDescription';
+import type { IRagFieldGuideEntry } from '@/lib/database';
 import { VectorFilterError } from '@/lib/providers';
 import type {
   InternalMcpInstanceOption,
@@ -76,7 +79,7 @@ const READ_ANNOTATIONS = {
   openWorldHint: false,
 } as const;
 
-function searchInputSchema(filterableFields?: string[]): Record<string, unknown> {
+function searchInputSchema(filterableFields?: string[], fieldGuide?: Record<string, IRagFieldGuideEntry>): Record<string, unknown> {
   const properties: Record<string, unknown> = {
     query: {
       type: 'string',
@@ -90,11 +93,7 @@ function searchInputSchema(filterableFields?: string[]): Record<string, unknown>
     properties.filter = {
       type: 'object',
       additionalProperties: true,
-      description:
-        'Optional metadata filter. Supported fields: '
-        + `${filterableFields.join(', ')}. `
-        + 'Use { "field": value } for equality or operators '
-        + '$eq, $ne, $gt, $gte, $lt, $lte, $in, $nin, $exists, combined with $and / $or / $not.',
+      description: searchFilterDescription(filterableFields, fieldGuide),
     };
   }
 
@@ -207,7 +206,7 @@ export const knowledgeBaseProvider: InternalMcpProvider = {
         {
           name: SEARCH_TOOL_NAME,
           description: searchDescription,
-          inputSchema: searchInputSchema(ragModule?.filterableFields),
+          inputSchema: searchInputSchema(ragModule?.filterableFields, ragModule ? describableFieldGuide(ragModule) : undefined),
           annotations: { ...SEARCH_ANNOTATIONS, title: `Search ${label}` },
         },
         {

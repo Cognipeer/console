@@ -4,7 +4,7 @@
  * time is, which statuses count as "still to come").
  */
 
-import type { IAgentRemindersConfig } from '@/lib/database/provider/types.domain';
+import type { IAgentRecurringRemindersConfig, IAgentRemindersConfig } from '@/lib/database/provider/types.domain';
 
 /** A reminder as `GET /api/agents/:id/reminders` sends it. */
 export interface AgentReminderView {
@@ -111,6 +111,26 @@ export function reminderOfMessage(message: { metadata?: { origin?: string; remin
 }
 
 /** Merges a change into the stored reminders config; a cleared field is dropped, not stored as undefined. */
+/** `reminders.recurring` with a patch applied: empty values drop out, an empty quiet-hours object too. */
+export function patchRecurring(
+    value: IAgentRecurringRemindersConfig | undefined,
+    patch: Partial<IAgentRecurringRemindersConfig>,
+): IAgentRecurringRemindersConfig | undefined {
+    const next: Record<string, unknown> = { ...(value ?? {}), ...patch };
+    for (const key of Object.keys(next)) {
+        if (next[key] === undefined || next[key] === '') delete next[key];
+    }
+    const quiet = next.quietHours as Record<string, unknown> | undefined;
+    if (quiet) {
+        for (const key of Object.keys(quiet)) {
+            if (quiet[key] === undefined || quiet[key] === '') delete quiet[key];
+        }
+        // Quiet hours on with the default times = nothing to store.
+        if (Object.keys(quiet).length === 0 || (Object.keys(quiet).length === 1 && quiet.enabled === true)) delete next.quietHours;
+    }
+    return Object.keys(next).length > 0 ? next as IAgentRecurringRemindersConfig : undefined;
+}
+
 export function patchReminders(value: IAgentRemindersConfig | undefined, patch: Partial<IAgentRemindersConfig>): IAgentRemindersConfig | undefined {
     const next: Record<string, unknown> = { ...(value ?? {}), ...patch };
     for (const key of Object.keys(next)) {

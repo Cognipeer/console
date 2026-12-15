@@ -1,7 +1,7 @@
 'use client';
 
 import { useMemo, useState, type ReactNode } from 'react';
-import { Badge, Checkbox, Collapse, Group, Pill, Text, TextInput, UnstyledButton } from '@mantine/core';
+import { Badge, Checkbox, Collapse, Group, Pill, Text, TextInput, Tooltip, UnstyledButton } from '@mantine/core';
 import { IconChevronDown, IconChevronRight, IconSearch } from '@tabler/icons-react';
 import { useTranslations } from '@/lib/i18n';
 import { impliedLevelActionIds } from '@/lib/iam/actions';
@@ -245,6 +245,13 @@ export default function ActionMatrix({ catalog, index, labels, effect = 'permit'
                             <>
                               {labels.action(action.id)}
                               <code>{action.id}</code>
+                              {action.enforced === false ? (
+                                <Tooltip label={t('matrix.notEnforcedHint')} multiline maw={300}>
+                                  <Badge size="sm" variant="outline" color="gray.7" ml={6} data-testid="action-not-enforced">
+                                    {t('matrix.notEnforced')}
+                                  </Badge>
+                                </Tooltip>
+                              ) : null}
                               {action.enforcedIn?.includes('portal') ? (
                                 <Badge size="xs" variant="light" ml={6} data-testid="enforced-in-portal">
                                   {t('matrix.enforcedInPortal')}

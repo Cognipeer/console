@@ -87,9 +87,9 @@ export function ConfigMixin<TBase extends Constructor<MongoDBProviderBase>>(Base
       }
       if (filters?.search) {
         query.$or = [
-          { name: { $regex: filters.search, $options: 'i' } },
-          { key: { $regex: filters.search, $options: 'i' } },
-          { description: { $regex: filters.search, $options: 'i' } },
+          { name: { $regex: this.escapeRegex(filters.search), $options: 'i' } },
+          { key: { $regex: this.escapeRegex(filters.search), $options: 'i' } },
+          { description: { $regex: this.escapeRegex(filters.search), $options: 'i' } },
         ];
       }
       const docs = await db
@@ -193,9 +193,9 @@ export function ConfigMixin<TBase extends Constructor<MongoDBProviderBase>>(Base
       }
       if (filters?.search) {
         query.$or = [
-          { name: { $regex: filters.search, $options: 'i' } },
-          { key: { $regex: filters.search, $options: 'i' } },
-          { description: { $regex: filters.search, $options: 'i' } },
+          { name: { $regex: this.escapeRegex(filters.search), $options: 'i' } },
+          { key: { $regex: this.escapeRegex(filters.search), $options: 'i' } },
+          { description: { $regex: this.escapeRegex(filters.search), $options: 'i' } },
         ];
       }
       const docs = await db
@@ -231,10 +231,11 @@ export function ConfigMixin<TBase extends Constructor<MongoDBProviderBase>>(Base
 
     async listConfigAuditLogs(
       configKey: string,
-      options?: { limit?: number; skip?: number; from?: Date; to?: Date },
+      options?: { limit?: number; skip?: number; from?: Date; to?: Date; projectId?: string },
     ): Promise<IConfigAuditLog[]> {
       const db = this.getTenantDb();
       const query: Record<string, unknown> = { configKey };
+      if (options?.projectId) query.projectId = options.projectId;
       if (options?.from || options?.to) {
         const dateFilter: Record<string, Date> = {};
         if (options.from) dateFilter.$gte = options.from;

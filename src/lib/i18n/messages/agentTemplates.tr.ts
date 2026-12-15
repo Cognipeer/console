@@ -44,7 +44,7 @@ export const agentTemplatesTr: typeof agentTemplatesEn = {
     },
     items: {
       no_llm_model: 'Bu projede henüz bir sohbet modeli yok. Önce Model Hub’dan bir model ekleyin.',
-      sandbox_unavailable: 'Bu şablon, bir Enterprise özelliği olan sandbox’a ihtiyaç duyar.',
+      sandbox_unavailable: 'Bu şablon sandbox’a ihtiyaç duyar.',
       sandbox_template_missing: 'Sandbox’ta henüz şablon yok. Önce bir sandbox şablonu oluşturun.',
       web_search_unavailable:
         'Bu projede etkin bir web arama sağlayıcısı yok. Sağlayıcılar bölümünden bir tane ekleyin.',
@@ -52,8 +52,8 @@ export const agentTemplatesTr: typeof agentTemplatesEn = {
         'Bu projede henüz bir bilgi tabanı yok. Ajanın belgelerinizden yanıt verebilmesi için bir tane oluşturun.',
     },
     sandboxReasons: {
-      edition: 'Bu sürümde sandbox modülü yok.',
-      license: 'Bu çalışma alanının Enterprise lisansı yok.',
+      edition: 'Sandbox bu kurulumda yok.',
+      license: 'Sandbox paketinizde yok. Kullanmak için paketinizi yükseltin.',
     },
   },
   setup: {

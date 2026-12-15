@@ -33,6 +33,8 @@ import { toolOutput, isModelImageMime, type ToolContentBlock, type ToolOutput } 
 import { basenameOf, imageDimensions, sniffMedia } from '@/lib/services/tools/mediaSniff';
 import { readBytesViaExec, shQuote } from './agentSandboxOutputs';
 import { READ_TOOL, SESSION_FILES_LIST_TOOL, isImageMime, sendableImageType } from './sessionFilesConfig';
+import type { InnerCallRefusal } from './agentHumanInTheLoop';
+import type { ImageDescriber } from './mediaTools';
 import { findSessionFileRecord, readFileText, type SessionFileScope } from './sessionFiles';
 import { TOOL_MEDIA_ID_PREFIX, type ToolMediaStore } from './toolMedia';
 
@@ -59,6 +61,8 @@ const PDF_SPARSE_TEXT = 40;
 const VIDEO_DEFAULT_FRAMES = 6;
 const VIDEO_MAX_FRAMES = 12;
 const VIDEO_FALLBACK_SECONDS = 5;
+/** Most pictures of one result Image › Describe turns into text (one vision-model call each). */
+const DESCRIBE_MAX_IMAGES = 4;
 
 type CreateToolFn = typeof CreateSdkTool;
 
@@ -81,6 +85,10 @@ export interface ReadToolDeps {
     session?: { scope: SessionFileScope; conversationId: string; readPageChars: number; /** Largest picture one model request carries. */ maxImageBytes?: number };
     media?: { store: ToolMediaStore };
     modelTakesImages: boolean;
+    /** Image › Describe (Build › Media): pictures the model cannot see come back as a vision model's description. */
+    describe?: ImageDescriber;
+    /** Why this picture is not described as part of a read (the approval settings of `describe_image`); null = it may be. */
+    describeRefusal?: (fileId: string) => InnerCallRefusal | null;
 }
 
 // A type literal, not an interface: the guard's argument type needs an index signature.
@@ -486,7 +494,9 @@ async function readSandboxFile(sandbox: Sandbox, args: ReadArgs, modelTakesImage
 /** A file of the conversation, or an image an earlier tool result showed. */
 async function readSessionFile(deps: ReadToolDeps, args: ReadArgs): Promise<ToolOutput> {
     const fileId = String(args.fileId).trim();
-    const { media, modelTakesImages } = deps;
+    const { media } = deps;
+    // A picture the model cannot see is still loaded when Image › Describe can put it into words (`describePictures`).
+    const modelTakesImages = deps.modelTakesImages || Boolean(deps.describe);
 
     if (fileId.startsWith(TOOL_MEDIA_ID_PREFIX)) {
         const item = media?.store.get(fileId);
@@ -511,7 +521,9 @@ async function readSessionFile(deps: ReadToolDeps, args: ReadArgs): Promise<Tool
     const imageType = sendableImageType(record.contentType);
     // With OCR on, pictures past the model request limit are accepted at upload; they are read as text, never shown.
     const tooBigToShow = typeof session.maxImageBytes === 'number' && typeof record.size === 'number' && record.size > session.maxImageBytes;
-    const cannotShow = !modelTakesImages || tooBigToShow;
+    // A picture that may not be described here is read as its text, when it has one.
+    const notDescribed = !deps.modelTakesImages && Boolean(deps.describeRefusal?.(String(record._id)));
+    const cannotShow = !modelTakesImages || tooBigToShow || notDescribed;
     if (imageType && !(pictureHasText && cannotShow)) {
         if (tooBigToShow) return text(`[${record.name} — image ${imageType}, ${size(record.size)}] This picture is too large to show to the model, and it has no text to read.`);
         if (!modelTakesImages) return text(`[${record.name} — image ${imageType}, ${size(record.size)}] This model cannot view images.`);
@@ -566,6 +578,49 @@ async function pickSource(deps: ReadToolDeps, args: ReadArgs): Promise<'path' | 
     return named ? 'fileId' : 'path';
 }
 
+/** What the model is told about a picture that was not described. An approval outlives the run, a `tm_…` picture does not. */
+function notDescribedText(refusal: InnerCallRefusal, conversationFileId: string | undefined): string {
+    if (refusal === 'blocked') return 'a rule of this agent does not allow describing it';
+    if (refusal === 'no_approver') return 'describing pictures needs approval in this agent, and nobody can give it in this run';
+    return conversationFileId
+        ? `describing pictures needs approval in this agent; call describe_image with fileId "${conversationFileId}" to ask for it`
+        : 'describing pictures needs approval in this agent, and only a file of this conversation can wait for one';
+}
+
+/**
+ * Image › Describe: for an agent model that cannot see, the pictures of a result are replaced by a vision model's
+ * description. (A describer exists only for such a model.) The approval settings of `describe_image` apply.
+ */
+export async function describePictures(deps: Pick<ReadToolDeps, 'describe' | 'describeRefusal'>, output: ToolOutput): Promise<ToolOutput> {
+    const describer = deps.describe;
+    if (!describer) return output;
+    const content: ToolContentBlock[] = [];
+    let described = 0;
+    for (const block of output.content) {
+        if (block.type !== 'image' || (!block.data && !block.fileId)) {
+            content.push(block);
+            continue;
+        }
+        const label = block.name ?? 'picture';
+        // A picture of the sandbox has no id yet; as a tool's picture its id would start with this.
+        const pictureId = block.fileId ?? TOOL_MEDIA_ID_PREFIX;
+        const refusal = deps.describeRefusal?.(pictureId) ?? null;
+        if (refusal) {
+            const fileId = pictureId.startsWith(TOOL_MEDIA_ID_PREFIX) ? undefined : pictureId;
+            content.push({ type: 'text', text: `[${label}: not described — ${notDescribedText(refusal, fileId)}]` });
+            continue;
+        }
+        if (described >= DESCRIBE_MAX_IMAGES) {
+            content.push({ type: 'text', text: `[${label}: not described — at most ${DESCRIBE_MAX_IMAGES} pictures per read; read fewer pages or frames]` });
+            continue;
+        }
+        described += 1;
+        const description = await describer.describe(block.data ? { data: block.data, mimeType: block.mimeType } : { fileId: block.fileId! });
+        content.push({ type: 'text', text: `[Description of ${label} by a vision model]\n${description}` });
+    }
+    return { ...output, content };
+}
+
 export function buildReadTool(deps: ReadToolDeps): AgentSdkToolInterface | null {
     if (!deps.sandbox && !deps.session) return null;
     const { zod: zd } = deps;
@@ -593,12 +648,13 @@ export function buildReadTool(deps: ReadToolDeps): AgentSdkToolInterface | null 
                 if (source === 'path') {
                     if (!deps.sandbox) return fail('This agent has no sandbox, so there are no sandbox paths to read. Use fileId.');
                     const sandbox = deps.sandbox;
-                    return readSandboxFile(sandbox, args, deps.modelTakesImages).catch((error: unknown) => {
+                    const output = await readSandboxFile(sandbox, args, deps.modelTakesImages || Boolean(deps.describe)).catch((error: unknown) => {
                         throw maskedError(sandbox, error);
                     });
+                    return describePictures(deps, output);
                 }
                 if (!deps.session && !deps.media) return fail('This conversation has no files to read. Use path to read a file of your sandbox.');
-                return readSessionFile(deps, args);
+                return describePictures(deps, await readSessionFile(deps, args));
             },
         ),
     }) as AgentSdkToolInterface;

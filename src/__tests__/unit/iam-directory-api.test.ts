@@ -271,6 +271,8 @@ describe('parsers of the other answers', () => {
       skippedExisting: ['a'],
       invalid: ['bad'],
       invalidCount: 1,
+      updated: 0,
+      lockedSkipped: 0,
       halted: true,
     });
     expect(parseImportSummary({ created: [1, 2] })).toMatchObject({ createdCount: 2, halted: false });

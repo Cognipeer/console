@@ -7,17 +7,29 @@ import { apiRequest } from '@/lib/api/client';
 export type CreditLedgerKind = 'monthly_grant' | 'redeem' | 'grant' | 'revoke' | 'charge' | 'refund' | 'adjust' | 'expire';
 export const CREDIT_LEDGER_KINDS: readonly CreditLedgerKind[] = ['charge', 'redeem', 'grant', 'revoke', 'monthly_grant', 'refund', 'adjust', 'expire'];
 
-export type CreditService = 'chat' | 'embedding' | 'search';
+export type CreditService = 'chat' | 'embedding' | 'stt' | 'tts' | 'ocr' | 'search';
 
 /** What a charge paid for. */
 export interface CreditUsageDetails {
   service: CreditService;
-  /** Chat: the size tier the call was charged at. */
+  /** Chat under the per-call rule: the size tier the call was charged at. */
   tier?: string;
+  /** The whole prompt (chat: uncached + cached + cache writes). */
   inputTokens?: number;
+  /** The whole completion, reasoning included. */
   outputTokens?: number;
+  /** Chat: prompt tokens read from the provider's prompt cache (charged at the cached rate). */
+  cachedInputTokens?: number;
+  /** Chat: the call minimum was charged instead of the token credits. */
+  minimumApplied?: boolean;
   /** Search: billable units (a basic search is 1, an advanced one 2). */
   units?: number;
+  /** Speech to text: seconds of audio transcribed. */
+  audioSeconds?: number;
+  /** Text to speech: characters of the text spoken. */
+  characters?: number;
+  /** OCR: pages read. */
+  pages?: number;
   /** The counts are an estimate, not the provider's report. */
   estimated?: boolean;
   projectId?: string;
@@ -206,6 +218,40 @@ export async function fetchCreditMonths(count = 12): Promise<CreditMonth[]> {
   return data.months ?? [];
 }
 
+/** What one model (or the web search) costs in credits; see `GET /api/usage/credits/rates`. */
+export type CreditRate =
+  | {
+    key: string; name?: string; deprecated?: boolean; service: 'chat'; rule: 'tokens';
+    inputPer1K: number; cachedInputPer1K: number; outputPer1K: number; minimumPerCall: number;
+  }
+  | {
+    key: string; name?: string; deprecated?: boolean; service: 'chat'; rule: 'per_call';
+    tiers: Array<{ maxInputTokens: number; maxOutputTokens?: number; credits: number }>;
+  }
+  | { key: string; name?: string; deprecated?: boolean; service: 'embedding'; rule: 'per_million_tokens'; perMillionTokens: number }
+  | {
+    key: string; name?: string; deprecated?: boolean; service: 'stt'; rule: 'per_minute';
+    perMinute: number; minimumPerCall: number;
+  }
+  | {
+    key: string; name?: string; deprecated?: boolean; service: 'tts'; rule: 'per_1k_characters';
+    per1KCharacters: number; minimumPerCall: number;
+  }
+  | {
+    key: string; name?: string; deprecated?: boolean; service: 'ocr'; rule: 'per_page';
+    perPage: number; minimumPerCall: number;
+  }
+  | { key: string; name?: string; deprecated?: boolean; service: 'search'; rule: 'per_unit'; perUnit: number };
+
+export type CreditRateRule = CreditRate['rule'];
+const RATE_RULES: readonly CreditRateRule[] = ['tokens', 'per_call', 'per_million_tokens', 'per_minute', 'per_1k_characters', 'per_page', 'per_unit'];
+
+/** The credit rates of the models and the search the workspace can use now. Rows of a rule this client does not know are dropped. */
+export async function fetchCreditRates(): Promise<CreditRate[]> {
+  const data = await apiRequest<{ rates?: CreditRate[] }>('/api/usage/credits/rates');
+  return (data.rates ?? []).filter((rate) => (RATE_RULES as readonly string[]).includes(rate?.rule));
+}
+
 /** Where the CSV export of a month's ledger is served. */
 export function creditExportUrl(month: string): string {
   return `/api/usage/credits/export.csv?month=${encodeURIComponent(month)}`;
@@ -251,6 +297,14 @@ export function describeCreditEntry(entry: CreditLedgerEntry, t: Translate, form
           input: formatNumber(details.inputTokens ?? 0),
           output: formatNumber(details.outputTokens ?? 0),
         }));
+        if (details.cachedInputTokens) parts.push(t('credits.describe.cached', { cached: formatNumber(details.cachedInputTokens) }));
+        if (details.minimumApplied) parts.push(t('credits.describe.minimum'));
+      } else if (details.service === 'stt') {
+        parts.push(t('credits.describe.audioSeconds', { seconds: formatNumber(details.audioSeconds ?? 0) }));
+      } else if (details.service === 'tts') {
+        parts.push(t('credits.describe.characters', { characters: formatNumber(details.characters ?? 0) }));
+      } else if (details.service === 'ocr') {
+        parts.push(t('credits.describe.pages', { pages: formatNumber(details.pages ?? 0) }));
       } else {
         parts.push(t('credits.describe.embeddingTokens', { input: formatNumber(details.inputTokens ?? 0) }));
       }

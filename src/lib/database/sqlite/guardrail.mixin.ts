@@ -15,8 +15,68 @@ import type {
 import type { Constructor, SqliteRow } from './types';
 import { SQLiteProviderBase, TABLES } from './base';
 
+import { clampSkip, sqlLimit } from '../provider/paging';
+import { readFindings } from '@/lib/shared/guardrailFindingShells';
+import type { GuardrailDecisionTotals, GuardrailEvaluationMetrics, GuardrailEvaluationMetricsQuery } from '../provider/alertMetrics';
+
 export function GuardrailMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: TBase) {
   return class GuardrailOps extends Base {
+    /** Pass/fail and latency totals of the evaluation log over the window (alert metrics). */
+    async getGuardrailEvaluationMetrics(query: GuardrailEvaluationMetricsQuery): Promise<GuardrailEvaluationMetrics> {
+      const { where, params } = this.guardrailAlertWhere(query, []);
+      const row = this.getTenantDb().prepare(`
+        SELECT COUNT(*) AS total,
+               SUM(CASE WHEN passed = 0 THEN 1 ELSE 0 END) AS failed,
+               AVG(latencyMs) AS avgLatency,
+               COUNT(latencyMs) AS latencyCount
+        FROM ${TABLES.guardrailEvalLogs} ${where}
+      `).get(params) as { total: number; failed: number | null; avgLatency: number | null; latencyCount: number } | undefined;
+      return {
+        total: row?.total ?? 0,
+        failed: row?.failed ?? 0,
+        avgLatencyMs: row?.avgLatency ?? null,
+        latencyCount: row?.latencyCount ?? 0,
+      };
+    }
+
+    /**
+     * Verdict totals of the hook plane over the window (alert metrics). Only rows
+     * with a decision count: older rows have none and would dilute a block rate.
+     * A tenant DB without the `decision` column reads as no decisions.
+     */
+    async getGuardrailDecisionTotals(query: GuardrailEvaluationMetricsQuery): Promise<GuardrailDecisionTotals> {
+      const { where, params } = this.guardrailAlertWhere(query, ['decision IS NOT NULL']);
+      try {
+        const row = this.getTenantDb().prepare(`
+          SELECT COUNT(*) AS total,
+                 SUM(CASE WHEN decision = 'block' THEN 1 ELSE 0 END) AS blocked,
+                 SUM(CASE WHEN decision = 'require_approval' THEN 1 ELSE 0 END) AS approvals,
+                 SUM(COALESCE(riskScore, 0)) AS riskSum
+          FROM ${TABLES.guardrailEvalLogs} ${where}
+        `).get(params) as { total: number; blocked: number | null; approvals: number | null; riskSum: number | null } | undefined;
+        return {
+          total: row?.total ?? 0,
+          blocked: row?.blocked ?? 0,
+          approvals: row?.approvals ?? 0,
+          riskSum: row?.riskSum ?? 0,
+        };
+      } catch {
+        return { total: 0, blocked: 0, approvals: 0, riskSum: 0 };
+      }
+    }
+
+    private guardrailAlertWhere(query: GuardrailEvaluationMetricsQuery, extra: string[]) {
+      const clauses = ['tenantId = @tenantId', 'createdAt >= @from', 'createdAt <= @to', ...extra];
+      const params: Record<string, unknown> = {
+        tenantId: query.tenantId,
+        from: query.from.toISOString(),
+        to: query.to.toISOString(),
+      };
+      if (query.projectId) { clauses.push('projectId = @projectId'); params.projectId = query.projectId; }
+      if (query.guardrailKey) { clauses.push('guardrailKey = @guardrailKey'); params.guardrailKey = query.guardrailKey; }
+      return { where: `WHERE ${clauses.join(' AND ')}`, params };
+    }
+
     // ── Guardrail CRUD ───────────────────────────────────────────────
 
     async createGuardrail(
@@ -29,10 +89,10 @@ export function GuardrailMixin<TBase extends Constructor<SQLiteProviderBase>>(Ba
       db.prepare(`
         INSERT INTO ${TABLES.guardrails}
         (id, tenantId, projectId, key, name, description, type, action, enabled, failMode,
-          target, modelKey, policy, customPrompt, metadata, hooks, hooksVersion, mode,
+          target, modelKey, metadata, hooks, hooksVersion, mode,
           createdBy, updatedBy, createdAt, updatedAt)
         VALUES (@id, @tenantId, @projectId, @key, @name, @description, @type, @action, @enabled, @failMode,
-          @target, @modelKey, @policy, @customPrompt, @metadata, @hooks, @hooksVersion, @mode,
+          @target, @modelKey, @metadata, @hooks, @hooksVersion, @mode,
           @createdBy, @updatedBy, @createdAt, @updatedAt)
       `).run({
         id,
@@ -47,11 +107,9 @@ export function GuardrailMixin<TBase extends Constructor<SQLiteProviderBase>>(Ba
         failMode: guardrail.failMode ?? 'open',
         target: guardrail.target,
         modelKey: guardrail.modelKey ?? null,
-        policy: this.toJson(guardrail.policy ?? {}),
-        customPrompt: guardrail.customPrompt ?? null,
         metadata: this.toJson(guardrail.metadata ?? {}),
         // '{}' rather than NULL keeps the column shape identical to the CREATE
-        // TABLE default; both read back as "not authored" (see mapGuardrailRow).
+        // TABLE default; both read back as "no config" (see mapGuardrailRow).
         hooks: this.toJson(guardrail.hooks ?? {}),
         hooksVersion: guardrail.hooksVersion ?? 0,
         // Absent `mode` derives from `enabled`, exactly as the row mapper does,
@@ -83,8 +141,6 @@ export function GuardrailMixin<TBase extends Constructor<SQLiteProviderBase>>(Ba
       if (data.enabled !== undefined) { sets.push('enabled = @enabled'); params.enabled = this.toBoolInt(data.enabled); }
       if (data.failMode !== undefined) { sets.push('failMode = @failMode'); params.failMode = data.failMode; }
       if (data.modelKey !== undefined) { sets.push('modelKey = @modelKey'); params.modelKey = data.modelKey; }
-      if (data.policy !== undefined) { sets.push('policy = @policy'); params.policy = this.toJson(data.policy); }
-      if (data.customPrompt !== undefined) { sets.push('customPrompt = @customPrompt'); params.customPrompt = data.customPrompt; }
       if (data.metadata !== undefined) { sets.push('metadata = @metadata'); params.metadata = this.toJson(data.metadata); }
       if (data.hooks !== undefined) { sets.push('hooks = @hooks'); params.hooks = this.toJson(data.hooks); }
       if (data.hooksVersion !== undefined) { sets.push('hooksVersion = @hooksVersion'); params.hooksVersion = data.hooksVersion; }
@@ -263,10 +319,10 @@ export function GuardrailMixin<TBase extends Constructor<SQLiteProviderBase>>(Ba
         INSERT INTO ${TABLES.guardrailEvalLogs}
         (id, tenantId, projectId, guardrailId, guardrailKey, guardrailName, guardrailType,
           target, action, passed, findings, inputText, latencyMs, source, requestId, message,
-          userId, apiTokenId, actorType, hook, decision, riskScore, createdAt)
+          userId, apiTokenId, actorType, hook, decision, riskScore, agentKey, createdAt)
         VALUES (@id, @tenantId, @projectId, @guardrailId, @guardrailKey, @guardrailName, @guardrailType,
           @target, @action, @passed, @findings, @inputText, @latencyMs, @source, @requestId, @message,
-          @userId, @apiTokenId, @actorType, @hook, @decision, @riskScore, @createdAt)
+          @userId, @apiTokenId, @actorType, @hook, @decision, @riskScore, @agentKey, @createdAt)
       `).run({
         id: this.newId(),
         tenantId: log.tenantId,
@@ -290,6 +346,7 @@ export function GuardrailMixin<TBase extends Constructor<SQLiteProviderBase>>(Ba
         hook: log.hook ?? null,
         decision: log.decision ?? null,
         riskScore: log.riskScore ?? null,
+        agentKey: log.agentKey ?? null,
         createdAt: this.now(),
       });
     }
@@ -306,8 +363,8 @@ export function GuardrailMixin<TBase extends Constructor<SQLiteProviderBase>>(Ba
       if (options?.to) { clauses.push('createdAt <= @to'); params.to = options.to.toISOString(); }
 
       const where = `WHERE ${clauses.join(' AND ')}`;
-      const limit = options?.limit ?? 50;
-      const skip = options?.skip ?? 0;
+      const limit = sqlLimit(options?.limit, 50);
+      const skip = clampSkip(options?.skip);
       const rows = db.prepare(
         `SELECT * FROM ${TABLES.guardrailEvalLogs} ${where} ORDER BY createdAt DESC LIMIT ${limit} OFFSET ${skip}`,
       ).all(params) as SqliteRow[];
@@ -344,14 +401,15 @@ export function GuardrailMixin<TBase extends Constructor<SQLiteProviderBase>>(Ba
       // failed ones. `passed` means "no blocking finding", so redact/warn
       // verdicts are logged passed=true WITH findings; filtering on
       // passed = 0 made every redaction invisible in the stats.
+      // A row whose content retention removed counts through the shells it kept.
       const findingRows = db.prepare(
-        `SELECT findings FROM ${TABLES.guardrailEvalLogs} ${where}`,
+        `SELECT findings, findingShells FROM ${TABLES.guardrailEvalLogs} ${where}`,
       ).all(params) as SqliteRow[];
 
       const findingsByType: Record<string, number> = {};
       const findingsBySeverity: Record<string, number> = {};
       for (const row of findingRows) {
-        const findings = this.parseJson<Array<{ type?: string; severity?: string }>>(row.findings, []);
+        const findings = this.evalFindings<{ type?: string; severity?: string }>(row);
         for (const f of findings) {
           if (f.type) findingsByType[f.type] = (findingsByType[f.type] || 0) + 1;
           if (f.severity) findingsBySeverity[f.severity] = (findingsBySeverity[f.severity] || 0) + 1;
@@ -410,12 +468,10 @@ export function GuardrailMixin<TBase extends Constructor<SQLiteProviderBase>>(Ba
         enabled: this.fromBoolInt(r.enabled),
         failMode: (r.failMode as IGuardrail['failMode']) ?? 'open',
         modelKey: r.modelKey as string | undefined,
-        policy: this.parseJson(r.policy, undefined),
-        customPrompt: r.customPrompt as string | undefined,
         metadata: this.parseJson(r.metadata, {}),
         // An absent column (pre-migration row) or the '{}' default MUST come
-        // back as undefined, not {}: ensureHooks() distinguishes the two, and
-        // an authored-but-empty config is a guardrail that runs NOTHING.
+        // back as undefined, not {}: the two are different states, and an
+        // authored-but-empty config is a guardrail that runs NOTHING.
         // The policy array being an array is the only structural marker of a
         // real one — under EITHER spelling, because a row written before the
         // `check` -> `policy` rename stores it as `checks`, and calling that
@@ -445,6 +501,12 @@ export function GuardrailMixin<TBase extends Constructor<SQLiteProviderBase>>(Ba
       };
     }
 
+    /** A row's findings, or the shells retention kept once it cleared them (../../shared/guardrailFindingShells). */
+    protected evalFindings<T = IGuardrailEvaluationLog['findings'][number]>(r: SqliteRow): T[] {
+      const stored = r.findings == null ? null : this.parseJson<T[]>(r.findings, []);
+      return readFindings<T>(stored, r.findingShells == null ? null : this.parseJson<unknown>(r.findingShells, null));
+    }
+
     protected mapEvalRow(r: SqliteRow): IGuardrailEvaluationLog {
       return {
         _id: r.id as string,
@@ -457,7 +519,7 @@ export function GuardrailMixin<TBase extends Constructor<SQLiteProviderBase>>(Ba
         target: r.target as string,
         action: r.action as string,
         passed: this.fromBoolInt(r.passed),
-        findings: this.parseJson(r.findings, []),
+        findings: this.evalFindings(r),
         inputText: r.inputText as string | undefined,
         latencyMs: r.latencyMs as number | undefined,
         source: r.source as string | undefined,
@@ -471,6 +533,7 @@ export function GuardrailMixin<TBase extends Constructor<SQLiteProviderBase>>(Ba
         hook: (r.hook as string | null) ?? undefined,
         decision: (r.decision as string | null) ?? undefined,
         riskScore: (r.riskScore as number | null) ?? undefined,
+        agentKey: (r.agentKey as string | null) ?? undefined,
         createdAt: this.toDate(r.createdAt),
       } as IGuardrailEvaluationLog;
     }

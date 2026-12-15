@@ -42,6 +42,12 @@ yarn-debug.log*
 yarn-error.log*
 .pnpm-debug.log*
 
+# pnpm: local installs only (the repository installs with npm ci)
+pnpm-lock.yaml
+pnpm-workspace.yaml
+.pnpm-store/
+pnpm-debug.log*
+
 # env files (can opt-in for committing if needed)
 .env*
 !.env.example

@@ -634,6 +634,8 @@ export async function getPrincipalDetail(
         authProvider: evaluation.user.authProvider ?? 'local',
         canLogin: evaluation.user.canLogin !== false,
         kind: userKind(evaluation.user),
+        department: evaluation.user.department ?? null,
+        costCenter: evaluation.user.costCenter ?? null,
       }
     : {
         type: 'token',

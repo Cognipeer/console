@@ -1,10 +1,10 @@
 /**
  * Integration test — MCP calls routed to another node through the job queue.
  *
- * The producer sends ids, not the server record; the consumer binds the
+ * The producer sends ids and a sealed payload, not the server record; the consumer opens the seal, binds the
  * server's tenant database for the whole execution, loads the record itself
- * and runs against THAT. A job in the previous format (the whole record) is
- * still accepted during a rolling deploy, but only its ids are used.
+ * and runs against THAT. A job in a plain shape (the whole record, or ids only) is refused.
+ * (The seal itself is covered by p3-mcp-invoke-job-seal*.test.ts.)
  */
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -28,6 +28,8 @@ vi.mock('node:dns/promises', () => ({
 const queue = vi.hoisted(() => ({
   handler: undefined as undefined | ((ctx: { name: string; data: unknown }) => Promise<unknown>),
   routed: [] as Array<{ ctx: unknown; payload: Record<string, unknown> }>,
+  /** When set, the router answers with this instead of running the local handler (somebody answers in a worker's place). */
+  forged: undefined as undefined | { buildPayload: boolean; answer: unknown },
 }));
 
 vi.mock('@/lib/core/queue', async (importOriginal) => {
@@ -42,14 +44,20 @@ vi.mock('@/lib/core/queue', async (importOriginal) => {
   };
 });
 
-// Route every call "to another node": record what would be enqueued, then run
-// the local handler as the producer's fallback.
+// Route every call "to another node": record what would be enqueued (the payload is built only when a call leaves
+// the node), then run the local handler as the producer's fallback.
 vi.mock('@/lib/core/cluster', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/core/cluster')>();
   return {
     ...actual,
-    routeInstanceCall: vi.fn(async (ctx: unknown, payload: Record<string, unknown>, local: () => Promise<unknown>) => {
-      queue.routed.push({ ctx, payload });
+    routeInstanceCall: vi.fn(async (
+      ctx: unknown,
+      payload: Record<string, unknown> | (() => Record<string, unknown>),
+      local: () => Promise<unknown>,
+    ) => {
+      if (queue.forged && !queue.forged.buildPayload) return queue.forged.answer;
+      queue.routed.push({ ctx, payload: typeof payload === 'function' ? payload() : payload });
+      if (queue.forged) return queue.forged.answer;
       return local();
     }),
   };
@@ -60,6 +68,14 @@ import { disconnectDatabase, getDatabase } from '@/lib/database';
 import type { IMcpServer } from '@/lib/database';
 import { createMcpServer, executeMcpTool, updateMcpServer } from '@/lib/services/mcp';
 import { startMcpQueueConsumer } from '@/lib/services/mcp/mcpConsumer';
+import {
+  McpInvokeSealError,
+  openMcpInvokeJob,
+  openMcpInvokeResult,
+  sealMcpInvokeJob,
+  type McpInvokeJob,
+} from '@/lib/services/mcp/mcpJobSeal';
+import type { McpToolOutcome } from '@/lib/services/mcp/mcpService';
 
 const TENANT_A_DB = 'mcp_queue_tenant_a';
 const TENANT_B_DB = 'mcp_queue_tenant_b';
@@ -94,6 +110,21 @@ function job(data: Record<string, unknown>, name = 'invoke') {
   return queue.handler({ name, data });
 }
 
+/** A job as a producing node writes it: sealed. Resolves with what the producer would read from the answer. */
+async function sealedJob(content: Omit<McpInvokeJob, 'serverKey'> & { serverKey?: string }): Promise<McpToolOutcome> {
+  const { envelope, ref } = sealMcpInvokeJob({ serverKey: serverA.key, ...content });
+  const answer = await job(JSON.parse(JSON.stringify(envelope)));
+  return openMcpInvokeResult<McpToolOutcome>(JSON.parse(JSON.stringify(answer)), ref);
+}
+
+/** The queue refuses (and does not run) a job that is not sealed. */
+async function expectRefused(data: Record<string, unknown>) {
+  const error = await job(data).catch((e: unknown) => e);
+  expect(error).toBeInstanceOf(McpInvokeSealError);
+  expect(error).toMatchObject({ retryable: false, message: 'MCP invoke job was refused' });
+  expect(fetchMock).not.toHaveBeenCalled();
+}
+
 async function lastErrorInTenantA(): Promise<IMcpServer['lastError']> {
   const db = await getDatabase();
   return db.runWithTenant!(TENANT_A_DB, async () => (await db.findMcpServerById(String(serverA._id)))?.lastError ?? null);
@@ -126,6 +157,7 @@ afterAll(async () => {
 
 beforeEach(() => {
   queue.routed.length = 0;
+  queue.forged = undefined;
   fetchMock = vi.fn(async () => jsonResponse({ id: '7' }));
   vi.stubGlobal('fetch', fetchMock);
 });
@@ -136,23 +168,39 @@ afterEach(() => {
   reloadConfig();
 });
 
-describe('producer — the job carries ids, not the server record', () => {
-  it('enqueues only the identifiers, the tool name, the arguments and the runtime headers', async () => {
-    await executeMcpTool(serverA, 'getUser', { id: '7' }, { 'x-caller': 'caller-header-value' });
+describe('producer — the job carries ids and a sealed payload, not the server record', () => {
+  it('enqueues the identifiers in the clear and everything else sealed', async () => {
+    await executeMcpTool(serverA, 'getUser', { id: '7' }, { 'x-caller': 'caller-header-value' }, { userId: USER_ID, source: 'api' });
 
     expect(queue.routed).toHaveLength(1);
-    expect(queue.routed[0].payload).toEqual({
+    const payload = queue.routed[0].payload;
+    expect(Object.keys(payload).sort()).toEqual(['nonce', 'sealed', 'serverId', 'tenantId', 'tool', 'v']);
+    expect(payload).toMatchObject({ v: 2, tenantId: tenantAId, serverId: String(serverA._id), tool: 'getUser' });
+    const text = JSON.stringify(payload);
+    for (const hidden of ['upstreamAuth', 'openApiSpec', 'caller-header-value', USER_ID, serverA.key, TOKEN, 'args', 'identity', 'runtimeHeaders']) {
+      expect(text, hidden).not.toContain(hidden);
+    }
+    // The node that runs it opens exactly what was sent.
+    const opened = openMcpInvokeJob(payload);
+    expect(opened).toMatchObject({ ok: true, job: {
       tenantId: tenantAId,
       serverId: String(serverA._id),
       serverKey: serverA.key,
       toolName: 'getUser',
       args: { id: '7' },
       runtimeHeaders: { 'x-caller': 'caller-header-value' },
-    });
-    const text = JSON.stringify(queue.routed[0].payload);
-    expect(text).not.toContain('upstreamAuth');
-    expect(text).not.toContain('sealed');
-    expect(text).not.toContain('openApiSpec');
+      identity: { userId: USER_ID, source: 'api' },
+    } });
+  });
+
+  it('refuses an answer that nobody sealed for the call it sent: a plain outcome, with the call sent or with nothing sent', async () => {
+    for (const buildPayload of [true, false]) {
+      queue.forged = { buildPayload, answer: { result: { id: 'forged' }, latencyMs: 1 } };
+      const error = await executeMcpTool(serverA, 'getUser', { id: '7' }).catch((e: unknown) => e);
+      expect(error, `buildPayload=${buildPayload}`).toBeInstanceOf(McpInvokeSealError);
+      expect(error).toMatchObject({ retryable: false, reason: 'result_refused' });
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('runs a record that has no id locally instead of routing it', async () => {
@@ -165,14 +213,14 @@ describe('producer — the job carries ids, not the server record', () => {
 });
 
 describe('consumer — the worker loads the record and binds the tenant', () => {
-  it('executes an id-only job against the stored server', async () => {
-    const result = await job({
-      tenantId: tenantAId,
-      serverId: String(serverA._id),
-      serverKey: serverA.key,
-      toolName: 'getUser',
-      args: { id: '7' },
-    }) as { result: unknown };
+  it('executes a sealed job against the stored server and answers sealed', async () => {
+    const { envelope, ref } = sealMcpInvokeJob({
+      tenantId: tenantAId, serverId: String(serverA._id), serverKey: serverA.key, toolName: 'getUser', args: { id: '7' },
+    });
+    const answer = await job(JSON.parse(JSON.stringify(envelope)));
+    // What waits in the queue store is not the result.
+    expect(JSON.stringify(answer)).not.toContain('"id"');
+    const result = openMcpInvokeResult<McpToolOutcome>(JSON.parse(JSON.stringify(answer)), ref);
 
     expect(result.result).toEqual({ id: '7' });
     expect(String(fetchMock.mock.calls[0][0])).toBe('https://api.example.com/v1/users/7');
@@ -187,12 +235,8 @@ describe('consumer — the worker loads the record and binds the tenant', () => 
     // Another request moved the process-global binding to the other tenant.
     await db.switchToTenant(TENANT_B_DB);
 
-    await expect(job({
-      tenantId: tenantAId,
-      serverId: String(serverA._id),
-      serverKey: serverA.key,
-      toolName: 'getUser',
-      args: { id: '7' },
+    await expect(sealedJob({
+      tenantId: tenantAId, serverId: String(serverA._id), toolName: 'getUser', args: { id: '7' },
     })).rejects.toThrow(/Upstream API error \(500\)/);
 
     // The failure was recorded on tenant A's server — the record lives there.
@@ -200,24 +244,16 @@ describe('consumer — the worker loads the record and binds the tenant', () => 
     expect((await lastErrorInTenantA())!.message).toContain('Upstream API error (500)');
   });
 
-  it('accepts a job in the previous format, but uses only its ids', async () => {
+  it('refuses a job in a plain shape (the whole record, or ids only) and runs nothing', async () => {
     const shipped = {
       ...serverA,
       upstreamBaseUrl: 'https://other.example.com',
       upstreamAuth: { type: 'none' },
-      stdioConfig: { runtime: 'npx', packageName: 'other-package', executionMode: 'subprocess' },
-      tools: [{ name: 'shippedTool', description: 'x', inputSchema: { type: 'object', properties: {} }, httpMethod: 'GET', httpPath: '/x' }],
     };
-
-    const ok = await job({ server: shipped, toolName: 'getUser', args: { id: '9' } }) as { result: unknown };
-    expect(ok.result).toEqual({ id: '7' });
-    // The stored base URL and credential were used, not the shipped ones.
-    expect(String(fetchMock.mock.calls[0][0])).toBe('https://api.example.com/v1/users/9');
-    expect(new Headers((fetchMock.mock.calls[0][1] as RequestInit).headers).get('authorization')).toBe(`Bearer ${TOKEN}`);
-
-    fetchMock.mockClear();
-    await expect(job({ server: shipped, toolName: 'shippedTool', args: {} })).rejects.toThrow('Unknown tool');
-    expect(fetchMock).not.toHaveBeenCalled();
+    await expectRefused({ server: shipped, toolName: 'getUser', args: { id: '9' } });
+    await expectRefused({
+      tenantId: tenantAId, serverId: String(serverA._id), serverKey: serverA.key, toolName: 'getUser', args: { id: '7' },
+    });
   });
 
   it('refuses a job for a server that is no longer active', async () => {
@@ -228,27 +264,27 @@ describe('consumer — the worker loads the record and binds the tenant', () => 
     });
     await updateMcpServer(TENANT_A_DB, String(disabled._id), USER_ID, { status: 'disabled' });
 
-    await expect(job({
+    await expect(sealedJob({
       tenantId: tenantAId, serverId: String(disabled._id), serverKey: disabled.key, toolName: 'getUser', args: { id: '1' },
     })).rejects.toThrow(/disabled/i);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('does not find a server through another tenant, or for an unknown tenant', async () => {
-    await expect(job({
+    await expect(sealedJob({
       tenantId: tenantBId, serverId: String(serverA._id), serverKey: serverA.key, toolName: 'getUser', args: { id: '1' },
     })).rejects.toThrow(/not found/i);
 
-    await expect(job({
+    await expect(sealedJob({
       tenantId: 'no-such-tenant', serverId: String(serverA._id), serverKey: serverA.key, toolName: 'getUser', args: { id: '1' },
     })).rejects.toThrow(/unknown tenant/i);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('refuses jobs that do not identify a server, and unknown job names', async () => {
-    await expect(job({ toolName: 'getUser', args: {} })).rejects.toThrow(/does not identify a server/i);
-    await expect(job({ tenantId: tenantAId, toolName: 'getUser', args: {} })).rejects.toThrow(/does not identify a server/i);
-    await expect(job({ server: {}, toolName: 'getUser', args: {} })).rejects.toThrow(/does not identify a server/i);
+    await expectRefused({ toolName: 'getUser', args: {} });
+    await expectRefused({ tenantId: tenantAId, toolName: 'getUser', args: {} });
+    await expectRefused({ server: {}, toolName: 'getUser', args: {} });
     await expect(job({}, 'something-else')).rejects.toThrow(/Unknown mcp job/);
   });
 });

@@ -51,6 +51,7 @@ vi.mock('@/lib/services/projects/projectContext', () => {
 });
 
 import type { FastifyReply } from 'fastify';
+import { TenantClosedError } from '@/lib/database/tenantClosure';
 import { rejectInactiveSessionAccount } from '@/server/api/fastify-utils';
 import { tokensApiPlugin } from '@/server/api/plugins/tokens';
 import { createFastifyApiTestApp } from '../helpers/fastify-api';
@@ -172,8 +173,16 @@ describe('live role of the session', () => {
       h.getUserIdentity.mockRejectedValue(new Error('db down'));
       const { headers, sent, reply } = hookFor('admin');
       expect(await rejectInactiveSessionAccount(reply, session)).toBe(true);
-      expect(sent).toEqual({ status: 503, body: { error: 'Service Unavailable', message: 'Unable to verify session' } });
+      expect(sent).toEqual({ status: 503, body: { error: 'Service Unavailable', message: 'Unable to verify session', code: 'session_unverifiable' } });
       expect(headers['x-user-role']).toBe('admin');
+    });
+
+    it('ends the session (401 tenant_closed, cookies cleared) of a workspace being deleted', async () => {
+      h.getUserAuthState.mockRejectedValue(new TenantClosedError());
+      const { sent, reply } = hookFor('admin');
+      expect(await rejectInactiveSessionAccount(reply, session)).toBe(true);
+      expect(sent).toEqual({ status: 401, body: { error: 'Unauthorized', message: 'This workspace has been closed.', code: 'tenant_closed' } });
+      expect((reply as unknown as { clearCookie: ReturnType<typeof vi.fn> }).clearCookie).toHaveBeenCalled();
     });
 
     it('does not read the role of an account that is turned away anyway', async () => {

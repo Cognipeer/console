@@ -26,6 +26,9 @@
  */
 
 import type { PiiLanguage } from '@/lib/database';
+// The `max` metadata on purpose: the default (`min`) build checks only a country's possible
+// lengths, so a 10-digit order number reads as a valid Turkish landline. `max` checks the plan.
+import { parsePhoneNumberFromString, type CountryCode } from 'libphonenumber-js/max';
 
 export type PiiSeverity = 'low' | 'medium' | 'high';
 
@@ -65,7 +68,14 @@ export interface PiiCategoryDefinition {
 
 // ── Validators ───────────────────────────────────────────────────────────
 
-function validatePhone(value: string): boolean {
+/**
+ * A phone candidate is a phone only when it fits a real numbering plan: an
+ * international number (`+` or `00`) on its own country's plan, a national one
+ * (trunk prefix `0`, or a bare number when `bareNational`) on one of
+ * `countries`' plans. Anything else — an order, contract or material number, a
+ * list of measurements — is a digit run, not a phone.
+ */
+export function isPhoneNumber(value: string, countries: readonly CountryCode[], bareNational = false): boolean {
   const digits = value.replace(/\D/g, '');
   if (digits.length < 7 || digits.length > 15) return false;
   // A date is not a phone number, in either order ("19.09.2026",
@@ -73,8 +83,28 @@ function validatePhone(value: string): boolean {
   // of a table was masked as a phone. Same guard as @cognipeer/pii's.
   if (/^\s*\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\s*$/.test(value)) return false;
   if (/^\s*\d{4}[./-]\d{1,2}[./-]\d{1,2}\s*$/.test(value)) return false;
-  return true;
+  const compact = value.trim().replace(/[^\d+]/g, '');
+  const international = compact.startsWith('+') ? compact : compact.startsWith('00') ? `+${compact.slice(2)}` : undefined;
+  if (international) return parsePhoneNumberFromString(international)?.isValid() === true;
+  if (!compact.startsWith('0') && !bareNational) return false;
+  return countries.some((country) => parsePhoneNumberFromString(compact, country)?.isValid() === true);
 }
+
+/**
+ * National numbers of the global category are read on the Turkish plan only. Germany's variable-length plan takes
+ * almost any 6–14 digit run after a 0 (a date range, a material code) as a landline; German national numbers are
+ * the de_phone category's.
+ */
+const validatePhone = (value: string) => isPhoneNumber(value, ['TR']);
+const validateTrPhone = (value: string) => isPhoneNumber(value, ['TR'], true);
+const validateDePhone = (value: string) => isPhoneNumber(value, ['DE']);
+
+/** The phone categories' validators by id; the cognipeer engine's phone ids are the same. */
+export const PHONE_VALIDATORS: Readonly<Record<string, (value: string) => boolean>> = {
+  phone: validatePhone,
+  tr_phone: validateTrPhone,
+  de_phone: validateDePhone,
+};
 
 function validateLuhn(value: string): boolean {
   const digits = value.replace(/\D/g, '');
@@ -189,7 +219,9 @@ export const PII_CATEGORIES: PiiCategoryDefinition[] = [
     descriptions: { tr: 'Uluslararası veya yerel telefon numaraları (7–15 hane).' },
     languages: ['global'],
     severity: 'medium',
-    pattern: /(?:\+?\d[\d\s().-]{7,}\d)/g,
+    // A number without "+" is not inside a longer code ("00…" in the middle of an IBAN read as an international
+    // number); a "+" number may follow a label ("Tel+90…"). Neither runs on into more digits.
+    pattern: /(?:\+\d[\d\s().-]{7,}\d|(?<![A-Za-z0-9+])\d[\d\s().-]{7,}\d)(?!\d)/g,
     validate: validatePhone,
     baseScore: 0.5,
     mask: { kind: 'keep-last', tail: 4 },
@@ -387,7 +419,7 @@ export const PII_CATEGORIES: PiiCategoryDefinition[] = [
     // digit, then three), not as one contiguous 4-digit block — matching
     // \d{4} straight after 444 misses the real-world spacing.
     pattern: /\b(?:\+90[\s.-]?|0)?(?:5\d{2}|4[0-6]\d|3\d{2}|2\d{2}|850)[\s.-]?\d{3}[\s.-]?\d{2}[\s.-]?\d{2}\b|\b444[\s.-]?\d[\s.-]?\d{3}\b/g,
-    validate: validatePhone,
+    validate: validateTrPhone,
     baseScore: 0.55,
     mask: { kind: 'keep-last', tail: 4 },
     defaultEnabled: true,
@@ -469,6 +501,7 @@ export const PII_CATEGORIES: PiiCategoryDefinition[] = [
     languages: ['de'],
     severity: 'medium',
     pattern: /\b(?:\+49[\s-]?|0)\d{2,4}[\s-]?\d{3,4}[\s-]?\d{2,6}\b/g,
+    validate: validateDePhone,
     baseScore: 0.5,
     mask: { kind: 'keep-last', tail: 4 },
     defaultEnabled: false,

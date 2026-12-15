@@ -12,7 +12,6 @@ import {
   installApiMock,
   installDomStubs,
   jsonResponse,
-  mount,
   q,
   qa,
   setInput,
@@ -21,6 +20,10 @@ import {
   type ApiMock,
   type Mounted,
 } from '../helpers/iamCenterUi';
+import { renderWithQuery } from '../helpers/renderWithQuery';
+
+/** `mount`, inside a query client (the screens read through React Query). */
+const mount = (element: Parameters<typeof renderWithQuery>[0], locale = 'en') => renderWithQuery(element, { locale });
 import { messages } from '@/lib/i18n/messages';
 
 const nav = vi.hoisted(() => ({ search: '' }));
@@ -41,8 +44,7 @@ import { DEFAULT_ALERT_CATALOG, ruleStateView, type TFn } from '@/components/ale
 import { channelsFromStored, newChannelItem } from '@/components/alerts/channelItems';
 import { buildRulePayload, channelsSignature, checkRule, valuesFromRule } from '@/components/alerts/ruleForm';
 import { describeRowValue, internalPath, rowMode, translateServerNote, translateServerNotes } from '@/components/alerts/incidentUi';
-import { resetAlertMetaCache } from '@/components/alerts/useAlertMeta';
-import { resetUserDirectoryCache, userLabel } from '@/components/alerts/useUserDirectory';
+import { userLabel } from '@/components/alerts/useUserDirectory';
 import { ALERT_METRIC_CATALOG } from '@/lib/services/alerts/metricCatalog';
 import type { AlertEventDto, AlertMeta, AlertRuleDto, IncidentDto } from '@/components/alerts/alertTypes';
 
@@ -65,8 +67,6 @@ let api: ApiMock;
 beforeAll(() => installDomStubs());
 beforeEach(() => {
   nav.search = '';
-  resetAlertMetaCache();
-  resetUserDirectoryCache();
 });
 afterEach(async () => {
   await mounted?.unmount();
@@ -140,8 +140,9 @@ describe('server notes', () => {
     expect(translateServerNote('Showing 50 of 120 entities', tTr)).toBe('120 varlığın 50 tanesi gösteriliyor');
     expect(translateServerNote('Only the 200 busiest entities are evaluated', tTr)).toBe('Yalnızca en yoğun 200 varlık değerlendiriliyor');
     expect(translateServerNote('No entity has data in the evaluation window yet', tEn)).toBe('No entity has data in the evaluation window yet');
-    expect(translateServerNote('The baseline mode needs an enterprise licence', tTr)).toContain('Taban çizgisi');
-    expect(translateServerNote('The slo_burn mode is not available in this edition', tEn)).toBe('The SLO burn condition type is not available in this edition');
+    // The evaluator's note texts are a contract with these patterns (stored in incident context): only the words shown change.
+    expect(translateServerNote('The baseline mode needs an enterprise licence', tTr)).toBe('Taban çizgisi koşul türü paketinizde yok');
+    expect(translateServerNote('The slo_burn mode is not available in this edition', tEn)).toBe('This installation doesn\'t include the SLO burn condition type');
     expect(translateServerNote('Unknown metric "foo_bar"', tTr)).toBe('Bilinmeyen metrik "foo_bar"');
   });
 

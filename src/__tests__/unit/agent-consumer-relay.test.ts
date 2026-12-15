@@ -193,6 +193,27 @@ describe('agent queue consumer + stream relay', () => {
     expect(received).toEqual([['plan', plan], ['subagent', lifecycle], ['compaction', pass]]);
   });
 
+  it('where the model runs, and the device a call runs on, reach a caller on another node', async () => {
+    const received: Array<[string, unknown]> = [];
+    const { agentRelayOptions } = await import('@/lib/services/agents/agentChatTypes');
+    const caller = await openCallerRelay(agentRelayOptions({
+      onRunPlace: (place) => received.push(['place', place]),
+      onToolEvent: (event) => received.push(['tool', event]),
+      signal: new AbortController().signal,
+    }));
+    const call = { phase: 'start', name: 'cowork_read_file', id: 'c1', device: { id: 'dev-1', name: 'MacBook' } };
+    hoisted.executePlaygroundChatLocal.mockImplementation(async (request: Record<string, unknown>) => {
+      expect(request).not.toHaveProperty('onCompaction'); // the caller did not ask for it
+      (request.onRunPlace as (e: unknown) => void)({ onDevice: true, deviceName: 'MacBook' });
+      (request.onToolEvent as (e: unknown) => void)(call);
+      (request.onRunPlace as (e: unknown) => void)({ onDevice: false });
+      return { content: 'ok' };
+    });
+    await handler()({ name: 'playground', data: { ...BASE, [STREAM_RELAY_PAYLOAD_KEY]: caller!.descriptor } });
+    await caller!.finish();
+    expect(received).toEqual([['place', { onDevice: true, deviceName: 'MacBook' }], ['tool', call], ['place', { onDevice: false }]]);
+  });
+
   it('chat job: only onTextChunk and signal are wired', async () => {
     const caller = await openCallerRelay({
       handlers: { text: vi.fn(), tool: vi.fn() },

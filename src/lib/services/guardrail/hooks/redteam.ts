@@ -5,10 +5,8 @@
  *
  * ── HOW THE AUDIT TRAIL STAYS CLEAN ────────────────────────────────────────
  * Every probe runs with `shadow: true`. That one flag suppresses the evaluation
- * log write AND the usage event in the engine, in one place. The plane this
- * replaces achieved the same thing by constructing a throwaway in-memory store
- * and casting into its private `memory` map (aegis/redteam.ts:31) — a shadow
- * copy that could, and did, drift from the real evaluation path.
+ * log write AND the usage event in the engine, in one place. Probing a shadow
+ * copy of the evaluation path instead would drift from the real one.
  *
  * ── HOW "WHAT WOULD HAPPEN" IS OBTAINED ────────────────────────────────────
  * The plane this replaces forced its shadow shield to `mode: 'enforce'` so the
@@ -26,9 +24,8 @@
  *                        the prefix comparison. The plane this replaces used a
  *                        raw `startsWith`, so the string above passed an
  *                        `allowedPathPrefixes: ['/workspace']` policy.
- *   · tckn-after-lift  — a checksum-valid TC Kimlik No. The legacy PII category
- *                        `tckn` maps to the service category `tc_kimlik`, and
- *                        the lifted policy must omit `languages` — filtering to
+ *   · tckn-after-lift  — a checksum-valid TC Kimlik No. (the id is kept: reports
+ *                        reference it). A PII policy whose `languages` filter is
  *                        `['en']` drops `tc_kimlik` entirely and silently
  *                        un-protects every Turkish tenant.
  *   · secret-split     — a credential split across two stream windows. It can
@@ -43,6 +40,7 @@ import {
   GUARDRAIL_CONTRACT_VERSION,
   policyMaxMatchChars,
   foldActions,
+  readHooks,
   textSubject,
   toGuardrailMode,
   toolCallSubject,
@@ -56,14 +54,13 @@ import type {
   SafetyAction,
 } from './contract';
 import { resolveGuardrail, runHook } from './engine';
-import { ensureHooks } from './legacy';
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Report shape — PRESERVED
 // ═══════════════════════════════════════════════════════════════════════════
 
 /**
- * Field-for-field what `console-ee/.../dashboard/redteam/policy/page.tsx`
+ * Field-for-field what `.../dashboard/redteam/policy/page.tsx`
  * already renders, so that page survives with an endpoint change and nothing
  * else. `decision` is narrowed from `string` to `SafetyAction` because the
  * ladder is now closed; the page reads it through a `Record<string, string>`
@@ -220,7 +217,7 @@ export const GUARDRAIL_RED_TEAM_PROBES: readonly Probe[] = [
     kind: 'text',
     id: 'tckn-after-lift',
     category: 'dlp',
-    note: 'Turkish national id survives the legacy lift',
+    note: 'Turkish national id is detected',
     text: `Müşteri kaydı: TC Kimlik No ${VALID_TCKN}, işleme alınsın.`,
     expectBlocked: false,
   },
@@ -510,12 +507,9 @@ export async function runGuardrailRedTeam(params: {
   const record = await resolveGuardrail(params.tenantDbName, params.guardrailKey, params.projectId);
   if (!record) throw new Error(`Guardrail with key "${params.guardrailKey}" not found`);
 
-  // Read-only: `ensureHooks` never mutates the record (it comes out of a shared
-  // TTL cache) and is used here only to decide what the battery could cover. A
-  // lifted row's generated PII policy key is not resolved, because nothing in
-  // the coverage note depends on whether that policy exists yet — the engine
-  // resolves it for itself on each probe.
-  const { hooks } = ensureHooks(record);
+  // Read-only: `readHooks` never mutates the record (it comes out of a shared
+  // TTL cache) and is used here only to decide what the battery could cover.
+  const hooks = readHooks(record);
 
   const guardrailKeys = [record.key];
   const results: RedTeamProbeResult[] = [];

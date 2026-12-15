@@ -57,8 +57,8 @@ Rolls the per-model usage logs into totals, a per-model breakdown, and a merged 
     }
   ],
   "timeseries": [
-    { "period": "2026-05-01", "calls": 120, "total_tokens": 98000, "cost": 3.41 },
-    { "period": "2026-05-02", "calls": 140, "total_tokens": 102000, "cost": 3.88 }
+    { "period": "2026-05-01T00:00:00.000Z", "calls": 120, "total_tokens": 98000, "cost": 3.41 },
+    { "period": "2026-05-02T00:00:00.000Z", "calls": 140, "total_tokens": 102000, "cost": 3.88 }
   ]
 }
 ```
@@ -67,11 +67,56 @@ Notes:
 
 - `by_model` is sorted by `cost` descending; models with zero calls in the window are omitted.
 - `currency` is taken from the highest-cost model entry (falls back to `USD`).
-- `timeseries` points are merged across all models for the same `period` and sorted ascending by period.
+- `timeseries` points are merged across all models for the same `period` and sorted ascending by period. A `period` is the UTC start of its bucket, as an ISO 8601 instant.
+- **History.** The usage logs are deleted after the `telemetry` retention period (90 days by default, see [Data Retention](../guide/data-retention)). Days older than that come from the daily usage rollup, which is kept for the `usage` period (760 days by default), so a window can reach back past the logs. Those days are whole UTC days. With `group_by=hour`, only the days still in the logs are reported. Nothing is capped: both sources are summed in the database.
+
+### Spend by person, agent, department or cost centre
+
+```http
+GET /api/client/v1/spend/report?group_by_entity=cost_center&from=2026-05-01&to=2026-06-01
+Authorization: Bearer cpeer_…
+```
+
+`group_by_entity` switches the response to a breakdown read from the daily usage rollup (`"object": "spend.breakdown"`): `user`, `agent`, `department`, `cost_center`, or a metadata tag, `metadata.<key>`.
+
+`department` and `cost_center` group the spend of people by the department or cost centre set on their profile (administrators set them under **IAM → People**, a CSV import fills them in, and a directory sign-in can fill them from a claim or an attribute). Each row has `department` or `cost_center` (the value), `bucket`, `people` and the usual counters:
+
+```json
+{
+  "object": "spend.breakdown",
+  "group_by_entity": "cost_center",
+  "currency": "USD",
+  "total_cost": 42.18,
+  "breakdown": [
+    { "cost_center": "CC-100", "bucket": "value", "people": 12, "requests": 900, "errors": 3, "input_tokens": 740000, "output_tokens": 160000, "total_tokens": 900000, "cost": 33.4 },
+    { "cost_center": null, "bucket": "unassigned", "people": 4, "requests": 120, "errors": 0, "input_tokens": 90000, "output_tokens": 20000, "total_tokens": 110000, "cost": 6.1 },
+    { "cost_center": null, "bucket": "no_user", "people": 0, "requests": 60, "errors": 1, "input_tokens": 40000, "output_tokens": 10000, "total_tokens": 50000, "cost": 2.68 }
+  ]
+}
+```
+
+- `bucket` is `value` for a department or cost centre that people have, `unassigned` for the spend of people who have none (a person who was deleted counts here), and `no_user` for spend that is not attributed to a person (traffic with no user recorded, such as traffic from before attribution was recorded). The value is `null` for the last two. Rows are sorted by `cost` descending, and `people` counts the people with spend in the row.
+- **A person is placed by the value they have now.** The rollup stores only the user id, so moving someone to another department moves their whole past spend with them. Values match case-insensitively.
+- The spend is the model spend of the rollup, so the totals reconcile with `group_by_entity=user` for the same window.
 
 ## Budgets
 
 A budget is a quota policy with a daily and/or monthly USD spend limit. Use `-1` for a limit value to mean "unlimited".
+
+### Rolling and calendar windows
+
+A budget counts its day and month one of two ways, set with `window`:
+
+- `rolling` (the default): a fixed 24 hour (day) or 30 day (month) window that starts at the first debit after the previous one ended. Budgets created before `window` existed are rolling.
+- `calendar`: the local calendar day or month in `time_zone` (an IANA zone, `UTC` by default). The counter starts from zero at local midnight, also across daylight-saving changes.
+
+The window belongs to the limit it was set with. When several policies apply to one caller, a calendar monthly limit from one and a rolling daily limit from another each keep their own period.
+
+A workspace-wide limit still caps what a group budget hands out when the two count in different periods. If a group's daily budget is counted per calendar day and the workspace's daily limit is rolling (or a calendar day in another time zone), both are checked: the group's, held to the workspace amount, in its period, and the workspace's in its own. Spend on either side of midnight cannot pass the workspace limit.
+
+### Alert thresholds and webhooks
+
+`alert_thresholds` are fractions of a limit (`0.8` is 80 %). Each one that spend crosses sends a `spend_budget.threshold_crossed` [webhook](../guide/webhooks) event, and a limit that is reached, or a call refused because it was, sends `spend_budget.limit_reached`. Each event is sent at most once per limit, threshold and period (a calendar day or month, or one rolling window), for the counter that crossed it. Delivery is best effort: it never changes whether a call is allowed. The events carry the domain, window, period, threshold, limit, spend and the user, token, tenant or group whose counter it is, and never any prompt or request content.
 
 ### Budget status
 
@@ -95,13 +140,23 @@ Returns current usage versus the configured limits for each window (day / month)
   "object": "budget.status",
   "domain": "llm",
   "configured": true,
-  "per_day": { "limit_usd": 50, "used_usd": 12.40, "remaining_usd": 37.60 },
-  "per_month": { "limit_usd": 1000, "used_usd": 312.80, "remaining_usd": 687.20 },
+  "per_day": {
+    "limit_usd": 50, "used_usd": 12.40, "remaining_usd": 37.60,
+    "window": "calendar", "time_zone": "Europe/Istanbul", "period_id": "2026-11-27",
+    "period_start": "2026-11-26T21:00:00.000Z", "resets_at": "2026-11-27T21:00:00.000Z"
+  },
+  "per_month": {
+    "limit_usd": 1000, "used_usd": 312.80, "remaining_usd": 687.20,
+    "window": "rolling", "time_zone": null, "period_id": null,
+    "period_start": null, "resets_at": "2026-12-20T08:14:00.000Z"
+  },
   "alert_thresholds": [0.5, 0.8, 1.0]
 }
 ```
 
 When a window has no configured limit, `limit_usd` and `remaining_usd` are `null` while `used_usd` still reports actual spend. `configured` is `false` when no budget exists for the resolved scope.
+
+`window` says how the window is counted. For a `calendar` window `period_id` is the local day (`YYYY-MM-DD`) or month (`YYYY-MM`) in `time_zone`, `period_start` is where it began and `resets_at` where it ends. For a `rolling` window `resets_at` is the end of the running window, and `null` until the first debit starts one.
 
 ### List budgets
 
@@ -130,6 +185,8 @@ Returns every quota policy in the project that has a daily or monthly spend limi
       "daily_limit_usd": 50,
       "monthly_limit_usd": 1000,
       "alert_thresholds": [0.5, 0.8, 1.0],
+      "window": "calendar",
+      "time_zone": "Europe/Istanbul",
       "enabled": true,
       "priority": 100,
       "created_at": "2026-05-01T09:00:00.000Z",
@@ -171,7 +228,9 @@ Requires an **owner** or **admin** API token (otherwise 403). At least one of `d
 | `domain` | enum | no | One of `global, llm, embedding, vector, file, tracing, stt, tts, ocr`. Defaults to `llm`. |
 | `scope` | enum | no | One of `tenant, user, token, resource, provider`. Defaults to `tenant`. |
 | `scope_id` | string | no | Identifier the scope binds to (e.g. a token id when `scope=token`). |
-| `alert_thresholds` | number[] | no | Fractions of the limit (e.g. `0.8`) at which to alert. Non-numeric entries are dropped. |
+| `alert_thresholds` | number[] | no | Fractions of the limit (e.g. `0.8`) at which a [webhook](../guide/webhooks) is sent. At most 10, each above 0 and at most 1; stored sorted and de-duplicated. Non-numeric entries are dropped, a number outside the range returns 400. |
+| `window` | enum | no | `rolling` (default) or `calendar`. See [Rolling and calendar windows](#rolling-and-calendar-windows). |
+| `time_zone` | string | no | IANA time zone of a `calendar` budget (e.g. `Europe/Istanbul`). Defaults to `UTC`. Ignored for `rolling`. |
 | `label` | string | no | Display name. Defaults to `"Budget"`. |
 | `description` | string | no | Free-text note. |
 | `priority` | number | no | Policy priority. Defaults to `100`. |
@@ -189,7 +248,7 @@ Authorization: Bearer cpeer_…
 Content-Type: application/json
 ```
 
-Requires an **owner** or **admin** token. Only the supplied fields are changed; omitted fields keep their existing value. Accepts `daily_limit_usd`, `monthly_limit_usd`, `alert_thresholds`, `label`, `description`, and `enabled`. The same `-1`-for-unlimited rule applies to the limit fields.
+Requires an **owner** or **admin** token. Only the supplied fields are changed; omitted fields keep their existing value. Accepts `daily_limit_usd`, `monthly_limit_usd`, `alert_thresholds`, `window`, `time_zone`, `label`, `description`, and `enabled`. Switching `window` to `rolling` drops the stored time zone; `time_zone: null` clears it (UTC). The same `-1`-for-unlimited rule applies to the limit fields.
 
 ```json
 {
@@ -224,7 +283,7 @@ Returns 404 if the id is not a budget policy in the project.
 
 | Status | Cause |
 |---|---|
-| 400 | Invalid `from`/`to` date, bad `group_by`, unknown `domain`/`scope`, non-negative-number rule violated, or neither limit supplied on create. |
+| 400 | Invalid `from`/`to` date, bad `group_by`, unknown `domain`/`scope`, non-negative-number rule violated, or neither limit supplied on create. An unknown `window`, an unknown `time_zone` on a calendar budget, or an alert threshold outside 0–1 (or more than 10) also return 400, with a `code` (`invalid_budget_window`, `invalid_time_zone`, `invalid_alert_thresholds`). |
 | 401 | Missing or invalid API token. |
 | 403 | Budget create/update/delete attempted without an owner/admin token. |
 | 404 | `budgetId` is not a budget policy in the project. |

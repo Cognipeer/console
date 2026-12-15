@@ -94,7 +94,7 @@ export function BrowserMixin<TBase extends Constructor<MongoDBProviderBase>>(Bas
       const query: Record<string, unknown> = { tenantId };
       if (filters?.projectId) query.projectId = filters.projectId;
       if (filters?.status) query.status = filters.status;
-      if (filters?.search) query.name = { $regex: filters.search, $options: 'i' };
+      if (filters?.search) query.name = { $regex: this.escapeRegex(filters.search), $options: 'i' };
       const docs = await db
         .collection<IBrowser>(COLLECTIONS.browsers)
         .find(query)
@@ -204,7 +204,7 @@ export function BrowserMixin<TBase extends Constructor<MongoDBProviderBase>>(Bas
       if (filters?.browserId) query.browserId = filters.browserId;
       if (filters?.agentId) query.agentId = filters.agentId;
       if (filters?.status) query.status = filters.status;
-      if (filters?.search) query.name = { $regex: filters.search, $options: 'i' };
+      if (filters?.search) query.name = { $regex: this.escapeRegex(filters.search), $options: 'i' };
       if (filters?.createdFrom || filters?.createdTo) {
         query.createdAt = {
           ...(filters.createdFrom ? { $gte: filters.createdFrom } : {}),
@@ -248,7 +248,9 @@ export function BrowserMixin<TBase extends Constructor<MongoDBProviderBase>>(Bas
       const cursor = db
         .collection<IBrowserSessionEvent>(COLLECTIONS.browserSessionEvents)
         .find({ sessionId })
-        .sort({ createdAt: 1 });
+        // In `sequence` order, as on SQLite: a burst of events written in the same millisecond had no fixed order by
+        // createdAt alone. createdAt and _id keep the order total should two events ever share a sequence.
+        .sort({ sequence: 1, createdAt: 1, _id: 1 });
       if (options?.skip) cursor.skip(options.skip);
       if (options?.limit) cursor.limit(options.limit);
       const docs = await cursor.toArray();
@@ -348,7 +350,7 @@ export function BrowserMixin<TBase extends Constructor<MongoDBProviderBase>>(Bas
       if (filters?.projectId) query.projectId = filters.projectId;
       if (filters?.status) query.status = filters.status;
       if (filters?.browserId) query.browserId = filters.browserId;
-      if (filters?.search) query.name = { $regex: filters.search, $options: 'i' };
+      if (filters?.search) query.name = { $regex: this.escapeRegex(filters.search), $options: 'i' };
       const docs = await db
         .collection<IBrowserFlow>(COLLECTIONS.browserFlows)
         .find(query)

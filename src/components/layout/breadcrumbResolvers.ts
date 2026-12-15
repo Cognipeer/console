@@ -238,13 +238,19 @@ const STANDARD_RESOLVERS: BreadcrumbResolver[] = [
     buildUrl: (id) => `/api/connectors/${encodeURIComponent(id)}`,
     pickLabel: (b) => wrappedName(b, 'connector'),
     // A page of the Connectors menu, not a connector id.
-    excludeValues: ['oauth-apps', 'catalog'],
+    excludeValues: ['catalog'],
   }),
   createStandardResolver({
     path: ['vector', 'migrations'],
     buildUrl: (key) => `/api/vector/migrations/${encodeURIComponent(key)}`,
     pickLabel: (b) => wrappedName(b, 'migration'),
     excludeValues: ['new'],
+  }),
+  createStandardResolver({
+    // A machine's own page in the Device Center: Device Center / Machines / <name>.
+    path: ['device-center', 'hosts'],
+    buildUrl: (id) => `/api/device-center/hosts/${encodeURIComponent(id)}`,
+    pickLabel: (b) => wrappedName(b, 'host'),
   }),
 ];
 

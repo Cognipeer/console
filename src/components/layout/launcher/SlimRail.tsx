@@ -5,6 +5,7 @@ import { usePathname } from 'next/navigation';
 import {
   IconHelp,
   IconLayoutDashboard,
+  IconLifebuoy,
   IconSettings,
 } from '@tabler/icons-react';
 import { Tooltip } from '@mantine/core';
@@ -25,6 +26,8 @@ interface SlimRailProps {
   onLauncherClick: () => void;
   /** Opens the docs panel on the page of the service in view. */
   onHelpClick: () => void;
+  /** Opens Cognipeer Support. Without it (Support is not set up) the rail has no Support button. */
+  onSupportClick?: () => void;
   settingsHref: string;
   settingsActive: boolean;
 }
@@ -35,6 +38,7 @@ export default function SlimRail({
   activeServiceId,
   onLauncherClick,
   onHelpClick,
+  onSupportClick,
   settingsHref,
   settingsActive,
 }: SlimRailProps) {
@@ -150,6 +154,13 @@ export default function SlimRail({
           <IconHelp size={17} stroke={1.7} />
         </button>
       </Tooltip>
+      {onSupportClick ? (
+        <Tooltip label="Support" position="right" withArrow offset={8} openDelay={120}>
+          <button type="button" className={classes.railBtn} aria-label="Support" onClick={onSupportClick}>
+            <IconLifebuoy size={17} stroke={1.7} />
+          </button>
+        </Tooltip>
+      ) : null}
     </aside>
   );
 }

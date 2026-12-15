@@ -62,6 +62,7 @@ import { getModelByKey } from '@/lib/services/models/modelService';
 import { createLogger } from '@/lib/core/logger';
 import { authorizeServiceForRequest, getHeaderValue, readJsonBody, serviceOffRefusal, serviceRefusalError } from '../fastify-utils';
 import { CANCEL_PENDING_FORBIDDEN_MESSAGE, refuseCancelPending } from './agent-approval-authz';
+import { BG_RESERVED_PREFIX } from '@/lib/services/agents/agentBackgroundSubagents';
 import {
   AgentModelError,
   rememberSessionModel,
@@ -508,6 +509,8 @@ export function parseRunMetadata(value: unknown): { ok: true; metadata: Record<s
     if (key.length > RUN_METADATA_MAX_KEY_LENGTH || !RUN_METADATA_KEY_RE.test(key)) {
       return { ok: false, message: `metadata keys must be 1-${RUN_METADATA_MAX_KEY_LENGTH} characters of A-Z, a-z, 0-9, "_", "." or "-"` };
     }
+    // The platform's own keys (background sub-agent links): a caller cannot name a session to report into.
+    if (key.toLowerCase().startsWith(BG_RESERVED_PREFIX)) return { ok: false, message: `metadata keys starting with "${BG_RESERVED_PREFIX}" are reserved` };
     if (typeof entry !== 'string') return { ok: false, message: `metadata.${key} must be a string` };
     if (entry.length > RUN_METADATA_MAX_VALUE_LENGTH) {
       return { ok: false, message: `metadata.${key} must be at most ${RUN_METADATA_MAX_VALUE_LENGTH} characters` };

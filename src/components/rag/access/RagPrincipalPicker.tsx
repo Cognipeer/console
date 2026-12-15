@@ -91,7 +91,7 @@ const COPY = {
     empty: 'No person found.',
   },
   group: {
-    note: 'Console groups. Everyone in the group reads, now and later.',
+    note: 'Cognipeer groups. Everyone in the group reads, now and later.',
     label: 'Search groups',
     placeholder: 'Search groups by name',
     empty: 'No group found.',

@@ -51,6 +51,7 @@ import { AgentRunConflictError } from '@/lib/database';
 import type { DatabaseProvider, IAgentRun } from '@/lib/database';
 import {
   AGENT_RUN_CALLBACK_MAX_ATTEMPTS,
+  agentRunCeilingMs,
   agentRunRetainedUntil,
   dispatchDeferredRuns,
   fireAgentRunCallback,
@@ -64,12 +65,50 @@ import {
   type AgentRunLimits,
 } from './agentRunService';
 import type { ResolvedRemindersConfig } from './agentRemindersConfig';
+import {
+  afterReminderOccurrenceExpired,
+  afterReminderOccurrenceStarted,
+  applyReminderSeriesGate,
+  confirmPromotedReminderOccurrence,
+  dropReminderOccurrence,
+  foldReminderSeriesBeforeRetention,
+  reminderPromotionOptions,
+  reminderSeriesGate,
+  sweepReminderSeries,
+} from './agentReminderSeries';
 import { cleanupWebhookDeliveries, sweepDueWebhookDeliveries } from '@/lib/services/webhooks/webhookService';
 import { sweepExpiredPendingActions } from './agentActionResolution';
 import { isServiceEnabled } from '@/lib/services/availability/serviceAvailability';
 import { cleanupExpiredSessionFiles } from './sessionFiles';
+import { tenantPlanCaps } from '@/lib/retention/planCaps';
+import { dispatchRoomInboxSoon, isRoomInboxRun, releaseRoomInboxForRun } from '@/enterprise/agent-rooms';
 
 const logger = createLogger('agent-run:reconcile');
+
+/**
+ * A run lost with its node is ended here, so the end of its turn never says the room's waiting messages may go on:
+ * this does. What a follow-up run of the room took goes back to the room, which tries those again with its next
+ * message or turn end, not at once (they may be what stopped the node); else what waits gets its run. Never throws.
+ */
+async function freeRoomOfLostRun(db: DatabaseProvider, tenantDbName: string, tenantId: string, run: IAgentRun): Promise<void> {
+  const returned = isRoomInboxRun(run)
+    ? await releaseRoomInboxForRun(db, {
+      tenantDbName,
+      tenantId,
+      conversationId: run.conversationId,
+      runId: String(run._id),
+      status: 'failed',
+      errorReason: 'worker_lost',
+    }).catch((error) => {
+      logger.warn('Could not give back the room messages of a lost run', {
+        runId: String(run._id),
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return 0;
+    })
+    : 0;
+  if (returned === 0) dispatchRoomInboxSoon(tenantDbName, run.conversationId);
+}
 
 const CHECK_INTERVAL_MS = 30_000;
 const SCHEDULER_LOCK_KEY = 'scheduler:agent-run-reconciler';
@@ -77,6 +116,8 @@ const SCHEDULER_LOCK_TTL_SECONDS = 5 * 60;
 
 const ORPHANED_RUNNING_MESSAGE =
   'Agent run orphaned by a worker that stopped sending heartbeats before it finished (crash, OOM, or redeploy).';
+const LOST_SYNC_TURN_MESSAGE =
+  'Agent turn lost: the server answering it stopped before it finished (crash, OOM, or redeploy).';
 
 let schedulerTimer: ReturnType<typeof setInterval> | null = null;
 let running = false;
@@ -93,6 +134,8 @@ const EXPIRED_RUN_MESSAGE = 'The run did not start in time (it waited longer tha
 interface SweepResult {
   tenantsScanned: number;
   failedRunningRuns: number;
+  /** Durable runs: orphaned runs queued to continue on another node. */
+  recoveredRuns: number;
   deletedSyncRuns: number;
   requeuedRuns: number;
   /** Scheduled runs that came due and were queued. */
@@ -111,7 +154,7 @@ interface SweepResult {
 }
 
 const EMPTY_SWEEP: SweepResult = {
-  tenantsScanned: 0, failedRunningRuns: 0, deletedSyncRuns: 0, requeuedRuns: 0, promotedRuns: 0, expiredRuns: 0,
+  tenantsScanned: 0, failedRunningRuns: 0, recoveredRuns: 0, deletedSyncRuns: 0, requeuedRuns: 0, promotedRuns: 0, expiredRuns: 0,
   dispatchedDeferredRuns: 0, retentionDeleted: 0, expiredActions: 0, requeuedWebhookDeliveries: 0, redeliveredCallbacks: 0,
 };
 
@@ -143,15 +186,29 @@ async function reminderGate(
   db: DatabaseProvider,
   run: IAgentRun,
   settingsFor: (run: IAgentRun) => Promise<ResolvedRemindersConfig | null>,
-): Promise<'go' | 'wait' | { cancel: string }> {
+): Promise<'go' | 'wait' | { cancel: string; drop: 'busy' | 'session_gone' }> {
   const conversation = await db.findAgentConversationById(run.conversationId);
-  if (!conversation || conversation.projectId !== run.projectId) return { cancel: 'the session no longer exists' };
+  if (!conversation || conversation.projectId !== run.projectId) return { cancel: 'the session no longer exists', drop: 'session_gone' };
   if (conversation.runtimeStatus !== 'requires_action' && conversation.runtimeStatus !== 'budget_paused') return 'go';
   const settings = await settingsFor(run);
-  return settings?.whenBusy === 'skip' ? { cancel: 'the session was waiting on a person or its budget' } : 'wait';
+  return settings?.whenBusy === 'skip' ? { cancel: 'the session was waiting on a person or its budget', drop: 'busy' } : 'wait';
 }
 
-async function cancelDueReminder(db: DatabaseProvider, run: IAgentRun, why: string): Promise<void> {
+/**
+ * Drops a due reminder. The occurrence of a repeating one is the series' to drop (agentReminderSeries.ts): a busy
+ * session skips it and the series goes on, a session that is gone ends the series, the series first.
+ */
+async function cancelDueReminder(
+  db: DatabaseProvider,
+  run: IAgentRun,
+  why: string,
+  drop: 'busy' | 'session_gone',
+  licenseType?: string,
+): Promise<void> {
+  if (await dropReminderOccurrence(db, run, drop, licenseType ? { licenseType } : {})) {
+    logger.info('Due reminder occurrence dropped', { runId: String(run._id), agentKey: run.agentKey, why });
+    return;
+  }
   const canceled = await db.requestAgentRunCancel(String(run._id), run.tenantId, run.projectId);
   if (canceled?.status !== 'canceled') return;
   logger.info('Due reminder dropped', { runId: String(run._id), agentKey: run.agentKey, why });
@@ -201,6 +258,7 @@ async function sweepStaleRunningAgentRuns(options: { requeueAllQueued?: boolean 
 
   let tenantsScanned = 0;
   let failedRunningRuns = 0;
+  let recoveredRuns = 0;
   let deletedSyncRuns = 0;
   let requeuedRuns = 0;
   let promotedRuns = 0;
@@ -228,9 +286,47 @@ async function sweepStaleRunningAgentRuns(options: { requeueAllQueued?: boolean 
             // it is past its own ceiling: a live long sync turn has a stale
             // heartbeat too (sync rows never heartbeat).
             if (!isAbandonedSyncReservation(run, now)) continue;
+            // Its turn went with its node and never wrote its end: whoever follows the session (a room's
+            // people) is told it ended, as for a lost run. Done while the reservation still holds the
+            // conversation, so no newer turn can have marked it running yet; a session that no longer
+            // reads `running` (the turn did end, only its slot was left behind) is not touched.
+            await recordRunEndedInEvents(tenantDb, run, { reason: 'worker_lost', message: LOST_SYNC_TURN_MESSAGE });
             const deleted = await tenantDb.deleteAgentRun(runId);
-            if (deleted) deletedSyncRuns += 1;
+            if (deleted) {
+              deletedSyncRuns += 1;
+              // Messages written into a room while this turn held it: their run would have started at its end.
+              dispatchRoomInboxSoon(tenant.dbName, run.conversationId);
+            }
             continue;
+          }
+
+          // Durable runs: the turn goes on on another node, from its checkpoint (or from the
+          // start when it never reached a side effect) — up to AGENT_RUN_MAX_RECOVERIES times,
+          // so a run that kills every node it lands on does not take them all down. Only a run
+          // whose execution checkpointed: for any other (an inline turn, a node without durable
+          // runs) no checkpoint does not mean no side effect, so it ends worker_lost as before.
+          if (cfg.agent.durableRuns && run.durable === true && (run.recoveryCount ?? 0) < cfg.agent.runMaxRecoveries) {
+            // The turn's ceiling stays where it was when the turn started (or was first recovered).
+            const startedAtMs = run.startedAt ? new Date(run.startedAt).getTime() : Date.now();
+            const deadlineAt = run.recoveryDeadlineAt ?? new Date(startedAtMs + agentRunCeilingMs(run));
+            const requeued = await tenantDb.requeueAgentRunForRecovery(
+              runId, tenantId, { staleBefore }, { reason: 'orphaned', deadlineAt },
+            );
+            if (requeued) {
+              recoveredRuns += 1;
+              logger.info('Orphaned agent run queued to continue on another node', {
+                runId,
+                recoveryCount: requeued.recoveryCount,
+              });
+              await publishAgentRunJob(requeued).catch((error) => {
+                // Still queued: the requeue sweep below publishes it again.
+                logger.warn('Could not publish a recovered agent run', {
+                  runId,
+                  error: error instanceof Error ? error.message : String(error),
+                });
+              });
+              continue;
+            }
           }
 
           const completedAt = new Date();
@@ -245,6 +341,8 @@ async function sweepStaleRunningAgentRuns(options: { requeueAllQueued?: boolean 
           });
           if (finalized) {
             failedRunningRuns += 1;
+            // A checkpoint is only kept for a run that can still go on.
+            await tenantDb.deleteAgentRunCheckpoint(runId, tenantId).catch(() => undefined);
             await fireAgentRunCallback(finalized, 'failed', { errorReason: 'worker_lost' }).catch((error) => {
               logger.warn('Failed to deliver worker_lost callback', {
                 runId,
@@ -253,6 +351,7 @@ async function sweepStaleRunningAgentRuns(options: { requeueAllQueued?: boolean 
             });
             // The worker is gone and will not write its turn's end: the log gets one, so a follower is not left waiting.
             await recordRunEndedInEvents(tenantDb, finalized, { reason: 'worker_lost', message: ORPHANED_RUNNING_MESSAGE });
+            await freeRoomOfLostRun(tenantDb, tenant.dbName, tenantId, finalized);
           }
         }
 
@@ -293,28 +392,43 @@ async function sweepStaleRunningAgentRuns(options: { requeueAllQueued?: boolean 
           }
           return settings;
         };
+        const licenseType = tenant.licenseType ?? undefined;
         for (const run of due) {
           const runId = String(run._id);
           let skipWhenBusy = false;
           try {
             if (run.channel === 'reminder') {
+              // A repeating reminder's occurrence starts only as the current one of an active series with no change in
+              // progress; its series may also have ended, paused on failures or hit its monthly cap.
+              const series = await reminderSeriesGate(tenantDb, run, await reminderSettingsFor(run));
+              if (series === 'wait') continue;
+              if (series !== 'go') {
+                await applyReminderSeriesGate(tenantDb, run, series, licenseType ? { licenseType } : {});
+                continue;
+              }
               const gate = await reminderGate(tenantDb, run, reminderSettingsFor);
               if (gate === 'wait') continue;
               if (gate !== 'go') {
-                await cancelDueReminder(tenantDb, run, gate.cancel);
+                await cancelDueReminder(tenantDb, run, gate.cancel, gate.drop, licenseType);
                 continue;
               }
               skipWhenBusy = (await reminderSettingsFor(run))?.whenBusy === 'skip';
             }
             if (run.runClass !== 'deferred' && await promotionOverCap(tenantDb, run, limitsFor)) continue;
-            const promoted = await tenantDb.promoteScheduledAgentRun(runId, tenantId);
+            const promoted = await tenantDb.promoteScheduledAgentRun(runId, tenantId, reminderPromotionOptions(run, new Date()));
             if (!promoted) continue;
             promotedRuns += 1;
+            // Its publication is committed on the series row (a compare-and-set on a read made after the promotion):
+            // paused or stopped before that commit, it is canceled here, never published. When the series cannot be
+            // read, or a change of it is half-way, it is held (queued, unpublished): the requeue sweep asks again.
+            if (promoted.channel === 'reminder' && (await confirmPromotedReminderOccurrence(tenantDb, promoted, licenseType ? { licenseType } : {})) !== 'publish') continue;
             if (promoted.runClass !== 'deferred') await publishAgentRunJob(promoted);
+            // The occurrence that started schedules the next one of its series.
+            if (promoted.channel === 'reminder') await afterReminderOccurrenceStarted(tenantDb, promoted, licenseType ? { licenseType } : {});
           } catch (error) {
             // Another run holds the conversation: stays scheduled, tried again next tick (a reminder set to skip a busy session is dropped).
             if (error instanceof AgentRunConflictError) {
-              if (skipWhenBusy) await cancelDueReminder(tenantDb, run, 'another run was active in the session').catch(() => undefined);
+              if (skipWhenBusy) await cancelDueReminder(tenantDb, run, 'another run was active in the session', 'busy', licenseType).catch(() => undefined);
               continue;
             }
             logger.warn('Failed to promote a scheduled agent run', {
@@ -333,6 +447,8 @@ async function sweepStaleRunningAgentRuns(options: { requeueAllQueued?: boolean 
           const finalized = await tenantDb.expireWaitingAgentRun(String(run._id), tenantId, EXPIRED_RUN_MESSAGE, agentRunRetainedUntil());
           if (!finalized) continue;
           expiredRuns += 1;
+          // An occurrence of a repeating reminder that waited too long: the series goes on at its next slot.
+          if (finalized.channel === 'reminder') await afterReminderOccurrenceExpired(tenantDb, finalized, licenseType ? { licenseType } : {});
           await fireAgentRunCallback(finalized, 'failed', { errorReason: 'expired', message: EXPIRED_RUN_MESSAGE }).catch((error) => {
             logger.warn('Failed to deliver expired callback', {
               runId: String(run._id),
@@ -341,13 +457,24 @@ async function sweepStaleRunningAgentRuns(options: { requeueAllQueued?: boolean 
           });
         }
 
+        // Repeating reminders: hand-overs a stopped process left half-way are taken over, and series past retention
+        // removed (agentReminderSeries.ts). While agents are off nothing new is made.
+        await sweepReminderSeries(tenantDb, tenantId, { ...(licenseType ? { licenseType } : {}), now: new Date(now), recover: agentsOn });
+
         const queued = await tenantDb.listQueuedAgentRuns(tenantId, { createdBefore: requeueBefore, limit: REQUEUE_BATCH });
         for (const run of queued) {
           // Published within the last requeue window: its job may still be waiting (at boot every run goes again).
           if (requeueBefore && run.lastPublishedAt && new Date(run.lastPublishedAt).getTime() > requeueBefore.getTime()) continue;
           try {
+            // An occurrence of a repeating reminder that was not let through (held by its check, or promoted by a process
+            // that stopped before its check) is published only once its check commits the publication on the series
+            // row. One let through already (published, or its publication committed) is only its job again.
+            const occurrence = run.channel === 'reminder' && !run.startedAt;
+            if (occurrence && (await confirmPromotedReminderOccurrence(tenantDb, run, licenseType ? { licenseType } : {})) !== 'publish') continue;
             await publishAgentRunJob(run, { republish: true });
             requeuedRuns += 1;
+            // Its series moves on (nothing happens when it did already).
+            if (occurrence) await afterReminderOccurrenceStarted(tenantDb, run, licenseType ? { licenseType } : {});
           } catch (error) {
             logger.warn('Failed to republish a queued agent run', {
               runId: String(run._id),
@@ -395,8 +522,14 @@ async function sweepStaleRunningAgentRuns(options: { requeueAllQueued?: boolean 
         expiredActions += timedOut.expired + timedOut.denied;
 
         if (doRetention) {
-          const { deletedCount } = await tenantDb.cleanupAgentRunRetention({ olderThan: new Date(now), batchSize: 1000 });
-          retentionDeleted += deletedCount;
+          // Repeating reminders read the outcome and the start of their last occurrence: folded into the series rows
+          // first. When that is not complete this pass, runs wait for the next one (never removed under a series).
+          if (await foldReminderSeriesBeforeRetention(tenantDb, tenantId)) {
+            const { deletedCount } = await tenantDb.cleanupAgentRunRetention({ olderThan: new Date(now), batchSize: 1000 });
+            retentionDeleted += deletedCount;
+          } else {
+            logger.warn('Agent run retention postponed: reminder series not folded yet', { tenantId });
+          }
           // The session event log keeps its own, separate retention (each row
           // carries the `expiresAt` it was written with). Mongo also has a TTL
           // index; SQLite has only this sweep.
@@ -406,8 +539,18 @@ async function sweepStaleRunningAgentRuns(options: { requeueAllQueued?: boolean 
           // Incoming webhook delivery logs: each row carries its own expiresAt (7 days).
           retentionDeleted += (await tenantDb.cleanupAgentTriggerDeliveryRetention({ olderThan: new Date(now), batchSize: 1000 })).deletedCount;
           // Files attached to sessions live as long as the agent's `attachments.retentionDays`
-          // (stamped on each file as `expiresAt` when it was uploaded).
-          retentionDeleted += await cleanupExpiredSessionFiles(tenantDb, tenant.dbName!, new Date(now));
+          // (stamped on each file as `expiresAt` when it was uploaded), and no longer than the
+          // retention cap in force over it (`jobs`; a new or lower cap waits out its grace first).
+          const capDays = await tenantPlanCaps(tenantDb, tenantId, { now: new Date(now) })
+            .then((caps) => caps.entity.inForce.jobs)
+            .catch((error) => {
+              logger.warn('Retention caps could not be read; session files keep their own expiry', {
+                tenantDbName: tenant.dbName,
+                error: error instanceof Error ? error.message : String(error),
+              });
+              return undefined;
+            });
+          retentionDeleted += await cleanupExpiredSessionFiles(tenantDb, tenant.dbName!, new Date(now), { capDays });
           // Exactly-once claims (trigger fires, crawler slots) only matter until they expire.
           retentionDeleted += await tenantDb.cleanupSchedulerClaims(new Date(now)).catch((error) => {
             logger.warn('Scheduler claim cleanup failed', {
@@ -428,7 +571,7 @@ async function sweepStaleRunningAgentRuns(options: { requeueAllQueued?: boolean 
   }
 
   return {
-    tenantsScanned, failedRunningRuns, deletedSyncRuns, requeuedRuns, promotedRuns, expiredRuns, dispatchedDeferredRuns,
+    tenantsScanned, failedRunningRuns, recoveredRuns, deletedSyncRuns, requeuedRuns, promotedRuns, expiredRuns, dispatchedDeferredRuns,
     retentionDeleted, expiredActions, requeuedWebhookDeliveries, redeliveredCallbacks,
   };
 }

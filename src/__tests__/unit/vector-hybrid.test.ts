@@ -13,7 +13,8 @@
  * siblings shows up here rather than in production.
  */
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, afterAll, beforeAll, beforeEach } from 'vitest';
+import { ONPREM, restoreDeployment, useDeployment } from '../helpers/providerNetworks';
 
 const esSearch = vi.fn();
 const esBulk = vi.fn().mockResolvedValue({ errors: false });
@@ -64,6 +65,7 @@ const mongoFindOne = vi.fn().mockResolvedValue(null);
 
 vi.mock('mongodb', () => ({
   MongoClient: class MongoClient {
+    options = { hosts: [] };
     async connect() {
       return this;
     }
@@ -98,6 +100,10 @@ import { ElasticsearchVectorProviderContract } from '@/lib/providers/contracts/e
 import { AzureAiSearchVectorProviderContract } from '@/lib/providers/contracts/azureAiSearchVector.contract';
 import { PostgresVectorProviderContract } from '@/lib/providers/contracts/postgresVector.contract';
 import { MongoDbVectorProviderContract } from '@/lib/providers/contracts/mongodbVector.contract';
+
+// The servers here are made up: no network policy, so none is looked up (see vector-endpoint-policy.test.ts for it).
+beforeAll(() => useDeployment(ONPREM));
+afterAll(restoreDeployment);
 
 /** The RRF score of a document that tops both channels — the scale's ceiling. */
 const RRF_BEST = 2 / (DEFAULT_RRF_K + 1);

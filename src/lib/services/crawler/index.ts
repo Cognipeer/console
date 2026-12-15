@@ -22,7 +22,7 @@ export {
 export { buildWebFetchAgentTools } from './agentTools';
 export { crawlerHasCredentials, crawlerHasHostScope } from './singlePage';
 export { startCrawlerQueueConsumer } from './crawlerConsumer';
-export { reconcileOrphanedCrawlJobs } from './crawlerJobReconciler';
+export { reconcileOrphanedCrawlJobs, startCrawlJobReconciler } from './crawlerJobReconciler';
 export {
   startCrawlerScheduler,
   stopCrawlerScheduler,

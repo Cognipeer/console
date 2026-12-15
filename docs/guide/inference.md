@@ -268,7 +268,9 @@ Models are configured in the dashboard with:
 
 | Status | Meaning |
 |--------|---------|
-| 400 | Missing model key or invalid request body |
+| 400 | Missing model key, invalid request body, or a model of another category (for example an embedding model on `/chat/completions`) |
 | 401 | Invalid or missing API token |
+| 404 | The project has no model with this key (`model_not_found`) |
 | 429 | Quota, rate limit, or budget exceeded |
-| 500 | Provider/internal error (includes unresolved model, category mismatch, and circuit-breaker-open) |
+| 500 | Provider/internal error |
+| 503 | The provider cannot be reached, or its circuit breaker is open |

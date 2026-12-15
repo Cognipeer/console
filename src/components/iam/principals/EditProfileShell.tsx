@@ -25,6 +25,11 @@ export interface ProfileTarget {
   /** Name and email live in a directory (LDAP, SSO): read-only here. */
   managed: boolean;
   provider: string | null;
+  /** Cost allocation (spend showback); empty = not set. */
+  department: string;
+  costCenter: string;
+  /** Which of the two the directory fills at every sign-in: read-only here. */
+  lockedAttributes: readonly string[];
 }
 
 interface EditProfileShellProps {
@@ -36,17 +41,26 @@ interface EditProfileShellProps {
 }
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const MAX_ATTRIBUTE_LENGTH = 120;
 
-/** The fields of a profile form that differ from the stored ones (only these are sent). */
-export function profilePatch(
-  stored: { name: string; email: string },
-  draft: { name: string; email: string },
-): { name?: string; email?: string } {
-  const patch: { name?: string; email?: string } = {};
+type ProfileFields = { name: string; email: string; department?: string; costCenter?: string };
+type ProfilePatch = { name?: string; email?: string; department?: string | null; costCenter?: string | null };
+
+/**
+ * The fields of a profile form that differ from the stored ones (only these are sent). An allocation attribute emptied
+ * by the user is sent as `null`, which clears it; one the form does not carry (`undefined`) is never sent.
+ */
+export function profilePatch(stored: ProfileFields, draft: ProfileFields): ProfilePatch {
+  const patch: ProfilePatch = {};
   const name = draft.name.trim();
   const email = draft.email.trim();
   if (name !== stored.name) patch.name = name;
   if (email !== stored.email) patch.email = email;
+  for (const field of ['department', 'costCenter'] as const) {
+    if (draft[field] === undefined) continue;
+    const value = draft[field].trim();
+    if (value !== (stored[field] ?? '')) patch[field] = value === '' ? null : value;
+  }
   return patch;
 }
 
@@ -56,6 +70,8 @@ export default function EditProfileShell({ open, person, onClose, onSaved }: Edi
   const tCommon = useTranslations('common');
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
+  const [department, setDepartment] = useState('');
+  const [costCenter, setCostCenter] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<unknown>(null);
 
@@ -64,16 +80,27 @@ export default function EditProfileShell({ open, person, onClose, onSaved }: Edi
     if (!person) return;
     setName(person.name);
     setEmail(person.email);
+    setDepartment(person.department);
+    setCostCenter(person.costCenter);
     setError(null);
     setSaving(false);
     // Re-seed only when another person is opened.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [personId, open]);
 
-  const patch = useMemo(
-    () => (person ? profilePatch(person, { name, email }) : {}),
-    [person, name, email],
-  );
+  const departmentLocked = person?.lockedAttributes.includes('department') === true;
+  const costCenterLocked = person?.lockedAttributes.includes('costCenter') === true;
+  const patch = useMemo(() => {
+    if (!person) return {};
+    // (a managed name or email is read-only: only the attributes the directory does not fill can be sent)
+    const draft = {
+      name: person.managed ? person.name : name,
+      email: person.managed ? person.email : email,
+      ...(departmentLocked ? {} : { department }),
+      ...(costCenterLocked ? {} : { costCenter }),
+    };
+    return profilePatch(person, draft);
+  }, [person, name, email, department, costCenter, departmentLocked, costCenterLocked]);
   const changed = Object.keys(patch);
 
   if (!person) return null;
@@ -83,7 +110,9 @@ export default function EditProfileShell({ open, person, onClose, onSaved }: Edi
   const emailValid = person.canLogin
     ? EMAIL_PATTERN.test(trimmedEmail)
     : trimmedEmail === '' || EMAIL_PATTERN.test(trimmedEmail);
-  const canSave = !person.managed && changed.length > 0 && nameValid && emailValid && !saving;
+  const attributesValid = department.trim().length <= MAX_ATTRIBUTE_LENGTH && costCenter.trim().length <= MAX_ATTRIBUTE_LENGTH;
+  // A directory account keeps its name and email in the directory, but its attributes the directory does not fill are saved here.
+  const canSave = (person.managed || (nameValid && emailValid)) && changed.length > 0 && attributesValid && !saving;
   const emailTaken = error instanceof DirectoryApiError && error.code === 'email_taken';
 
   const save = async () => {
@@ -106,6 +135,8 @@ export default function EditProfileShell({ open, person, onClose, onSaved }: Edi
     <SummaryGroup title={t('profile.summary')}>
       <SummaryKV label={t('profile.name')} value={name.trim() || <span className="ds-faint">—</span>} />
       <SummaryKV label={t('profile.email')} value={trimmedEmail || <span className="ds-faint">—</span>} />
+      <SummaryKV label={t('profile.department')} value={department.trim() || <span className="ds-faint">—</span>} />
+      <SummaryKV label={t('profile.costCenter')} value={costCenter.trim() || <span className="ds-faint">—</span>} />
       <SummaryKV
         label={t('profile.changes')}
         value={changed.length === 0 ? t('profile.noChanges') : changed.map((c) => t(`profile.${c}`)).join(', ')}
@@ -130,8 +161,8 @@ export default function EditProfileShell({ open, person, onClose, onSaved }: Edi
       }}
       secondaryAction={{ label: t('common.cancel'), onClick: onClose, disabled: saving }}
     >
-      {person.managed ? <ManagedBanner provider={person.provider} /> : null}
-      <FormSection number={1} title={t('profile.section')} description={t('profile.sectionHint')} done={nameValid && emailValid}>
+      {person.managed ? <ManagedBanner provider={person.provider} fields={person.lockedAttributes.length > 0 ? t('managed.attributesHint') : undefined} /> : null}
+      <FormSection number={1} title={t('profile.section')} description={t('profile.sectionHint')} done={person.managed || (nameValid && emailValid)}>
         <FormRow cols={2}>
           {person.managed ? (
             <LockedField label={t('profile.name')} value={person.name} provider={person.provider} />
@@ -162,6 +193,34 @@ export default function EditProfileShell({ open, person, onClose, onSaved }: Edi
                       ? t('profile.emailInvalid')
                       : undefined
                 }
+              />
+            </FormField>
+          )}
+        </FormRow>
+      </FormSection>
+      <FormSection number={2} title={t('profile.allocationSection')} description={t('profile.allocationHint')} done={attributesValid}>
+        <FormRow cols={2}>
+          {departmentLocked ? (
+            <LockedField label={t('profile.department')} value={person.department} provider={person.provider} />
+          ) : (
+            <FormField label={t('profile.department')} optional>
+              <TextInput
+                value={department}
+                onChange={(e) => setDepartment(e.currentTarget.value)}
+                error={department.trim().length > MAX_ATTRIBUTE_LENGTH ? t('profile.attributeInvalid') : undefined}
+                data-testid="profile-department"
+              />
+            </FormField>
+          )}
+          {costCenterLocked ? (
+            <LockedField label={t('profile.costCenter')} value={person.costCenter} provider={person.provider} />
+          ) : (
+            <FormField label={t('profile.costCenter')} optional>
+              <TextInput
+                value={costCenter}
+                onChange={(e) => setCostCenter(e.currentTarget.value)}
+                error={costCenter.trim().length > MAX_ATTRIBUTE_LENGTH ? t('profile.attributeInvalid') : undefined}
+                data-testid="profile-cost-center"
               />
             </FormField>
           )}

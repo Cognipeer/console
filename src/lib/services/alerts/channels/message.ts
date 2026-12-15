@@ -73,7 +73,7 @@ export function buildNotificationMessage(n: AlertNotification): ChannelMessage {
     summary: describeBreach(n),
     severity: n.kind === 'resolved' ? 'ok' : n.severity,
     fields,
-    ...(url ? { url, urlLabel: n.incidentUrl ? 'View incident' : 'Open in Cognipeer Console' } : {}),
-    footer: [n.companyName, 'Cognipeer Console'].filter(Boolean).join(' · '),
+    ...(url ? { url, urlLabel: n.incidentUrl ? 'View incident' : 'Open in Cognipeer' } : {}),
+    footer: [n.companyName, 'Cognipeer'].filter(Boolean).join(' · '),
   };
 }

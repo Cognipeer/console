@@ -20,7 +20,7 @@ import {
 } from '@mantine/core';
 import { IconPlus, IconTrash } from '@tabler/icons-react';
 import { useTranslations } from '@/lib/i18n';
-import type { CategoryCatalogEntry, PiiAction, PiiEngine } from '@/lib/services/pii/types';
+import type { CategoryCatalogEntry, PiiEngine } from '@/lib/services/pii/types';
 
 const SUPPORTED_LANGUAGES = ['global', 'en', 'tr', 'de'] as const;
 
@@ -53,14 +53,13 @@ interface Props {
   onCustomPatternsChange: (next: PiiCustomPatternForm[]) => void;
   languages: string[];
   onLanguagesChange: (next: string[]) => void;
-  defaultAction: PiiAction;
-  onDefaultActionChange: (next: PiiAction) => void;
   /** Which detector runs this policy's scan. Changing it is the caller's cue
-   *  to reset `categories` to the new engine's own defaults and reload
-   *  `catalog` — see `PiiEngine`'s own doc comment for why the two engines
-   *  don't share a category vocabulary. */
+   *  to merge `categories` into the new engine's catalog (see
+   *  `mergeCategoriesForEngine`) and reload `catalog`. */
   engine: PiiEngine;
   onEngineChange: (next: PiiEngine) => void;
+  /** Only policies stored on the legacy regex engine get the engine control. */
+  showEngineSelect: boolean;
   /** Loaded category catalog from /api/pii/categories — already scoped to `engine`. */
   catalog: CategoryCatalogEntry[];
   /** `detection.minConfidence` (0 = no filtering) — applies to both engines. */
@@ -88,7 +87,6 @@ function isValidRegex(source: string, flags?: string): boolean {
 
 export default function PiiPolicyEditor(props: Props) {
   const t = useTranslations('pii');
-  const tAct = useTranslations('pii.actions');
   const tEngine = useTranslations('pii.engines');
   const tLang = useTranslations('pii.languages');
   const tSev = useTranslations('pii.severity');
@@ -140,30 +138,19 @@ export default function PiiPolicyEditor(props: Props) {
       {/* Engine + Default action + Languages */}
       <Paper p="md" withBorder radius="sm">
         <Group grow align="flex-start">
-          <Select
-            label={t('detail.basics.engine')}
-            description={t('detail.basics.engineHelper')}
-            value={props.engine}
-            onChange={(v) => v && props.onEngineChange(v as Props['engine'])}
-            data={[
-              { value: 'regex', label: tEngine('regex') },
-              { value: 'cognipeer', label: tEngine('cognipeer') },
-            ]}
-            allowDeselect={false}
-          />
-          <Select
-            label={t('detail.basics.defaultAction')}
-            value={props.defaultAction}
-            onChange={(v) => v && props.onDefaultActionChange(v as Props['defaultAction'])}
-            data={[
-              { value: 'detect', label: tAct('detect') },
-              { value: 'redact', label: tAct('redact') },
-              { value: 'mask', label: tAct('mask') },
-              { value: 'tokenize', label: tAct('tokenize') },
-              { value: 'block', label: tAct('block') },
-            ]}
-            allowDeselect={false}
-          />
+          {props.showEngineSelect ? (
+            <Select
+              label={t('detail.basics.engine')}
+              description={t('detail.basics.engineHelper')}
+              value={props.engine}
+              onChange={(v) => v && props.onEngineChange(v as Props['engine'])}
+              data={[
+                { value: 'cognipeer', label: tEngine('cognipeer') },
+                { value: 'regex', label: tEngine('regex') },
+              ]}
+              allowDeselect={false}
+            />
+          ) : null}
           <MultiSelect
             label={t('detail.basics.languages')}
             description={t('detail.basics.languagesHelper')}

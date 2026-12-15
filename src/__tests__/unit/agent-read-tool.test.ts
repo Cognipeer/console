@@ -25,7 +25,7 @@ vi.mock('@/lib/services/agents/sessionFiles', () => ({
   }),
 }));
 
-import { buildReadTool, readToolDefinition, READ_TOOL } from '@/lib/services/agents/readTool';
+import { buildReadTool, readToolDefinition, READ_TOOL, type ReadToolDeps } from '@/lib/services/agents/readTool';
 import { createToolMediaStore, adaptToolResult } from '@/lib/services/agents/toolMedia';
 import { isToolOutput, type ToolContentBlock, type ToolOutput } from '@/lib/services/tools/toolOutput';
 
@@ -206,7 +206,7 @@ function fakeSandbox(options: FakeOptions = {}) {
 
 type Fake = ReturnType<typeof fakeSandbox>;
 
-function build(fake: Fake | null, extra: { session?: boolean; maxImageBytes?: number; modelTakesImages?: boolean; media?: ReturnType<typeof createToolMediaStore> | false } = {}) {
+function build(fake: Fake | null, extra: { session?: boolean; maxImageBytes?: number; modelTakesImages?: boolean; media?: ReturnType<typeof createToolMediaStore> | false } & Pick<ReadToolDeps, 'describe' | 'describeRefusal'> = {}) {
   const store = extra.media || createToolMediaStore();
   const tool = buildReadTool({
     createToolFn: createTool,
@@ -226,6 +226,8 @@ function build(fake: Fake | null, extra: { session?: boolean; maxImageBytes?: nu
     ...(extra.session ? { session: { scope: { tenantDbName: 't', tenantId: 't', projectId: 'p' }, conversationId: 'conv-1', readPageChars: 20000, ...(extra.maxImageBytes !== undefined ? { maxImageBytes: extra.maxImageBytes } : {}) } } : {}),
     ...(extra.media === false ? {} : { media: { store } }),
     modelTakesImages: extra.modelTakesImages ?? true,
+    describe: extra.describe,
+    describeRefusal: extra.describeRefusal,
   });
   const read = async (args: Record<string, unknown>): Promise<ToolOutput> => {
     const result = await (tool as unknown as { invoke: (a: Record<string, unknown>) => Promise<unknown> }).invoke(args);
@@ -912,6 +914,41 @@ describe('session files (fileId)', () => {
       ocrRecord('p5', 'blank.tiff', 'image/tiff');
       sessionFiles.texts.set('p5', '');
       expect(textOf(await build(null, { session: true }).read({ fileId: 'p5' }))).toContain('OCR found no text in it.');
+    });
+  });
+
+  describe('a picture that needs approval to be described', () => {
+    const describer = { describe: vi.fn(async () => 'A form.') };
+    const blind = { modelTakesImages: false, describe: describer, describeRefusal: vi.fn(() => 'needs_approval' as const) };
+    const allText = (output: ToolOutput) => output.content.map((block) => (block.type === 'text' ? block.text : block.type)).join('\n');
+
+    it('of the conversation names the call that asks for it', async () => {
+      record('form', 'form.png', 'image/png');
+      const out = await build(null, { session: true, ...blind }).read({ fileId: 'form' });
+      expect(blind.describeRefusal).toHaveBeenCalledWith('form');
+      expect(allText(out)).toContain('call describe_image with fileId "form"');
+      expect(describer.describe).not.toHaveBeenCalled();
+    });
+
+    it('is read as its text when OCR found some', async () => {
+      sessionFiles.records.set('ocr', { _id: 'ocr', name: 'form.png', contentType: 'image/png', size: 100, markdownStatus: 'succeeded', markdownKey: 'ocr.md' });
+      sessionFiles.texts.set('ocr', 'Name: Ada');
+      expect(allText(await build(null, { session: true, ...blind }).read({ fileId: 'ocr' }))).toContain('Name: Ada');
+      expect(describer.describe).not.toHaveBeenCalled();
+    });
+
+    it('of the sandbox or of a tool result has no file to ask for', async () => {
+      const fake = fakeSandbox();
+      fake.put('/workspace/shot.png', png(800, 600, 4096));
+      const { read, store } = build(fake, blind);
+      const shown = store.put({ base64: 'QUJD', mediaType: 'image/png', name: 'earlier.png' });
+      for (const args of [{ path: 'shot.png' }, { fileId: shown.id }]) {
+        const out = await read(args);
+        expect(images(out)).toHaveLength(0);
+        expect(allText(out)).toContain('only a file of this conversation can wait for one');
+      }
+      expect(blind.describeRefusal).toHaveBeenCalledWith('tm_');
+      expect(describer.describe).not.toHaveBeenCalled();
     });
   });
 

@@ -5,6 +5,15 @@ import { pollLlamaCppServer } from './llamacppPoller';
 import { sealApiKey, openApiKey } from './apiKeyVault';
 import slugify from 'slugify';
 
+/** True when both URLs parse and share one origin (scheme, host, port). */
+function sameOrigin(a: string | undefined, b: string | undefined): boolean {
+  try {
+    return Boolean(a && b) && new URL(a as string).origin === new URL(b as string).origin;
+  } catch {
+    return false;
+  }
+}
+
 function generateServerKey(name: string): string {
   return slugify(name, { lower: true, strict: true, trim: true }) + '-' + Date.now().toString(36);
 }
@@ -109,6 +118,11 @@ export class InferenceMonitoringService {
       // (also clears any leftover plaintext from a pre-encryption row).
       update.apiKey = null;
       update.apiKeySealed = data.apiKey ? sealApiKey(data.apiKey) : null;
+    } else if (data.baseUrl !== undefined && !sameOrigin(data.baseUrl, server.baseUrl)) {
+      // The stored key was entered for the server it points at: it never follows the
+      // address to another origin. Moving the server elsewhere needs the key again.
+      update.apiKey = null;
+      update.apiKeySealed = null;
     }
     if (data.pollIntervalSeconds !== undefined) update.pollIntervalSeconds = data.pollIntervalSeconds;
     if (data.status !== undefined) update.status = data.status;
@@ -158,7 +172,8 @@ export class InferenceMonitoringService {
       // Update server last polled timestamp
       await db.updateInferenceServer(String(server._id), {
         lastPolledAt: new Date(),
-        lastError: undefined,
+        // A successful poll clears the last error: null clears it on every provider; an undefined field is left as it was.
+        lastError: null as unknown as undefined,
         ...(await pollStatusUpdate(db, tenantId, serverKey, 'active')),
       });
 

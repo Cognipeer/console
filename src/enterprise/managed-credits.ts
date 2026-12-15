@@ -26,8 +26,10 @@
  * `file` and `vector` are storage: never paid with credits (core counts what a tenant stores against its plan storage
  * and never calls `reserve` for them), served by the FIRST live route only (stored data stays on the backend it was
  * written to: there is no failover), and confined to the tenant by core whatever connection the host returns.
+ * `stt` is speech to text, paid by the length of the audio; `tts` is text to speech, paid by the characters sent; `ocr`
+ * is document reading, paid by the pages.
  */
-export type ManagedCallKind = 'chat' | 'embedding' | 'search' | 'file' | 'vector';
+export type ManagedCallKind = 'chat' | 'embedding' | 'stt' | 'tts' | 'ocr' | 'search' | 'file' | 'vector';
 
 /** The parts of a provider record the host needs to decide whether it is managed (core passes the stored record). */
 export interface ManagedProviderRef {
@@ -56,11 +58,18 @@ export interface ManagedRoute {
   settings?: Record<string, unknown>;
   /** Relative share of traffic; default 1. */
   weight?: number;
+  /**
+   * How the upstream counts the prompt in its usage. `exclusive`: its prompt count leaves out the tokens read from and
+   * written to the prompt cache, which come separately (Anthropic-style counts behind an OpenAI-compatible proxy).
+   * Handed to the agent-sdk provider (`usageCounting`), which adds them back once where it reads the usage. Undefined
+   * = the SDK's own rule.
+   */
+  usageCounting?: 'inclusive' | 'exclusive';
 }
 
 export interface ManagedRouteQuery {
   providerKey: string;
-  /** Model key (chat, embedding); undefined for search and storage. */
+  /** Model key (chat, embedding, stt, tts, ocr); undefined for search and storage. */
   modelKey?: string;
   modelId?: string;
   kind: ManagedCallKind;
@@ -85,19 +94,33 @@ export interface ManagedCallInfo {
   requestId: string;
   /**
    * chat: estimated prompt tokens + the output cap the request will be sent with;
-   * embedding: estimated input tokens; search: units (1 basic, 2 advanced).
+   * embedding: estimated input tokens; stt: estimated seconds of audio; tts: characters of the text;
+   * ocr: estimated pages; search: units (1 basic, 2 advanced).
    */
-  estimate: { inputTokens?: number; maxOutputTokens?: number; units?: number };
-  attribution?: { agentKey?: string; runId?: string; route?: string; source?: string };
+  estimate: { inputTokens?: number; maxOutputTokens?: number; units?: number; audioSeconds?: number; characters?: number; pages?: number };
+  attribution?: { agentKey?: string; runId?: string; route?: string; source?: string; userId?: string };
   /** The managed route that will serve the call (operator-side attribution only). */
   routeId?: string;
 }
 
 export interface ManagedUsage {
+  /** The whole prompt: uncached + read from the prompt cache + written to it. */
   inputTokens?: number;
+  /** The whole completion, reasoning included. */
   outputTokens?: number;
+  /** Prompt tokens read from the provider's prompt cache (part of `inputTokens`). */
   cachedInputTokens?: number;
+  /** Prompt tokens written to the provider's prompt cache (part of `inputTokens`; informational). */
+  cachedWriteTokens?: number;
+  /** Reasoning tokens (part of `outputTokens`; informational). */
+  reasoningTokens?: number;
   units?: number;
+  /** stt: seconds of audio transcribed. */
+  audioSeconds?: number;
+  /** tts: characters of the text spoken. */
+  characters?: number;
+  /** ocr: pages read. */
+  pages?: number;
   /** True when the counts are the gateway's own estimate, not the provider's report. */
   estimated?: boolean;
 }
@@ -112,10 +135,10 @@ export interface ManagedCreditQuote {
 /** A managed call to price without reserving anything (see `ManagedCreditsHost.pricer`). */
 export interface ManagedPriceQuery {
   providerKey: string;
-  /** Model key (chat, embedding); undefined for search. */
+  /** Model key (chat, embedding, stt, tts, ocr); undefined for search. */
   modelKey?: string;
   modelId?: string;
-  kind: 'chat' | 'embedding' | 'search';
+  kind: 'chat' | 'embedding' | 'stt' | 'tts' | 'ocr' | 'search';
 }
 
 /** Usage to price: one call's, or the sum of `calls` calls of one model (each priced at their average; default 1). */
@@ -133,6 +156,11 @@ export interface ManagedCreditLease {
   readonly id: string;
   /** chat only: the highest output token limit this call may be sent with; undefined = no clamp. */
   readonly maxOutputTokens?: number;
+  /**
+   * chat only: '5m' = the call may only use the provider's 5-minute prompt cache, so a client's longer cache marks are
+   * sent without their `ttl`. Undefined = the marks go as the client wrote them.
+   */
+  readonly promptCacheTtl?: '5m';
   /**
    * What `usage` will be charged, without booking it: the call's recorded cost (usage row, budgets) is this USD, since
    * a credit-paid model has no token price. Synchronous and pure; null when the credits' USD rate is not known.

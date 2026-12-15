@@ -16,6 +16,10 @@ import { getDatabase } from '@/lib/database';
 import { createLogger } from '@/lib/core/logger';
 import { generateSecurePassword } from '@/lib/services/auth/passwordGenerator';
 import { BCRYPT_ROUNDS } from '@/lib/services/auth/passwordPolicy';
+import { isValidEmailFormat } from '@/lib/utils/emailFormat';
+import { MAX_USER_ATTRIBUTE_LENGTH, USER_ATTRIBUTE_FIELDS, type UserAttributeField } from '@/lib/database/provider/userAttributes';
+import type { IUser } from '@/lib/database';
+import { checkAttributeChange, targetOf, type PolicyActor } from '@/lib/services/users/peoplePolicy';
 
 const logger = createLogger('service:users:csv-import');
 
@@ -33,6 +37,50 @@ export const QUOTA_RECHECK_EVERY = 50;
 export interface CsvUserRow {
   name: string;
   email?: string;
+  /** Only read from a file with a header that names the column; trimmed, at most 120 characters. */
+  department?: string;
+  costCenter?: string;
+}
+
+type CsvColumn = 'name' | 'email' | 'department' | 'costCenter';
+
+/** Header cells that name a column (case-insensitive, whitespace collapsed). */
+const COLUMN_HEADERS: Readonly<Record<string, CsvColumn>> = {
+  name: 'name',
+  email: 'email',
+  department: 'department',
+  cost_center: 'costCenter',
+  'cost centre': 'costCenter',
+  'cost center': 'costCenter',
+  costcenter: 'costCenter',
+};
+
+/**
+ * The columns a header row names, by cell index; null when the row is not such a header. A header-aware read is used only
+ * when the row names a department or cost-centre column next to a name or an email column: any other file keeps the
+ * heuristic reader (which accepts either order and no header at all), so a file that worked before reads the same way.
+ */
+function headerColumns(cells: readonly string[]): Map<number, CsvColumn> | null {
+  const columns = new Map<number, CsvColumn>();
+  const named = new Set<CsvColumn>();
+  cells.forEach((cell, index) => {
+    const column = COLUMN_HEADERS[cell.trim().toLowerCase().replace(/\s+/g, ' ')];
+    if (column && !named.has(column)) {
+      named.add(column);
+      columns.set(index, column);
+    }
+  });
+  const hasAttribute = named.has('department') || named.has('costCenter');
+  const hasIdentity = named.has('name') || named.has('email');
+  return hasAttribute && hasIdentity ? columns : null;
+}
+
+const MAX_ATTRIBUTE_LENGTH = MAX_USER_ATTRIBUTE_LENGTH;
+
+/** A cell of an attribute column: trimmed, cut to the attribute limit (the rule a directory sign-in applies too); empty = not set. */
+function attributeCell(value: string | undefined): string | undefined {
+  const trimmed = (value ?? '').trim().slice(0, MAX_ATTRIBUTE_LENGTH).trim();
+  return trimmed || undefined;
 }
 
 /**
@@ -91,7 +139,6 @@ function sniffDelimiter(line: string): string {
   return best;
 }
 
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 /**
  * Matched WHOLE, never as a prefix. `/^(…|ad|isim)/` looked reasonable and
  * quietly swallowed "Ada Lovelace" and "İsmail Kaya" as header rows.
@@ -149,16 +196,54 @@ export function parseUserCsv(
   const invalid: string[] = [];
   const seen = new Set<string>();
   let delimiter: string | null = null;
+  let columns: Map<number, CsvColumn> | null = null;
 
   for (const rawLine of String(text ?? '').split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line) continue;
     const isFirstLine = delimiter === null;
     if (delimiter === null) delimiter = sniffDelimiter(line);
-    const cells = splitCsvLine(line, delimiter).filter((c) => c.length > 0);
+    const allCells = splitCsvLine(line, delimiter);
+    if (isFirstLine) {
+      columns = headerColumns(allCells);
+      if (columns) continue;
+    }
+
+    if (columns) {
+      // Header-aware: a cell belongs to the column the header named, empty cells included.
+      const byColumn = new Map<CsvColumn, string>();
+      columns.forEach((column, index) => byColumn.set(column, allCells[index] ?? ''));
+      const rowEmail = byColumn.get('email') ?? '';
+      const rowName = byColumn.get('name') ?? '';
+      if (!rowEmail && !rowName) continue;
+      if (rowEmail && !isValidEmailFormat(rowEmail)) { invalid.push(line); continue; }
+      const columnName = rowName || (rowEmail ? rowEmail.split('@')[0] : '');
+      if (!columnName || !NAME_RE.test(columnName)) { invalid.push(line); continue; }
+      const columnKey = rowEmail ? rowEmail.toLowerCase() : `name:${columnName.toLowerCase()}`;
+      if (seen.has(columnKey)) continue;
+      seen.add(columnKey);
+      if (rows.length >= maxRows) {
+        throw new CsvImportError(
+          `The file has more than ${maxRows} usable rows — split it and import in batches`,
+          400,
+          { maxRows },
+        );
+      }
+      const department = attributeCell(byColumn.get('department'));
+      const costCenter = attributeCell(byColumn.get('costCenter'));
+      rows.push({
+        name: columnName,
+        email: rowEmail || undefined,
+        ...(department ? { department } : {}),
+        ...(costCenter ? { costCenter } : {}),
+      });
+      continue;
+    }
+
+    const cells = allCells.filter((c) => c.length > 0);
     if (cells.length === 0) continue;
 
-    const email = cells.find((c) => EMAIL_RE.test(c));
+    const email = cells.find((c) => isValidEmailFormat(c));
     const named = cells.find((c) => c !== email);
 
     // A header row is every-cell-a-header-word, so a real person called "Ad"
@@ -293,6 +378,8 @@ export async function importProgrammaticUsers(args: {
       licenseId: args.licenseId,
       mustChangePassword: false,
       name: row.name,
+      ...(row.department ? { department: row.department } : {}),
+      ...(row.costCenter ? { costCenter: row.costCenter } : {}),
       password: sharedPasswordHash,
       projectIds: args.projectIds,
       role: args.role ?? 'user',
@@ -312,4 +399,60 @@ export async function importProgrammaticUsers(args: {
     ...(halted ? { halted } : {}),
   });
   return { created, halted };
+}
+
+export interface AttributeUpdateOutcome {
+  /** People whose department or cost centre was written. */
+  updated: number;
+  /** Fields not written because the person's directory fills them at every sign-in. */
+  lockedSkipped: number;
+  /** Fields not written because the actor may not edit this person (never upward, the owner only by themself). */
+  refusedSkipped: number;
+}
+
+/**
+ * Sets the department and cost centre of people who already have an account, from the rows of the file.
+ *
+ * People are matched BY EMAIL only (a row without an email, or one nobody holds, does nothing), and only non-empty cells
+ * are written: an empty cell never clears a value. Nothing but those two fields is ever changed. The rules are the ones of
+ * `PATCH /users/:id` (`checkAttributeChange`): a field the person's directory fills is skipped and counted, and so is
+ * a person the actor may not edit. `apply` writes (and audits) the change of ONE person.
+ */
+export async function updateExistingAttributes(args: {
+  rows: readonly CsvUserRow[];
+  existing: ReadonlyArray<IUser>;
+  actor: PolicyActor;
+  /** The attributes of a person the directory fills (see `lockedAttributesPredicate`). */
+  lockedFor: (user: IUser) => readonly UserAttributeField[];
+  apply: (user: IUser, patch: Partial<Record<UserAttributeField, string>>) => Promise<boolean>;
+}): Promise<AttributeUpdateOutcome> {
+  const byEmail = new Map<string, IUser>();
+  for (const user of args.existing) {
+    if (user.email) byEmail.set(String(user.email).toLowerCase(), user);
+  }
+
+  const outcome: AttributeUpdateOutcome = { updated: 0, lockedSkipped: 0, refusedSkipped: 0 };
+  for (const row of args.rows) {
+    const user = row.email ? byEmail.get(row.email.toLowerCase()) : undefined;
+    if (!user) continue;
+    const target = targetOf(user, { lockedAttributes: args.lockedFor(user) });
+    const patch: Partial<Record<UserAttributeField, string>> = {};
+    for (const field of USER_ATTRIBUTE_FIELDS) {
+      const value = row[field];
+      // (an empty cell, or a value the person already has, changes nothing)
+      if (!value || value === user[field]) continue;
+      const verdict = checkAttributeChange(args.actor, target, [field]);
+      if (verdict.ok) patch[field] = value;
+      else if (verdict.code === 'directory_managed') outcome.lockedSkipped += 1;
+      else outcome.refusedSkipped += 1;
+    }
+    if (Object.keys(patch).length === 0) continue;
+    try {
+      if (await args.apply(user, patch)) outcome.updated += 1;
+    } catch (error) {
+      logger.error('Failed to update the attributes of an existing person', { userId: String(user._id), error });
+    }
+  }
+  logger.info('existing people updated from the import', { ...outcome });
+  return outcome;
 }

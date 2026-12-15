@@ -1,0 +1,103 @@
+<!-- subject: {{serverName}} needs your own account -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="color-scheme" content="light">
+    <title>Connect your account</title>
+    <style>
+        body {
+            font-family: Arial, Helvetica, sans-serif;
+            line-height: 1.6;
+            color: #4a5260;
+            max-width: 600px;
+            margin: 0 auto;
+            padding: 20px;
+            background-color: #fbfbfa;
+        }
+        .container {
+            background-color: #ffffff;
+            border: 1px solid #e8e8e3;
+            border-radius: 10px;
+            padding: 40px;
+        }
+        .header {
+            text-align: center;
+            margin-bottom: 30px;
+        }
+        .logo {
+            font-size: 22px;
+            font-weight: 600;
+            letter-spacing: -0.02em;
+            color: #0c1118;
+            margin-bottom: 10px;
+        }
+        h1 {
+            color: #0c1118;
+            font-size: 22px;
+            font-weight: 600;
+            letter-spacing: -0.02em;
+            margin-bottom: 16px;
+        }
+        .info-box {
+            background-color: #f7f7f4;
+            border-left: 4px solid #2a6fdb;
+            padding: 15px;
+            margin: 20px 0;
+            border-radius: 6px;
+        }
+        .button {
+            display: inline-block;
+            padding: 12px 28px;
+            background-color: #0c1118;
+            color: #fbfbfa;
+            text-decoration: none;
+            border-radius: 999px;
+            margin: 20px 0;
+            font-weight: 600;
+            font-size: 14px;
+        }
+        .footer {
+            margin-top: 30px;
+            padding-top: 20px;
+            border-top: 1px solid #e8e8e3;
+            text-align: center;
+            color: #6b7280;
+            font-size: 13px;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="header">
+            <div class="logo">Cognipeer</div>
+        </div>
+
+        <h1>{{serverName}} needs your own account.</h1>
+
+        <p>Hi {{name}},</p>
+
+        {{#if unattended}}
+        <p>A run{{#if agentKey}} of the agent <strong>{{agentKey}}</strong>{{/if}} with no one present needed <strong>{{serverName}}</strong>. This server works with each person's own account, which is never used when no one is present, so the call was refused.</p>
+        <div class="info-box">
+            Use the agent yourself (in the portal or in Cognipeer) to work with your own account, or ask an administrator about a shared connection.
+        </div>
+        {{else}}
+        <p>A call{{#if agentKey}} of the agent <strong>{{agentKey}}</strong>{{/if}} made for you needed <strong>{{serverName}}</strong>, which works with each person's own account. Your account is not connected (or its connection ended), so the call could not be made.</p>
+        <div class="info-box">
+            Connect your account once on the page below while signed in to Cognipeer. The next call uses it.
+        </div>
+        {{/if}}
+
+        <div style="text-align: center;">
+            <a href="{{connectUrl}}" class="button">Open my connections</a>
+        </div>
+
+        <div class="footer">
+            <p>You get this message at most once a day per server.</p>
+            <p>&copy; {{currentYear}} Cognipeer. All rights reserved.</p>
+        </div>
+    </div>
+</body>
+</html>

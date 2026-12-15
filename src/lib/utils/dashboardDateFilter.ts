@@ -5,6 +5,9 @@ export type DashboardDatePeriod =
   | 'last_30_days'
   | 'custom';
 
+/** The period a page opens on: what its URL means without `?period`. */
+export type DashboardDefaultPeriod = Exclude<DashboardDatePeriod, 'custom'>;
+
 export interface DashboardDateFilterState {
   period: DashboardDatePeriod;
   dateRange: [Date | null, Date | null];
@@ -73,20 +76,23 @@ const DASHBOARD_PERIODS: DashboardDatePeriod[] = [
 /**
  * Reads the client-side filter state back from URL search params
  * (?period=...&from=YYYY-MM-DD&to=YYYY-MM-DD). Inverse of
- * applyDashboardDateFilterToSearchParams.
+ * applyDashboardDateFilterToSearchParams. A URL without a usable period
+ * (none, unknown, or a custom range without dates) means the page's
+ * `defaultPeriod`.
  */
 export function dashboardDateFilterFromSearchParams(
   searchParams: URLSearchParams,
+  defaultPeriod: DashboardDefaultPeriod = 'total',
 ): DashboardDateFilterState {
   const requested = searchParams.get('period') as DashboardDatePeriod | null;
-  const period = requested && DASHBOARD_PERIODS.includes(requested) ? requested : 'total';
+  const period = requested && DASHBOARD_PERIODS.includes(requested) ? requested : defaultPeriod;
   if (period !== 'custom') {
     return { period, dateRange: [null, null] };
   }
   const from = parseLocalDate(searchParams.get('from'));
   const to = parseLocalDate(searchParams.get('to'));
   if (!from && !to) {
-    return { period: 'total', dateRange: [null, null] };
+    return { period: defaultPeriod, dateRange: [null, null] };
   }
   return { period: 'custom', dateRange: [from, to] };
 }
@@ -94,15 +100,18 @@ export function dashboardDateFilterFromSearchParams(
 /**
  * Writes the filter into URL search params (short local dates, no time
  * component) so dashboard filters survive navigation and can be shared.
+ * The page's `defaultPeriod` stays out of the URL; any other period is
+ * written, `total` included.
  */
 export function applyDashboardDateFilterToSearchParams(
   filter: DashboardDateFilterState,
   params: URLSearchParams,
+  defaultPeriod: DashboardDefaultPeriod = 'total',
 ): void {
   params.delete('period');
   params.delete('from');
   params.delete('to');
-  if (filter.period === 'total') return;
+  if (filter.period === defaultPeriod) return;
   params.set('period', filter.period);
   if (filter.period === 'custom') {
     const [from, to] = filter.dateRange;

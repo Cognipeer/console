@@ -25,6 +25,7 @@ import {
   sendProjectContextError,
   withApiRequestContext,
 } from '../fastify-utils';
+import { queryLimit } from '../utils/pagingQuery';
 import { sendPlanLimitRefusal } from '../planLimitReply';
 
 const logger = createLogger('api:memory');
@@ -148,7 +149,7 @@ export const memoryApiPlugin: FastifyPluginAsync = async (app) => {
         scopeId?: string;
       };
 
-      const limit = Number.parseInt(query.limit ?? '20', 10);
+      const limit = queryLimit(query.limit, 20);
       const scope = query.scope;
       const scopeId = query.scopeId;
 
@@ -169,7 +170,7 @@ export const memoryApiPlugin: FastifyPluginAsync = async (app) => {
         return reply.code(200).send(result);
       }
 
-      const page = Number.parseInt(query.page ?? '1', 10);
+      const page = queryLimit(query.page, 1);
       const result = await listMemoryItems(
         session.tenantDbName,
         session.tenantId,

@@ -12,6 +12,7 @@ import { ingestDocument, reingestDocument } from '@/lib/services/rag';
 import { runWithTenantScope } from '@/lib/database';
 import type { ICrawlerRagBinding } from '@/lib/database';
 import { isPageOfCrawler } from '@/lib/services/rag/crawlerMark';
+import { RagIngestSupersededError } from '@/lib/services/rag/errors';
 
 const log = createLogger('crawler:rag-bridge');
 
@@ -27,12 +28,19 @@ export interface IngestPageInput {
   bodyMarkdown: string;
   createdBy: string;
   depth: number;
+  /**
+   * Whether the crawl run still owns its job, asked before the page's document is written and before its vectors are:
+   * a run whose job was taken over writes nothing (the run that took it over ingests the page).
+   */
+  fence?: () => Promise<boolean>;
 }
 
 export interface IngestPageOutput {
   ragStatus: 'indexed' | 'skipped' | 'failed';
   ragDocumentId?: string;
   errorMessage?: string;
+  /** The run lost its job during the ingest; nothing was written. */
+  superseded?: true;
 }
 
 export async function ingestCrawlPage(input: IngestPageInput): Promise<IngestPageOutput> {
@@ -87,6 +95,7 @@ export async function ingestCrawlPage(input: IngestPageInput): Promise<IngestPag
               contentType: 'text/markdown',
               metadata,
               sentByCrawler,
+              fence: input.fence,
               updatedBy: input.createdBy,
             },
           )
@@ -101,6 +110,7 @@ export async function ingestCrawlPage(input: IngestPageInput): Promise<IngestPag
               contentType: 'text/markdown',
               metadata,
               sentByCrawler,
+              fence: input.fence,
               createdBy: input.createdBy,
             },
           );
@@ -110,6 +120,7 @@ export async function ingestCrawlPage(input: IngestPageInput): Promise<IngestPag
       };
     });
   } catch (err) {
+    if (err instanceof RagIngestSupersededError) return { ragStatus: 'skipped', superseded: true };
     log.warn('RAG ingest failed for crawled page', {
       url: input.url,
       ragModuleKey: input.rag.ragModuleKey,

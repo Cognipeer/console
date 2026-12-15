@@ -10,6 +10,8 @@ import type {
   VectorListResult,
 } from '../domains/vector';
 import { FULL_FILTER_OPERATORS, VectorFilterError } from '../domains/vectorFilter';
+import { assertMilvusAddressAllowed, milvusTransportOptions } from './milvusEndpoint';
+import { endpointText } from './vectorEndpoint';
 import { toMilvusExpression } from './vectorFilterTranslators';
 
 interface MilvusCredentials {
@@ -286,17 +288,24 @@ export const MilvusVectorProviderContract: ProviderContract<
     // driver's collections carry the dense field only.
     'vector.supportsHybrid': false,
   },
-  async createRuntime({ credentials, settings, providerKey, logger }) {
+  async validateSettings({ credentials, tenantId }) {
+    await assertMilvusAddressAllowed('address', endpointText(credentials?.address), { tenantId });
+  },
+  async createRuntime({ tenantId, operatorConnection, credentials, settings, providerKey, logger }) {
     if (!credentials?.address?.trim()) {
       throw new Error('Milvus address is required.');
     }
+    const address = credentials.address.trim();
+    const owner = { tenantId, operatorConnection };
+    await assertMilvusAddressAllowed('address', address, owner);
 
     // eslint-disable-next-line @typescript-eslint/ban-ts-comment
     // @ts-ignore – @zilliz/milvus2-sdk-node is an optional peer dependency
     const { MilvusClient, DataType } = (await import(/* webpackIgnore: true */ '@zilliz/milvus2-sdk-node')) as unknown as MilvusSdkModule;
 
     const clientConfig: Record<string, unknown> = {
-      address: credentials.address.trim(),
+      address,
+      ...await milvusTransportOptions(address, owner),
     };
 
     if (credentials.token) {

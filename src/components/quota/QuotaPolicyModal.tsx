@@ -1,6 +1,6 @@
 'use client';
 
-import { Alert, NumberInput, Select, Switch, Text, TextInput, Textarea } from '@mantine/core';
+import { Alert, NumberInput, SegmentedControl, Select, Switch, TagsInput, Text, TextInput, Textarea } from '@mantine/core';
 import { useForm } from '@mantine/form';
 import { useEffect, useMemo, useState } from 'react';
 import { IconBolt, IconGauge } from '@tabler/icons-react';
@@ -18,6 +18,7 @@ import FormShell, {
 import type { IQuotaPolicy } from '@/lib/database/provider.interface';
 import {
   isTenantWideKind,
+  type QuotaBudget,
   type QuotaDomain,
   type QuotaGroupMode,
   type QuotaIpMode,
@@ -30,6 +31,7 @@ import { isSameTargetKind, quotaTargetSource } from '@/lib/quota/targets';
 import CidrInput from '@/components/iam/pickers/CidrInput';
 import { tryTranslate } from '@/components/resources/i18nLookup';
 import { useLocale, useTranslations } from '@/lib/i18n';
+import { useQuotaDefaults } from '@/lib/api/queries/quota';
 import { ScopeIdSelector } from './ScopeIdSelector';
 import { SearchableSelect } from './SearchableSelect';
 
@@ -109,6 +111,48 @@ const hasAnyValue = (obj?: object | null) =>
 const RATE_KINDS = ['requests', 'tokens', 'vectors', 'files', 'storage', 'units'] as const;
 
 const anyDefined = (o?: object) => !!o && Object.values(o).some((v) => v !== undefined);
+
+const FALLBACK_TIME_ZONES = [
+  'UTC', 'Europe/Istanbul', 'Europe/London', 'Europe/Berlin', 'Europe/Paris', 'America/New_York',
+  'America/Chicago', 'America/Los_Angeles', 'Asia/Dubai', 'Asia/Kolkata', 'Asia/Singapore', 'Asia/Tokyo',
+  'Australia/Sydney',
+];
+
+const MAX_ALERT_THRESHOLDS = 10;
+const THRESHOLD_PRESETS = ['50', '80', '90', '100'];
+
+function timeZoneOptions(current?: string): string[] {
+  let zones: string[] = FALLBACK_TIME_ZONES;
+  try {
+    const supported = Intl.supportedValuesOf('timeZone');
+    if (supported.length > 0) zones = [...new Set(['UTC', ...supported])];
+  } catch {
+    /* an older runtime: the short list */
+  }
+  return current && !zones.includes(current) ? [current, ...zones] : zones;
+}
+
+function browserTimeZone(): string {
+  try {
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+    // A legacy alias the server would refuse: only a listed zone is a default.
+    return timeZoneOptions().includes(zone) ? zone : 'UTC';
+  } catch {
+    return 'UTC';
+  }
+}
+
+/** Thresholds are stored as fractions (0.8) and shown as percentages (80). */
+const thresholdsToPercent = (fractions?: number[]): string[] =>
+  (fractions ?? []).map((fraction) => String(Math.round(fraction * 10_000) / 100));
+
+function percentToThresholds(entries: string[]): number[] {
+  const fractions = entries
+    .map((entry) => Number(entry.replace('%', '').trim()))
+    .filter((percent) => Number.isFinite(percent) && percent > 0 && percent <= 100)
+    .map((percent) => Math.round(percent * 100) / 10_000);
+  return [...new Set(fractions)].sort((a, b) => a - b).slice(0, MAX_ALERT_THRESHOLDS);
+}
 
 export function QuotaPolicyModal({
   opened,
@@ -208,7 +252,21 @@ export function QuotaPolicyModal({
     const values = form.getValues();
 
     // Clean up empty values: a group with nothing set is left out entirely.
-    const { rateLimit, quotas, perRequest, budget } = values.limits;
+    const { rateLimit, quotas, perRequest } = values.limits;
+    // The period and thresholds only mean something next to a spend limit; a
+    // rolling budget (the default) is stored without a window or a time zone.
+    const rawBudget = values.limits.budget;
+    const budget: QuotaBudget | undefined = rawBudget && anyDefined({
+      daily: rawBudget.dailySpendLimit,
+      monthly: rawBudget.monthlySpendLimit,
+    })
+      ? {
+        ...(rawBudget.dailySpendLimit !== undefined ? { dailySpendLimit: rawBudget.dailySpendLimit } : {}),
+        ...(rawBudget.monthlySpendLimit !== undefined ? { monthlySpendLimit: rawBudget.monthlySpendLimit } : {}),
+        ...(rawBudget.alertThresholds?.length ? { alertThresholds: rawBudget.alertThresholds } : {}),
+        ...(rawBudget.window === 'calendar' ? { window: 'calendar' as const, timeZone: rawBudget.timeZone || browserTimeZone() } : {}),
+      }
+      : undefined;
     const rates = Object.fromEntries(
       RATE_KINDS.map((k) => [k, rateLimit?.[k]] as const).filter(([, w]) => anyDefined(w)),
     );
@@ -218,7 +276,7 @@ export function QuotaPolicyModal({
       ...(Object.keys(rates).length > 0 ? { rateLimit: rates } : {}),
       ...(!rateOnly && anyDefined(quotas) ? { quotas } : {}),
       ...(!rateOnly && anyDefined(perRequest) ? { perRequest } : {}),
-      ...(!rateOnly && anyDefined(budget) ? { budget } : {}),
+      ...(!rateOnly && budget ? { budget } : {}),
     };
 
     const { projectId, groupMode, ipRanges, ipMode, ...rest } = values;
@@ -242,26 +300,18 @@ export function QuotaPolicyModal({
 
   // What this install guards (the core's services plus what the enterprise
   // overlay registered), from GET /api/quota/defaults; the core's list until it answers.
-  const [served, setServed] = useState<{ domains?: QuotaDomain[]; jobKinds?: string[] }>({});
-  useEffect(() => {
-    if (!opened) return;
-    let cancelled = false;
-    fetch('/api/quota/defaults', { credentials: 'same-origin' })
-      .then((response) => (response.ok ? response.json() : null))
-      .then((body) => {
-        if (cancelled || !body) return;
-        setTrustedProxiesUnset(body.ipScope?.trustedProxiesUnset === true);
-        setServed({
-          domains: Array.isArray(body.domains) ? body.domains : undefined,
-          jobKinds: Array.isArray(body.jobKinds) ? body.jobKinds : undefined,
-        });
-      })
-      .catch(() => undefined);
-    return () => {
-      cancelled = true;
-    };
-  }, [opened]);
-
+  const defaultsQuery = useQuotaDefaults(opened);
+  const defaultsBody = defaultsQuery.data;
+  const served = useMemo<{ domains?: QuotaDomain[]; jobKinds?: string[] }>(
+    () =>
+      defaultsBody
+        ? {
+            domains: Array.isArray(defaultsBody.domains) ? (defaultsBody.domains as QuotaDomain[]) : undefined,
+            jobKinds: Array.isArray(defaultsBody.jobKinds) ? (defaultsBody.jobKinds as string[]) : undefined,
+          }
+        : {},
+    [defaultsBody],
+  );
   // Services grouped as the registry groups them; only those with a guarded call site
   // (and the one an existing limit already names, so it still shows).
   const baseDomains = allowedDomains || served.domains || [...ENFORCED_QUOTA_DOMAINS];
@@ -302,6 +352,10 @@ export function QuotaPolicyModal({
 
   // Behind a reverse proxy with no TRUSTED_PROXIES every caller has the proxy's address: say so on an IP limit.
   const [trustedProxiesUnset, setTrustedProxiesUnset] = useState(false);
+  useEffect(() => {
+    if (!defaultsBody) return;
+    setTrustedProxiesUnset(defaultsBody.ipScope?.trustedProxiesUnset === true);
+  }, [defaultsBody]);
 
   // Where the limit lives. Group and agent-run limits may be tenant-wide; every
   // other kind only exists inside a project (see isTenantWideKind).
@@ -332,7 +386,8 @@ export function QuotaPolicyModal({
     ...RATE_KINDS.map((k) => limits.rateLimit?.[k]),
     limits.perRequest,
     limits.quotas,
-    limits.budget,
+    // The period and thresholds alone are not a limit.
+    { daily: limits.budget?.dailySpendLimit, monthly: limits.budget?.monthlySpendLimit },
   ].some((g) => hasAnyValue(g));
 
   const checklist = useMemo(
@@ -511,6 +566,14 @@ export function QuotaPolicyModal({
               label={te('summary.monthlySpend')}
               value={toFormValue(limits.budget?.monthlySpendLimit) || '—'}
               mono
+            />
+            <SummaryKV
+              label={te('summary.period')}
+              value={
+                limits.budget?.window === 'calendar'
+                  ? te('summary.periodCalendar', { timeZone: limits.budget.timeZone || browserTimeZone() })
+                  : te('summary.periodRolling')
+              }
             />
           </>
         ) : null}
@@ -994,6 +1057,12 @@ export function QuotaPolicyModal({
                       limits.quotas?.maxAgentRemindersPerDay,
                       planLimit,
                     )}
+                    {limitField(
+                      t('quotas.maxActiveReminderSeries'),
+                      'limits.quotas.maxActiveReminderSeries',
+                      limits.quotas?.maxActiveReminderSeries,
+                      planLimit,
+                    )}
                   </FormRow>
                 ) : null}
               </>
@@ -1042,6 +1111,54 @@ export function QuotaPolicyModal({
                 limits.budget?.monthlySpendLimit,
                 { decimalScale: 2 },
               )}
+            </FormRow>
+            <FormRow cols={1}>
+              <FormField label={t('budget.period')} hint={t('budget.periodDescription')}>
+                <SegmentedControl
+                  fullWidth
+                  value={limits.budget?.window === 'calendar' ? 'calendar' : 'rolling'}
+                  data={[
+                    { value: 'rolling', label: t('budget.rolling') },
+                    { value: 'calendar', label: t('budget.calendar') },
+                  ]}
+                  onChange={(next) => {
+                    if (next === 'calendar') {
+                      form.setFieldValue('limits.budget.window', 'calendar');
+                      if (!limits.budget?.timeZone) form.setFieldValue('limits.budget.timeZone', browserTimeZone());
+                    } else {
+                      form.setFieldValue('limits.budget.window', undefined);
+                      form.setFieldValue('limits.budget.timeZone', undefined);
+                    }
+                  }}
+                />
+              </FormField>
+            </FormRow>
+            {limits.budget?.window === 'calendar' ? (
+              <FormRow cols={1}>
+                <FormField label={t('budget.timeZone')} hint={t('budget.timeZoneDescription')}>
+                  <Select
+                    searchable
+                    allowDeselect={false}
+                    data={timeZoneOptions(limits.budget.timeZone)}
+                    value={limits.budget.timeZone || browserTimeZone()}
+                    onChange={(next) => form.setFieldValue('limits.budget.timeZone', next || undefined)}
+                  />
+                </FormField>
+              </FormRow>
+            ) : null}
+            <FormRow cols={1}>
+              <FormField label={t('budget.alertThresholds')} hint={t('budget.alertThresholdsHint')} optional>
+                <TagsInput
+                  data={THRESHOLD_PRESETS}
+                  placeholder={t('budget.alertThresholdsPlaceholder')}
+                  maxTags={MAX_ALERT_THRESHOLDS}
+                  value={thresholdsToPercent(limits.budget?.alertThresholds)}
+                  onChange={(next) => {
+                    const thresholds = percentToThresholds(next);
+                    form.setFieldValue('limits.budget.alertThresholds', thresholds.length > 0 ? thresholds : undefined);
+                  }}
+                />
+              </FormField>
             </FormRow>
           </FormSection>
         ) : null}

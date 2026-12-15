@@ -38,6 +38,7 @@ import {
   type PeopleErrorCode,
 } from '@/lib/iam/identity';
 import { canActOnTokensOf } from '@/lib/services/apiTokens/tokenGovernance';
+import { USER_ATTRIBUTE_FIELDS, type UserAttributeField } from '@/lib/database/provider/userAttributes';
 
 /** The signed-in person asking. `role` is the role as the database holds it NOW. */
 export interface PolicyActor {
@@ -62,6 +63,11 @@ export interface PolicyTarget {
    * the row: the caller asks `roleManagedPredicate` and passes the answer to `targetOf`.
    */
   roleManagedByDirectory?: boolean;
+  /**
+   * The allocation attributes (department, cost centre) the directory fills at every sign-in. Like
+   * `roleManagedByDirectory`, a fact about the workspace's connection: the caller asks `lockedAttributesPredicate`.
+   */
+  lockedAttributes?: readonly UserAttributeField[];
 }
 
 /**
@@ -77,7 +83,7 @@ export function targetOf(user: {
   status?: string | null;
   invitedBy?: string | null;
   inviteAcceptedAt?: Date | string | null;
-}, options?: { roleManaged?: boolean }): PolicyTarget {
+}, options?: { roleManaged?: boolean; lockedAttributes?: readonly UserAttributeField[] }): PolicyTarget {
   return {
     id: String(user._id ?? ''),
     role: String(user.role ?? ''),
@@ -88,6 +94,7 @@ export function targetOf(user: {
     invitedBy: user.invitedBy,
     inviteAcceptedAt: user.inviteAcceptedAt,
     ...(options?.roleManaged ? { roleManagedByDirectory: true } : {}),
+    ...(options?.lockedAttributes && options.lockedAttributes.length > 0 ? { lockedAttributes: options.lockedAttributes } : {}),
   };
 }
 
@@ -160,6 +167,26 @@ export function checkProfileChange(
   }
   if (fields.length > 0 && isExternal(target)) {
     return refuse(409, 'external_user', 'The name and email of an external account come from the host application');
+  }
+  return OK;
+}
+
+/**
+ * `fields` are the allocation attributes whose value would actually change. An attribute is the directory's only when the
+ * person's connection maps it (`lockedAttributes`): a directory account keeps the others editable by hand.
+ */
+export function checkAttributeChange(
+  actor: PolicyActor,
+  target: PolicyTarget,
+  fields: readonly UserAttributeField[],
+): PolicyVerdict {
+  const base = canActOnPerson(actor, target);
+  if (!base.ok) return base;
+  if (fields.length > 0 && isExternal(target)) {
+    return refuse(409, 'external_user', 'The profile of an external account comes from the host application');
+  }
+  if (fields.some((field) => target.lockedAttributes?.includes(field))) {
+    return refuse(409, 'directory_managed', 'This attribute is managed by the directory');
   }
   return OK;
 }
@@ -382,7 +409,7 @@ export function computeAllowedActions(actor: PolicyActor, target: PolicyTarget):
     : deny(canAdministerPeople(actor.role) ? 'higher_privileges' : 'forbidden');
 
   return {
-    editProfile: asAction(checkProfileChange(actor, target, ['name'])),
+    editProfile: asAction(editProfileVerdict(actor, target)),
     changeRole: changeRoleAction,
     editPermissions: asAction(checkPermissionsEdit(actor, target)),
     disable: asAction(checkStatusChange(actor, target)),
@@ -395,6 +422,16 @@ export function computeAllowedActions(actor: PolicyActor, target: PolicyTarget):
     mintToken: isExternal(target) ? deny('external_user') : disabled && !isSelf(actor, target) ? deny('account_disabled') : tokenVerdict,
     revokeTokens: tokenVerdict,
   };
+}
+
+/**
+ * The profile can be opened for editing while something in it can be changed: the name and email of a local account, or an
+ * allocation attribute the directory does not fill (a directory account keeps those editable).
+ */
+function editProfileVerdict(actor: PolicyActor, target: PolicyTarget): PolicyVerdict {
+  const profile = checkProfileChange(actor, target, ['name']);
+  if (profile.ok) return profile;
+  return USER_ATTRIBUTE_FIELDS.some((field) => checkAttributeChange(actor, target, [field]).ok) ? OK : profile;
 }
 
 /** The actions on a group. A directory group has its members and name from the directory; its grants stay editable. */

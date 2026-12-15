@@ -7,6 +7,8 @@ import { sendEmail } from '@/lib/email/mailer';
 import { isDelegationIssuer, listDelegationIssuers } from '@/lib/iam/delegationIssuers';
 import { forbiddenBody } from '@/lib/iam/enforce';
 import { createExternalAccount } from '@/lib/iam/externalAccount';
+import { admitNewPortalAccount, withdrawAdmittedAccount } from '@/lib/limits/admittedAccounts';
+import { isValidEmailFormat } from '@/lib/utils/emailFormat';
 import {
   isDirectoryManaged,
   isGroupDirectoryManaged,
@@ -41,6 +43,8 @@ import {
   MAX_BULK_IMPORT_ROWS,
   parseUserCsv,
   rowAlreadyExists,
+  updateExistingAttributes,
+  type AttributeUpdateOutcome,
 } from '@/lib/services/users/csvImport';
 import { BCRYPT_ROUNDS } from '@/lib/services/auth/passwordPolicy';
 import { ensureDefaultProject } from '@/lib/services/projects/projectService';
@@ -48,9 +52,12 @@ import { cleanupDeletedUser, setUserStatus } from '@/lib/services/users/userLife
 import { isUserLoginBlocked } from '@/lib/services/users/userAuthState';
 import { recordPeopleAudit, type PeopleAuditActor } from '@/lib/services/users/peopleAudit';
 import { isRoleManagedByDirectory } from '@/lib/services/users/roleManagement';
+import { lockedAttributesOf, lockedAttributesPredicate } from '@/lib/services/users/attributeManagement';
+import { MAX_USER_ATTRIBUTE_LENGTH, USER_ATTRIBUTE_FIELDS } from '@/lib/database/provider/userAttributes';
 import {
   canActOnPerson,
   canAdministerPeople,
+  checkAttributeChange,
   checkDelete,
   checkGroupMembership,
   checkPermissionsEdit,
@@ -68,6 +75,7 @@ import {
   runBulk,
   summarizeBulk,
   updatePerson,
+  updatePersonIntoPortalPool,
   type BulkAction,
   type PersonPatch,
 } from '@/lib/services/users/peopleService';
@@ -81,13 +89,17 @@ import {
   type ApiSessionContext,
 } from '../fastify-utils';
 import { sendPlanLimitRefusal } from '../planLimitReply';
-import { assertSeatForReEnable, assertSeats, planLimitsActive } from '@/lib/limits';
+import { assertSeatForReEnable, assertSeats, noteSeatsAfterChange, planLimitsActive } from '@/lib/limits';
+import { withPortalAdmission } from '@/lib/limits/admission';
+import { isPlanLimitError } from '@/lib/limits/errors';
 import { seatKindOfRole } from '@/lib/limits/seats';
 import { resolveRequestedTokenScope } from './tokens';
 
 const logger = createLogger('api:users');
 
-const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+/** What `PATCH /users/:id` accepts. */
+const PATCHABLE_KEYS = ['name', 'email', 'role', 'department', 'costCenter'];
+
 const MIN_NAME_LENGTH = 2;
 const MAX_NAME_LENGTH = 120;
 const MAX_BULK_REASON_LENGTH = 500;
@@ -124,6 +136,8 @@ function serializeUser(user: IUser) {
     invitedAt: user.invitedAt,
     invitedBy: user.invitedBy,
     name: user.name,
+    department: user.department ?? null,
+    costCenter: user.costCenter ?? null,
     projectIds: user.projectIds ?? [],
     role: user.role,
     servicePermissions: normalizeServicePermissions(user.servicePermissions),
@@ -262,12 +276,12 @@ export const usersApiPlugin: FastifyPluginAsync = async (app) => {
         return fail(reply, 400, 'invalid_body', 'The request body must be a JSON object');
       }
       const input = body as Record<string, unknown>;
-      const unknownKeys = Object.keys(input).filter((key) => key !== 'name' && key !== 'email' && key !== 'role');
+      const unknownKeys = Object.keys(input).filter((key) => !PATCHABLE_KEYS.includes(key));
       if (unknownKeys.length > 0) {
-        return fail(reply, 400, 'invalid_body', 'Only name, email and role can be changed', unknownKeys.map((field) => ({ field, message: 'Unknown field' })));
+        return fail(reply, 400, 'invalid_body', 'Only name, email, role, department and costCenter can be changed', unknownKeys.map((field) => ({ field, message: 'Unknown field' })));
       }
-      if (input.name === undefined && input.email === undefined && input.role === undefined) {
-        return fail(reply, 400, 'invalid_body', 'Send at least one of name, email and role');
+      if (PATCHABLE_KEYS.every((key) => input[key] === undefined)) {
+        return fail(reply, 400, 'invalid_body', 'Send at least one of name, email, role, department and costCenter');
       }
 
       const limit = checkRateLimit(`people-edit:${session.userId}`, EDIT_RATE_LIMIT);
@@ -300,7 +314,7 @@ export const usersApiPlugin: FastifyPluginAsync = async (app) => {
           if (email === '' && target.canLogin !== false) {
             return fail(reply, 400, 'email_required', 'Email is required unless the account cannot sign in');
           }
-          if (email !== '' && !EMAIL_PATTERN.test(email)) {
+          if (email !== '' && !isValidEmailFormat(email)) {
             return fail(reply, 400, 'invalid_body', 'Invalid email format', [{ field: 'email', message: 'Invalid email format' }]);
           }
           if (email !== (target.email ?? '')) patch.email = email;
@@ -308,6 +322,28 @@ export const usersApiPlugin: FastifyPluginAsync = async (app) => {
         if (input.role !== undefined && input.role !== target.role) {
           patch.role = input.role as PersonPatch['role'];
         }
+        // The allocation attributes: a string sets, null or '' clears; a value equal to the stored one is not a change.
+        for (const field of USER_ATTRIBUTE_FIELDS) {
+          const raw = input[field];
+          if (raw === undefined) continue;
+          if (raw !== null && typeof raw !== 'string') {
+            return fail(reply, 400, 'invalid_body', `${field} must be a string or null`, [{ field, message: 'Must be a string or null' }]);
+          }
+          const value = typeof raw === 'string' ? raw.trim() : '';
+          if (value.length > MAX_USER_ATTRIBUTE_LENGTH) {
+            return fail(reply, 400, 'invalid_body', `${field} must be at most ${MAX_USER_ATTRIBUTE_LENGTH} characters`, [{ field, message: `At most ${MAX_USER_ATTRIBUTE_LENGTH} characters` }]);
+          }
+          if (value === '') {
+            if (target[field] !== undefined) patch[field] = null;
+          } else if (value !== target[field]) {
+            patch[field] = value;
+          }
+        }
+        const attributeFields = USER_ATTRIBUTE_FIELDS.filter((field) => patch[field] !== undefined);
+        // Attributes the directory fills at every sign-in are not changed by hand (409 directory_managed).
+        const attributeTarget = attributeFields.length > 0
+          ? targetOf(target, { lockedAttributes: await lockedAttributesOf({ tenantDbName: session.tenantDbName, tenantId: session.tenantId }, target) })
+          : person;
 
         // The same rules the directory reports, judged on the role the actor has NOW (the session context carries it).
         const profileFields: ProfileField[] = [];
@@ -317,15 +353,23 @@ export const usersApiPlugin: FastifyPluginAsync = async (app) => {
           const verdict = checkProfileChange(actor, person, profileFields);
           if (!verdict.ok) return refuse(reply, verdict);
         }
+        if (attributeFields.length > 0) {
+          const verdict = checkAttributeChange(actor, attributeTarget, attributeFields);
+          if (!verdict.ok) return refuse(reply, verdict);
+        }
         if (patch.role !== undefined) {
           const verdict = checkRoleChange(actor, person, patch.role);
           if (!verdict.ok) return refuse(reply, verdict);
-          // A role of the other seat kind takes a seat of that kind (hosted deployments only).
+          // A role of the other seat kind takes a seat of that kind (hosted deployments only). A console seat is hard and checked
+          // here; a PORTAL seat is checked with the write below, as one admission (the ceiling holds when two people are admitted at once).
           const seatKind = seatKindOfRole(patch.role);
-          if (seatKind !== seatKindOfRole(target.role) && target.canLogin !== false && target.kind !== 'external' && target.status !== 'disabled') {
+          if (seatKind === 'console' && seatKind !== seatKindOfRole(target.role) && target.canLogin !== false && target.kind !== 'external' && target.status !== 'disabled') {
             await assertSeats({ tenantId: session.tenantId, kind: seatKind, source: { type: 'user', id: session.userId } });
           }
         }
+        // a role of the portal seat kind moves this account into the portal pool
+        const takesPortalSeat = patch.role !== undefined && seatKindOfRole(patch.role) === 'portal' && seatKindOfRole(target.role) !== 'portal'
+          && target.canLogin !== false && target.kind !== 'external' && target.status !== 'disabled';
 
         if (patch.email) {
           const taken = await db.findUserByEmail(patch.email);
@@ -334,17 +378,26 @@ export const usersApiPlugin: FastifyPluginAsync = async (app) => {
           }
         }
 
-        const changed = (['name', 'email', 'role'] as const).filter((field) => patch[field] !== undefined);
+        const changed = (['name', 'email', 'role', 'department', 'costCenter'] as const).filter((field) => patch[field] !== undefined);
         if (changed.length === 0) {
           return reply.code(200).send({ user: serializeUser(target), changed });
         }
 
-        const updated = await updatePerson(
-          { tenantDbName: session.tenantDbName, tenantId: session.tenantId, actor: auditActorOf(request, session) },
-          target,
-          patch,
-        );
-        if (!updated) return fail(reply, 404, 'user_not_found', 'User not found');
+        const context = { tenantDbName: session.tenantDbName, tenantId: session.tenantId, actor: auditActorOf(request, session) };
+        // A portal seat: the seat check and the write are one admission, the write is made only while the account is still as it
+        // was read (a decision somebody made meanwhile is not overwritten), and it is taken back whole when the pool is over the
+        // ceiling once it is made (see `updatePersonIntoPortalPool`).
+        const updated = takesPortalSeat
+          ? await updatePersonIntoPortalPool(context, target, patch, { type: 'user', id: session.userId })
+          : await updatePerson(context, target, patch);
+        if (!updated) {
+          // not written: the account is gone, or (a portal seat) it changed since it was read
+          if (takesPortalSeat && (await db.findUserById(String(target._id)))) {
+            return fail(reply, 409, 'user_changed', 'The user was changed by someone else meanwhile. Reload and try again.');
+          }
+          return fail(reply, 404, 'user_not_found', 'User not found');
+        }
+        if (takesPortalSeat) await noteSeatsAfterChange(session.tenantId, 'portal');
         return reply.code(200).send({ user: serializeUser(updated), changed });
       });
     } catch (error) {
@@ -721,7 +774,9 @@ export const usersApiPlugin: FastifyPluginAsync = async (app) => {
         return reply.code(403).send({ error: 'Only owners and admins can import users' });
       }
 
-      const body = readJsonBody<{ csv?: unknown; role?: unknown; projectId?: unknown }>(request);
+      const body = readJsonBody<{ csv?: unknown; role?: unknown; projectId?: unknown; updateExisting?: unknown }>(request);
+      // Off unless asked for: an import never touches the people who already have an account.
+      const updateExisting = body.updateExisting === true;
       if (typeof body.csv !== 'string' || !body.csv.trim()) {
         return reply.code(400).send({ error: 'Paste or upload a CSV first' });
       }
@@ -807,9 +862,27 @@ export const usersApiPlugin: FastifyPluginAsync = async (app) => {
           .map((r) => r.email ?? r.name)
           .filter((v) => !createdEmails.has(v.toLowerCase()));
 
+        // Existing people (matched by email) get the department and cost centre of their row, when asked for.
+        let attributeUpdate: AttributeUpdateOutcome = { updated: 0, lockedSkipped: 0, refusedSkipped: 0 };
+        if (updateExisting && rows.some((row) => row.department || row.costCenter)) {
+          const tenantFacts = { tenantDbName: session.tenantDbName, tenantId: session.tenantId };
+          const lockedFor = await lockedAttributesPredicate(tenantFacts, existingUsers);
+          const updateContext = { ...tenantFacts, actor: auditActorOf(request, session) };
+          attributeUpdate = await updateExistingAttributes({
+            rows,
+            existing: existingUsers,
+            actor: { id: session.userId, role: session.userRole },
+            lockedFor,
+            apply: async (user, patch) => Boolean(await updatePerson(updateContext, user, patch)),
+          });
+        }
+
         return reply.code(201).send({
           created,
           createdCount: created.length,
+          updated: attributeUpdate.updated,
+          lockedSkipped: attributeUpdate.lockedSkipped,
+          refusedSkipped: attributeUpdate.refusedSkipped,
           skippedExisting,
           invalid: invalid.slice(0, 25),
           invalidCount: invalid.length,
@@ -862,7 +935,7 @@ export const usersApiPlugin: FastifyPluginAsync = async (app) => {
         });
       }
 
-      if (body.email && !EMAIL_PATTERN.test(body.email)) {
+      if (body.email && !isValidEmailFormat(body.email)) {
         return reply.code(400).send({ error: 'Invalid email format', code: 'invalid_body' });
       }
 
@@ -938,8 +1011,8 @@ export const usersApiPlugin: FastifyPluginAsync = async (app) => {
             userId: session.userId,
           },
           'users',
-          // a count, not the whole table: the quota only needs how many there are
-          await db.iamCountUsers({ tenantId: session.tenantId }),
+          // a count, not the whole table: the quota only needs how many there are (external people are portal seats, not users here)
+          await db.iamCountUsers({ tenantId: session.tenantId, external: false }),
         );
 
         if (!userQuotaCheck.allowed) {
@@ -949,11 +1022,14 @@ export const usersApiPlugin: FastifyPluginAsync = async (app) => {
           });
         }
 
-        // The plan's seats (hosted deployments only; a no-op elsewhere). Accounts that cannot sign in are not seats.
-        if (canLogin) {
+        // The plan's seats (hosted deployments only; a no-op elsewhere). Accounts that cannot sign in are not seats. A console seat
+        // is hard and checked here; a PORTAL seat is checked with the write below, as one admission (the ceiling holds when two
+        // people are admitted at once).
+        const takesPortalSeat = canLogin && body.role === 'portal_user';
+        if (canLogin && !takesPortalSeat) {
           await assertSeats({
             tenantId: session.tenantId,
-            kind: body.role === 'portal_user' ? 'portal' : 'console',
+            kind: 'console',
             source: { type: 'user', id: session.userId },
           });
         }
@@ -972,7 +1048,7 @@ export const usersApiPlugin: FastifyPluginAsync = async (app) => {
             body.servicePermissions,
           )) ?? {};
 
-        const user = await db.createUser({
+        const createAccount = () => db.createUser({
           canLogin,
           email: trimmedEmail,
           features: [],
@@ -987,6 +1063,13 @@ export const usersApiPlugin: FastifyPluginAsync = async (app) => {
           servicePermissions,
           tenantId: session.tenantId,
         });
+        // (a portal seat: the seat check and the account are one admission; over the ceiling once written, the account is taken
+        // back out of the pool - disabled, not deleted: no invitation has been sent, but an SSO sign-in of the address may hold it)
+        const user = takesPortalSeat
+          ? await admitNewPortalAccount(db, { tenantId: session.tenantId, tenantDbName: session.tenantDbName, source: { type: 'user', id: session.userId } }, createAccount)
+          : await createAccount();
+        // a portal user now holds a portal seat (the pool is sampled again now that it holds them)
+        if (takesPortalSeat) await noteSeatsAfterChange(session.tenantId, 'portal');
 
         for (const grant of grants) {
           await db.upsertUserProject({
@@ -1238,7 +1321,7 @@ export const usersApiPlugin: FastifyPluginAsync = async (app) => {
       if (name.length > MAX_NAME_LENGTH) return fail(reply, 400, 'invalid_body', `name is at most ${MAX_NAME_LENGTH} characters`);
       const email = typeof body.email === 'string' ? body.email.trim() : '';
       if (body.email !== undefined && typeof body.email !== 'string') return fail(reply, 400, 'invalid_body', 'email must be text');
-      if (email && !EMAIL_PATTERN.test(email)) return fail(reply, 400, 'invalid_body', 'Invalid email format');
+      if (email && !isValidEmailFormat(email)) return fail(reply, 400, 'invalid_body', 'Invalid email format');
       if (body.active !== undefined && typeof body.active !== 'boolean') return fail(reply, 400, 'invalid_body', 'active must be true or false');
       let groupIds: string[] = [];
       if (body.groupIds !== undefined) {
@@ -1281,42 +1364,42 @@ export const usersApiPlugin: FastifyPluginAsync = async (app) => {
           groups.push(group);
         }
 
-        // Counts toward the licence's user limit, like every other account (and like the one a verified assertion creates).
-        const defaultProject = await ensureDefaultProject(session.tenantDbName, session.tenantId, session.userId || session.tenantId);
-        const quota = await checkResourceQuota(
-          {
-            domain: 'global',
-            licenseType: tenant.licenseType as LicenseType,
-            projectId: defaultProject._id ? String(defaultProject._id) : '',
-            tenantDbName: session.tenantDbName,
-            tenantId: session.tenantId,
-            userId: session.userId,
-          },
-          'users',
-          await db.iamCountUsers({ tenantId: session.tenantId }),
-        );
-        if (!quota.allowed) {
-          return fail(reply, 429, 'quota_exceeded', quota.reason || 'User quota exceeded');
-        }
-
-        const user = await createExternalAccount(db, {
-          email: email || undefined,
-          issuer,
-          licenseId: tenant.licenseType,
-          name: name || undefined,
-          subject,
-          tenantId: session.tenantId,
-        });
-
-        // No unique index (by design): of the accounts that hold the identity the OLDEST wins, a later one removes itself.
-        const rivals = await db.findUsersByExternalIdentity(issuer, subject);
-        const winner = rivals.find((candidate) => !candidate.tenantId || String(candidate.tenantId) === String(session.tenantId));
-        if (winner && String(winner._id) !== String(user._id)) {
-          await db.deleteUser(String(user._id)).catch((error: unknown) => {
-            logger.warn('Could not remove the duplicate of a concurrently created account', { error: error instanceof Error ? error.message : String(error) });
+        // Takes a PORTAL seat, like the one a verified assertion creates (soft: only the licence's ceiling refuses).
+        // The seat check and the account are ONE admission (the ceiling holds when two people are admitted at once).
+        let admitted: { user: IUser; duplicate: boolean };
+        try {
+          admitted = await withPortalAdmission(session.tenantId, async (scope) => {
+            await assertSeats({ tenantId: session.tenantId, kind: 'portal', source: { type: 'user', id: session.userId } });
+            const created = await createExternalAccount(db, {
+              email: email || undefined,
+              issuer,
+              licenseId: tenant.licenseType,
+              name: name || undefined,
+              subject,
+              tenantId: session.tenantId,
+            });
+            // another admission got in while this one ran and the pool is over the ceiling: the account is taken back out of the
+            // pool (disabled, not deleted: a verified assertion for the same person may have resolved it meanwhile)
+            scope.written(() => withdrawAdmittedAccount(db, session.tenantDbName, String(created._id)));
+            // No unique index (by design): of the accounts that hold the identity the OLDEST wins, a later one removes itself.
+            const rivals = await db.findUsersByExternalIdentity(issuer, subject);
+            const winner = rivals.find((candidate) => !candidate.tenantId || String(candidate.tenantId) === String(session.tenantId));
+            if (winner && String(winner._id) !== String(created._id)) {
+              await db.deleteUser(String(created._id)).catch((error: unknown) => {
+                logger.warn('Could not remove the duplicate of a concurrently created account', { error: error instanceof Error ? error.message : String(error) });
+              });
+              return { user: created, duplicate: true };
+            }
+            return { user: created, duplicate: false };
           });
-          return fail(reply, 409, 'identity_taken', 'An account with this identity already exists');
+        } catch (error) {
+          if (isPlanLimitError(error)) return fail(reply, 429, 'quota_exceeded', error.message);
+          throw error;
         }
+        if (admitted.duplicate) return fail(reply, 409, 'identity_taken', 'An account with this identity already exists');
+        const user = admitted.user;
+        // the portal pool now holds this person (the pool is sampled again now that it holds them)
+        await noteSeatsAfterChange(session.tenantId, 'portal');
 
         for (const group of groups) {
           await db.addGroupMember({

@@ -165,7 +165,11 @@ describe('reasoning text needs the Responses API hint', () => {
     const { reasoningTextNeedsResponses } = await import('@/lib/services/models/upstreamApi');
     const { en } = await import('@/lib/i18n/messages/en');
     const { tr } = await import('@/lib/i18n/messages/tr');
-    expect(reasoningTextNeedsResponses('azure', 'gpt-6-luna', {})).toBe(true);
+    // Azure without a known api-version: the default API is not known, so the hint stays quiet rather than guess.
+    expect(reasoningTextNeedsResponses('azure', 'gpt-6-luna', {})).toBe(false);
+    expect(reasoningTextNeedsResponses('azure', 'gpt-6-luna', { upstreamApi: 'chat' })).toBe(true);
+    expect(reasoningTextNeedsResponses('azure', 'gpt-6-luna', {}, { apiVersion: '2024-10-21' })).toBe(true);
+    expect(reasoningTextNeedsResponses('azure', 'gpt-6-luna', {}, { apiVersion: '2025-04-01-preview' })).toBe(false);
     expect(reasoningTextNeedsResponses('openai', 'gpt-5', { upstreamApi: 'chat' })).toBe(true);
     expect(reasoningTextNeedsResponses('openai', 'gpt-5', { upstreamApi: 'responses' })).toBe(false);
     expect(reasoningTextNeedsResponses('openai-compatible', 'o3-mini', {})).toBe(true);

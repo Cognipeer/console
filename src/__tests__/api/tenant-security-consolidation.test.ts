@@ -68,7 +68,7 @@ describe('tenant-security consolidation guards', () => {
  *
  * `appgw-data-plane.ts` (EE overlay) does not resolve a console session or an
  * API token at all. `/api/appgw/*` is deliberately registered as a PUBLIC
- * enterprise prefix (`console-ee/overlay/src/enterprise/registry.ts:165`), and
+ * enterprise prefix (the enterprise registry), and
  * `withGatewayRequestContext` binds the gateway's OWN app identity — the
  * documented INV-1 choke point in `aiAppGateway/identity.ts:4`, which is
  * fail-closed at `identity.ts:307-332`. Routing it through the console's

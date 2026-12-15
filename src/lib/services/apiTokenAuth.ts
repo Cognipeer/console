@@ -3,11 +3,24 @@ import { createLogger } from '@/lib/core/logger';
 import { getCache } from '@/lib/core/cache';
 import { fireAndForget } from '@/lib/core/asyncTask';
 import type { ITenant, IUser, IApiToken } from '@/lib/database';
+import {
+  isTenantSuspended,
+  TENANT_SUSPENDED_CODE,
+  TENANT_SUSPENDED_MESSAGE,
+  TENANT_SUSPENDED_STATUS,
+} from '@/enterprise/tenant-access';
 import { LicenseManager } from '@/lib/license/license-manager';
 import { hashApiToken } from '@/lib/services/apiTokens/tokenHashing';
 import { hasIpRestriction, isIpAllowed, TOKEN_IP_NOT_ALLOWED } from '@/lib/services/apiTokens/ipAllowlist';
 import { isUserDisabled } from '@/lib/services/users/userAuthState';
 import { canTokenOwnerAccessProject } from '@/lib/services/projects/projectAccess';
+import {
+  WorkloadAccessTokenError,
+  assertWorkloadTrustStillAllows,
+  looksLikeWorkloadAccessToken,
+  verifyWorkloadAccessToken,
+  type VerifiedWorkloadAccess,
+} from '@/lib/iam/workloadAuthorizationServer';
 
 const logger = createLogger('api-token-auth');
 import { ensureDefaultProject } from '@/lib/services/projects/projectService';
@@ -44,6 +57,13 @@ export interface ApiTokenAuthOptions {
    * allowlist: without it such a token is refused, never waved through.
    */
   clientIp?: string | null;
+  /**
+   * The client API path the request is for (after the workspace-qualified rewrite). A workload access token is only
+   * good for the resource it was issued for: without the path, only one issued for the whole client API is accepted.
+   */
+  requestPath?: string;
+  /** The workspace a workspace-qualified URL named (`/api/t/<tenantId>/...`): a token of any other one is refused. */
+  tenantHint?: string;
 }
 
 /**
@@ -64,6 +84,23 @@ export type ApiTokenDelegation =
   }
   | { state: 'refused'; code: string; issuer?: string; subject?: string };
 
+/**
+ * A call made by an agent of a trusted platform with an access token Console issued for its workload authorization
+ * grant (lib/iam/workloadAuthorizationServer.ts). The call is the API token's (`tokenRecord`): this says which agent
+ * made it, for the audit trail.
+ */
+export interface ApiTokenWorkload {
+  /** The platform that signed the grant (its `iss`). */
+  issuer: string;
+  /** The agent (`sub` of the grant). */
+  subject: string;
+  /** The display name the platform gave the agent; never used to decide anything. */
+  nickname?: string;
+  scope?: string;
+  /** The access token's own id. */
+  jti: string;
+}
+
 export interface ApiTokenContext {
   token: string;
   tokenRecord: IApiToken;
@@ -75,6 +112,8 @@ export interface ApiTokenContext {
   user: IUser | null;
   /** Set when the call acts for a person (see {@link ApiTokenDelegation}). */
   delegation?: ApiTokenDelegation;
+  /** Set when an agent made the call with a workload access token (see {@link ApiTokenWorkload}). */
+  workload?: ApiTokenWorkload;
 }
 
 export interface ApiTokenRequestLike {
@@ -151,6 +190,9 @@ export async function requireApiTokenFromHeader(
     throw new ApiTokenAuthError('Missing API token');
   }
 
+  // An agent's access token from a workload authorization grant: the call is the API token the grant's trust is set on.
+  if (looksLikeWorkloadAccessToken(token)) return requireWorkloadAccessToken(token, options);
+
   const db = await getDatabase();
 
   // Cache tokenRecord + tenant to avoid 2 DB lookups per request
@@ -185,6 +227,113 @@ export async function requireApiTokenFromHeader(
       const cache = await getCache();
       await cache.set(cacheKey, { tokenRecord, tenant }, 60);
     } catch { /* best-effort cache write */ }
+  }
+
+  // A workspace-qualified URL names one workspace: a token of another one does not authenticate there.
+  if (options.tenantHint !== undefined && String(tokenRecord.tenantId) !== options.tenantHint) {
+    throw new ApiTokenAuthError('Invalid API token');
+  }
+
+  return completeApiTokenContext({ token, tokenRecord, tenant, options, lastUsedHash: tokenHash });
+}
+
+/** Where the auth cache entry of an API token is, by its id (its hash is only known once the record is read). */
+const workloadTokenHashes = new Map<string, string>();
+const MAX_WORKLOAD_TOKEN_HASHES = 10_000;
+
+/**
+ * The API token (and its tenant) behind a workload access token: from the same auth cache a token sent itself uses -
+ * keyed by its hash, so revoking or editing the token (`invalidateApiTokenAuthCache`) drops it for both - else from
+ * the database.
+ */
+async function workloadTokenRecordOf(access: VerifiedWorkloadAccess): Promise<{ tokenRecord: IApiToken; tenant: ITenant }> {
+  const idKey = `${access.tenantId}:${access.tokenId}`;
+  const knownHash = workloadTokenHashes.get(idKey);
+  if (knownHash) {
+    try {
+      const cached = await (await getCache()).get<{ tokenRecord: IApiToken; tenant: ITenant }>(apiAuthCacheKey(knownHash));
+      if (cached && String(cached.tokenRecord._id) === access.tokenId && String(cached.tokenRecord.tenantId) === access.tenantId) {
+        return cached;
+      }
+    } catch { /* cache miss — continue to DB */ }
+  }
+  const db = await getDatabase();
+  const tokenRecord = await db.findApiTokenById(access.tokenId, access.tenantId);
+  if (!tokenRecord) throw new ApiTokenAuthError('The API token behind this access token no longer exists');
+  const tenant = await db.findTenantById(tokenRecord.tenantId);
+  if (!tenant) throw new ApiTokenAuthError('Tenant not found for token', 404);
+  if (tokenRecord.tokenHash) {
+    if (workloadTokenHashes.size >= MAX_WORKLOAD_TOKEN_HASHES && !workloadTokenHashes.has(idKey)) {
+      const oldest = workloadTokenHashes.keys().next().value as string | undefined;
+      if (oldest !== undefined) workloadTokenHashes.delete(oldest);
+    }
+    workloadTokenHashes.set(idKey, tokenRecord.tokenHash);
+    try {
+      await (await getCache()).set(apiAuthCacheKey(tokenRecord.tokenHash), { tokenRecord, tenant }, 60);
+    } catch { /* best-effort cache write */ }
+  }
+  return { tokenRecord, tenant };
+}
+
+/**
+ * An agent's call with an access token Console issued for its workload authorization grant: verified (signature, time,
+ * workspace, audience), then the API token behind it is loaded and checked exactly like a token sent itself would be,
+ * and the trust it was issued through must still allow the agent.
+ */
+async function requireWorkloadAccessToken(token: string, options: ApiTokenAuthOptions): Promise<ApiTokenContext> {
+  let access: VerifiedWorkloadAccess;
+  try {
+    access = await verifyWorkloadAccessToken(token, {
+      ...(options.requestPath !== undefined ? { requestPath: options.requestPath } : {}),
+      ...(options.tenantHint !== undefined ? { tenantHint: options.tenantHint } : {}),
+    });
+  } catch (error) {
+    if (error instanceof WorkloadAccessTokenError) throw new ApiTokenAuthError(error.message);
+    throw error;
+  }
+  const { tokenRecord, tenant } = await workloadTokenRecordOf(access);
+  try {
+    await assertWorkloadTrustStillAllows(tenant.dbName, access);
+  } catch (error) {
+    if (error instanceof WorkloadAccessTokenError) throw new ApiTokenAuthError(error.message);
+    throw error;
+  }
+  if (tokenRecord.requireUserToken === true) {
+    throw new ApiTokenAuthError('This API token only acts for users and cannot be used by an agent', 403, 'user_token_required');
+  }
+  return completeApiTokenContext({
+    token,
+    tokenRecord,
+    tenant,
+    options,
+    lastUsedHash: tokenRecord.tokenHash,
+    workload: {
+      issuer: access.issuer,
+      subject: access.subject,
+      jti: access.jti,
+      ...(access.nickname ? { nickname: access.nickname } : {}),
+      ...(access.scope ? { scope: access.scope } : {}),
+    },
+  });
+}
+
+/** What every credential that resolves to an API token goes through: the token's own rules, its owner and project. */
+async function completeApiTokenContext(input: {
+  token: string;
+  tokenRecord: IApiToken;
+  tenant: ITenant;
+  options: ApiTokenAuthOptions;
+  /** The stored hash the last-used stamp is written by (absent for a record without one). */
+  lastUsedHash?: string;
+  workload?: ApiTokenWorkload;
+}): Promise<ApiTokenContext> {
+  const { token, tokenRecord, tenant, options } = input;
+  const db = await getDatabase();
+
+  // A suspended tenant (hosted: the vendor switched it off): every token of it is refused. Checked on every request
+  // against the process-local suspension set, so the auth cache never delays it.
+  if (isTenantSuspended(String(tokenRecord.tenantId))) {
+    throw new ApiTokenAuthError(TENANT_SUSPENDED_MESSAGE, TENANT_SUSPENDED_STATUS, TENANT_SUSPENDED_CODE);
   }
 
   // Reject expired tokens. Checked on every request (not cached on the token
@@ -274,10 +423,13 @@ export async function requireApiTokenFromHeader(
 
     // Non-critical last-used timestamp update — fire and forget. Only for
     // requests that were accepted.
-    fireAndForget('token-last-used', async () => {
-      const bgDb = await getDatabase();
-      await bgDb.updateTokenLastUsedByHash(tokenHash);
-    });
+    const lastUsedHash = input.lastUsedHash;
+    if (lastUsedHash) {
+      fireAndForget('token-last-used', async () => {
+        const bgDb = await getDatabase();
+        await bgDb.updateTokenLastUsedByHash(lastUsedHash);
+      });
+    }
 
     return {
       token,
@@ -288,6 +440,7 @@ export async function requireApiTokenFromHeader(
       tenantDbName: resolvedTenant.dbName,
       projectId,
       user,
+      ...(input.workload ? { workload: input.workload } : {}),
     };
   });
 }

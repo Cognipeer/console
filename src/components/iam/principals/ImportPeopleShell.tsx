@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { Alert, Button, Text, Textarea } from '@mantine/core';
+import { Alert, Button, Checkbox, Text, Textarea } from '@mantine/core';
 import { IconAlertTriangle, IconCheck, IconInfoCircle, IconUpload } from '@tabler/icons-react';
 import FormShell, { ChipPicker, FormSection, SummaryGroup, SummaryKV } from '@/components/common/ui/FormShell';
 import { useTranslations } from '@/lib/i18n';
@@ -34,6 +34,7 @@ export default function ImportPeopleShell({ open, assignableRoles, onClose, onIm
   const t = useTranslations('iamDirectory');
   const [csv, setCsv] = useState('');
   const [role, setRole] = useState<RoleValue>('user');
+  const [updateExisting, setUpdateExisting] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [summary, setSummary] = useState<ImportSummary | null>(null);
@@ -42,6 +43,7 @@ export default function ImportPeopleShell({ open, assignableRoles, onClose, onIm
     if (open) return;
     setCsv('');
     setRole('user');
+    setUpdateExisting(false);
     setBusy(false);
     setError(null);
     setSummary(null);
@@ -58,7 +60,7 @@ export default function ImportPeopleShell({ open, assignableRoles, onClose, onIm
     setBusy(true);
     setError(null);
     try {
-      const result = await directoryApi.bulkImport({ csv, role });
+      const result = await directoryApi.bulkImport({ csv, role, ...(updateExisting ? { updateExisting: true } : {}) });
       setSummary(result);
       onImported(result);
     } catch (err) {
@@ -81,6 +83,8 @@ export default function ImportPeopleShell({ open, assignableRoles, onClose, onIm
             <SummaryKV label={t('import.created')} value={summary.createdCount} />
             <SummaryKV label={t('import.skipped')} value={summary.skippedExisting.length} />
             <SummaryKV label={t('import.invalid')} value={summary.invalidCount} />
+            {updateExisting ? <SummaryKV label={t('import.updated')} value={summary.updated} /> : null}
+            {updateExisting ? <SummaryKV label={t('import.lockedSkipped')} value={summary.lockedSkipped} /> : null}
           </SummaryGroup>
         }
         primaryAction={{ label: t('invite.done'), color: 'teal', onClick: onClose }}
@@ -93,6 +97,16 @@ export default function ImportPeopleShell({ open, assignableRoles, onClose, onIm
           {summary.skippedExisting.length > 0 ? (
             <Text size="sm" c="dimmed" mt="xs">
               {t('import.skippedBody', { count: summary.skippedExisting.length })}
+            </Text>
+          ) : null}
+          {summary.updated > 0 ? (
+            <Text size="sm" c="dimmed" mt="xs" data-testid="import-updated">
+              {t('import.updatedBody', { count: summary.updated })}
+            </Text>
+          ) : null}
+          {summary.lockedSkipped > 0 ? (
+            <Text size="sm" c="dimmed" mt="xs" data-testid="import-locked-skipped">
+              {t('import.lockedSkippedBody', { count: summary.lockedSkipped })}
             </Text>
           ) : null}
         </FormSection>
@@ -142,7 +156,7 @@ export default function ImportPeopleShell({ open, assignableRoles, onClose, onIm
         <Textarea
           value={csv}
           onChange={(e) => setCsv(e.currentTarget.value)}
-          placeholder={'email,name\nayse@firma.com,"Yılmaz, Ayşe"\nmehmet@firma.com,Mehmet Demir'}
+          placeholder={'name,email,department,cost_center\n"Yılmaz, Ayşe",ayse@firma.com,Finance,CC-100\nMehmet Demir,mehmet@firma.com,Sales,CC-200'}
           aria-label={t('import.fileSection')}
           autosize
           minRows={9}
@@ -161,6 +175,17 @@ export default function ImportPeopleShell({ open, assignableRoles, onClose, onIm
             }}
           />
         </Button>
+        <Text size="xs" c="dimmed" mt="xs" data-testid="import-columns-hint">
+          {t('import.columnsHint')}
+        </Text>
+        <Checkbox
+          mt="sm"
+          checked={updateExisting}
+          onChange={(e) => setUpdateExisting(e.currentTarget.checked)}
+          label={t('import.updateExisting')}
+          description={t('import.updateExistingHint')}
+          data-testid="import-update-existing"
+        />
       </FormSection>
       <FormSection number={2} title={t('import.roleSection')} description={t('import.roleHint')} done={roles.includes(role)}>
         <ChipPicker<RoleValue>

@@ -43,6 +43,7 @@ import {
     type DatabaseProvider,
     type IAgentConfig,
     type IAgentConversation,
+    type IAgentConversationWithMessages,
     type IAgentMessageAttachment,
     type IFileRecord,
 } from '@/lib/database';
@@ -150,12 +151,16 @@ export interface SessionFileView {
     uploadedBy?: string;
     /** `uploadedBy` as a person's name, when it is a user of the tenant. */
     uploadedByName?: string;
+    /** `device`: it came from the person's own device (Cowork, `metadata.source` on the record). */
+    source?: 'device';
+    /** `agent_output`: the agent made it. Absent: a person uploaded it. */
+    origin?: 'agent_output';
 }
 
 export function toSessionFileView(record: Pick<
     IFileRecord,
     '_id' | 'name' | 'contentType' | 'size' | 'markdownStatus' | 'markdownError' | 'bucketKey' | 'key' | 'createdAt' | 'expiresAt' | 'uploadedBy'
-> & { id?: string }): SessionFileView {
+> & Partial<Pick<IFileRecord, 'metadata' | 'origin'>> & { id?: string }): SessionFileView {
     return {
         id: record.id ?? String(record._id),
         name: record.name,
@@ -166,8 +171,10 @@ export function toSessionFileView(record: Pick<
         bucketKey: record.bucketKey,
         path: record.key,
         ...(record.createdAt ? { createdAt: record.createdAt } : {}),
-        ...(record.expiresAt !== undefined ? { expiresAt: record.expiresAt } : {}),
+        ...(record.expiresAt != null ? { expiresAt: record.expiresAt } : {}),
         ...(record.uploadedBy ? { uploadedBy: record.uploadedBy } : {}),
+        ...(record.metadata?.source === 'device' ? { source: 'device' as const } : {}),
+        ...(record.origin === 'agent_output' ? { origin: 'agent_output' as const } : {}),
     };
 }
 
@@ -460,6 +467,10 @@ export async function saveAgentOutputFile(input: {
     tokenId?: string;
     maxFileBytes?: number;
     turn?: AgentOutputTurn;
+    /** Stored on the file record as it is (e.g. a Cowork file says which Mac it came from). */
+    metadata?: Record<string, unknown>;
+    /** A document from outside (a connector's mail attachment): its text is extracted as an upload's is. Default: stored as it is. */
+    extractText?: boolean;
 }): Promise<IAgentMessageAttachment> {
     const cfg = resolveAttachmentsConfig(input.agentConfig?.attachments);
     const bucketKey = await resolveSessionFilesBucket(input.scope, cfg);
@@ -487,8 +498,15 @@ export async function saveAgentOutputFile(input: {
             contentType: input.contentType,
             data: input.data,
             createdBy: input.actorId,
-            // What the agent wrote is stored byte for byte, with no text copy: its own text is already text.
-            convertToMarkdown: false,
+            // What the agent wrote is stored byte for byte, with no text copy: its own text is already text. A document
+            // fetched from outside (`extractText`) gets the text copy an upload gets, so the model can read it.
+            ...(input.extractText
+                ? {
+                    convertToMarkdown: !isImageMime(input.contentType) || (attachmentsOcrReadsImages(cfg) && isImageFile(input.fileName, input.contentType)),
+                    extraction: { ...(attachmentsOcrActive(cfg) ? { ocr: cfg.ocr! } : {}), images: 'placeholder' as const },
+                }
+                : { convertToMarkdown: false }),
+            ...(input.metadata ? { metadata: input.metadata } : {}),
             keyHint: sessionFileObjectKey({
                 folder: cfg.folder,
                 agentKey: input.conversation.agentKey,
@@ -696,14 +714,24 @@ export async function cleanupExpiredSessionFiles(
     db: DatabaseProvider,
     tenantDbName: string,
     now: Date,
-    options: { batchSize?: number; maxBatches?: number } = {},
+    options: {
+        batchSize?: number;
+        maxBatches?: number;
+        /**
+         * The retention cap in force over agent attachment days (`jobs`, src/lib/retention/planCaps.ts): files older
+         * than this go too, whatever the agent's `attachments.retentionDays` stamped on them.
+         */
+        capDays?: number;
+    } = {},
 ): Promise<number> {
     const batchSize = options.batchSize ?? 200;
+    const createdBefore = options.capDays !== undefined ? new Date(now.getTime() - options.capDays * 86_400_000) : undefined;
     const failed = new Set<string>();
+    const cutByCap = new Map<string, number>();
     let deleted = 0;
     for (let batch = 0; batch < (options.maxBatches ?? 5); batch += 1) {
         const asked = batchSize + failed.size;
-        const fetched = await db.listExpiredConversationFiles(now, asked);
+        const fetched = await db.listExpiredConversationFiles(now, asked, createdBefore);
         for (const record of fetched) {
             const id = String(record._id);
             if (failed.has(id)) continue;
@@ -713,7 +741,14 @@ export async function cleanupExpiredSessionFiles(
             }
             try {
                 const scope = { tenantDbName, tenantId: record.tenantId, projectId: record.projectId };
-                if (await removeFileRecord(scope, record, 'system', 'sweep')) deleted += 1;
+                if (await removeFileRecord(scope, record, 'system', 'sweep')) {
+                    deleted += 1;
+                    const ownExpiry = record.expiresAt ? new Date(record.expiresAt).getTime() : Number.POSITIVE_INFINITY;
+                    if (ownExpiry >= now.getTime()) {
+                        const agentKey = record.agentKey ?? '(none)';
+                        cutByCap.set(agentKey, (cutByCap.get(agentKey) ?? 0) + 1);
+                    }
+                }
             } catch (error) {
                 failed.add(id);
                 logger.warn('Could not delete an expired session file', {
@@ -723,6 +758,9 @@ export async function cleanupExpiredSessionFiles(
             }
         }
         if (fetched.length < asked) break;
+    }
+    for (const [agentKey, files] of cutByCap) {
+        logger.info('Session files cut to the retention cap in force', { tenantDbName, agentKey, files, effectiveDays: options.capDays });
     }
     return deleted;
 }
@@ -734,7 +772,7 @@ export async function cleanupExpiredSessionFiles(
  */
 export async function findUnsentSessionFiles(
     scope: SessionFileScope,
-    conversation: Pick<IAgentConversation, '_id' | 'messages'> & Partial<Pick<IAgentConversation, 'metadata'>>,
+    conversation: Pick<IAgentConversationWithMessages, '_id' | 'messages'> & Partial<Pick<IAgentConversation, 'metadata'>>,
 ): Promise<IFileRecord[]> {
     return runWithTenantScope(scope.tenantDbName, async (db) => {
         const carried = new Set<string>();

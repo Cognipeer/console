@@ -2,6 +2,8 @@ import type { ITool, IToolAuthConfig } from '@/lib/database';
 import type { FastifyPluginAsync } from 'fastify';
 import type { SpecFormatHint } from '@/lib/services/specImport';
 import { createLogger } from '@/lib/core/logger';
+import { authz } from '@/lib/iam/routeAuthz';
+import { canonicalizeRequestPathname } from '@/lib/security/requestPath';
 import { isMcpToolInputError } from '@/lib/services/mcp/errors';
 import {
   addSecretValues,
@@ -21,6 +23,15 @@ import {
   updateTool,
 } from '@/lib/services/tools';
 import type { CreateToolInput } from '@/lib/services/tools';
+import { recordToolReviewAudit, reviewToolDefinitions } from '@/lib/services/tools/toolService';
+import {
+  approvesScanFlaggedDefinition,
+  isReviewedTool,
+  isToolActionHeldError,
+  ToolReviewStaleError,
+  toolReviewInputError,
+  toolReviewRequestOf,
+} from '@/lib/services/tools/toolDefinitionTrust';
 import {
   buildRuntimeContextFromRequest,
   describeRuntimeAuth,
@@ -28,11 +39,15 @@ import {
   runtimeHeaderPolicyFromMetadata,
 } from '@/lib/services/runtimeContext';
 import {
+  authorizeServiceForRequest,
+  getClientIp,
   readJsonBody,
   requireProjectContextForRequest,
   sendProjectContextError,
   withApiRequestContext,
 } from '../fastify-utils';
+import { dateOf, parseDateQueryRange } from '@/lib/utils/dateQueryParam';
+import { queryLimit } from '../utils/pagingQuery';
 
 const logger = createLogger('api:tools');
 const MANAGED_TOOL_MESSAGE = 'This tool is managed by a connector. Change it from the connector.';
@@ -57,6 +72,17 @@ async function toolInProjectScope(
   if (!tool) return null;
   if (!tool.projectId) return tool;
   return String(tool.projectId) === String(projectId) ? tool : null;
+}
+
+/**
+ * The scope the request logs of a tool are read in. Tool keys are unique per
+ * project, so a log read is always limited to one project: a project-owned tool
+ * reads its own project's rows; a tenant-wide tool (stored without a project)
+ * reads the rows of the ACTIVE project only. Executions stamp the invoking project,
+ * and rows written without a project stay out of project views.
+ */
+function toolLogScope(tool: ITool, activeProjectId: string): { projectId: string } {
+  return { projectId: String(tool.projectId || activeProjectId) };
 }
 
 export const toolsApiPlugin: FastifyPluginAsync = async (app) => {
@@ -143,6 +169,7 @@ export const toolsApiPlugin: FastifyPluginAsync = async (app) => {
       if (query.includeAggregate === 'true') {
         payload.aggregate = await aggregateToolRequestLogs(session.tenantDbName, tool.key, {
           groupBy: 'day',
+          ...toolLogScope(tool, projectId),
         });
       }
 
@@ -175,6 +202,14 @@ export const toolsApiPlugin: FastifyPluginAsync = async (app) => {
         }
 
         return reply.code(200).send({ tool: serializeTool(synced) });
+      }
+
+      if (body.trustServerHints !== undefined && typeof body.trustServerHints !== 'boolean') {
+        return reply.code(400).send({ error: 'trustServerHints must be true or false' });
+      }
+      // Trusting the server's own hints lets its tools skip approval: admin. Turning it off is a plain write.
+      if (body.trustServerHints === true && !(await authorizeServiceForRequest(request, 'tools', { level: 'admin' })).allowed) {
+        return reply.code(403).send({ error: 'Trusting a server\'s own read-only hints requires elevated "tools" permission (admin level). Turning trust off needs write access.' });
       }
 
       const tool = await updateTool(session.tenantDbName, toolId, session.userId, body);
@@ -217,6 +252,82 @@ export const toolsApiPlugin: FastifyPluginAsync = async (app) => {
     }
   }));
 
+  /**
+   * A reviewer's decision on the definitions an MCP tool's upstream server listed: approve (the action may be used),
+   * reject (it is switched off) or switch a rejected action on again. A decision names the definition by its hash and
+   * holds only for that definition (409 when it changed since it was shown; nothing is stored). Approving a definition
+   * the scan rated high needs the `tools` admin level; every other decision is a plain write.
+   */
+  app.post('/tools/:toolId/review', { config: authz.service('tools') }, withApiRequestContext(async (request, reply) => {
+    try {
+      const { projectId, session } = await requireProjectContextForRequest(request);
+      const { toolId } = request.params as { toolId: string };
+      const body = readJsonBody<Record<string, unknown>>(request);
+
+      const existing = await toolInProjectScope(session.tenantDbName, toolId, projectId);
+      if (!existing) {
+        return reply.code(404).send({ error: 'Tool not found' });
+      }
+      if (isManagedTool(existing)) {
+        return reply.code(409).send({ error: MANAGED_TOOL_MESSAGE });
+      }
+      if (!isReviewedTool(existing)) {
+        return reply.code(400).send({ error: 'Only the actions of an MCP tool are reviewed' });
+      }
+      const inputError = toolReviewInputError(body);
+      if (inputError) {
+        return reply.code(400).send({ error: inputError });
+      }
+      const decision = toolReviewRequestOf(body);
+
+      if (approvesScanFlaggedDefinition(existing, decision)
+        && !(await authorizeServiceForRequest(request, 'tools', { level: 'admin' })).allowed) {
+        return reply.code(403).send({
+          error: 'Approving a definition that the scan flagged requires elevated "tools" permission (admin level). Rejecting it needs write access.',
+          code: 'tools_admin_required',
+          field: 'approve',
+        });
+      }
+
+      const reviewed = await reviewToolDefinitions(session.tenantDbName, toolId, session.userId, decision);
+      if (!reviewed) {
+        return reply.code(404).send({ error: 'Tool not found' });
+      }
+
+      const userAgent = request.headers['user-agent'];
+      recordToolReviewAudit({
+        tenantId: session.tenantId,
+        tenantDbName: session.tenantDbName,
+        actorUserId: session.userId,
+        actorEmail: session.userEmail,
+        actorRole: session.userRole,
+        projectId,
+        requestId: request.apiRequestId,
+        ipAddress: getClientIp(request),
+        userAgent: typeof userAgent === 'string' ? userAgent : undefined,
+        method: request.method,
+        path: canonicalizeRequestPathname(request.raw.url),
+        tool: reviewed.tool,
+        request: decision,
+        outcome: reviewed.outcome,
+      });
+
+      return reply.code(200).send({
+        tool: serializeTool(reviewed.tool),
+        approved: reviewed.outcome.approved,
+        rejected: reviewed.outcome.rejected,
+        enabled: reviewed.outcome.enabled,
+      });
+    } catch (error) {
+      if (error instanceof ToolReviewStaleError) {
+        return reply.code(409).send({ error: error.message, code: error.code });
+      }
+      logger.error('Review tool definitions error', { error });
+      return sendProjectContextError(reply, error)
+        ?? reply.code(500).send({ error: 'Failed to review the tool definitions' });
+    }
+  }));
+
   app.get('/tools/:toolId/logs', withApiRequestContext(async (request, reply) => {
     try {
       const { projectId, session } = await requireProjectContextForRequest(request);
@@ -237,16 +348,15 @@ export const toolsApiPlugin: FastifyPluginAsync = async (app) => {
         status?: string;
         to?: string;
       };
-      const limit = Math.min(Number.parseInt(query.limit ?? '50', 10), 200);
-      const page = Math.max(Number.parseInt(query.page ?? '1', 10), 1);
+      const limit = queryLimit(query.limit, 50, 200);
+      const page = queryLimit(query.page, 1);
       const skip = Number.parseInt(query.skip ?? 'NaN', 10);
       const resolvedSkip = Number.isNaN(skip) ? (page - 1) * limit : Math.max(skip, 0);
-      const from = query.from ? new Date(query.from) : undefined;
-      const to = query.to
-        ? (query.to.length === 10
-          ? new Date(`${query.to}T23:59:59.999Z`)
-          : new Date(query.to))
-        : undefined;
+      // A `to` of a calendar day alone (the date picker's last day) runs to the end of that day.
+      const range = parseDateQueryRange(query, { toEndOfDay: true });
+      if ('error' in range) return reply.code(400).send({ error: range.error });
+      const from = dateOf(range.from);
+      const to = dateOf(range.to);
 
       const [logs, total] = await Promise.all([
         listToolRequestLogs(session.tenantDbName, tool.key, {
@@ -254,6 +364,7 @@ export const toolsApiPlugin: FastifyPluginAsync = async (app) => {
           from,
           keyword: query.keyword?.trim() || undefined,
           limit,
+          ...toolLogScope(tool, projectId),
           skip: resolvedSkip,
           status: query.status,
           to,
@@ -262,6 +373,7 @@ export const toolsApiPlugin: FastifyPluginAsync = async (app) => {
           actionKey: query.actionKey,
           from,
           keyword: query.keyword?.trim() || undefined,
+          ...toolLogScope(tool, projectId),
           status: query.status,
           to,
         }),
@@ -320,6 +432,8 @@ export const toolsApiPlugin: FastifyPluginAsync = async (app) => {
       try {
         const { latencyMs, result, isError } = await executeToolAction(tool, actionKey, args, runtimeHeaders, {
           onSecrets: (values) => addSecretValues(secretValues, values),
+          // A tool whose account is each person's own (a personal connector) is tried with the tester's own account.
+          caller: { userId: session.userId, source: 'playground', projectId: String(projectId) },
         });
 
         void logToolRequest(
@@ -343,6 +457,11 @@ export const toolsApiPlugin: FastifyPluginAsync = async (app) => {
         // isError: the action ran and failed (an MCP or connector error); `result` is its error text.
         return reply.code(200).send({ latencyMs, result, ...(isError ? { isError: true } : {}) });
       } catch (execError) {
+        // An action that waits for review does not run. That is a decision for the reviewer, not a failure of the tool, so
+        // it is neither logged as one nor counted against the tool's failure rate.
+        if (isToolActionHeldError(execError)) {
+          return reply.code(409).send({ error: execError.message, code: execError.code });
+        }
         const errorMessage = execError instanceof Error ? execError.message : 'Execution failed';
 
         void logToolRequest(

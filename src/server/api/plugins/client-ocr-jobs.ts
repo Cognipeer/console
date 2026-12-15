@@ -9,6 +9,10 @@
  * Routes mounted under `/api`, living at `/client/v1/ocr-jobs`.
  */
 
+import { csvCell } from '@/lib/utils/csvCell';
+import { refuseOcrBucketItems } from './ocr-bucket-access';
+import { sendClientSessionRefusal } from './agent-session-access';
+import { sendRbacError } from '../utils/rbacError';
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import type { LicenseType } from '@/lib/license/license-manager';
 import { createLogger } from '@/lib/core/logger';
@@ -41,7 +45,8 @@ import type {
   OcrJobWebhookEvent,
   OcrOutputKind,
 } from '@/lib/database';
-import { readJsonBody, withOpenAiApiRequestContext } from '../fastify-utils';
+import { readJsonBody, serviceActionAllowedForRequest, withOpenAiApiRequestContext } from '../fastify-utils';
+import { optionalQueryLimit, querySkip } from '../utils/pagingQuery';
 
 const logger = createLogger('api:client-ocr-jobs');
 
@@ -204,8 +209,7 @@ function serializeItem(item: IOcrJobItem) {
 }
 
 function csvEscape(value: unknown): string {
-  const str = value === undefined || value === null ? '' : String(value);
-  return `"${str.replace(/"/g, '""')}"`;
+  return csvCell(value, { alwaysQuote: true });
 }
 
 function badReq(reply: FastifyReply, message: string) {
@@ -231,7 +235,7 @@ export const clientOcrJobsApiPlugin: FastifyPluginAsync = async (app) => {
 
   app.get('/client/v1/ocr-jobs', withOpenAiApiRequestContext(async (request, reply, auth) => {
     const query = (request.query ?? {}) as { status?: string; limit?: string };
-    const jobs = await listOcrJobs(ctxFromAuth(auth), { status: query.status, limit: query.limit ? Number(query.limit) : undefined });
+    const jobs = await listOcrJobs(ctxFromAuth(auth), { status: query.status, limit: optionalQueryLimit(query.limit) });
     return reply.code(200).send({ jobs: jobs.map(serializeJob) });
   }));
 
@@ -289,10 +293,28 @@ export const clientOcrJobsApiPlugin: FastifyPluginAsync = async (app) => {
       const { items, mode } = await buildFileInputs(request);
       if (!items.length) return badReq(reply, 'At least one file is required');
 
+      const bucketRefusal = await refuseOcrBucketItems(
+        request,
+        { tenantDbName: auth.tenantDbName, tenantId: auth.tenantId, projectId: auth.projectId },
+        items,
+        {
+          filesRead: () => serviceActionAllowedForRequest(request, 'files', 'read', { projectId: auth.projectId }),
+          actor: { tenantDbName: auth.tenantDbName, projectId: auth.projectId, userId: String(auth.tokenRecord.userId ?? '') },
+        },
+      );
+      if (bucketRefusal) {
+        if (bucketRefusal.kind === 'session') return sendClientSessionRefusal(reply, request, bucketRefusal.refusal);
+        return reply.code(bucketRefusal.status).send({
+          error: { message: bucketRefusal.message, type: bucketRefusal.status === 500 ? 'server_error' : 'invalid_request_error' },
+        });
+      }
+
       const result = await addFilesToJob(ctxFromAuth(auth), id, items, { mode });
       return reply.code(result.sync ? 200 : 202).send({ items: result.items.map(serializeItem) });
     } catch (error) {
       if (error instanceof OcrJobValidationError) return badReq(reply, error.message);
+      const unavailable = sendRbacError(reply, error);
+      if (unavailable) return unavailable;
       logger.error('Add files to OCR job failed', { error });
       return reply.code(500).send({ error: { message: error instanceof Error ? error.message : 'OCR job error', type: 'server_error' } });
     }
@@ -316,7 +338,7 @@ export const clientOcrJobsApiPlugin: FastifyPluginAsync = async (app) => {
   app.get('/client/v1/ocr-jobs/:id/items', withOpenAiApiRequestContext(async (request, reply, auth) => {
     const { id } = request.params as { id: string };
     const { limit, skip, status } = (request.query ?? {}) as { limit?: string; skip?: string; status?: string };
-    const items = await getOcrJobItems(auth, id, { limit: limit ? Number(limit) : undefined, skip: skip ? Number(skip) : undefined, status });
+    const items = await getOcrJobItems(auth, id, { limit: optionalQueryLimit(limit), skip: querySkip(skip), status });
     if (!items) return notFound(reply);
     return reply.code(200).send({ items: items.map(serializeItem) });
   }));

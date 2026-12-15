@@ -55,7 +55,7 @@ const FORMATS = [
 export default function TtsPlayground({ modelKey, voices }: TtsPlaygroundProps) {
   const voiceOptions = voices && voices.length > 0 ? voices : DEFAULT_VOICES;
   const [text, setText] = useState(
-    'Merhaba! Cognipeer Console üzerinde TTS playground çalışıyor.',
+    'Merhaba! Cognipeer üzerinde TTS playground çalışıyor.',
   );
   const [voice, setVoice] = useState<string>(voiceOptions[0] ?? 'alloy');
   const [format, setFormat] = useState<string>('mp3');
@@ -90,6 +90,7 @@ export default function TtsPlayground({ modelKey, voices }: TtsPlaygroundProps) 
     setBytes(null);
     const t0 = performance.now();
     try {
+      // Raw on purpose: the answer is an audio body (a blob), not JSON.
       const response = await fetch('/api/dashboard/playground/speech', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

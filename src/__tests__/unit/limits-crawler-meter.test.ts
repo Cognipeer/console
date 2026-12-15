@@ -97,7 +97,7 @@ describe('crawl job runner and the monthly crawler-page allowance', () => {
     await runCrawlJobLocal(ctx as never, 'job-1');
 
     expect(stored).toBe(3);
-    expect(db.finalizeCrawlJob).toHaveBeenCalledWith('job-1', 'tenant-1', expect.objectContaining({ pagesProcessed: 3 }));
+    expect(db.finalizeCrawlJob).toHaveBeenCalledWith('job-1', 'tenant-1', expect.objectContaining({ pagesProcessed: 3 }), { startedAt: expect.any(Date) });
     expect(h.events.length).toBeGreaterThan(0);
   });
 
@@ -106,7 +106,7 @@ describe('crawl job runner and the monthly crawler-page allowance', () => {
     await runCrawlJobLocal(ctx as never, 'job-1');
     expect(h.db.incrementPlanUsageMonthly).not.toHaveBeenCalled();
     expect(h.db.getPlanUsageMonthly).not.toHaveBeenCalled();
-    expect(db.finalizeCrawlJob).toHaveBeenCalledWith('job-1', 'tenant-1', expect.objectContaining({ pagesProcessed: 6 }));
+    expect(db.finalizeCrawlJob).toHaveBeenCalledWith('job-1', 'tenant-1', expect.objectContaining({ pagesProcessed: 6 }), { startedAt: expect.any(Date) });
   });
 });
 

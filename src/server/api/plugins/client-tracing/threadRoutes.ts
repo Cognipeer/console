@@ -2,6 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import {
   AgentTracingService,
 } from '@/lib/services/agentTracing';
+import { parseDateQueryRange } from '@/lib/utils/dateQueryParam';
 import { offsetPageOf, pageOfVisibleRows, refuseTracingThread, sendClientListUnavailable, sendClientSessionRefusal } from '../agent-session-access';
 import {
   withClientApiRequestContext,
@@ -17,6 +18,8 @@ export const registerThreadRoutes = (app: FastifyInstance): void => {
         agent?: string; status?: string; threadId?: string;
         from?: string; to?: string; limit?: string; skip?: string;
       };
+      const range = parseDateQueryRange(query);
+      if ('error' in range) return reply.code(400).send({ error: range.error });
 
       // A thread of an agent is its session: the ones of an agent whose other people's sessions the token's
       // owner may not view are left out. The default caller gets one plain read; a restricted caller's page is
@@ -35,8 +38,8 @@ export const registerThreadRoutes = (app: FastifyInstance): void => {
             agent: query.agent,
             status: query.status,
             threadId: query.threadId,
-            from: query.from,
-            to: query.to,
+            from: range.from,
+            to: range.to,
             limit: String(size),
             skip: String(position),
           });

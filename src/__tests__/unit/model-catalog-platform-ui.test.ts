@@ -26,7 +26,9 @@ import {
   type PlatformProviderView,
 } from '@/components/models/catalog/platformProviders';
 import type { ModelProviderView } from '@/lib/services/models/types';
-import { buttonByText, click, installDomStubs, wait } from '../helpers/iamCenterUi';
+import { QueryClientProvider } from '@tanstack/react-query';
+import { newTestQueryClient } from '../helpers/renderWithQuery';
+import { buttonByText, click, jsonResponse, installDomStubs, wait } from '../helpers/iamCenterUi';
 
 type Loose = ComponentType<{ locale?: string; children?: ReactNode; env?: string }>;
 const Mantine = MantineProvider as unknown as Loose;
@@ -57,13 +59,16 @@ const platformCatalog = (assigned: boolean): PlatformCatalogData => ({
   platform: true,
   assigned,
   models: [
-    { key: 'fast', name: 'Fast model', category: 'llm', unavailable: false, added: false, credits: { perCall: 1, perMillionTokens: 2 } },
+    {
+      key: 'fast', name: 'Fast model', category: 'llm', unavailable: false, added: false,
+      credits: { inputPer1K: 1, cachedInputPer1K: 0.05, outputPer1K: 4, minimumPerCall: 1 },
+    },
     { key: 'big', name: 'Big model', category: 'llm', description: 'Large', unavailable: true, added: false },
     { key: 'mine', name: 'Added model', category: 'llm', unavailable: false, added: true, capabilities: { contextWindow: 128000, supportsToolCalls: true } },
   ],
 });
 
-const reply = (status: number, body: unknown) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
+const reply = (status: number, body: unknown) => jsonResponse(body, status);
 
 let fetchMock: ReturnType<typeof vi.fn>;
 let hostedCatalog: PlatformCatalogData;
@@ -85,7 +90,7 @@ beforeEach(() => {
     const path = String(url);
     if (path === '/api/models/providers/hosted/catalog') return reply(200, hostedCatalog);
     if (path === '/api/projects') return reply(200, { projects: [], activeProjectId: 'p-active' });
-    if (path === '/api/providers?scope=tenant' && !init?.method) {
+    if (path === '/api/providers?scope=tenant' && (!init?.method || init.method === 'GET')) {
       return routeOptions.listFails
         ? reply(500, { error: 'down' })
         : reply(200, { providers: [{ _id: 'prov-hosted', key: 'hosted', projectIds: routeOptions.fresh ?? ['p-default'] }] });
@@ -110,6 +115,7 @@ beforeEach(() => {
 
 let root: Root | undefined;
 let host: HTMLElement | undefined;
+const queryClient = newTestQueryClient();
 
 afterEach(async () => {
   if (root) await act(async () => root!.unmount());
@@ -117,6 +123,7 @@ afterEach(async () => {
   root = undefined;
   host = undefined;
   document.body.innerHTML = '';
+  queryClient.clear();
   vi.unstubAllGlobals();
 });
 
@@ -127,7 +134,7 @@ async function render(element: ReactNode, locale = 'en') {
     root = createRoot(host);
   }
   await act(async () => {
-    root!.render(h(Mantine, { env: 'test' }, h(I18n, { locale }, h(Confirm, null, element))));
+    root!.render(h(QueryClientProvider, { client: queryClient }, h(Mantine, { env: 'test' }, h(I18n, { locale }, h(Confirm, null, element)))));
   });
   await wait(0);
   await wait(0);
@@ -245,8 +252,7 @@ describe('ModelCatalogModal with platform providers', () => {
     const boxes = [...document.body.querySelectorAll<HTMLInputElement>('li input.ds-checkbox')];
     expect(boxes.map((box) => box.disabled)).toEqual([false, true, true]);
     expect(text()).toContain('Added');
-    expect(text()).toContain('1 credit / call');
-    expect(text()).toContain('2 credits / 1M tokens');
+    expect(text()).toContain('1 credit / 1K input · 0.05 / 1K cached · 4 / 1K output · min 1 / call');
     expect(text()).toContain('Nothing selected yet.');
   });
 
@@ -307,7 +313,7 @@ describe('platform provider helpers', () => {
     expect(rows.map((row) => row.id)).toEqual(['fast', 'big', 'mine']);
     expect(rows.map((row) => row.registeredModelKeys)).toEqual([undefined, undefined, ['mine']]);
     expect(rows.map((row) => row.unavailable)).toEqual([false, true, false]);
-    expect(rows[0].credits).toEqual({ perCall: 1, perMillionTokens: 2 });
+    expect(rows[0].credits).toEqual({ inputPer1K: 1, cachedInputPer1K: 0.05, outputPer1K: 4, minimumPerCall: 1 });
     expect(rows[2]).toMatchObject({ contextWindow: 128000, supportsToolCalls: true });
   });
 

@@ -9,7 +9,12 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { DocsDrawerProvider } from '@/components/docs/DocsDrawerContext';
 import ModelDetailPage from '@/app/dashboard/models/[id]/page';
 import ProviderDetailPage from '@/app/dashboard/providers/[providerId]/page';
-import { installApiMock, installDomStubs, mount, settle, text, type Mounted } from '../helpers/iamCenterUi';
+import { installApiMock, installDomStubs, settle, text, type Mounted } from '../helpers/iamCenterUi';
+import type { ReactNode } from 'react';
+import { renderWithQuery } from '../helpers/renderWithQuery';
+
+/** `mount`, inside a query client (the screens read through React Query). */
+const mount = (element: ReactNode, locale = 'en') => renderWithQuery(element, { locale });
 
 vi.mock('next/navigation', () => ({
   useSearchParams: () => new URLSearchParams(),
@@ -42,8 +47,8 @@ async function showModel(record: Record<string, unknown>, locale = 'en') {
 
 describe('the Pricing card of a model', () => {
   it('shows the credit price of a platform model, not USD', async () => {
-    await showModel(model({ platform: true, credits: { perCall: 1 } }));
-    expect(text()).toContain('1 credit / call');
+    await showModel(model({ platform: true, credits: { inputPer1K: 1.25, cachedInputPer1K: 0.1, outputPer1K: 5, minimumPerCall: 9 } }));
+    expect(text()).toContain('1.25 credits / 1K input · 0.1 / 1K cached · 5 / 1K output · min 9 / call');
     expect(text()).not.toContain('USD/1M');
   });
 

@@ -88,7 +88,7 @@ describeForEachProvider('Agent owner (flow-owned hidden agents)', (getDb) => {
 
   it('leaves the sessions and runs of the hidden agents out of the lists that ask', async () => {
     for (const key of ['plain', 'flow-f1-a', 'flow-f2-a']) {
-      const conversation = await db.createAgentConversation({ tenantId, projectId: PROJECT, agentKey: key, title: key, messages: [], createdBy: 'u1' });
+      const conversation = await db.createAgentConversation({ tenantId, projectId: PROJECT, agentKey: key, title: key, createdBy: 'u1' });
       await db.createAgentRun({
         mode: 'background', tenantId, tenantDbName: 'x', projectId: PROJECT, agentKey: key,
         conversationId: String(conversation._id), userMessage: 'hi', status: 'queued', callbackAttempts: 0,

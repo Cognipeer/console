@@ -38,13 +38,12 @@
  *                      draws the referenced asset, from `RESOURCE_DETAILS`
  *                      below — keyed by resource, so still no family branch.
  *   4. When it finds
- *      something     — `action`, offered as Block / Redact / Flag, plus any
- *                      family field that decides an outcome on its own.
+ *      something     — ONE decision (`policyDecision`: `action` + `schedule`),
+ *                      plus any family field that decides an outcome on its own.
  *
  * ── AND THE DISCLOSURE ──────────────────────────────────────────────────────
  * ONE, not one per block, because two collapsed sections is the same "where is
- * that setting" problem in a smaller font. It holds: how it runs (the three-
- * value enforcement control that replaces timing x onFail), what happens when
+ * that setting" problem in a smaller font. It holds: what happens when
  * it cannot run, when it may spend a model call, its time limit, the family's
  * own advanced fields, the block-message override, the enabled switch and the
  * id.
@@ -65,9 +64,9 @@
  *
  * ── WHAT THIS FILE MAY NOT IMPORT ───────────────────────────────────────────
  * The catalog, `hooks/contract`, `hooks/messages` and `./policyFamilyMeta`.
- * Never `hooks/legacy` or `hooks/engine`: both import the `@/lib/database`
- * barrel, which constructs providers on load, and pulling either into a client
- * bundle is a build failure. The consequence is that `collectPolicyIssues` is a
+ * Never `hooks/engine`: it imports the `@/lib/database` barrel, which
+ * constructs providers on load, and pulling it into a client bundle is a build
+ * failure. The consequence is that `collectPolicyIssues` is a
  * SUBSET of `validateGuardrailHooks` and the server's errors are the ones that
  * decide a save.
  *
@@ -127,7 +126,6 @@ import {
   SAFETY_ACTION_OPTIONS,
   advancedFields,
   basicFields,
-  basicOptions,
   catalogFor,
   defaultPolicy,
   familyNeedsModel,
@@ -137,24 +135,25 @@ import type {
   AnyPolicyFamilySpec,
   PolicyFieldConfig,
   PolicyFieldIssue,
-  PolicyFieldOption,
   PolicyFieldSpec,
 } from '@/lib/services/guardrail/catalog';
 import {
   BLOCK_MESSAGE_VARS,
-  GUARDRAIL_ENFORCEMENTS,
   HOOK_IDS,
   POLICY_FAMILIES,
-  fromEnforcement,
-  toEnforcement,
 } from '@/lib/services/guardrail/hooks/contract';
-// The one home for the three enforcement words; see the banner above
-// ENFORCEMENT_OPTIONS.
-import { ENFORCEMENT_VOCABULARY, enforcementSummaryLabel } from './guardrailVocabulary';
+import { decisionConflictNote } from './guardrailVocabulary';
+import {
+  decisionLabel,
+  decisionOptions,
+  readDecision,
+  savedActionLabel,
+  writeDecision,
+} from './policyDecision';
+import type { PolicyDecision } from './policyDecision';
 import type {
   BlockedMessageSettings,
   BlockReasonClass,
-  GuardrailEnforcement,
   GuardrailFailMode,
   GuardrailMode,
   GuardrailPolicy,
@@ -402,7 +401,7 @@ export function policyHookOptions(
     const eligible = unknownFamily
       ? {
           ok: false,
-          reason: `This version of the console does not know the “${policy.family}” family, so it cannot say where that policy may run. Its configuration is untouched — upgrade, or edit it through the API.`,
+          reason: `This version of Cognipeer does not know the “${policy.family}” family, so it cannot say where that policy may run. Its configuration is untouched — upgrade, or edit it through the API.`,
         }
       : canBindToHook(policy, hook);
     const checked = (policy.hooks ?? []).includes(hook);
@@ -564,14 +563,12 @@ export function issuesForSection(
 //   SCREEN                        STORED ON `GuardrailPolicy`
 //   Name                          label
 //   Where it runs                 hooks[]
-//   When it finds something       action  (absent = inherit; the five rungs are
-//                                 all still legal, three are offered — see
-//                                 `basicOptions`)
-//   How it runs                   schedule: { timing, onFail } — ONE select,
-//                                 via fromEnforcement / toEnforcement. Block =
-//                                 sync+block, Observe = sync+log, Observe
-//                                 without waiting = async+log.
-//   If it cannot run              failMode ('closed' = block it, 'open' = let
+//   When it finds something      action + schedule (+ actionOverride for PII) —
+//                                 ONE select, via `policyDecision`. Block /
+//                                 rewrite = sync+block, Log only = flag +
+//                                 sync+log, Log without waiting = flag +
+//                                 async+log. Absent action = inherit.
+//   If it cannot run             failMode ('closed' = block it, 'open' = let
 //                                 it through; absent = inherit). Only for a
 //                                 family that can fail — the catalog's
 //                                 `needsFailMode`, read through the field's own
@@ -590,44 +587,12 @@ export function issuesForSection(
 // issue.
 // ════════════════════════════════════════════════════════════════════════════
 
-/**
- * The enforcement control's three values, in words.
- *
- * ONE control where the form showed two. `timing` x `onFail` reads as four
- * combinations and `GuardrailHookSchedule` has only THREE, because an async
- * policy has already let the response go and cannot stop anything — so the
- * fourth cell was a setting nobody was refused, it was a setting that cannot
- * exist.
- *
- * STORED FIELD, UNCHANGED: `GuardrailPolicy.schedule`, still
- * `{ timing, onFail }`, written through `fromEnforcement` and read through
- * `toEnforcement` (hooks/contract). Nothing about the wire moves.
- *
- * Built by mapping the CONTRACT's own ordered list, so a fourth enforcement
- * value would be a compile error here rather than an option that silently never
- * renders. The words are deliberately the guardrail-level vocabulary at a
- * smaller scope: a guardrail in monitor mode is every one of its policies set
- * to observe, and the two are one idea rather than two features.
- *
- * The copy is NOT written here. It comes from `./guardrailVocabulary`, the one
- * home these three words have — this drawer used to carry its own phrasing of
- * them and the hooks matrix another, which is the product owner's original
- * complaint (the same thing said in different words in different places)
- * reproduced inside the fix for it. `long` is the register with room to say
- * what the option does, which is what a full-width select in a disclosure has.
- */
-export const ENFORCEMENT_OPTIONS: readonly PolicyFieldOption[] = ENFORCEMENT_VOCABULARY.map(
-  ({ value, long, description }) => ({ value, label: long, description }),
-);
-
-export { enforcementSummaryLabel };
-
 /** Which band of the disclosure a control sits in. Four bands, each with a
  *  divider, so a long section is still something an eye can walk. */
 export type PolicyAdvancedSection = 'behaviour' | 'family' | 'message' | 'identity';
 
 export const ADVANCED_SECTION_TITLE: Readonly<Record<PolicyAdvancedSection, string>> = {
-  behaviour: 'How it runs',
+  behaviour: 'Behaviour',
   family: 'More configuration',
   message: 'Block message',
   identity: 'This policy',
@@ -647,16 +612,15 @@ export interface PolicyAdvancedControl {
   /**
    * THE STORED PROPERTY THIS CONTROL WRITES.
    *
-   * `schedule` for the enforcement control — one screen value, one stored
-   * `{ timing, onFail }` — and `id` for identity, which is not configuration at
-   * all. Every other key is a catalog field's own key, which is also how an
-   * issue is matched back to the disclosure it lives in.
+   * `id` for identity, which is not configuration at all. Every other key is a
+   * catalog field's own key, which is also how an issue is matched back to the
+   * disclosure it lives in.
    */
   key: string;
   label: string;
-  /** Which of the five renderings this control needs. `field` is the generic
-   *  one; the other four are the ones the catalog cannot describe. */
-  kind: 'enforcement' | 'failMode' | 'message' | 'id' | 'field';
+  /** Which of the four renderings this control needs. `field` is the generic
+   *  one; the other three are the ones the catalog cannot describe. */
+  kind: 'failMode' | 'message' | 'id' | 'field';
   section: PolicyAdvancedSection;
   /** The catalog spec, for everything the generic renderer draws. */
   field?: PolicyFieldSpec;
@@ -683,21 +647,12 @@ export interface PolicyAdvancedControl {
  *     `familyNeedsModel` is computed from the family's own fields, and a family
  *     that calls no model does not read `runIf` at all.
  *
- * The enforcement control and the id are the two that are NOT catalog fields —
- * the first because its screen value and its stored value are different shapes,
- * the second because identity is not configuration.
+ * The id is NOT a catalog field: identity is not configuration.
  */
 export function policyAdvancedControls(policy: GuardrailPolicy): PolicyAdvancedControl[] {
   const controls: PolicyAdvancedControl[] = [];
   const config = asFieldConfig(policy);
   const known = isKnownFamily(policy.family);
-
-  controls.push({
-    key: 'schedule',
-    label: 'How it runs',
-    kind: 'enforcement',
-    section: 'behaviour',
-  });
 
   for (const field of visiblePolicyFields(advancedFields(COMMON_POLICY_FIELDS), config)) {
     if (field.key === 'runIf' && known && !familyNeedsModel(policy.family)) continue;
@@ -779,7 +734,7 @@ export interface PolicyAdvancedChange {
  * THE SETTINGS IN THERE THAT ARE NOT AT THEIR DEFAULT.
  *
  * The half of the disclosure that stops it being a hiding place: a policy with
- * a fail mode of its own, or a time limit, or an enforcement of `observe`, says
+ * a fail mode of its own, or a time limit, says
  * so on the closed header instead of behind a chevron nobody clicks.
  *
  * "DEFAULT" IS THE CATALOG'S OWN `defaults()`, not a table restated here —
@@ -804,13 +759,6 @@ export function policyAdvancedChanges(
 
   for (const control of controls) {
     if (control.kind === 'id') continue;
-
-    if (control.kind === 'enforcement') {
-      const now = toEnforcement(policy.schedule);
-      if (now === toEnforcement(base?.schedule)) continue;
-      out.push({ key: control.key, label: control.label, value: enforcementSummaryLabel(now) });
-      continue;
-    }
 
     const value = current[control.key];
     if (same(value, fallback?.[control.key])) continue;
@@ -1123,8 +1071,6 @@ export interface GuardrailPolicyDrawerProps {
    *  outranks the workspace's own wording — see `resolveBlockMessageTemplate`. */
   templates?: BlockMessageTemplates;
   locale?: string;
-  /** `hooksVersion === 0`: lifted from the legacy columns, not authored. */
-  derived?: boolean;
   /** Added in this session and not yet persisted, so the id may still change.
    *  Once saved it is fixed: findings and evaluation-log rows reference it. */
   isNew?: boolean;
@@ -1145,7 +1091,6 @@ export default function GuardrailPolicyDrawer({
   blockedMessage,
   templates,
   locale,
-  derived,
   isNew,
   readOnly,
 }: GuardrailPolicyDrawerProps) {
@@ -1153,10 +1098,21 @@ export default function GuardrailPolicyDrawer({
   const tSafe = useTranslations('common.confirm.dataSafety');
   const [draft, setDraft] = useState<GuardrailPolicy>(policy);
   const [showAdvanced, setShowAdvanced] = useState(false);
+  // What the saved policy said before the screen normalised it; shown until the
+  // operator picks a decision.
+  const [conflict, setConflict] = useState<{ saved: SafetyAction; shown: PolicyDecision } | undefined>();
 
   useEffect(() => {
     if (opened) {
-      setDraft(policy);
+      const read = readDecision(policy);
+      if (read.conflict && read.decision) {
+        // Store what the screen shows, so Apply does not keep a setting that only logs.
+        setDraft(writeDecision(policy, read.decision));
+        setConflict({ saved: read.conflict.saved, shown: read.decision });
+      } else {
+        setDraft(policy);
+        setConflict(undefined);
+      }
       // Shut for a newly opened policy: the four basic questions are the whole
       // form until somebody asks for more. The effect below re-opens it if this
       // policy has something outstanding in there.
@@ -1226,35 +1182,20 @@ export default function GuardrailPolicyDrawer({
    * had none. Neither is a family branch — both would read identically for a
    * tenth family — and both keep the control itself generic.
    */
-  const actionSpec = useMemo(() => {
-    const base = commonField('action');
-    if (!base || base.kind !== 'select') return base;
+  // The one decision control: it reads and writes `action` + `schedule`
+  // (+ `actionOverride` for PII) through `policyDecision`.
+  const decision = readDecision(draft).decision;
+  const decisionChoices = useMemo(() => {
     const inherited = SAFETY_ACTION_OPTIONS.find((option) => option.value === guardrailAction);
-    return {
-      ...base,
-      // WRITES `GuardrailPolicy.action`; cleared is absent, which is inherit.
-      // BLOCK / REDACT / FLAG, and the two edge rungs only while one of them is
-      // the value in hand. `basicOptions` is what re-promotes them, so a policy
-      // stored with 'warn' opens on a control that can show 'warn' instead of
-      // displaying the wrong rung and rewriting it on the next save.
-      //
-      // NOT an option-identity hazard: `isOutcomeField` and
-      // `outcomeFieldsElsewhere` test `options === SAFETY_ACTION_OPTIONS` on the
-      // CATALOG's own field list, and this narrowed copy never goes near either
-      // — it is handed straight to the renderer. A derived options array on a
-      // FAMILY field would silently stop being an action field; this one is a
-      // common field and is not walked by them at all.
-      options: basicOptions(base.options, draft.action),
-      // The guardrail-level default action is no longer something a human sets:
-      // the `action` column is PROJECTED from these policies on save, for the
-      // readers that still enforce from it. So "inherit" now means "whatever the
-      // rest of this guardrail does", and naming today's projected value is a
-      // statement of fact rather than a pointer at a control on another tab.
-      inheritLabel: inherited
-        ? `Whatever the rest of this guardrail does (${inherited.label.toLowerCase()} today)`
-        : base.inheritLabel,
-    };
-  }, [guardrailAction, draft.action]);
+    return decisionOptions(draft).map((option) =>
+      option.value === 'inherit' && inherited
+        ? {
+            ...option,
+            label: `Whatever the rest of this guardrail does (${inherited.label.toLowerCase()} today)`,
+          }
+        : option,
+    );
+  }, [draft, guardrailAction]);
 
   const messageSpec = useMemo(() => {
     const base = commonField('message');
@@ -1428,19 +1369,6 @@ export default function GuardrailPolicyDrawer({
    */
   const renderAdvancedControl = (control: PolicyAdvancedControl) => {
     switch (control.kind) {
-      case 'enforcement':
-        return (
-          <EnforcementField
-            key={control.key}
-            value={toEnforcement(draft.schedule)}
-            hookCount={(draft.hooks ?? []).length}
-            readOnly={readOnly}
-            // WRITES `GuardrailPolicy.schedule` — the whole `{ timing, onFail }`
-            // object, from `fromEnforcement`, which returns a fresh one per
-            // call. Nothing on the wire changes shape.
-            onChange={(next) => set('schedule', fromEnforcement(next))}
-          />
-        );
       case 'failMode':
         return (
           <FailModeField
@@ -1509,17 +1437,6 @@ export default function GuardrailPolicyDrawer({
         }
       >
         <Stack gap="md">
-          {derived && (
-            <Alert color="blue" variant="light" icon={<IconInfoCircle size={15} />} p="xs">
-              <Text size="xs">
-                This policy was derived from the guardrail&apos;s legacy fields by the migration, not
-                authored. It runs exactly as it does today; applying an edit and saving promotes the
-                whole hook configuration to an authored one, and from then on this screen decides
-                what runs.
-              </Text>
-            </Alert>
-          )}
-
           {/* ── 1. Name ── */}
           <FormSection
             number={1}
@@ -1536,7 +1453,7 @@ export default function GuardrailPolicyDrawer({
                 {draftFamilyLabel}
               </Badge>
               <Text size="xs" c="dimmed">
-                {spec?.description ?? meta?.description ?? 'This version of the console does not know this family.'}
+                {spec?.description ?? meta?.description ?? 'This version of Cognipeer does not know this family.'}
               </Text>
             </Group>
 
@@ -1603,7 +1520,7 @@ export default function GuardrailPolicyDrawer({
           <FormSection
             number={3}
             title={`${draftFamilyLabel} configuration`}
-            description={spec?.description ?? 'This family has no configuration in this version of the console.'}
+            description={spec?.description ?? 'This family has no configuration in this version of Cognipeer.'}
           >
             {layout.config.length === 0 && layout.configAdvanced.length === 0 ? (
               <Text size="xs" c="dimmed">
@@ -1641,10 +1558,38 @@ export default function GuardrailPolicyDrawer({
           <FormSection
             number={4}
             title="When it finds something"
-            description="The one outcome decision: stop it, rewrite it, or write it down. Everything about cost, timing and failure is under Advanced."
+            description="The one outcome decision: stop it, rewrite it, or write it down, and whether the request waits. What happens when the policy cannot run is under Advanced."
           >
             <Stack gap="sm">
-              {actionSpec && renderField(actionSpec)}
+              <FormField label={draft.family === 'pii' ? 'When it finds personal data' : 'When it finds something'}>
+                <Stack gap={6}>
+                  <Select
+                    data={selectData(decisionChoices)}
+                    value={decision ?? 'inherit'}
+                    disabled={readOnly}
+                    allowDeselect={false}
+                    renderOption={describedOption(decisionChoices)}
+                    onChange={(next) => {
+                      const picked = decisionChoices.find((option) => option.value === next);
+                      if (!picked) return;
+                      setConflict(undefined);
+                      setDraft((prev) =>
+                        writeDecision(prev, picked.value === 'inherit' ? undefined : picked.value),
+                      );
+                    }}
+                  />
+                  {conflict && (
+                    <Alert color="yellow" variant="light" p="xs" icon={<IconAlertTriangle size={14} />}>
+                      <Text size="xs">
+                        {decisionConflictNote(
+                          savedActionLabel(conflict.saved),
+                          decisionLabel(conflict.shown),
+                        )}
+                      </Text>
+                    </Alert>
+                  )}
+                </Stack>
+              </FormField>
 
               {/* Family fields that decide an outcome and stand on their own. */}
               {layout.outcome.map(renderField)}
@@ -1825,80 +1770,6 @@ function PolicyIdInput({
       styles={{ input: { fontFamily: 'var(--mantine-font-family-monospace)' } }}
       onChange={(event) => onChange(event.currentTarget.value)}
     />
-  );
-}
-
-/**
- * "How it runs" — ONE select where the form used to show `timing` and `onFail`.
- *
- * The pair advertised four combinations and the stored type has three: an async
- * policy has already let the response go, so `{ timing: 'async', onFail:
- * 'block' }` is not a setting anybody was refused, it is a setting that cannot
- * exist. The old screens said it out loud anyway, as two selects with one cell
- * greyed out and a paragraph explaining why.
- *
- * WRITES `GuardrailPolicy.schedule`, unchanged: `fromEnforcement` returns the
- * same `{ timing, onFail }` the wire has always carried, and `toEnforcement`
- * reads one back — including the shapes the type forbids but a hand-written row
- * can still hold, where it answers what the ENGINE will do rather than what the
- * row claims.
- */
-function EnforcementField({
-  value,
-  hookCount,
-  readOnly,
-  onChange,
-}: {
-  value: GuardrailEnforcement;
-  /** How many hooks this policy is bound to. One schedule covers all of them. */
-  hookCount: number;
-  readOnly?: boolean;
-  onChange: (next: GuardrailEnforcement) => void;
-}) {
-  return (
-    <FormField
-      label="How it runs"
-      hint="Whether the request waits for this policy, and whether what it finds is allowed to stop anything. Set on the hook as well — the Hooks tab pushes a hook's setting down onto every policy bound to it, so a change there replaces what is chosen here."
-    >
-      <Stack gap={6}>
-        <Select
-          data={selectData(ENFORCEMENT_OPTIONS)}
-          value={value}
-          disabled={readOnly}
-          allowDeselect={false}
-          renderOption={describedOption(ENFORCEMENT_OPTIONS)}
-          onChange={(next) => {
-            // Matched against the CONTRACT's own list rather than cast, so a
-            // value the DOM hands back that is not an enforcement is dropped
-            // instead of stored.
-            const picked = GUARDRAIL_ENFORCEMENTS.find((candidate) => candidate === next);
-            if (picked) onChange(picked);
-          }}
-        />
-
-        {value === 'observe_no_wait' && (
-          <Alert color="orange" variant="light" p="xs" icon={<IconAlertTriangle size={14} />}>
-            <Text size="xs">
-              Nothing waits for this policy, so nothing it finds can be blocked or redacted — the
-              response has already gone. Its findings are recorded after the fact. The action above
-              still decides how they are reported.
-            </Text>
-          </Alert>
-        )}
-        {value === 'observe' && (
-          <Text size="xs" c="dimmed">
-            The request still waits for this policy, so it still costs what it costs — what changes
-            is that a finding is recorded rather than acted on.
-          </Text>
-        )}
-        {hookCount > 1 && (
-          <Text size="xs" c="dimmed">
-            One setting for all {hookCount} hooks this policy is bound to. Want it to block in one
-            place and only observe in another? Duplicate the policy.
-          </Text>
-        )}
-      </Stack>
-    </FormField>
   );
 }
 

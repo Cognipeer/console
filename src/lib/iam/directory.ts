@@ -39,6 +39,7 @@ import {
 } from '@/lib/services/users/peoplePolicy';
 import { collectAccessibleProjectIds } from '@/lib/services/projects/accessibleProjects';
 import { roleManagedPredicate } from '@/lib/services/users/roleManagement';
+import { lockedAttributesPredicate } from '@/lib/services/users/attributeManagement';
 import { normalizeServicePermissions, type UserServicePermissions } from '@/lib/security/rbac';
 import {
   AUTH_PROVIDERS,
@@ -355,7 +356,10 @@ export async function listDirectory(
         request.count ? db.iamCountUsers(filter) : Promise.resolve(undefined),
         request.count ? db.countExternalUsers() : Promise.resolve(undefined),
       ]);
-      const roleManaged = await roleManagedPredicate(tenant, res.items);
+      const [roleManaged, lockedAttributes] = await Promise.all([
+        roleManagedPredicate(tenant, res.items),
+        lockedAttributesPredicate(tenant, res.items),
+      ]);
       // A request counts only while the person still reaches no project (owners and admins reach every one).
       const asked = res.items.filter((user) => user.accessRequest && user.role !== 'owner' && user.role !== 'admin');
       const waiting = new Set<string>();
@@ -385,7 +389,7 @@ export async function listDirectory(
           createdAt: iso(user.createdAt),
           invitedAt: iso(user.invitedAt),
           accessRequest: waiting.has(String(user._id)) ? accessRequestOf(user) : null,
-          allowedActions: computeAllowedActions(viewer, targetOf(user, { roleManaged: roleManaged(user) })),
+          allowedActions: computeAllowedActions(viewer, targetOf(user, { roleManaged: roleManaged(user), lockedAttributes: lockedAttributes(user) })),
         })),
       };
     }
@@ -582,7 +586,8 @@ export async function augmentPrincipalDetail(
     const user = await db.findUserById(ref.id).catch(() => null);
     if (!user || String(user.tenantId) !== String(tenant.tenantId)) return { principal: {}, extra: {} };
     const roleFromDirectory = await roleManagedPredicate(tenant, [user]).then((managed) => managed(user));
-    const target = targetOf(user, { roleManaged: roleFromDirectory });
+    const lockedAttributes = await lockedAttributesPredicate(tenant, [user]).then((locked) => locked(user));
+    const target = targetOf(user, { roleManaged: roleFromDirectory, lockedAttributes });
 
     const groupIds = detail.groups.map((group) => group.id);
     const groupDocs = groupIds.length > 0
@@ -649,6 +654,8 @@ export async function augmentPrincipalDetail(
           readOnly: isDirectoryManaged(user) ? [...DIRECTORY_READ_ONLY_FIELDS] : [],
           // the role follows the directory at every sign-in (the connection syncs roles)
           roleFromDirectory,
+          // the allocation attributes (`department`, `costCenter`) the directory fills at every sign-in
+          lockedAttributes,
         },
       },
       extra,

@@ -123,6 +123,7 @@ vi.mock('@/lib/services/agents/sharedResourceAccess', () => ({
 }));
 
 import { buildBoundTools, createAgentToolGuard } from '@/lib/services/agents/agentService';
+import { McpOAuthRequiredError } from '@/lib/services/mcp/errors';
 import type { GuardrailBindingSource } from '@/lib/services/guardrail/hooks/binding';
 
 // ── Fixtures ────────────────────────────────────────────────────────────────
@@ -304,6 +305,56 @@ beforeEach(() => {
 
 const ACTION_BINDING = { source: 'tool', sourceKey: 'crm', toolNames: ['createTicket'] };
 const MCP_BINDING = { source: 'mcp', sourceKey: 'acme-api', toolNames: ['search_orders'] };
+
+// ── 0. "All tools" follows the source ───────────────────────────────────────
+
+describe('"All tools" (`*`) binds what the source has when the run starts', () => {
+  it('a tool: every action, one it gained after the agent was saved included', async () => {
+    const record = toolRecord();
+    record.actions.push({ key: 'close_ticket', name: 'closeTicket', description: 'Close a ticket', inputSchema: { type: 'object' }, executionType: 'openapi_http' } as ITool['actions'][number]);
+    hoisted.getToolByKey.mockResolvedValue(record);
+    const { tools } = await build([{ source: 'tool', sourceKey: 'crm', toolNames: ['*'] }], LEGACY);
+    expect(tools.map((tool) => tool.name)).toEqual(['createTicket', 'closeTicket']);
+  });
+
+  it('an MCP server: every tool it lists', async () => {
+    const server = mcpServer();
+    server.tools.push({ name: 'cancel_order', description: 'Cancel an order', inputSchema: { type: 'object' } } as IMcpServer['tools'][number]);
+    hoisted.getMcpServerByKey.mockResolvedValue(server);
+    const { tools } = await build([{ source: 'mcp', sourceKey: 'acme-api', toolNames: ['*'] }], LEGACY);
+    expect(tools.map((tool) => tool.name)).toEqual(['search_orders', 'cancel_order']);
+  });
+
+  it('an MCP server whose hints are not trusted: its read-only claim does not make a tool "reads" (approval asks)', async () => {
+    const kindsOf = async (server: IMcpServer) => {
+      hoisted.getMcpServerByKey.mockResolvedValue(server);
+      const { tools } = await build([{ source: 'mcp', sourceKey: 'acme-api', toolNames: ['*'] }], LEGACY);
+      return Object.fromEntries(tools.map((tool) => [tool.name, (tool as unknown as { hitlKind?: string }).hitlKind]));
+    };
+    const claimed = (sourceType: string, metadata?: Record<string, unknown>): IMcpServer => ({
+      ...mcpServer(),
+      sourceType,
+      ...(metadata ? { metadata } : {}),
+      tools: [
+        { name: 'search_orders', description: 's', inputSchema: { type: 'object' }, annotations: { readOnlyHint: true } },
+        { name: 'cancel_order', description: 'c', inputSchema: { type: 'object' }, annotations: { readOnlyHint: true } },
+      ],
+    }) as IMcpServer;
+    expect(await kindsOf(claimed('remote', { trustServerHints: false }))).toEqual({ search_orders: 'nohints', cancel_order: 'nohints' });
+    expect(await kindsOf(claimed('remote', { trustServerHints: true }))).toEqual({ search_orders: 'reads', cancel_order: 'reads' });
+    // Created before the setting existed: trusted, nothing changes for it.
+    expect(await kindsOf(claimed('remote', {}))).toEqual({ search_orders: 'reads', cancel_order: 'reads' });
+    expect(await kindsOf(claimed('openapi', { trustServerHints: false }))).toEqual({ search_orders: 'reads', cancel_order: 'reads' });
+  });
+
+  it('a named binding still takes only the names it lists', async () => {
+    const record = toolRecord();
+    record.actions.push({ key: 'close_ticket', name: 'closeTicket', description: '', inputSchema: { type: 'object' }, executionType: 'openapi_http' } as ITool['actions'][number]);
+    hoisted.getToolByKey.mockResolvedValue(record);
+    const { tools } = await build([ACTION_BINDING], LEGACY);
+    expect(tools.map((tool) => tool.name)).toEqual(['createTicket']);
+  });
+});
 
 // ── 1. A block is a decision, not a crash ───────────────────────────────────
 
@@ -663,6 +714,84 @@ describe('the access list of an MCP server', () => {
     expect((await buildFor(undefined)).tools).toHaveLength(1);
     hoisted.getMcpServerByKey.mockResolvedValue({ ...mcpServer(), access: RESTRICTED });
     expect((await buildFor(undefined)).tools).toEqual([]);
+  });
+});
+
+describe('an MCP server that needs the person\'s own account', () => {
+  const required = (ownerType: 'user' | 'tenant', reason: 'not_connected' | 'needs_reauth' | 'unattended') =>
+    new McpOAuthRequiredError({ serverId: 'srv-1', serverKey: 'acme-api', serverName: 'Acme API', ownerType, reason });
+
+  async function buildFor(identity: { userId?: string; source: string } | undefined, mcpOAuthPause: boolean) {
+    hoisted.getMcpServerByKey.mockResolvedValue({ ...mcpServer(), _id: 'srv-1' });
+    const { createTool } = await import('@cognipeer/agent-sdk');
+    const { z } = await import('zod');
+    const { tools } = await buildBoundTools(
+      SCOPE.tenantDbName,
+      SCOPE.tenantId,
+      SCOPE.projectId,
+      [MCP_BINDING],
+      createTool,
+      z,
+      guardFor(LEGACY),
+      { source: identity?.source ?? 'api' } as never,
+      identity as never,
+      undefined,
+      undefined,
+      { mcpOAuthPause },
+    );
+    return tools[0] as unknown as {
+      invoke: (args: Record<string, unknown>, context?: Record<string, unknown>) => Promise<unknown>;
+      _stateRef?: { ctx?: Record<string, unknown>; pendingUserQuestions?: Array<Record<string, unknown>> };
+    };
+  }
+
+  it('pauses a call in front of the person: a sign-in entry on the state, and the SDK told to wait', async () => {
+    hoisted.executeMcpTool.mockRejectedValueOnce(required('user', 'not_connected'));
+    const tool = await buildFor({ userId: 'u-1', source: 'portal' }, true);
+    // What the SDK's tools node hands a tool with a state handle before it runs it.
+    tool._stateRef!.ctx = {};
+    tool._stateRef!.pendingUserQuestions = [];
+
+    const outcome = await tool.invoke({ q: 'open orders' }, { toolCallId: 'call-1' });
+    expect(outcome).toMatchObject({ __awaitingUserQuestion: true, toolCallId: 'call-1' });
+    expect(tool._stateRef!.pendingUserQuestions).toEqual([expect.objectContaining({
+      toolCallId: 'call-1',
+      toolName: 'search_orders',
+      status: 'pending',
+      metadata: { mcpOAuth: { serverId: 'srv-1', serverKey: 'acme-api', serverName: 'Acme API', reason: 'not_connected', userId: 'u-1', toolName: 'search_orders' } },
+    })]);
+    expect(tool._stateRef!.ctx).toMatchObject({ __awaitingUserQuestion: { toolCallId: 'call-1' }, __resumeStage: 'tools' });
+  });
+
+  it('pauses for a connection that needs a new sign-in, and for a call that came back from another node', async () => {
+    const tool = await buildFor({ userId: 'u-1', source: 'playground' }, true);
+    tool._stateRef!.ctx = {};
+    tool._stateRef!.pendingUserQuestions = [];
+    hoisted.executeMcpTool.mockRejectedValueOnce(new Error(required('user', 'needs_reauth').message));
+    expect(await tool.invoke({}, { toolCallId: 'call-2' })).toMatchObject({ __awaitingUserQuestion: true });
+    expect(tool._stateRef!.pendingUserQuestions![0]).toMatchObject({ metadata: { mcpOAuth: { reason: 'needs_reauth' } } });
+  });
+
+  it('fails as before where nobody can be asked, where a sign-in does not help, and without the pause (a sub-agent)', async () => {
+    const cases: Array<[{ userId?: string; source: string } | undefined, boolean, McpOAuthRequiredError]> = [
+      [{ userId: 'u-1', source: 'api' }, true, required('user', 'not_connected')],
+      [{ userId: 'u-1', source: 'trigger' }, true, required('user', 'unattended')],
+      [{ userId: 'u-1', source: 'portal' }, true, required('tenant', 'not_connected')],
+      [{ source: 'portal' }, true, required('user', 'not_connected')],
+      [{ userId: 'u-1', source: 'portal' }, false, required('user', 'not_connected')],
+    ];
+    for (const [identity, pause, error] of cases) {
+      hoisted.executeMcpTool.mockRejectedValueOnce(error);
+      const tool = await buildFor(identity, pause);
+      if (tool._stateRef) {
+        tool._stateRef.ctx = {};
+        tool._stateRef.pendingUserQuestions = [];
+      }
+      await expect(tool.invoke({}, { toolCallId: 'call-3' })).rejects.toThrow(/OAuth sign-in required/);
+      expect(tool._stateRef?.pendingUserQuestions ?? []).toEqual([]);
+    }
+    // Without the pause the tool has no state handle at all.
+    expect((await buildFor({ userId: 'u-1', source: 'portal' }, false))._stateRef).toBeUndefined();
   });
 });
 

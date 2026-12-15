@@ -37,6 +37,7 @@ vi.mock('@/lib/services/rag/ragService', () => ({
   createRagModule: vi.fn(),
   deleteRagModule: vi.fn(),
   getRagModule: vi.fn(),
+  getRagDocument: vi.fn(),
   listRagModules: vi.fn(),
   getRagDocumentFullText: vi.fn(),
   getRagDocumentTextLines: vi.fn(),
@@ -79,7 +80,8 @@ vi.mock('@/lib/services/config/configService', () => {
 
 import { requireApiTokenFromHeader } from '@/lib/services/apiTokenAuth';
 import { getDatabase } from '@/lib/database';
-import { listRagModules } from '@/lib/services/rag/ragService';
+import { getRagDocument, getRagDocumentFullText, getRagDocumentTextLines, getRagModule, listRagModules } from '@/lib/services/rag/ragService';
+import { RagSafetyBlockedError } from '@/lib/services/rag/ragSafety';
 import { ConfigServiceError, createConfigGroup, listConfigGroups } from '@/lib/services/config/configService';
 import { clientRagApiPlugin } from '@/server/api/plugins/client-rag';
 import { clientConfigApiPlugin } from '@/server/api/plugins/client-config';
@@ -122,6 +124,35 @@ describe('client RAG API error bodies', () => {
 
     expect(res.statusCode).toBe(500);
     expect(res.json()).toEqual({ error: 'Internal server error' });
+  });
+});
+
+describe('client RAG document reads refused by the module\'s screening', () => {
+  beforeEach(() => {
+    mockFn(getRagDocument).mockResolvedValue({ _id: 'doc-1', ragModuleKey: 'kb', projectId: 'proj-a', fileName: 'a.txt' });
+    mockFn(getRagModule).mockResolvedValue({ key: 'kb', projectId: 'proj-a' });
+  });
+
+  it.each([
+    ['content', getRagDocumentFullText],
+    ['lines', getRagDocumentTextLines],
+  ])('/%s answers the typed 422 refusal, not a 500, without the text', async (route, read) => {
+    mockFn(read).mockRejectedValue(new RagSafetyBlockedError('ingest', 'pii', 'kvkk', 'CUS-[REDACTED:customer]'));
+    const app = await createFastifyApiTestApp(clientRagApiPlugin);
+
+    const res = await app.inject({
+      method: 'GET',
+      url: `/api/client/v1/rag/modules/kb/documents/doc-1/${route}`,
+      headers: { authorization: 'Bearer tok' },
+    });
+
+    expect(res.statusCode).toBe(422);
+    expect(res.json()).toEqual({
+      error: 'The ingest text was refused by PII policy "kvkk".',
+      code: 'rag_safety_blocked',
+      stage: 'ingest',
+    });
+    expect(res.body).not.toContain('CUS-');
   });
 });
 

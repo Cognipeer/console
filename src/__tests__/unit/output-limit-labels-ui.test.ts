@@ -52,7 +52,8 @@ describe('Fill from catalog', () => {
       const source = read(file);
       expect(source, file).toContain('limitsFromCatalogFill(');
       expect(source, file).toMatch(/onApplyCatalog=\{\(pricing, meta\)/);
-      expect(source, file).toMatch(/if \(isLlm\) \{\s*const limits = limitsFromCatalogFill/);
+      // The edit form opened on Pricing alone has no limits on screen to fill.
+      expect(source, file).toMatch(/if \(isLlm(?: && shows\('capabilities'\))?\) \{\s*const limits = limitsFromCatalogFill/);
     }
   });
 

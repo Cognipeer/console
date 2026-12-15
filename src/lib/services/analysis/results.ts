@@ -166,8 +166,9 @@ async function loadSource(
       ...(result.agentKey ? { agentKey: result.agentKey } : {}),
       transcript: [],
     };
-    const conv = await db.findAgentConversationById(result.sourceId);
-    if (!conv || conv.projectId !== projectId) return missing;
+    const found = await db.findAgentConversationById(result.sourceId);
+    if (!found || found.projectId !== projectId) return missing;
+    const conv = { ...found, messages: await db.listAgentConversationMessages(result.sourceId) };
     const agent = await db.findAgentByKey(conv.agentKey, projectId);
     const agentId = agent ? String(agent._id ?? '') : '';
     return {
@@ -177,7 +178,7 @@ async function loadSource(
       title: conv.title ?? result.title ?? null,
       agentKey: conv.agentKey,
       ...(agentId ? { href: `/dashboard/agents/${agentId}/sessions/${result.sourceId}` } : {}),
-      messageCount: conv.messages?.length ?? 0,
+      messageCount: conv.messages.length,
       transcript: agentConversationToAnalysis(conv).transcript,
     };
   }

@@ -9,8 +9,69 @@ import type { IGuardrail, IGuardrailEvaluationLog, IGuardrailWordList, Guardrail
 import type { Constructor } from './types';
 import { MongoDBProviderBase, COLLECTIONS } from './base';
 
+import type { GuardrailDecisionTotals, GuardrailEvaluationMetrics, GuardrailEvaluationMetricsQuery } from '../provider/alertMetrics';
+import { idMatch } from './docIds';
+import { readFindings } from '@/lib/shared/guardrailFindingShells';
+
 export function GuardrailMixin<TBase extends Constructor<MongoDBProviderBase>>(Base: TBase) {
   return class GuardrailOps extends Base {
+    /** Pass/fail and latency totals of the evaluation log over the window (alert metrics). */
+    async getGuardrailEvaluationMetrics(query: GuardrailEvaluationMetricsQuery): Promise<GuardrailEvaluationMetrics> {
+      const [result] = await this.getTenantDb().collection(COLLECTIONS.guardrailEvalLogs).aggregate([
+        { $match: this.guardrailAlertFilter(query) },
+        {
+          $group: {
+            _id: null,
+            total: { $sum: 1 },
+            failed: { $sum: { $cond: [{ $eq: ['$passed', false] }, 1, 0] } },
+            avgLatency: { $avg: '$latencyMs' },
+            latencyCount: { $sum: { $cond: [{ $gt: ['$latencyMs', null] }, 1, 0] } },
+          },
+        },
+      ]).toArray();
+      return {
+        total: (result?.total as number) ?? 0,
+        failed: (result?.failed as number) ?? 0,
+        avgLatencyMs: (result?.avgLatency as number | null) ?? null,
+        latencyCount: (result?.latencyCount as number) ?? 0,
+      };
+    }
+
+    /**
+     * Verdict totals of the hook plane over the window (alert metrics). Only rows
+     * with a decision count: older rows have none and would dilute a block rate.
+     */
+    async getGuardrailDecisionTotals(query: GuardrailEvaluationMetricsQuery): Promise<GuardrailDecisionTotals> {
+      const [result] = await this.getTenantDb().collection(COLLECTIONS.guardrailEvalLogs).aggregate([
+        { $match: { ...this.guardrailAlertFilter(query), decision: { $exists: true, $ne: null } } },
+        {
+          $group: {
+            _id: null,
+            total: { $sum: 1 },
+            blocked: { $sum: { $cond: [{ $eq: ['$decision', 'block'] }, 1, 0] } },
+            approvals: { $sum: { $cond: [{ $eq: ['$decision', 'require_approval'] }, 1, 0] } },
+            riskSum: { $sum: { $ifNull: ['$riskScore', 0] } },
+          },
+        },
+      ]).toArray();
+      return {
+        total: (result?.total as number) ?? 0,
+        blocked: (result?.blocked as number) ?? 0,
+        approvals: (result?.approvals as number) ?? 0,
+        riskSum: (result?.riskSum as number) ?? 0,
+      };
+    }
+
+    private guardrailAlertFilter(query: GuardrailEvaluationMetricsQuery): Record<string, unknown> {
+      const filter: Record<string, unknown> = {
+        tenantId: query.tenantId,
+        createdAt: { $gte: query.from, $lte: query.to },
+      };
+      if (query.projectId) filter.projectId = query.projectId;
+      if (query.guardrailKey) filter.guardrailKey = query.guardrailKey;
+      return filter;
+    }
+
     // ── Guardrail CRUD ───────────────────────────────────────────────
 
     async createGuardrail(
@@ -56,9 +117,9 @@ export function GuardrailMixin<TBase extends Constructor<MongoDBProviderBase>>(B
       // A spread copies EXPLICIT undefined keys, and $set turns those into BSON
       // null. Harmless while every field was required; with optional `hooks` /
       // `mode` a caller passing `{ hooks: undefined }` would persist null,
-      // which is not "absent" — ensureHooks() would re-derive on SQLite and
-      // read a null on Mongo, i.e. provider drift on the one field the hook
-      // plane is built on. SQLite already skips undefined keys by construction
+      // which is not "absent" — SQLite would read it back as undefined and
+      // Mongo as null, i.e. provider drift on the one field the hook plane is
+      // built on. SQLite already skips undefined keys by construction
       // (its UPDATE is a per-field `!== undefined` chain), so this is what
       // makes the two backends agree.
       for (const key of Object.keys(updateData)) {
@@ -87,7 +148,7 @@ export function GuardrailMixin<TBase extends Constructor<MongoDBProviderBase>>(B
       const db = this.getTenantDb();
       const doc = await db
         .collection(COLLECTIONS.guardrails)
-        .findOne({ _id: new ObjectId(id) });
+        .findOne({ _id: idMatch(id) });
       return doc as unknown as IGuardrail | null;
     }
 
@@ -258,7 +319,11 @@ export function GuardrailMixin<TBase extends Constructor<MongoDBProviderBase>>(B
         .skip(options?.skip ?? 0)
         .limit(options?.limit ?? 50)
         .toArray();
-      return docs as unknown as IGuardrailEvaluationLog[];
+      // Once retention cleared a row's findings, the shells it kept stand in for them; the shells stay internal.
+      return docs.map(({ findingShells, ...doc }) => ({
+        ...doc,
+        findings: readFindings(doc.findings as IGuardrailEvaluationLog['findings'] | null | undefined, findingShells),
+      })) as unknown as IGuardrailEvaluationLog[];
     }
 
     async aggregateGuardrailEvaluations(
@@ -291,8 +356,10 @@ export function GuardrailMixin<TBase extends Constructor<MongoDBProviderBase>>(B
       // Aggregate findings by type and severity across EVERY log: `passed`
       // means "no blocking finding", so redact/warn verdicts are logged
       // passed=true WITH findings and must still be counted.
+      // A row whose content retention removed counts through the shells it kept.
       const findPipeline = [
         { $match: matchStage },
+        { $project: { findings: { $ifNull: ['$findings', '$findingShells'] } } },
         { $unwind: '$findings' },
         {
           $facet: {

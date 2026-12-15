@@ -1,8 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { resolveUpstreamApi, supportsUpstreamApiChoice, type UpstreamApi } from '@/lib/services/models/upstreamApi';
-import { Button, NumberInput, Textarea } from '@mantine/core';
+import {
+  defaultUpstreamApi,
+  supportsUpstreamApiChoice,
+  upstreamTargetOf,
+  type UpstreamApi,
+} from '@/lib/services/models/upstreamApi';
+import { Button, Textarea } from '@mantine/core';
 import { useForm } from '@mantine/form';
 import { notifications } from '@mantine/notifications';
+import { useCreateModel } from '@/lib/api/queries/models';
 import { IconArrowLeft, IconBolt, IconBrain } from '@tabler/icons-react';
 import { useTranslations } from '@/lib/i18n';
 import { useConfirm } from '@/components/common/confirm/ConfirmProvider';
@@ -62,6 +68,7 @@ import {
 } from '@/components/models/requestParams';
 import { normalizePromptCaching } from '@/components/models/promptCachingForm';
 import { useCatalogCachePrices } from '@/components/models/useCatalogCachePrices';
+import UnitPriceFields, { UNIT_PRICE_KEYS, unitPriceFieldsFor, type UnitPriceKey } from '@/components/models/modelFormSections/UnitPriceFields';
 import { promptCachingSupport, type PromptCachingSettings } from '@/lib/services/models/promptCaching';
 import { EMPTY_REASONING_FORM, reasoningSettingsPatch, type ReasoningFormValue } from '@/components/models/reasoningForm';
 import type { ModelProviderView } from '@/lib/services/models/types';
@@ -148,11 +155,7 @@ interface FormValues {
     outputTokenPer1M: number | '';
     cachedTokenPer1M: number | '';
     cacheWriteTokenPer1M: number | '';
-    inputSecondPer1K: number | '';
-    inputCharacterPer1M: number | '';
-    pagePer1K: number | '';
-    imagePer1K: number | '';
-  };
+  } & Record<UnitPriceKey, number | ''>;
   reasoning: ReasoningFormValue;
   settings: {
     temperature: number | '';
@@ -161,7 +164,8 @@ interface FormValues {
     autoDropUnsupportedParams: boolean;
     requestDefaults: string;
     allowUnknownPassthrough: boolean;
-    upstreamApi: UpstreamApi;
+    /** `default` = nothing saved: the provider's default API applies. */
+    upstreamApi: UpstreamApi | 'default';
     /** Only what differs from the provider's default; undefined = the default. */
     promptCaching?: PromptCachingSettings;
   };
@@ -203,7 +207,8 @@ export default function CreateModelModal({
   const { confirm } = useConfirm();
   const [availableProviders, setAvailableProviders] =
     useState<ModelProviderView[]>(providers);
-  const [submitting, setSubmitting] = useState(false);
+  const createModel = useCreateModel();
+  const submitting = createModel.isPending;
   const wasOpenedRef = useRef(false);
   // The prefill already written into the form for this opening (it is applied once, not on every providers change).
   const appliedPrefillRef = useRef<CreateModelPrefill | null>(null);
@@ -241,10 +246,7 @@ export default function CreateModelModal({
         outputTokenPer1M: DEFAULT_PRICING.outputTokenPer1M,
         cachedTokenPer1M: DEFAULT_PRICING.cachedTokenPer1M,
         cacheWriteTokenPer1M: DEFAULT_PRICING.cacheWriteTokenPer1M,
-        inputSecondPer1K: '',
-        inputCharacterPer1M: '',
-        pagePer1K: '',
-        imagePer1K: '',
+        ...(Object.fromEntries(UNIT_PRICE_KEYS.map((key) => [key, ''])) as Record<UnitPriceKey, ''>),
       },
       reasoning: { ...EMPTY_REASONING_FORM },
       settings: {
@@ -254,7 +256,7 @@ export default function CreateModelModal({
         autoDropUnsupportedParams: true,
         requestDefaults: '',
         allowUnknownPassthrough: false,
-        upstreamApi: 'chat',
+        upstreamApi: 'default',
       },
       ocr: {
         mode: 'vlm',
@@ -541,12 +543,8 @@ export default function CreateModelModal({
       return;
     }
 
-    setSubmitting(true);
     try {
-      const response = await fetch('/api/models', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const data = await createModel.mutateAsync({
           providerKey: values.providerKey,
           name: values.name,
           key: values.key,
@@ -577,18 +575,10 @@ export default function CreateModelModal({
             ...(toNumber(values.pricing.cacheWriteTokenPer1M) !== undefined
               ? { cacheWriteTokenPer1M: toNumber(values.pricing.cacheWriteTokenPer1M) }
               : {}),
-            ...(toNumber(values.pricing.inputSecondPer1K) !== undefined
-              ? { inputSecondPer1K: toNumber(values.pricing.inputSecondPer1K) }
-              : {}),
-            ...(toNumber(values.pricing.inputCharacterPer1M) !== undefined
-              ? { inputCharacterPer1M: toNumber(values.pricing.inputCharacterPer1M) }
-              : {}),
-            ...(toNumber(values.pricing.pagePer1K) !== undefined
-              ? { pagePer1K: toNumber(values.pricing.pagePer1K) }
-              : {}),
-            ...(toNumber(values.pricing.imagePer1K) !== undefined
-              ? { imagePer1K: toNumber(values.pricing.imagePer1K) }
-              : {}),
+            // Only the unit prices of the model's category: a price typed before the category changed is not kept.
+            ...Object.fromEntries(unitPriceFieldsFor(values.category)
+              .map(({ key }) => [key, toNumber(values.pricing[key])])
+              .filter(([, value]) => value !== undefined)),
           },
           settings: {
             ...(toNumber(values.settings.temperature) !== undefined
@@ -600,9 +590,9 @@ export default function CreateModelModal({
             ...(values.settings.unsupportedParams.length
               ? { unsupportedParams: values.settings.unsupportedParams }
               : {}),
-            // Chat Completions is the default; only an explicit Responses pick is stored.
-            ...(values.settings.upstreamApi === 'responses' && supportsUpstreamApiChoice(selectedProvider?.driver)
-              ? { upstreamApi: 'responses' }
+            // The provider's default applies unless a choice was made; only an explicit pick is stored.
+            ...(values.settings.upstreamApi !== 'default' && supportsUpstreamApiChoice(selectedProvider?.driver)
+              ? { upstreamApi: values.settings.upstreamApi }
               : {}),
             // Only persisted when switched off — detection is the default.
             ...(values.settings.autoDropUnsupportedParams === false
@@ -635,17 +625,8 @@ export default function CreateModelModal({
                 }
               : {}),
           },
-        }),
       });
 
-      if (!response.ok) {
-        const error = await response
-          .json()
-          .catch(() => ({ error: 'Unknown error' }));
-        throw new Error(error.error ?? 'Failed to create model');
-      }
-
-      const data = await response.json();
       notifications.show({
         color: 'green',
         title: 'Model created',
@@ -661,8 +642,6 @@ export default function CreateModelModal({
         title: 'Unable to create model',
         message: error instanceof Error ? error.message : 'Unexpected error',
       });
-    } finally {
-      setSubmitting(false);
     }
   };
 
@@ -966,10 +945,11 @@ export default function CreateModelModal({
               : formValues.category === 'ocr'
                 ? 'Per-1000-page pricing for OCR. Token fields apply when the VLM mode is used.'
                 : formValues.category === 'image'
-                  ? 'Per-1000-image pricing. Token fields apply to the models that also bill the prompt.'
+                  ? 'Per-image pricing, or per token for the models billed by token (text and picture tokens apart).'
                   : 'Per-million-token pricing for accounting and routing decisions.'
         }
         modelId={formValues.modelId}
+        category={formValues.category}
         currencyProps={form.getInputProps('pricing.currency')}
         inputProps={form.getInputProps('pricing.inputTokenPer1M')}
         outputProps={form.getInputProps('pricing.outputTokenPer1M')}
@@ -981,6 +961,8 @@ export default function CreateModelModal({
           // 0 = the catalog has no such price; keep the field blank.
           setFieldValue('pricing.cachedTokenPer1M', pricing.cachedTokenPer1M || '');
           setFieldValue('pricing.cacheWriteTokenPer1M', pricing.cacheWriteTokenPer1M || '');
+          // The category's unit prices: what the catalog has, the others cleared (one unit is billed, not two).
+          for (const { key } of unitPriceFieldsFor(formValues.category)) setFieldValue(`pricing.${key}`, pricing[key] ?? '');
           // Token limits of the entry fill the (chat model) limit fields only while they are empty.
           if (isLlm) {
             const limits = limitsFromCatalogFill(formValues.capabilities, meta);
@@ -989,66 +971,7 @@ export default function CreateModelModal({
           }
         }}
       >
-        {formValues.category === 'stt' && (
-          <FormRow cols={2}>
-            <FormField label="Audio input · per 1K seconds" optional>
-              <NumberInput
-                min={0}
-                decimalScale={4}
-                placeholder="e.g., 6.00"
-                {...form.getInputProps('pricing.inputSecondPer1K')}
-              />
-            </FormField>
-            <FormField label=" " optional>
-              <span />
-            </FormField>
-          </FormRow>
-        )}
-        {formValues.category === 'tts' && (
-          <FormRow cols={2}>
-            <FormField label="Input · per 1M characters" optional>
-              <NumberInput
-                min={0}
-                decimalScale={4}
-                placeholder="e.g., 15.00"
-                {...form.getInputProps('pricing.inputCharacterPer1M')}
-              />
-            </FormField>
-            <FormField label=" " optional>
-              <span />
-            </FormField>
-          </FormRow>
-        )}
-        {formValues.category === 'image' && (
-          <FormRow cols={2}>
-            <FormField label="Images · per 1K" optional>
-              <NumberInput
-                min={0}
-                decimalScale={4}
-                placeholder="e.g., 40.00"
-                {...form.getInputProps('pricing.imagePer1K')}
-              />
-            </FormField>
-            <FormField label=" " optional>
-              <span />
-            </FormField>
-          </FormRow>
-        )}
-        {formValues.category === 'ocr' && (
-          <FormRow cols={2}>
-            <FormField label="Pages · per 1K" optional>
-              <NumberInput
-                min={0}
-                decimalScale={4}
-                placeholder="e.g., 1.50"
-                {...form.getInputProps('pricing.pagePer1K')}
-              />
-            </FormField>
-            <FormField label=" " optional>
-              <span />
-            </FormField>
-          </FormRow>
-        )}
+        <UnitPriceFields category={formValues.category} inputProps={(key) => form.getInputProps(`pricing.${key}`)} />
       </PricingSection>
 
       <LimitsSection
@@ -1087,6 +1010,9 @@ export default function CreateModelModal({
         <ReasoningSection
           number={sectionNumber()}
           driver={selectedProvider?.driver}
+          serverType={(selectedProvider?.settings as { serverType?: unknown } | undefined)?.serverType}
+          derivedSettings={selectedProvider?.derivedSettings}
+          upstreamTarget={upstreamTargetOf(selectedProvider?.driver, selectedProvider?.settings, formValues.modelId)}
             modelId={form.values.modelId ?? undefined}
             settings={formValues.settings}
           value={formValues.reasoning}
@@ -1122,6 +1048,10 @@ export default function CreateModelModal({
         <UpstreamApiSection
           number={sectionNumber()}
           value={formValues.settings.upstreamApi}
+          defaultApi={defaultUpstreamApi(
+            upstreamTargetOf(selectedProvider?.driver, selectedProvider?.settings, formValues.modelId),
+            formValues.settings,
+          )}
           onChange={(next) => setFieldValue('settings.upstreamApi', next)}
         />
       ) : null}

@@ -261,6 +261,10 @@ describe('dashboard providers API (plugins/providers.ts)', () => {
 
   describe('what the caller may name on the server\'s disk (the base directory of a local disk provider)', () => {
     const lastCall = (fn: { mock: { calls: unknown[][] } }) => fn.mock.calls.at(-1)![2];
+    // The stored provider as the edit sees it: its driver and the connection settings it holds now.
+    const storedFileProvider = () => hoisted.getProviderConfigById.mockResolvedValue({
+      _id: 'prov-1', tenantId: 'tenant-1', key: 'minio-main', driver: 'aws-s3-files', settings: FILE_BODY.settings, projectIds: ['proj-ctx', 'proj-1'],
+    });
 
     it.each(['owner', 'admin'])('POST and PATCH hand the provider service the capability of %s', async (role) => {
       hoisted.session.userRole = role;
@@ -276,15 +280,29 @@ describe('dashboard providers API (plugins/providers.ts)', () => {
       }
     });
 
-    it('an edit by anyone else in a project (the route does not gate it by role) does not carry it, and the body cannot add it', async () => {
+    it('an edit by anyone else in a project (an edit that keeps the connection target is not gated by role) does not carry it, and the body cannot add it', async () => {
       hoisted.session.userRole = 'user';
       hoisted.updateProviderConfig.mockResolvedValue({ key: 'k' });
+      storedFileProvider();
 
-      await inject(app, 'PATCH', '/api/providers/prov-1', { allowHostPaths: true, settings: { basePath: '/srv/files', allowHostPaths: true } });
+      // The stored provider's own connection settings: naming another target is an owner's or admin's edit.
+      const settings = { ...FILE_BODY.settings };
+      await inject(app, 'PATCH', '/api/providers/prov-1', { allowHostPaths: true, settings });
 
       const payload = hoisted.updateProviderConfig.mock.calls.at(-1)![2] as Record<string, unknown>;
       expect(payload.allowHostPaths).toBe(false);
-      expect(payload.settings).toEqual({ basePath: '/srv/files', allowHostPaths: true });
+      expect(payload.settings).toEqual(settings);
+    });
+
+    it('naming another connection target in a project is refused to anyone but an owner or an admin', async () => {
+      hoisted.session.userRole = 'user';
+      hoisted.updateProviderConfig.mockResolvedValue({ key: 'k' });
+      storedFileProvider();
+
+      const res = await inject(app, 'PATCH', '/api/providers/prov-1', { settings: { ...FILE_BODY.settings, endpoint: 'other.internal:9000' } });
+
+      expect(res.statusCode).toBe(403);
+      expect(hoisted.updateProviderConfig).not.toHaveBeenCalled();
     });
 
     it('a create body cannot add it either', async () => {

@@ -661,7 +661,7 @@ const MESSAGE_TEMPLATES: Partial<Record<PiiLanguage, (label: string) => string>>
   pt: (l) => `${l} detectado`,
 };
 
-function formatMessage(label: string, locale: PiiLanguage): string {
+export function formatMessage(label: string, locale: PiiLanguage): string {
   const fmt = MESSAGE_TEMPLATES[locale] ?? MESSAGE_TEMPLATES.en!;
   return fmt(label);
 }
@@ -738,11 +738,16 @@ export function tokenize(
  */
 export function detokenize(text: string, vault: PiiVault | undefined | null): string {
   if (!text || !vault) return text;
-  const tokens = Object.keys(vault).sort((a, b) => b.length - a.length);
-  let out = text;
-  for (const token of tokens) {
-    if (!token) continue;
-    out = out.split(token).join(vault[token].value);
-  }
-  return out;
+  const tokens = Object.keys(vault).filter(Boolean).sort((a, b) => b.length - a.length);
+  if (tokens.length === 0) return text;
+  // One pass over the original text: a restored value is never scanned again, so a value
+  // that happens to contain another token cannot chain further substitutions.
+  const pattern = new RegExp(
+    tokens.map((token) => token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'),
+    'g',
+  );
+  return text.replace(pattern, (token) => {
+    const entry = Object.prototype.hasOwnProperty.call(vault, token) ? vault[token] : undefined;
+    return entry ? entry.value : token;
+  });
 }

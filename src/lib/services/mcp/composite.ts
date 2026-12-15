@@ -4,7 +4,7 @@
  * A composite server (sourceType 'composite') republishes tools from other
  * MCP servers on the same tenant under one endpoint: each member keeps its
  * own auth, its own enable/disable + rename overrides, its own request logs
- * and its own Aegis binding — the composite only decides *which* member
+ * and its own guardrail binding — the composite only decides *which* member
  * tools are included and what name they're exposed under.
  *
  * This module owns the config shape (including `isInternalSourced`, which
@@ -113,6 +113,15 @@ export interface CompositeSelfRef {
 }
 
 /**
+ * True for a member that is not there for this composite: no such server, another agent's own server (not there for
+ * anyone else, a composite included, nor for a shared composite), or a person's own server (added in a portal), which
+ * is never a member of anything.
+ */
+export function isMemberMissingFor(self: CompositeSelfRef, member: IMcpServer | null): boolean {
+  return !member || Boolean(member.owner && (member.owner.kind !== 'agent' || member.owner.agentId !== self.ownerAgentId));
+}
+
+/**
  * Validate a candidate member against the composite it would join: it must
  * exist, not be the composite itself, not be composite-sourced (no nesting),
  * and live in the same tenant + project.
@@ -122,8 +131,7 @@ export function assertMemberUsable(
   member: IMcpServer | null,
   requestedServerId: string,
 ): void {
-  // Another agent's own server is not there for anyone else, a composite included (nor for a shared composite).
-  if (!member || (member.owner && member.owner.agentId !== self.ownerAgentId)) {
+  if (!member || isMemberMissingFor(self, member)) {
     throw new Error(`Member server "${requestedServerId}" no longer exists`);
   }
   if (self.id && String(member._id) === String(self.id)) {

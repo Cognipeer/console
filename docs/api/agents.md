@@ -363,6 +363,40 @@ The bodies of runs, responses and triggers ignore fields they do not define: a m
 
 One meaning on four routes: `POST /agents/runs/{runId}/cancel`, `POST /agents/sessions/{sessionId}/cancel`, `POST /responses/{id}/cancel` and A2A `tasks/cancel`. A queued or scheduled run is cancelled at once, a running one stops before its next step, a run that waits for an approval is ended and its requests cancelled. Details are in [Agent runs](/guide/agent-background-execution#cancel).
 
+## Exporting and importing agents (dashboard API)
+
+These routes belong to the dashboard API (session authentication, in the active project). They are not on the client API.
+
+| Route | Purpose |
+|-------|---------|
+| `GET /api/agents/{agentId}/export` | The agent as a manifest. Query: `format` (`json`, the default, or `yaml`), `version` (a published version; without it the draft), `download=1` (as a file) and `include` (`skills`, `prompts`, `mcp`, `tools`, comma-separated, or `all`), which embeds those definitions so that the manifest can be imported into a project that lacks them. Answers `{ format, manifest, content, skippedResources }`. |
+| `POST /api/agents/import/document/preview` | Reads a document (`{ content, format? }`) and says what an import would create, reuse or refuse, as `warnings`. Writes nothing. |
+| `POST /api/agents/import/document` | Imports it: `content`, `format`, `key`, `name`, `modelKey`, `overwrite` and the choices below. `201` when an agent was created, `200` when one was updated; the answer lists what was `created` and the `warnings`. |
+
+### What an export leaves out
+
+An export never carries credentials. An embedded MCP server or tool keeps its authentication as a type (and a header name) only, environment values are not exported, and the addresses are exported **masked**: a credential in a query value, in the user info, in an argument such as `--api-key=` or in the server addresses of an OpenAPI document is replaced by `••••••`. There is no option to export them in clear. Internal and composite MCP servers are bound to the project's own resources and are listed under `skippedResources` instead of being embedded.
+
+### Importing a document that creates MCP servers
+
+A manifest with embedded MCP servers (`include=mcp`) and a Claude-format document that names MCP servers create the servers the project does not have, unless the choice for a server says `reuse` or `skip`. Choices are `{ "action": "create" | "reuse" | "skip" }` per server: `resources["mcpServers:<key>"]` for a manifest, `mcp["<ref>"]` for a Claude document (`reuse` names the key of an existing server, with `"key"`). A manifest server with no choice is reused when the project already has one with that key and created otherwise; a Claude-format server with no choice is created.
+
+Creating a server through an import asks what creating it anywhere else asks, and everything is checked **before anything is created**, so a refused import leaves no skill, prompt, tool, server or agent behind:
+
+| Status | Body | When |
+|--------|------|------|
+| 403 | `{ error, type: "mcp_write_required", code: "mcp_write_required", field: "resources" }` | The caller has no write access to `mcp` in the project and the document would create a server. |
+| 403 | `{ error }` | The document starts a stdio server as a subprocess of the gateway: admin-level `mcp` permission is needed. |
+| 403 | `{ error, type: "sandbox_write_required", code: "sandbox_write_required", field: "stdioConfig" }` | The server runs in a sandbox: write access to Sandbox in the project is needed. |
+| 403 | `{ error, type: "mcp_admin_required", code: "mcp_admin_required", field: "internalConfig" }` | A crafted document names a server on the `browser` provider: admin-level `mcp` permission is needed. A document exported from Console never carries one. |
+| 503 | `{ error, code: "authorization_unavailable", decisionId }` | The policy engine could not decide. Nothing is created. |
+
+`reuse` and `skip` ask nothing of MCP. The preview reports the same refusals as `warnings` (`mcp_write_required`, `mcp_stdio_subprocess_forbidden`, `mcp_sandbox_write_required`, `mcp_admin_required`) for each server the caller could not create, so a screen can offer reuse or skip instead.
+
+**Masked entries cannot be created.** An embedded MCP server or tool whose address, launch arguments or OpenAPI server addresses were masked when the manifest was exported is refused with `422` (`details.resource` names it, for example `mcpServers:orders`) and nothing is created: reuse an existing one or skip it, then add it with its full address. The preview marks such an entry with `maskedLocator: true` and a `locator_masked` warning, and the import screen offers only reuse or skip for it.
+
+**Choices are checked.** A choice whose `action` is not one the import knows (`create`, `reuse`, `skip`; for skills `map`, `create`, `skip`), a choice map that is not an object and stdio `args` that are not a list of text values answer `400` before anything is read or written (the last used to be `500`). A choice that is `null` means "not chosen".
+
 ## Agent Features
 
 Agents configured in the dashboard can include:

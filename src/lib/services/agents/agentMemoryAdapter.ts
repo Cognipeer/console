@@ -20,6 +20,7 @@
  * per user) — this is not built to scale to thousands of facts in one scope.
  */
 
+import { isSyntheticActor } from './syntheticActor';
 import type {
     MemoryFact,
     MemoryScope as SdkMemoryScope,
@@ -30,6 +31,7 @@ import type { IAgentMemoryConfig } from '@/lib/database';
 import type { MemoryScope as ConsoleMemoryScope } from '@/lib/database/provider/types.extended';
 import { addMemory, getMemoryStore, listMemoryItems, searchMemories, updateMemoryItem } from '@/lib/services/memory/memoryService';
 import { resolveAgentMemoryStore } from './agentMemoryStore';
+import { memoryReadLimit } from './agentRuntimeConfig';
 import { createLogger } from '@/lib/core/logger';
 import { currentKnowledgeExposure } from '@/lib/services/rag/access/exposure';
 
@@ -122,6 +124,10 @@ async function storeIsActive(ctx: AgentMemoryContext): Promise<boolean> {
 }
 
 export function createConsoleMemoryStore(ctx: AgentMemoryContext): MemoryStore {
+    // A caller that is not a person (a public A2A caller, the system, an agent) has no memory of its own:
+    // the per-user scope is neither read nor written for it, so callers never share one.
+    const closed = (sdkScope: SdkMemoryScope): boolean =>
+        sdkScope === 'user' && ctx.scopeIds.user !== undefined && isSyntheticActor(ctx.scopeIds.user);
     const where = (sdkScope: SdkMemoryScope) => ({
         scope: toConsoleScope(sdkScope),
         // 'tenant' has no scopeId: the store itself is tenant-scoped.
@@ -129,6 +135,7 @@ export function createConsoleMemoryStore(ctx: AgentMemoryContext): MemoryStore {
     });
     return {
         async get(sdkScope, options) {
+            if (closed(sdkScope)) return [];
             if (!(await storeIsActive(ctx))) return [];
             const { scope, scopeId } = where(sdkScope);
             try {
@@ -138,7 +145,7 @@ export function createConsoleMemoryStore(ctx: AgentMemoryContext): MemoryStore {
                     status: options?.includeObsolete ? undefined : 'active',
                     // An expired fact is as gone as a forgotten one.
                     ...(options?.includeObsolete ? {} : { notExpiredAt: new Date() }),
-                    limit: options?.limit ?? SCAN_LIMIT,
+                    limit: memoryReadLimit(options?.limit) ?? SCAN_LIMIT,
                 });
                 return items.map(toFact);
             } catch (error) {
@@ -150,6 +157,7 @@ export function createConsoleMemoryStore(ctx: AgentMemoryContext): MemoryStore {
         },
 
         async upsert(sdkScope, facts) {
+            if (closed(sdkScope)) return;
             if (memoryWriteWithheld(sdkScope)) {
                 logger.info('Memory write withheld: the conversation used documents not open to everyone', { storeKey: ctx.storeKey, scope: sdkScope });
                 return;
@@ -192,6 +200,7 @@ export function createConsoleMemoryStore(ctx: AgentMemoryContext): MemoryStore {
         },
 
         async markObsolete(sdkScope, keys) {
+            if (closed(sdkScope)) return;
             if (!(await storeIsActive(ctx))) return;
             const { scope, scopeId } = where(sdkScope);
             try {
@@ -215,6 +224,7 @@ export function createConsoleMemoryStore(ctx: AgentMemoryContext): MemoryStore {
         },
 
         async semanticSearch(sdkScope, query, options) {
+            if (closed(sdkScope)) return [];
             if (!(await storeIsActive(ctx))) return [];
             const { scope, scopeId } = where(sdkScope);
             try {
@@ -223,7 +233,7 @@ export function createConsoleMemoryStore(ctx: AgentMemoryContext): MemoryStore {
                     query,
                     scope,
                     scopeId,
-                    topK: options?.limit ?? 5,
+                    topK: memoryReadLimit(options?.limit) ?? 5,
                 }, { quota: false });
                 return result.memories.map((match) =>
                     toFact({

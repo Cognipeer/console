@@ -17,6 +17,7 @@
 
 import { getConfig } from '@/lib/core/config';
 import { createLogger } from '@/lib/core/logger';
+import { isTenantSuspended } from '@/enterprise/tenant-access';
 import { getDatabase, runWithTenantScope } from '@/lib/database';
 import type { DatabaseProvider, IAgentTrigger } from '@/lib/database';
 import { fireTrigger, resolveTriggerVariables, triggerAgentConfig, triggerTargetAvailability, type TriggerTenant } from './agentTriggers';
@@ -102,7 +103,7 @@ async function fireDueTrigger(
     idempotencyKey: key,
     fireAt: plan.fireAt,
   });
-  if (fired.kind === 'accepted') {
+  if (fired.kind === 'accepted' || fired.kind === 'queued') {
     result.fired += 1;
     return;
   }
@@ -118,6 +119,8 @@ export async function tickAgentTriggers(now: Date = new Date()): Promise<Trigger
   const tenants = await (await getDatabase()).listTenants();
   for (const tenant of tenants) {
     if (!tenant.dbName || !tenant._id) continue;
+    // A suspended tenant (hosted): no trigger fires; its schedules resume after reactivation.
+    if (isTenantSuspended(String(tenant._id))) continue;
     result.tenants += 1;
     const triggerTenant: TriggerTenant = { tenantId: String(tenant._id), tenantDbName: tenant.dbName, licenseType: tenant.licenseType };
     try {

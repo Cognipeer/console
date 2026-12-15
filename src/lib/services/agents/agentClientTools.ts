@@ -41,6 +41,7 @@ import type { SmartState as AgentSdkSmartState, ToolInterface as AgentSdkToolInt
 import type { AgentToolApprovalException } from '@/lib/database/provider/types.domain';
 import { toolInputSchemaToZod } from './agentRuntimeConfig';
 import { HitlBlockedCallError, approvalReasonOf, decideToolCall, type HitlCallDecision, type HitlCallLog } from './agentHitlExceptions';
+import type { EmbedSignedContext } from './agentEmbedContext';
 
 /** What the model is told when the host page did not answer. */
 export const CLIENT_TOOL_UNANSWERED_MESSAGE = 'The host page did not answer.';
@@ -85,9 +86,29 @@ export interface EmbeddedClientTool {
     needsApproval?: boolean;
 }
 
-/** "This run is embedded in a host page": the only thing that offers client tools. */
+/**
+ * "This run is embedded in a host page": the only thing that offers client tools, and the only way the context the host
+ * signed reaches the system prompt. Set by a host that KNOWS the embedding (a portal's embed session), never from a request.
+ */
 export interface EmbeddedRunContext {
+    /** The page's tools (empty when the run gets none: the portal's administrator did not open the agent to them). */
     clientTools: EmbeddedClientTool[];
+    /**
+     * `false`: the page is NOT handed the agent's own client tools with its own (the portal administrator's per-agent
+     * switch, `PortalAgentRef.agentClientTools`). Absent: it is.
+     */
+    agentClientTools?: false;
+    /**
+     * What the host signed about the person (the embed token's `ctx`), as far as the agent is told it
+     * (`sanitizeEmbedContext`): only from a verified embed session. The system prompt carries it as a data block
+     * (`embedContextPrompt`).
+     */
+    context?: EmbedSignedContext;
+}
+
+/** Whether a run's `embedded` brings the run anything: the page's tools, or the context the host signed. */
+export function carriesEmbeddedRun(embedded: Partial<EmbeddedRunContext> | null | undefined): embedded is EmbeddedRunContext {
+    return Boolean(embedded && ((embedded.clientTools?.length ?? 0) > 0 || embedded.context));
 }
 
 export type ClientToolsCheck =
@@ -540,7 +561,7 @@ export function resolveClientToolState(state: AgentSdkSmartState, answer: Client
 }
 
 /** Tool calls of the last assistant message that have no tool message yet. */
-function openToolCallCount(messages: ReadonlyArray<Record<string, unknown>>): number {
+export function openToolCallCount(messages: ReadonlyArray<Record<string, unknown>>): number {
     const answered = new Set<string>();
     for (const message of messages) {
         if (message.role === 'tool' && message.tool_call_id != null) answered.add(String(message.tool_call_id));
@@ -561,18 +582,29 @@ export type ClientToolSurface = 'api' | 'playground' | 'portal';
 /**
  * The surface a run belongs to, from who is driving it - or null for a run no
  * surface can answer (A2A, MCP, realtime, schedules, evaluations, a portal chat
- * that is not embedded in a page). `embedded` wins: a portal passes it only for
- * a page that can run tools.
+ * that is not embedded in a page). `embedded` with tools wins: a portal passes
+ * them only for a page that can run tools (an `embedded` that carries only the
+ * signed context is not a surface).
  */
 export function clientToolSurfaceOf(run: { source?: string; embedded?: unknown }): ClientToolSurface | null {
-    if (run.embedded) return 'portal';
+    const pageTools = (run.embedded as { clientTools?: unknown } | null | undefined)?.clientTools;
+    if (Array.isArray(pageTools) && pageTools.length > 0) return 'portal';
     if (run.source === 'api') return 'api';
     if (run.source === 'playground') return 'playground';
     return null;
 }
 
-/** Whether the author left the tools on for a surface (every surface defaults to on). */
-export function clientToolsOnSurface(surfaces: { api?: boolean; playground?: boolean; portal?: boolean } | undefined, surface: ClientToolSurface | null): boolean {
+/**
+ * Whether the agent's own client tools are offered on a surface. The API and the playground: the agent author's switch
+ * (`clientToolSurfaces`, each on by default). A page that embeds a portal: the portal administrator's switch for the
+ * agent, carried by the run (`embedded.agentClientTools`, on by default), since only the portal knows what its page runs.
+ */
+export function clientToolsOnSurface(
+    surfaces: { api?: boolean; playground?: boolean } | undefined,
+    surface: ClientToolSurface | null,
+    embedded?: Pick<EmbeddedRunContext, 'agentClientTools'> | null,
+): boolean {
     if (!surface) return false;
+    if (surface === 'portal') return embedded?.agentClientTools !== false;
     return surfaces?.[surface] !== false;
 }

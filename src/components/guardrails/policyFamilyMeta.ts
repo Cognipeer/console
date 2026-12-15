@@ -24,10 +24,9 @@
  * deliberately does not hold).
  *
  * ── WHAT THIS FILE MAY NOT IMPORT ────────────────────────────────────────────
- * `hooks/contract` only, exactly like `GuardrailHooksMatrix`. `hooks/legacy`
- * (which owns the authoritative `validateGuardrailHooks`) and `hooks/engine`
- * both import the `@/lib/database` barrel, which constructs providers on load;
- * pulling either into a client bundle is a build failure.
+ * `hooks/contract` only, exactly like `GuardrailHooksMatrix`. `hooks/engine`
+ * imports the `@/lib/database` barrel, which constructs providers on load;
+ * pulling it into a client bundle is a build failure.
  *
  * This module has no JSX and no React state, so it is importable from a plain
  * unit test.
@@ -82,7 +81,7 @@ export const HOOK_META: Readonly<Record<HookId, HookMeta>> = {
     label: 'On the user turn, once per run',
     short: 'prompt.pre',
     description:
-      'Runs once on what the person actually typed, at the start of a run. Not the same as input.pre, which fires again before every model call — after a tool round trip the newest message there is a tool result, not a human one. Emitted by a remote enforcement point (an SDK, via the hook evaluate API); nothing inside the console emits it yet.',
+      'Runs once on what the person actually typed, at the start of a run. Not the same as input.pre, which fires again before every model call — after a tool round trip the newest message there is a tool result, not a human one. Emitted by a remote enforcement point (an SDK, via the hook evaluate API); nothing inside Cognipeer emits it yet.',
   },
   'input.pre': {
     label: 'Before every model call',
@@ -349,7 +348,7 @@ export function familySupportsHook(family: PolicyFamily, hook: HookId): HookElig
   if (!meta) {
     return {
       ok: false,
-      reason: `“${family}” is not a policy family this build knows, so where it can run cannot be determined. It was most likely authored by a newer version of the console.`,
+      reason: `“${family}” is not a policy family this build knows, so where it can run cannot be determined. It was most likely authored by a newer version of Cognipeer.`,
     };
   }
 

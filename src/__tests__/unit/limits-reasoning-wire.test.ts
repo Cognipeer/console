@@ -176,7 +176,8 @@ describe('Messages API: effort none on an adaptive Claude', () => {
   ])('%s: the limit gets no headroom', async (modelId, thinking, outputConfig) => {
     const body = await sent(await anthropicRuntime(), messageBody, modelId, { maxTokens: 1000, reasoning: { effort: 'none' } });
     expect(body.max_tokens).toBe(1000);
-    expect(body.thinking).toEqual(thinking);
+    // The SDK may add fields of its own to the block (it now sends `block_binding`): the type and display are the rule.
+    expect(body.thinking).toEqual(expect.objectContaining(thinking));
     expect(body.output_config).toEqual(outputConfig);
   });
 });

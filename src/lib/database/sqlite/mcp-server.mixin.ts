@@ -14,36 +14,28 @@ import type {
   IMcpRequestLog,
   IMcpRequestAggregate,
   McpLogServerScope,
+  McpRequestLogFilter,
+  IMcpToolRequestSummary,
   McpServerStatus,
+  McpServerWriteFence,
   OwnedResourceListFilter,
 } from '../provider.interface';
+import { mcpLogExtraSqlClauses, mcpOutcomeSqlCondition } from '../provider/mcpLogOutcome';
 import type { Constructor, SqliteRow } from './types';
+import { clampSkip, sqlLimit } from '../provider/paging';
+import { nextWriteTime, sameInstant } from '../provider/writeFence';
+import { ownerKeyOfResource, resourceOwnerOfKey } from '../provider/ownerKeys';
 import { SQLiteProviderBase, TABLES } from './base';
 
 /**
- * Build the WHERE clause matching a server's request logs by durable
- * `serverId` primarily. The `OR` branch only extends the match to rows
- * written before `serverId` existed (`serverId IS NULL`) — scoped to this
- * server's own `serverKey` + `projectId`, and no older than this server's
- * own `createdAt`, so a deleted-and-recreated server can never adopt its
- * predecessor's logs just because they share the same name-derived key.
- * Mutates `params` with the scope's bound parameters.
+ * Build the WHERE clause matching a server's request logs by its durable
+ * `serverId`. `serverKey` is never matched: a deleted-and-recreated server
+ * regenerates the same name-derived key and must not adopt its predecessor's
+ * logs. Mutates `params` with the scope's bound parameter.
  */
 function mcpLogScopeClause(scope: McpLogServerScope, params: Record<string, unknown>): string {
   params.scopeServerId = scope.serverId;
-  params.scopeServerKey = scope.serverKey;
-  const legacyParts = ['serverId IS NULL', 'serverKey = @scopeServerKey'];
-  if (scope.projectId !== undefined) {
-    params.scopeProjectId = scope.projectId;
-    legacyParts.push('projectId = @scopeProjectId');
-  } else {
-    legacyParts.push('projectId IS NULL');
-  }
-  if (scope.createdAt) {
-    params.scopeCreatedAt = scope.createdAt.toISOString();
-    legacyParts.push('createdAt >= @scopeCreatedAt');
-  }
-  return `(serverId = @scopeServerId OR (${legacyParts.join(' AND ')}))`;
+  return 'serverId = @scopeServerId';
 }
 
 export function McpServerMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: TBase) {
@@ -60,12 +52,12 @@ export function McpServerMixin<TBase extends Constructor<SQLiteProviderBase>>(Ba
       db.prepare(`
         INSERT INTO ${TABLES.mcpServers}
         (id, tenantId, projectId, key, name, description, sourceType, openApiSpec, remoteConfig,
-         stdioConfig, tools, toolsDiscoveredAt, upstreamBaseUrl, upstreamAuth, exposure, aegis,
+         stdioConfig, tools, toolsDiscoveredAt, upstreamBaseUrl, upstreamAuth, exposure,
          guardrail, access, owner, ownerAgentId, status, endpointSlug, totalRequests, lastError, metadata,
          createdBy, updatedBy, createdAt, updatedAt)
         VALUES (@id, @tenantId, @projectId, @key, @name, @description, @sourceType, @openApiSpec,
          @remoteConfig, @stdioConfig, @tools, @toolsDiscoveredAt, @upstreamBaseUrl, @upstreamAuth,
-         @exposure, @aegis, @guardrail, @access, @owner, @ownerAgentId, @status, @endpointSlug, @totalRequests,
+         @exposure, @guardrail, @access, @owner, @ownerAgentId, @status, @endpointSlug, @totalRequests,
          @lastError, @metadata, @createdBy, @updatedBy, @createdAt, @updatedAt)
       `).run({
         id,
@@ -83,13 +75,10 @@ export function McpServerMixin<TBase extends Constructor<SQLiteProviderBase>>(Ba
         upstreamBaseUrl: server.upstreamBaseUrl ?? '',
         upstreamAuth: this.toJson(server.upstreamAuth ?? {}),
         exposure: server.exposure ? this.toJson(server.exposure) : null,
-        // `aegis` is still written alongside its successor for one release:
-        // an older console binary on the same tenant DB reads only that column.
-        aegis: server.aegis ? this.toJson(server.aegis) : null,
         guardrail: server.guardrail ? this.toJson(server.guardrail) : null,
         access: server.access ? this.toJson(server.access) : null,
         owner: server.owner ? this.toJson(server.owner) : null,
-        ownerAgentId: server.owner?.agentId ?? null,
+        ownerAgentId: ownerKeyOfResource(server.owner),
         status: server.status,
         endpointSlug: server.endpointSlug,
         totalRequests: server.totalRequests ?? 0,
@@ -107,11 +96,11 @@ export function McpServerMixin<TBase extends Constructor<SQLiteProviderBase>>(Ba
     async updateMcpServer(
       id: string,
       data: Partial<Omit<IMcpServer, 'tenantId' | 'createdBy'>>,
+      fence?: McpServerWriteFence,
     ): Promise<IMcpServer | null> {
       const db = this.getTenantDb();
-      const now = this.now();
       const sets: string[] = ['updatedAt = @updatedAt'];
-      const params: Record<string, unknown> = { id, updatedAt: now };
+      const params: Record<string, unknown> = { id, updatedAt: this.now() };
 
       if (data.key !== undefined) { sets.push('key = @key'); params.key = data.key; }
       if (data.name !== undefined) { sets.push('name = @name'); params.name = data.name; }
@@ -125,13 +114,12 @@ export function McpServerMixin<TBase extends Constructor<SQLiteProviderBase>>(Ba
       if (data.upstreamBaseUrl !== undefined) { sets.push('upstreamBaseUrl = @upstreamBaseUrl'); params.upstreamBaseUrl = data.upstreamBaseUrl ?? ''; }
       if (data.upstreamAuth !== undefined) { sets.push('upstreamAuth = @upstreamAuth'); params.upstreamAuth = this.toJson(data.upstreamAuth); }
       if (data.exposure !== undefined) { sets.push('exposure = @exposure'); params.exposure = data.exposure ? this.toJson(data.exposure) : null; }
-      if (data.aegis !== undefined) { sets.push('aegis = @aegis'); params.aegis = data.aegis ? this.toJson(data.aegis) : null; }
       if (data.guardrail !== undefined) { sets.push('guardrail = @guardrail'); params.guardrail = data.guardrail ? this.toJson(data.guardrail) : null; }
       if (data.access !== undefined) { sets.push('access = @access'); params.access = data.access ? this.toJson(data.access) : null; }
       if (data.owner !== undefined) {
         sets.push('owner = @owner', 'ownerAgentId = @ownerAgentId');
         params.owner = data.owner ? this.toJson(data.owner) : null;
-        params.ownerAgentId = data.owner?.agentId ?? null;
+        params.ownerAgentId = ownerKeyOfResource(data.owner);
       }
       if (data.status !== undefined) { sets.push('status = @status'); params.status = data.status; }
       if (data.endpointSlug !== undefined) { sets.push('endpointSlug = @endpointSlug'); params.endpointSlug = data.endpointSlug; }
@@ -141,8 +129,17 @@ export function McpServerMixin<TBase extends Constructor<SQLiteProviderBase>>(Ba
       if (data.updatedBy !== undefined) { sets.push('updatedBy = @updatedBy'); params.updatedBy = data.updatedBy; }
       if (data.projectId !== undefined) { sets.push('projectId = @projectId'); params.projectId = data.projectId; }
 
-      db.prepare(`UPDATE ${TABLES.mcpServers} SET ${sets.join(', ')} WHERE id = @id`).run(params);
-      return this.findMcpServerById(id);
+      const update = db.prepare(`UPDATE ${TABLES.mcpServers} SET ${sets.join(', ')} WHERE id = @id`);
+      // In one transaction: every write moves `updatedAt` past the value it replaces (two writes within a millisecond
+      // stay apart); a fenced one writes only while it is still the value that was read, compared as instants.
+      const write = db.transaction((): boolean => {
+        const row = db.prepare(`SELECT updatedAt FROM ${TABLES.mcpServers} WHERE id = @id`).get({ id }) as SqliteRow | undefined;
+        if (!row) return false;
+        if (fence && !sameInstant(row.updatedAt, fence.updatedAt)) return false;
+        params.updatedAt = nextWriteTime(row.updatedAt).toISOString();
+        return update.run(params).changes === 1;
+      });
+      return write.immediate() ? this.findMcpServerById(id) : null;
     }
 
     async deleteMcpServer(id: string): Promise<boolean> {
@@ -250,18 +247,11 @@ export function McpServerMixin<TBase extends Constructor<SQLiteProviderBase>>(Ba
 
     async listMcpRequestLogs(
       scope: McpLogServerScope,
-      options?: {
-        limit?: number;
-        skip?: number;
-        from?: Date;
-        to?: Date;
-        status?: string;
-        keyword?: string;
-      },
+      options?: McpRequestLogFilter & { limit?: number; skip?: number },
     ): Promise<IMcpRequestLog[]> {
       const db = this.getTenantDb();
       const params: Record<string, unknown> = {};
-      const clauses: string[] = [mcpLogScopeClause(scope, params)];
+      const clauses: string[] = [mcpLogScopeClause(scope, params), ...mcpLogExtraSqlClauses(options, params)];
       if (options?.status) { clauses.push('status = @status'); params.status = options.status; }
       if (options?.from) { clauses.push('createdAt >= @from'); params.from = options.from.toISOString(); }
       if (options?.to) { clauses.push('createdAt <= @to'); params.to = options.to.toISOString(); }
@@ -271,8 +261,8 @@ export function McpServerMixin<TBase extends Constructor<SQLiteProviderBase>>(Ba
       }
 
       const where = `WHERE ${clauses.join(' AND ')}`;
-      const limit = options?.limit ?? 50;
-      const skip = options?.skip ?? 0;
+      const limit = sqlLimit(options?.limit, 50);
+      const skip = clampSkip(options?.skip);
       const rows = db.prepare(
         `SELECT * FROM ${TABLES.mcpRequestLogs} ${where} ORDER BY createdAt DESC LIMIT ${limit} OFFSET ${skip}`,
       ).all(params) as SqliteRow[];
@@ -290,7 +280,7 @@ export function McpServerMixin<TBase extends Constructor<SQLiteProviderBase>>(Ba
       if (options?.projectId !== undefined) { clauses.push('projectId = @projectId'); params.projectId = options.projectId; }
       if (options?.status) { clauses.push('status = @status'); params.status = options.status; }
       const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
-      const limit = Math.min(options?.limit ?? 50, 500);
+      const limit = sqlLimit(options?.limit, 50, 500);
       const rows = db.prepare(
         `SELECT * FROM ${TABLES.mcpRequestLogs} ${where} ORDER BY createdAt DESC LIMIT ${limit}`,
       ).all(params) as SqliteRow[];
@@ -299,11 +289,11 @@ export function McpServerMixin<TBase extends Constructor<SQLiteProviderBase>>(Ba
 
     async countMcpRequestLogs(
       scope: McpLogServerScope,
-      options?: { from?: Date; to?: Date; status?: string; keyword?: string },
+      options?: McpRequestLogFilter,
     ): Promise<number> {
       const db = this.getTenantDb();
       const params: Record<string, unknown> = {};
-      const clauses: string[] = [mcpLogScopeClause(scope, params)];
+      const clauses: string[] = [mcpLogScopeClause(scope, params), ...mcpLogExtraSqlClauses(options, params)];
 
       if (options?.status) { clauses.push('status = @status'); params.status = options.status; }
       if (options?.from) { clauses.push('createdAt >= @from'); params.from = options.from.toISOString(); }
@@ -319,6 +309,38 @@ export function McpServerMixin<TBase extends Constructor<SQLiteProviderBase>>(Ba
       ).get(params) as SqliteRow | undefined;
 
       return (row?.count as number) ?? 0;
+    }
+
+    async summarizeMcpRequestLogsByTool(
+      scope: McpLogServerScope,
+      options?: { from?: Date; to?: Date },
+    ): Promise<IMcpToolRequestSummary[]> {
+      const db = this.getTenantDb();
+      const params: Record<string, unknown> = {};
+      const clauses: string[] = [mcpLogScopeClause(scope, params)];
+      if (options?.from) { clauses.push('createdAt >= @from'); params.from = options.from.toISOString(); }
+      if (options?.to) { clauses.push('createdAt <= @to'); params.to = options.to.toISOString(); }
+      const blocked = mcpOutcomeSqlCondition('blocked', params);
+      const rateLimited = mcpOutcomeSqlCondition('rate_limited', params);
+      const errors = mcpOutcomeSqlCondition('error', params);
+      const rows = db.prepare(`
+        SELECT toolName,
+          COUNT(*) as calls,
+          SUM(CASE WHEN ${errors} THEN 1 ELSE 0 END) as errors,
+          SUM(CASE WHEN ${blocked} THEN 1 ELSE 0 END) as blocked,
+          SUM(CASE WHEN ${rateLimited} THEN 1 ELSE 0 END) as rateLimited,
+          AVG(latencyMs) as avgLatencyMs
+        FROM ${TABLES.mcpRequestLogs} WHERE ${clauses.join(' AND ')}
+        GROUP BY toolName ORDER BY calls DESC
+      `).all(params) as SqliteRow[];
+      return rows.filter((r) => r.toolName).map((r) => ({
+        toolName: r.toolName as string,
+        calls: Number(r.calls ?? 0),
+        errors: Number(r.errors ?? 0),
+        blocked: Number(r.blocked ?? 0),
+        rateLimited: Number(r.rateLimited ?? 0),
+        avgLatencyMs: r.avgLatencyMs == null ? null : Number(r.avgLatencyMs),
+      }));
     }
 
     async aggregateMcpRequestLogs(
@@ -421,7 +443,7 @@ export function McpServerMixin<TBase extends Constructor<SQLiteProviderBase>>(Ba
     }
 
     async listMcpAuditLogs(options?: {
-      projectId?: string;
+      projectId?: string | null;
       serverKey?: string;
       action?: string;
       limit?: number;
@@ -430,12 +452,13 @@ export function McpServerMixin<TBase extends Constructor<SQLiteProviderBase>>(Ba
       const db = this.getTenantDb();
       const clauses: string[] = [];
       const params: Record<string, unknown> = {};
-      if (options?.projectId !== undefined) { clauses.push('projectId = @projectId'); params.projectId = options.projectId; }
+      if (options?.projectId === null) clauses.push('projectId IS NULL');
+      else if (options?.projectId !== undefined) { clauses.push('projectId = @projectId'); params.projectId = options.projectId; }
       if (options?.serverKey) { clauses.push('serverKey = @serverKey'); params.serverKey = options.serverKey; }
       if (options?.action) { clauses.push('action = @action'); params.action = options.action; }
       const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
-      const limit = Math.min(options?.limit ?? 50, 500);
-      const skip = options?.skip ?? 0;
+      const limit = sqlLimit(options?.limit, 50, 500);
+      const skip = clampSkip(options?.skip);
       const rows = db.prepare(
         `SELECT * FROM ${TABLES.mcpAuditLogs} ${where} ORDER BY createdAt DESC LIMIT ${limit} OFFSET ${skip}`,
       ).all(params) as SqliteRow[];
@@ -461,14 +484,11 @@ export function McpServerMixin<TBase extends Constructor<SQLiteProviderBase>>(Ba
         upstreamBaseUrl: (r.upstreamBaseUrl as string) || undefined,
         upstreamAuth: this.parseJson(r.upstreamAuth, { type: 'none' }),
         exposure: r.exposure ? this.parseJson(r.exposure, undefined) : undefined,
-        // Deprecated but still mapped: the read-time normaliser folds an
-        // `aegis`-only row onto `guardrail`, so dropping it here would silently
-        // disarm every MCP server bound before the rename.
-        aegis: r.aegis ? this.parseJson(r.aegis, undefined) : undefined,
         guardrail: r.guardrail ? this.parseJson(r.guardrail, undefined) : undefined,
         // A list that no longer parses admits nobody rather than everybody.
         access: r.access ? this.parseJson(r.access, { mode: 'selected', userIds: [], groupIds: [] }) : undefined,
-        ...this.ownerOfRow(r),
+        // The owner key (an agent's id, or `person:<userId>`) read back as the owner it stands for.
+        ...(resourceOwnerOfKey(r.ownerAgentId) ? { owner: resourceOwnerOfKey(r.ownerAgentId) } : {}),
         status: r.status as IMcpServer['status'],
         endpointSlug: r.endpointSlug as string,
         totalRequests: (r.totalRequests as number) ?? 0,
@@ -490,8 +510,9 @@ export function McpServerMixin<TBase extends Constructor<SQLiteProviderBase>>(Ba
         serverKey: r.serverKey as string,
         toolName: r.toolName as string,
         status: r.status as IMcpRequestLog['status'],
-        requestPayload: this.parseJson(r.requestPayload, {}),
-        responsePayload: this.parseJson(r.responsePayload, {}),
+        // Retention redaction clears a payload to NULL: it reads back absent, as on MongoDB, not as `{}`.
+        requestPayload: r.requestPayload == null ? undefined : this.parseJson(r.requestPayload, {}),
+        responsePayload: r.responsePayload == null ? undefined : this.parseJson(r.responsePayload, {}),
         errorMessage: r.errorMessage as string | undefined,
         latencyMs: r.latencyMs as number | undefined,
         callerTokenId: r.callerTokenId as string | undefined,

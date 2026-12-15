@@ -9,6 +9,7 @@
 import type { getDatabase } from '@/lib/database';
 import type {
   IAgentConversation,
+  IAgentConversationWithMessages,
   IAnalysisResult,
   IAnalysisRunTarget,
   IAnalysisSource,
@@ -76,7 +77,7 @@ function toIso(value: unknown): string | undefined {
  * mode can score against them.
  */
 export function agentConversationToAnalysis(
-  conv: IAgentConversation,
+  conv: IAgentConversationWithMessages,
   referenceFields?: Record<string, unknown>,
 ): AnalysisConversation {
   const transcript: AnalysisMessage[] = [];
@@ -98,7 +99,7 @@ export function agentConversationToAnalysis(
 export type SourceVersion = NonNullable<IAnalysisResult['sourceVersion']>;
 
 /** What an analysis saw of a session: enough to tell that it has changed since. */
-export function sourceVersionOf(conv: Pick<IAgentConversation, 'messages'>): SourceVersion {
+export function sourceVersionOf(conv: Pick<IAgentConversationWithMessages, 'messages'>): SourceVersion {
   const messages = conv.messages ?? [];
   const lastMessageAt = messages.length ? toIso(messages[messages.length - 1].timestamp) : undefined;
   return { messageCount: messages.length, ...(lastMessageAt ? { lastMessageAt } : {}) };
@@ -110,7 +111,7 @@ export function sameVersion(a?: SourceVersion | null, b?: SourceVersion | null):
 }
 
 /** Number of user/assistant messages (works on `meta` rows, whose content is empty). */
-export function turnCount(conv: Pick<IAgentConversation, 'messages'>): number {
+export function turnCount(conv: Pick<IAgentConversationWithMessages, 'messages'>): number {
   return (conv.messages ?? []).filter((m) => m.role === 'user' || m.role === 'assistant').length;
 }
 
@@ -118,7 +119,7 @@ export function turnCount(conv: Pick<IAgentConversation, 'messages'>): number {
  * Whether a session is worth analyzing: real traffic, not mid-turn, and long
  * enough. The idle window is applied by the query (`updatedTo`).
  */
-export function isCandidate(conv: IAgentConversation, target: Pick<AgentSessionTarget, 'minMessages'>): boolean {
+export function isCandidate(conv: IAgentConversationWithMessages, target: Pick<AgentSessionTarget, 'minMessages'>): boolean {
   if (isExcludedOrigin(conv)) return false;
   if (conv.runtimeStatus === 'running' || conv.runtimeStatus === 'requires_action') return false;
   return turnCount(conv) >= target.minMessages;
@@ -154,10 +155,10 @@ export async function listAgentSessionCandidates(
   options: {
     limit: number;
     ownOnly?: { userId: string; viewableAgentKeys?: string[] };
-    filterBatch?: (batch: IAgentConversation[]) => Promise<IAgentConversation[]>;
+    filterBatch?: (batch: IAgentConversationWithMessages[]) => Promise<IAgentConversationWithMessages[]>;
   },
-): Promise<IAgentConversation[]> {
-  const out: IAgentConversation[] = [];
+): Promise<IAgentConversationWithMessages[]> {
+  const out: IAgentConversationWithMessages[] = [];
   let before: { updatedAt: Date; id: string } | undefined;
   let scanned = 0;
   while (out.length < options.limit && scanned < MAX_SCAN) {
@@ -268,7 +269,7 @@ export async function selectAgentSessionIds(
   const onlyChanged = sel.strategy === 'changed';
   const filterBatch =
     onlyNew || onlyChanged
-      ? async (batch: IAgentConversation[]): Promise<IAgentConversation[]> => {
+      ? async (batch: IAgentConversationWithMessages[]): Promise<IAgentConversationWithMessages[]> => {
           if (batch.length === 0) return batch;
           const existing = await loadResultsBySource(db, projectId, definitionKey, 'agent_session', batch.map(conversationId));
           return batch.filter((conv) => {

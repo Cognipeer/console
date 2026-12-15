@@ -31,7 +31,7 @@ export const filesCreateTr: typeof filesCreateEn = {
   },
   bucket: {
     title: 'Bucket bilgileri',
-    description: 'Bucket’ın konsolda, API’de ve SDK’da nasıl adlandırılacağı.',
+    description: 'Bucket’ın Cognipeer’de, API’de ve SDK’da nasıl adlandırılacağı.',
     nameLabel: 'Ad',
     namePlaceholder: 'Pazarlama görselleri',
     keyLabel: 'Anahtar',

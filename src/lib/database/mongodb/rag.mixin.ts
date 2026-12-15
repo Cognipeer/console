@@ -4,7 +4,7 @@
  * Includes RAG modules, documents, chunks, and query logs.
  */
 
-import { ObjectId, type Filter } from 'mongodb';
+import { ObjectId, type Db, type Filter } from 'mongodb';
 import type {
   IRagModule,
   IRagDocument,
@@ -12,6 +12,7 @@ import type {
   IRagQueryLog,
   RagDocumentAccessFilter,
   RagDocumentListFilters,
+  RagQueryLogListOptions,
 } from '../provider.interface';
 import type { Constructor } from './types';
 import { MongoDBProviderBase, COLLECTIONS } from './base';
@@ -41,8 +42,9 @@ const SCORE_BUCKET_OUT_OF_RANGE = 'out-of-range';
  * `rag-reindex.mixin.ts`, and what SQLite's NULL reads back as. Only the access
  * control fields are listed; every other field of these updates is untouched.
  */
-const MODULE_NULLABLE_FIELDS: readonly string[] = ['access'];
-const DOCUMENT_NULLABLE_FIELDS: readonly string[] = ['folderId', 'aclMode', 'aclManaged'];
+// A cleared `safety` is unset, not stored as null: absent means nothing is screened on every provider.
+const MODULE_NULLABLE_FIELDS: readonly string[] = ['access', 'safety', 'fieldGuide'];
+const DOCUMENT_NULLABLE_FIELDS: readonly string[] = ['folderId', 'aclMode', 'aclManaged', 'tableSchema'];
 /** Written only through `bumpRagModuleAclRevision` (and at create). */
 const MODULE_BUMP_ONLY_FIELDS: readonly string[] = ['aclRevision'];
 
@@ -89,8 +91,47 @@ function toRagDocument(doc: { _id?: unknown }): IRagDocument {
   return out as unknown as IRagDocument;
 }
 
+/**
+ * The partial document update both `updateRagDocument` (answers the row after the write) and
+ * `updateRagDocumentReturningPrevious` (the row before it) run. findOneAndUpdate reads and writes in one atomic
+ * step, so the row it answers is the one this write produced or replaced, never one another writer changed meanwhile.
+ */
+async function writeRagDocumentRow(
+  db: Db,
+  id: string,
+  data: Partial<Omit<IRagDocument, 'tenantId' | 'ragModuleKey' | 'createdBy'>>,
+  returnDocument: 'before' | 'after',
+): Promise<IRagDocument | null> {
+  const updateData: Record<string, unknown> = { ...data, updatedAt: new Date() };
+  delete updateData._id;
+  const unset = takeClearedFields(updateData, DOCUMENT_NULLABLE_FIELDS);
+  const result = await db
+    .collection<IRagDocument>(COLLECTIONS.ragDocuments)
+    .findOneAndUpdate(
+      { _id: new ObjectId(id) },
+      Object.keys(unset).length > 0 ? { $set: updateData, $unset: unset } : { $set: updateData },
+      { returnDocument },
+    );
+  if (!result) return null;
+  return toRagDocument(result);
+}
+
+import type { RagFailedDocumentsQuery } from '../provider/alertMetrics';
+
 export function RagMixin<TBase extends Constructor<MongoDBProviderBase>>(Base: TBase) {
   return class RagOps extends Base {
+    /** Documents that failed inside the window, by `updatedAt` (alert metrics). */
+    async countFailedRagDocuments(query: RagFailedDocumentsQuery): Promise<number> {
+      const filter: Record<string, unknown> = {
+        tenantId: query.tenantId,
+        status: 'failed',
+        updatedAt: { $gte: query.from, $lte: query.to },
+      };
+      if (query.projectId) filter.projectId = query.projectId;
+      if (query.ragModuleKey) filter.ragModuleKey = query.ragModuleKey;
+      return this.getTenantDb().collection(COLLECTIONS.ragDocuments).countDocuments(filter);
+    }
+
     // ── RAG Module operations ────────────────────────────────────────
 
     async createRagModule(
@@ -241,32 +282,31 @@ export function RagMixin<TBase extends Constructor<MongoDBProviderBase>>(Base: T
       id: string,
       data: Partial<Omit<IRagDocument, 'tenantId' | 'ragModuleKey' | 'createdBy'>>,
     ): Promise<IRagDocument | null> {
-      const db = this.getTenantDb();
-      const updateData: Record<string, unknown> = { ...data, updatedAt: new Date() };
-      delete updateData._id;
-      const unset = takeClearedFields(updateData, DOCUMENT_NULLABLE_FIELDS);
-      const result = await db
-        .collection<IRagDocument>(COLLECTIONS.ragDocuments)
-        .findOneAndUpdate(
-          { _id: new ObjectId(id) },
-          Object.keys(unset).length > 0 ? { $set: updateData, $unset: unset } : { $set: updateData },
-          { returnDocument: 'after' },
-        );
-      if (!result) return null;
-      return toRagDocument(result);
+      return writeRagDocumentRow(this.getTenantDb(), id, data, 'after');
+    }
+
+    async updateRagDocumentReturningPrevious(
+      id: string,
+      data: Partial<Omit<IRagDocument, 'tenantId' | 'ragModuleKey' | 'createdBy'>>,
+    ): Promise<IRagDocument | null> {
+      return writeRagDocumentRow(this.getTenantDb(), id, data, 'before');
     }
 
     async deleteRagDocument(id: string): Promise<boolean> {
+      return (await this.deleteRagDocumentReturningPrevious(id)) !== null;
+    }
+
+    async deleteRagDocumentReturningPrevious(id: string): Promise<IRagDocument | null> {
       const db = this.getTenantDb();
       const removed = await db
-        .collection(COLLECTIONS.ragDocuments)
-        .findOneAndDelete({ _id: new ObjectId(id) }, { projection: { ragModuleKey: 1 } });
-      if (!removed) return false;
+        .collection<IRagDocument>(COLLECTIONS.ragDocuments)
+        .findOneAndDelete({ _id: new ObjectId(id) });
+      if (!removed) return null;
       // The permission entries that sat on this document go with it.
       await db
         .collection(COLLECTIONS.ragAclEntries)
         .deleteMany({ ragModuleKey: removed.ragModuleKey, nodeType: 'document', nodeId: id });
-      return true;
+      return toRagDocument(removed);
     }
 
     async findRagDocumentById(id: string): Promise<IRagDocument | null> {
@@ -316,6 +356,8 @@ export function RagMixin<TBase extends Constructor<MongoDBProviderBase>>(Base: T
       ragModuleKey: string,
       filters?: RagDocumentListFilters,
     ): Promise<IRagDocument[]> {
+      // `limit(0)` means "no limit" to MongoDB and "nothing" to SQLite: make both nothing.
+      if (filters?.limit !== undefined && !(filters.limit > 0)) return [];
       const db = this.getTenantDb();
       const query = this.buildRagDocumentListQuery(ragModuleKey, filters);
       let cursor = db
@@ -429,7 +471,8 @@ export function RagMixin<TBase extends Constructor<MongoDBProviderBase>>(Base: T
 
     /**
      * The query of `countRagDocuments` / `countRagDocumentsByFolder`: module, project scope, status, search, selection.
-     * An absent project is scoped like `buildProjectScopeFilter(undefined)`: only the rows that carry no project.
+     * A project that is absent or empty does not narrow the count, as on SQLite: without a project every document of
+     * the module is counted, the rows `listRagDocuments` returns without a project.
      */
     private buildRagDocumentCountQuery(
       ragModuleKey: string,
@@ -438,7 +481,7 @@ export function RagMixin<TBase extends Constructor<MongoDBProviderBase>>(Base: T
     ): Record<string, unknown> {
       const query: Record<string, unknown> = {
         ragModuleKey,
-        ...this.buildRagDocumentProjectScope(projectId, filters?.withUnscoped === true),
+        ...(projectId ? this.buildRagDocumentProjectScope(projectId, filters?.withUnscoped === true) : {}),
       };
       if (filters?.status) query.status = filters.status;
       if (filters?.search) {
@@ -539,11 +582,39 @@ export function RagMixin<TBase extends Constructor<MongoDBProviderBase>>(Base: T
       return docs.map((d) => ({ ...d, _id: d._id?.toString() }) as IRagChunk);
     }
 
+    async findRagChunksPageByDocumentId(
+      documentId: string,
+      page: { limit: number; offset: number },
+    ): Promise<{ chunks: IRagChunk[]; total: number }> {
+      const db = this.getTenantDb();
+      const collection = db.collection<IRagChunk>(COLLECTIONS.ragChunks);
+      const [docs, total] = await Promise.all([
+        collection
+          .find({ documentId })
+          // _id breaks ties in insertion order, as SQLite's rowid does.
+          .sort({ chunkIndex: 1, _id: 1 })
+          .skip(Math.max(0, page.offset))
+          .limit(Math.max(0, page.limit))
+          .toArray(),
+        collection.countDocuments({ documentId }),
+      ]);
+      return { chunks: docs.map((d) => ({ ...d, _id: d._id?.toString() }) as IRagChunk), total };
+    }
+
     async deleteRagChunksByDocumentId(documentId: string): Promise<number> {
       const db = this.getTenantDb();
       const result = await db
         .collection(COLLECTIONS.ragChunks)
         .deleteMany({ documentId });
+      return result.deletedCount;
+    }
+
+    async deleteRagChunksByVectorIds(documentId: string, vectorIds: string[]): Promise<number> {
+      if (vectorIds.length === 0) return 0;
+      const db = this.getTenantDb();
+      const result = await db
+        .collection(COLLECTIONS.ragChunks)
+        .deleteMany({ documentId, vectorId: { $in: vectorIds } });
       return result.deletedCount;
     }
 
@@ -563,20 +634,29 @@ export function RagMixin<TBase extends Constructor<MongoDBProviderBase>>(Base: T
 
     async listRagQueryLogs(
       ragModuleKey: string,
-      options?: { limit?: number; skip?: number; from?: Date; to?: Date; zeroOnly?: boolean; projectId?: string; userId?: string },
+      options?: RagQueryLogListOptions & { limit?: number; skip?: number },
     ): Promise<IRagQueryLog[]> {
+      // `limit(0)` means "no limit" to MongoDB and "nothing" to SQLite: make both nothing.
+      if (options?.limit !== undefined && !(options.limit > 0)) return [];
       const db = this.getTenantDb();
-      const query = this.buildRagQueryLogFilter(ragModuleKey, options);
-      if (options?.zeroOnly) query.matchCount = 0;
-      if (options?.userId !== undefined) query.userId = options.userId;
+      const query = this.buildRagQueryLogListFilter(ragModuleKey, options);
       const cursor = db
         .collection<IRagQueryLog>(COLLECTIONS.ragQueryLogs)
         .find(query as Filter<IRagQueryLog>)
-        .sort({ createdAt: -1 });
+        // _id breaks createdAt ties (rowid on SQLite): a burst of queries in one millisecond otherwise had no fixed
+        // order, and offset pages repeated or skipped rows. Served by idx_ragModuleKey_[match_]createdAt_id.
+        .sort({ createdAt: -1, _id: -1 });
       if (options?.skip) cursor.skip(options.skip);
       cursor.limit(options?.limit ?? 50);
       const docs = await cursor.toArray();
       return docs.map((d) => ({ ...d, _id: d._id?.toString() }) as IRagQueryLog);
+    }
+
+    async countRagQueryLogEntries(ragModuleKey: string, options?: RagQueryLogListOptions): Promise<number> {
+      const db = this.getTenantDb();
+      return db
+        .collection<IRagQueryLog>(COLLECTIONS.ragQueryLogs)
+        .countDocuments(this.buildRagQueryLogListFilter(ragModuleKey, options) as Filter<IRagQueryLog>);
     }
 
     async countRagQueryLogs(
@@ -737,6 +817,15 @@ export function RagMixin<TBase extends Constructor<MongoDBProviderBase>>(Base: T
         if (options.to) dateFilter.$lte = options.to;
         query.createdAt = dateFilter;
       }
+      return query;
+    }
+
+    /** The query of `listRagQueryLogs` / `countRagQueryLogEntries`: the module's rows, then misses only, one person, text. */
+    private buildRagQueryLogListFilter(ragModuleKey: string, options?: RagQueryLogListOptions): Record<string, unknown> {
+      const query = this.buildRagQueryLogFilter(ragModuleKey, options);
+      if (options?.zeroOnly) query.matchCount = 0;
+      if (options?.userId !== undefined) query.userId = options.userId;
+      if (options?.search) query.query = { $regex: this.escapeRegex(options.search), $options: 'i' };
       return query;
     }
   };

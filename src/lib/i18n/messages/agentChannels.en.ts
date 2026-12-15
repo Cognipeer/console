@@ -31,7 +31,7 @@ export const agentChannelsEn = {
     // Why a connection is in error (`health.code`). Unknown codes fall back to `health.message` / `unknown`.
     health: {
       unknown: 'Something went wrong. Verify the connection to see the details.',
-      socket_disconnected: 'The Socket Mode connection to Slack is down. Console keeps trying to reconnect.',
+      socket_disconnected: 'The Socket Mode connection to Slack is down. Cognipeer keeps trying to reconnect.',
       secrets_unavailable: 'The stored tokens cannot be read on this server. Enter them again.',
       invalid_auth: 'Slack rejected a token. Copy the tokens again and save them.',
       not_authed: 'Slack rejected a token. Copy the tokens again and save them.',
@@ -47,7 +47,7 @@ export const agentChannelsEn = {
       app_not_found: 'Azure does not know this App ID in this directory.',
       tenant_not_found: 'Azure does not know this Tenant ID.',
       token_failed: 'Azure did not issue a token for the bot.',
-      network_error: 'The platform could not be reached from Console.',
+      network_error: 'The platform could not be reached from Cognipeer.',
     },
     // Platform checks of a credentials save / verify (`checks[].id`).
     checks: {
@@ -81,7 +81,7 @@ export const agentChannelsEn = {
     // Slack's warnings after a credentials check. The server sends English sentences (for API callers); the
     // screens match the known ones (_lib/ui/warnings.ts) and show the server's sentence for anything else.
     warnings: {
-      emailScope: 'The users:read.email scope is missing: email matching stays off, so people cannot be matched to Console users.',
+      emailScope: 'The users:read.email scope is missing: email matching stays off, so people cannot be matched to Cognipeer users.',
       scopeMissing: 'The {scope} scope is missing: {feature} will not work.',
       sameAppUnconfirmed: 'Could not confirm that both tokens belong to the same Slack app. Make sure you copied them from the same app.',
       features: {
@@ -96,7 +96,7 @@ export const agentChannelsEn = {
     // Refusals of the admin API (`code`). Unknown codes show the server's own message.
     errors: {
       generic: 'Something went wrong. Try again.',
-      enterpriseRequired: 'Channels needs an active Enterprise license.',
+      enterpriseRequired: 'Your package doesn\'t include Channels. Upgrade your package to use it.',
       sessionEnded: 'Your session ended. Sign in again.',
       loadFailed: 'The channels could not be loaded.',
       FORBIDDEN: 'Only a workspace owner or admin can manage channels.',

@@ -16,7 +16,7 @@ export type ResourceCategory =
   | 'safety'
   | 'quality'
   | 'operations'
-  // Sandbox, GPU fleet and other platform resources (enterprise types).
+  // Sandbox, Device Center and other platform resources (enterprise types).
   | 'infrastructure';
 
 /**

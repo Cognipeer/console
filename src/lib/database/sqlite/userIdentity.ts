@@ -18,6 +18,7 @@
 import type Database from 'better-sqlite3';
 import type { IUser } from '../provider.interface';
 import { normalizeExternalIds } from '../provider/externalIds';
+import { normalizeUserAttribute } from '../provider/userAttributes';
 import { TABLES } from './base';
 import { ensureIamCollectionTable, iamCollectionTableExists } from './iam-docs.mixin';
 
@@ -27,19 +28,34 @@ export const IDENTITY_COLLECTION = 'iam_identities' as const;
 export interface IdentityFields {
   kind?: IUser['kind'];
   externalIds?: Record<string, string>;
+  /** `IUser.lastSeenAt` as an ISO string (an external account's last sign-in through its host application). */
+  lastSeenAt?: string;
+  /** `IUser.department` / `IUser.costCenter`: the document also carries the allocation attributes of a member. */
+  department?: string;
+  costCenter?: string;
 }
 
-/** An identity with neither a kind nor an external identity says nothing: it has no document. */
+/** An identity with no kind, no external identity and no allocation attribute says nothing: it has no document. */
 export function isIdentityEmpty(fields: IdentityFields): boolean {
-  return fields.kind === undefined && (!fields.externalIds || Object.keys(fields.externalIds).length === 0);
+  return (
+    fields.kind === undefined &&
+    (!fields.externalIds || Object.keys(fields.externalIds).length === 0) &&
+    !normalizeUserAttribute(fields.department) &&
+    !normalizeUserAttribute(fields.costCenter)
+  );
 }
 
 /** The fields as they are stored: only what is set, `externalIds` normalized. */
 function toStored(fields: IdentityFields): Record<string, unknown> {
   const externalIds = normalizeExternalIds(fields.externalIds);
+  const department = normalizeUserAttribute(fields.department);
+  const costCenter = normalizeUserAttribute(fields.costCenter);
   return {
     ...(fields.kind ? { kind: fields.kind } : {}),
     ...(externalIds ? { externalIds } : {}),
+    ...(fields.lastSeenAt ? { lastSeenAt: fields.lastSeenAt } : {}),
+    ...(department ? { department } : {}),
+    ...(costCenter ? { costCenter } : {}),
   };
 }
 
@@ -52,10 +68,19 @@ function parseStored(raw: unknown): IdentityFields {
     return {};
   }
   if (!data || typeof data !== 'object' || Array.isArray(data)) return {};
-  const stored = data as { kind?: unknown; externalIds?: unknown };
+  const stored = data as { kind?: unknown; externalIds?: unknown; lastSeenAt?: unknown; department?: unknown; costCenter?: unknown };
   const kind = stored.kind === 'external' || stored.kind === 'member' ? stored.kind : undefined;
   const externalIds = normalizeExternalIds(stored.externalIds);
-  return { ...(kind ? { kind } : {}), ...(externalIds ? { externalIds } : {}) };
+  const lastSeenAt = typeof stored.lastSeenAt === 'string' && !Number.isNaN(new Date(stored.lastSeenAt).getTime()) ? stored.lastSeenAt : undefined;
+  const department = normalizeUserAttribute(stored.department);
+  const costCenter = normalizeUserAttribute(stored.costCenter);
+  return {
+    ...(kind ? { kind } : {}),
+    ...(externalIds ? { externalIds } : {}),
+    ...(lastSeenAt ? { lastSeenAt } : {}),
+    ...(department ? { department } : {}),
+    ...(costCenter ? { costCenter } : {}),
+  };
 }
 
 /** The identity of a user row selected with {@link IdentitySql.column} (nothing when the row carries no document). */
@@ -73,11 +98,13 @@ export interface IdentitySql {
   member: string;
   /** A condition: the account is of kind `external`. */
   external: string;
+  /** An expression: the account's `lastSeenAt` as stored (an ISO string), NULL when it has none. */
+  lastSeen: string;
 }
 
 export function identitySql(db: Database.Database): IdentitySql {
   if (!iamCollectionTableExists(db, IDENTITY_COLLECTION)) {
-    return { column: ', NULL AS identityData', member: '1', external: '0' };
+    return { column: ', NULL AS identityData', member: '1', external: '0', lastSeen: 'NULL' };
   }
   const own = `${IDENTITY_COLLECTION}.id = ${TABLES.users}.id`;
   const external = `EXISTS (SELECT 1 FROM ${IDENTITY_COLLECTION} WHERE ${own} AND json_extract(${IDENTITY_COLLECTION}.data, '$.kind') = 'external')`;
@@ -85,6 +112,7 @@ export function identitySql(db: Database.Database): IdentitySql {
     column: `, (SELECT data FROM ${IDENTITY_COLLECTION} WHERE ${own}) AS identityData`,
     member: `NOT ${external}`,
     external,
+    lastSeen: `(SELECT json_extract(${IDENTITY_COLLECTION}.data, '$.lastSeenAt') FROM ${IDENTITY_COLLECTION} WHERE ${own})`,
   };
 }
 

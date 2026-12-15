@@ -100,4 +100,29 @@ describe('client member invitations', () => {
       inviteUrl: body.invitationUrl,
     }));
   });
+
+  it.each([
+    ['none', null],
+    ['read', null],
+    ['none', { members: 'admin', agents: 'write' }],
+    ['read', { members: 'admin', agents: 'write' }],
+  ])('stores no more than the owner holds now (agents=%s, scope %j)', async (level, scope) => {
+    const narrowed = { ...OWNER, role: 'admin', servicePermissions: { agents: level } };
+    (requireApiTokenFromHeader as ReturnType<typeof vi.fn>).mockResolvedValue({
+      projectId: 'proj-1', tenant: TENANT, tenantDbName: TENANT.dbName, tenantId: TENANT._id, tenantSlug: TENANT.slug,
+      token: 'tok_test', tokenRecord: { _id: 'token-1', servicePermissions: scope, userId: OWNER._id }, user: narrowed,
+    });
+    for (const extra of [{}, { servicePermissions: { agents: 'write' } }]) {
+      db.createUser.mockClear();
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/client/v1/members/invite',
+        headers: { authorization: 'Bearer tok_test', 'content-type': 'application/json' },
+        payload: JSON.stringify({ email: 'new@acme.com', name: 'New', role: 'user', ...extra }),
+      });
+      expect(res.statusCode).toBe(201);
+      const stored = (db.createUser.mock.calls[0][0] as { servicePermissions: Record<string, string> }).servicePermissions;
+      expect(stored.agents).toBe(level);
+    }
+  });
 });

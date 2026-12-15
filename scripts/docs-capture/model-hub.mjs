@@ -63,14 +63,23 @@ await sess.shot('04-model-detail', async ({ page, gotoStable }) => {
   await page.waitForTimeout(600);
 });
 
-// 05 — Edit model
+// 05 — Edit all settings. The address opens the model page with the editor over it, so wait for the editor's own button.
 await sess.shot('05-model-edit', async ({ page, gotoStable }) => {
   await gotoStable(`/dashboard/models/${modelId}/edit`);
   await page.waitForFunction(
-    () => /Edit |Düzenle|Save changes|Kaydet/i.test(document.body.innerText || ''),
+    () => /Save changes|Kaydet/i.test(document.body.innerText || ''),
     { timeout: 20_000 },
   );
   await page.waitForTimeout(500);
+});
+
+// 06 — Settings tab
+await sess.shot('06-model-settings', async ({ page, gotoStable }) => {
+  await gotoStable(`/dashboard/models/${modelId}`);
+  const tab = page.locator('[role="tab"]').filter({ hasText: /Settings|Ayarlar/i }).first();
+  await tab.waitFor({ state: 'visible', timeout: 25_000 });
+  await tab.click();
+  await page.waitForTimeout(900);
 });
 
 await sess.close();

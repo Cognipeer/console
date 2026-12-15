@@ -6,9 +6,9 @@
  *
  * A session belongs to the stream that opened it: it is bound to the tenant,
  * the MCP server (endpoint) and the principal that opened it — `public` for the
- * unauthenticated endpoints, `token:<id>` for an API token — and a message may
- * only be delivered into it by a caller presenting the same binding
- * (`getSseSessionFor`).
+ * unauthenticated endpoints, `token:<id>:user:<userId>` for an API token acting
+ * for a person (`token:<id>` without one) — and a message may only be delivered
+ * into it by a caller presenting the same binding (`getSseSessionFor`).
  *
  * The registry is bounded (limits are env-configurable, see
  * docs/guide/configuration.md "MCP Gateway"):
@@ -41,9 +41,14 @@ const logger = createLogger('mcp-sse');
 /** Principal of a stream opened on a public (unauthenticated) endpoint. */
 export const PUBLIC_SSE_PRINCIPAL = 'public';
 
-/** Principal of a stream opened with an API token. */
-export function tokenSsePrincipal(tokenId: string | undefined): string {
-  return `token:${tokenId ?? ''}`;
+/**
+ * Principal of a stream opened with an API token: `token:<id>` and, when the call is made for a person (the token's
+ * owner, or the person an application acts for with its token), `token:<id>:user:<userId>`. One application token can
+ * serve many people, so a stream belongs to the person it was opened for: a message of another person through the same
+ * token is not delivered into it. The opener and every message of the session build it the same way.
+ */
+export function tokenSsePrincipal(tokenId: string | undefined, userId?: string | null): string {
+  return userId ? `token:${tokenId ?? ''}:user:${userId}` : `token:${tokenId ?? ''}`;
 }
 
 export interface McpSseSession {
@@ -53,7 +58,7 @@ export interface McpSseSession {
   projectId: string | undefined;
   tokenId: string | undefined;
   controller: ReadableStreamDefaultController | null;
-  /** `public`, or `token:<id>`. Derived from `tokenId` when the opener leaves it out. */
+  /** `public`, or `token:<id>[:user:<userId>]` (`tokenSsePrincipal`). Derived from `tokenId` when the opener leaves it out. */
   principal?: string;
   /** Address of the caller, on the public endpoints (they are capped per address). */
   clientIp?: string;

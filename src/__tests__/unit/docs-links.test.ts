@@ -27,7 +27,7 @@ import {
 } from '@/lib/docs/docsLinks';
 
 /** A page of the docs site: no `.html` (the site serves clean URLs), an index ends in `/`. */
-const DOC_PATH = /^\/(console|console-sdk)\/[a-z0-9/-]*(#[a-z0-9-]+)?$/;
+const DOC_PATH = /^\/(platform|console-sdk)\/[a-z0-9/-]*(#[a-z0-9-]+)?$/;
 
 describe('docs-links registry', () => {
   it('names every page by its clean path on the docs site, once', () => {
@@ -54,14 +54,14 @@ describe('docs-links registry', () => {
 describe('resolveDoc / buildDocsUrl', () => {
   it('resolves an id to its page and title, and a path to itself', () => {
     expect(resolveDoc('models-inference')).toEqual({
-      path: '/console/guide/models/inference',
+      path: '/platform/guide/models/inference',
       title: 'Inference (LLM & Embeddings)',
     });
-    expect(resolveDoc('/console/guide/knowledge/rag', 'RAG')).toEqual({ path: '/console/guide/knowledge/rag', title: 'RAG' });
+    expect(resolveDoc('/platform/guide/knowledge/rag', 'RAG')).toEqual({ path: '/platform/guide/knowledge/rag', title: 'RAG' });
   });
 
   it('falls back to the start of the guide for nothing, an unknown id or what is not a rooted path', () => {
-    const start = { path: '/console/guide/start/', title: 'What is Console' };
+    const start = { path: '/platform/guide/start/', title: 'What is Cognipeer' };
     for (const target of [undefined, null, '', 'api-tracing', 'getting-started', '//evil.example/x', 'https://evil.example']) {
       expect(resolveDoc(target), String(target)).toEqual(start);
     }
@@ -69,13 +69,13 @@ describe('resolveDoc / buildDocsUrl', () => {
 
   it('builds the URL on the base, with the query before the anchor', () => {
     expect(buildDocsUrl(DEFAULT_DOCS_BASE_URL, 'agents-runs-api')).toBe(
-      'https://docs.cognipeer.com/console/developer/api/agents#runs-api',
+      'https://docs.cognipeer.com/platform/developer/api/agents#runs-api',
     );
     expect(buildDocsUrl('https://intranet.example/docs', 'agents-runs-api', { embed: '1', theme: 'dark' })).toBe(
-      'https://intranet.example/docs/console/developer/api/agents?embed=1&theme=dark#runs-api',
+      'https://intranet.example/docs/platform/developer/api/agents?embed=1&theme=dark#runs-api',
     );
-    expect(buildDocsUrl(DEFAULT_DOCS_BASE_URL, '/console/guide/start/', { embed: '1' })).toBe(
-      'https://docs.cognipeer.com/console/guide/start/?embed=1',
+    expect(buildDocsUrl(DEFAULT_DOCS_BASE_URL, '/platform/guide/start/', { embed: '1' })).toBe(
+      'https://docs.cognipeer.com/platform/guide/start/?embed=1',
     );
   });
 
@@ -127,7 +127,7 @@ describe('DocAnchor', () => {
   it('opens the page in the docs panel on a plain click, with the deployment base on the link', () => {
     const openDocs = vi.fn<OpenDocs>();
     const link = mount(inPanel(openDocs));
-    expect(link.getAttribute('href')).toBe('https://docs.example.internal/console/guide/knowledge/files');
+    expect(link.getAttribute('href')).toBe('https://docs.example.internal/platform/guide/knowledge/files');
     expect(link.getAttribute('target')).toBe('_blank');
     expect(link.getAttribute('rel')).toBe('noopener noreferrer');
     const event = clickWith(link);
@@ -150,7 +150,7 @@ describe('DocAnchor', () => {
 
   it('is a plain link to the public site outside the dashboard', () => {
     const link = mount(h(DocAnchor, { doc: 'knowledge-files', children: 'Files guide' }));
-    expect(link.getAttribute('href')).toBe('https://docs.cognipeer.com/console/guide/knowledge/files');
+    expect(link.getAttribute('href')).toBe('https://docs.cognipeer.com/platform/guide/knowledge/files');
     expect(clickWith(link).defaultPrevented).toBe(false);
   });
 });

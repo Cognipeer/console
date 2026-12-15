@@ -23,6 +23,7 @@ export interface RuntimeConnectionOverride {
 
 import { getRequestContext, type RequestVia } from '@/lib/core/requestContext';
 import { createLogger } from '@/lib/core/logger';
+import { decryptObject, encryptObject } from '@/lib/utils/crypto';
 
 const logger = createLogger('runtime-context');
 
@@ -49,7 +50,7 @@ export interface AgentRuntimeContext {
   /** Stamped by the server from the authenticated caller — not client-writable. */
   userId?: string;
   tokenId?: string;
-  source?: 'api' | 'realtime' | 'a2a' | 'mcp' | 'playground' | 'portal' | 'trigger' | 'reminder' | 'messaging' | 'flow' | 'evaluation' | 'redteam';
+  source?: 'api' | 'realtime' | 'a2a' | 'mcp' | 'playground' | 'portal' | 'trigger' | 'reminder' | 'subagent' | 'messaging' | 'flow' | 'evaluation' | 'redteam';
   /** Stamped by the server on a run a trigger started: its id and kind (schedule, webhook...). Tagged on the trace. */
   trigger?: { id: string; type: string };
   /**
@@ -67,6 +68,17 @@ export interface AgentRuntimeContext {
    * everyone, whoever it is for — the answer is read by everyone where it is posted (a shared messaging channel).
    */
   kbReader?: 'anonymous';
+  /**
+   * Stamped by the server, never read from the body: the person's IANA timezone as their device reported it (a portal
+   * reads `X-Client-Timezone`). Repeating reminders run on it.
+   */
+  timezone?: string;
+  /**
+   * Stamped by the server on a reminder's run, never read from a caller: the portal the reminder was set in, by its
+   * person's own turn there (not inside a host page). The wake turn may read the person's device (Cowork) for that
+   * portal's conversation when the device allows scheduled runs; the Cowork module checks it again.
+   */
+  reminderPortalId?: string;
 }
 
 /** Per-record passthrough policy (stored on the target record). */
@@ -254,29 +266,36 @@ export function runtimeHeaderPolicyFromMetadata(
   };
 }
 
+const warnedHeaderPolicies = new Set<string>();
+
+/**
+ * A server or tool saved before header names were required ("allow" with no
+ * list) passes nothing on now. Say so once per target and process, so an
+ * operator who relied on it finds the reason.
+ */
+function warnUnlistedHeaderPolicy(targetKind: 'mcp' | 'tool', targetKey: string): void {
+  const tenantId = getRequestContext()?.tenantId;
+  const id = `${targetKind}:${tenantId ?? ''}:${targetKey}`;
+  if (warnedHeaderPolicies.has(id) || warnedHeaderPolicies.size >= 1000) return;
+  warnedHeaderPolicies.add(id);
+  if (targetKind === 'mcp') {
+    logger.warn('MCP server accepts caller headers but lists no header names, so none are passed on; list them on its Security tab', {
+      tenantId,
+      serverKey: targetKey,
+    });
+    return;
+  }
+  logger.warn('Tool accepts caller headers but lists no header names, so none are passed on; list them in the tool\'s runtime header settings', {
+    tenantId,
+    toolKey: targetKey,
+  });
+}
+
 /**
  * Resolve the headers that actually apply to one outbound target: global +
  * target-scoped offering, filtered by the target's opt-in policy. Returns
  * undefined when nothing passes (the common case).
  */
-const warnedHeaderPolicies = new Set<string>();
-
-/**
- * A server saved before header names were required ("allow" with no list)
- * passes nothing on now. Say so once per server and process, so an operator
- * who relied on it finds the reason.
- */
-function warnUnlistedMcpHeaderPolicy(serverKey: string): void {
-  const tenantId = getRequestContext()?.tenantId;
-  const id = `${tenantId ?? ''}:${serverKey}`;
-  if (warnedHeaderPolicies.has(id) || warnedHeaderPolicies.size >= 1000) return;
-  warnedHeaderPolicies.add(id);
-  logger.warn('MCP server accepts caller headers but lists no header names, so none are passed on; list them on its Security tab', {
-    tenantId,
-    serverKey,
-  });
-}
-
 export function resolveRuntimeHeaders(
   ctx: AgentRuntimeContext | undefined,
   targetKind: RuntimeTargetKind,
@@ -292,10 +311,10 @@ export function resolveRuntimeHeaders(
   const allowedNames = policy.allowedNames?.length
     ? new Set(policy.allowedNames.map((n) => n.toLowerCase()))
     : null;
-  // An MCP server forwards only the header names it lists: "allow" with no
-  // names passes nothing (other target kinds keep their existing behaviour).
-  if (!allowedNames && targetKind === 'mcp') {
-    warnUnlistedMcpHeaderPolicy(targetKey);
+  // An MCP server and a Tools-service tool forward only the header names they list: "allow" with no names passes
+  // nothing. A connected agent's policy (`agent`) keeps its existing behaviour: its settings have no list of names.
+  if (!allowedNames && (targetKind === 'mcp' || targetKind === 'tool')) {
+    warnUnlistedHeaderPolicy(targetKind, targetKey);
     return undefined;
   }
 
@@ -308,9 +327,9 @@ export function resolveRuntimeHeaders(
 }
 
 /**
- * Why a runtime-header policy sent for an MCP server cannot be saved, or
- * `undefined` when it can. Accepting caller headers requires the list of
- * header names to forward.
+ * Why a runtime-header policy sent for an MCP server or a Tools-service tool
+ * cannot be saved, or `undefined` when it can. Accepting caller headers
+ * requires the list of header names to forward.
  */
 export function mcpRuntimeHeaderPolicyError(input: unknown): string | undefined {
   if (input === undefined || input === null) return undefined;
@@ -350,4 +369,62 @@ export function describeRuntimeAuth(
     ...(ctx?.source ? { source: ctx.source } : {}),
     ...(ctx?.userId ? { userId: ctx.userId } : {}),
   };
+}
+
+// ── A session's stored context ───────────────────────────────────────────
+//
+// The context entered when a session is started is kept on the conversation (`metadata.runtimeContext`). Its header
+// values are downstream credentials: stored sealed (`sealed`), opened only to run a turn, and never returned to readers.
+
+/** The context as stored: header values and per-target header values sealed, the rest (user, source, metadata) readable. */
+export function sealSessionRuntimeContext(ctx: AgentRuntimeContext): AgentRuntimeContext & { sealed?: string } {
+  const { headers, connections, ...rest } = ctx;
+  if (!headers && !connections) return ctx;
+  return { ...rest, sealed: encryptObject({ headers, connections }) };
+}
+
+/** The stored context opened again for a turn. A context stored before sealing (plain headers) is passed through. */
+export function openSessionRuntimeContext(stored: (AgentRuntimeContext & { sealed?: unknown }) | undefined): AgentRuntimeContext | undefined {
+  if (!stored) return undefined;
+  const { sealed, ...rest } = stored;
+  if (typeof sealed !== 'string' || !sealed) return rest;
+  try {
+    return { ...rest, ...decryptObject<Pick<AgentRuntimeContext, 'headers' | 'connections'>>(sealed) };
+  } catch (error) {
+    // An unreadable seal (a rotated key) yields no credentials rather than a failed turn.
+    logger.warn('Could not open the sealed runtime context of a session', { error: error instanceof Error ? error.message : String(error) });
+    return rest;
+  }
+}
+
+const MASKED_HEADER_VALUE = '••••••';
+
+/**
+ * What readers get of a stored context: the header NAMES (so a page can show which were set) with their values
+ * masked, never a value and never the seal. Also covers a context stored before sealing.
+ */
+export function maskSessionRuntimeContext(stored: unknown): unknown {
+  if (!stored || typeof stored !== 'object') return stored;
+  const { sealed, headers, connections, ...rest } = stored as Record<string, unknown> & { sealed?: unknown };
+  const mask = (map: unknown) => Object.fromEntries(Object.keys((map && typeof map === 'object' ? map : {}) as object).map((key) => [key, MASKED_HEADER_VALUE]));
+  let sealedNames: { headers?: unknown; connections?: unknown } = {};
+  if (typeof sealed === 'string' && sealed) {
+    try { sealedNames = decryptObject(sealed); } catch { sealedNames = {}; }
+  }
+  const allHeaders = headers ?? sealedNames.headers;
+  const allConnections = (connections ?? sealedNames.connections) as Record<string, { headers?: unknown }> | undefined;
+  return {
+    ...rest,
+    ...(allHeaders ? { headers: mask(allHeaders) } : {}),
+    ...(allConnections && typeof allConnections === 'object'
+      ? { connections: Object.fromEntries(Object.entries(allConnections).map(([key, value]) => [key, { headers: mask(value?.headers) }])) }
+      : {}),
+  };
+}
+
+/** A conversation as readers get it: its stored runtime context masked (see {@link maskSessionRuntimeContext}). */
+export function withMaskedRuntimeContext<T extends { metadata?: Record<string, unknown> }>(conversation: T): T {
+  const stored = conversation?.metadata?.runtimeContext;
+  if (!stored) return conversation;
+  return { ...conversation, metadata: { ...conversation.metadata, runtimeContext: maskSessionRuntimeContext(stored) } };
 }

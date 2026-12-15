@@ -3,9 +3,11 @@
  */
 
 import { ObjectId } from 'mongodb';
-import type { IPiiPolicy } from '../provider.interface';
+import type { IPiiPolicy, IPiiScanLog } from '../provider.interface';
+import { clampSkip, sqlLimit } from '../provider/paging';
 import type { Constructor } from './types';
 import { MongoDBProviderBase, COLLECTIONS } from './base';
+import { idMatch } from './docIds';
 
 export function PiiPolicyMixin<TBase extends Constructor<MongoDBProviderBase>>(Base: TBase) {
   return class PiiPolicyOps extends Base {
@@ -49,7 +51,7 @@ export function PiiPolicyMixin<TBase extends Constructor<MongoDBProviderBase>>(B
       const db = this.getTenantDb();
       const doc = await db
         .collection(COLLECTIONS.piiPolicies)
-        .findOne({ _id: new ObjectId(id) });
+        .findOne({ _id: idMatch(id) });
       return doc as unknown as IPiiPolicy | null;
     }
 
@@ -75,9 +77,9 @@ export function PiiPolicyMixin<TBase extends Constructor<MongoDBProviderBase>>(B
       if (filters?.enabled !== undefined) filter.enabled = filters.enabled;
       if (filters?.search) {
         filter.$or = [
-          { name: { $regex: filters.search, $options: 'i' } },
-          { description: { $regex: filters.search, $options: 'i' } },
-          { key: { $regex: filters.search, $options: 'i' } },
+          { name: { $regex: this.escapeRegex(filters.search), $options: 'i' } },
+          { description: { $regex: this.escapeRegex(filters.search), $options: 'i' } },
+          { key: { $regex: this.escapeRegex(filters.search), $options: 'i' } },
         ];
       }
       const docs = await db
@@ -86,6 +88,37 @@ export function PiiPolicyMixin<TBase extends Constructor<MongoDBProviderBase>>(B
         .sort({ createdAt: -1 })
         .toArray();
       return docs as unknown as IPiiPolicy[];
+    }
+
+    // ── PII scan logs (metadata only) ────────────────────────────────
+
+    async createPiiScanLog(log: Omit<IPiiScanLog, '_id' | 'createdAt'>): Promise<void> {
+      const db = this.getTenantDb();
+      // Unset fields stay absent (an insert would store `undefined` as null), as the SQL providers read them back.
+      const doc = Object.fromEntries(Object.entries(log).filter(([, value]) => value !== undefined));
+      await db.collection(COLLECTIONS.piiScanLogs).insertOne({ ...doc, createdAt: new Date() });
+    }
+
+    async listPiiScanLogs(
+      policyId: string,
+      options?: { limit?: number; skip?: number; from?: Date; to?: Date },
+    ): Promise<IPiiScanLog[]> {
+      const db = this.getTenantDb();
+      const filter: Record<string, unknown> = { policyId };
+      if (options?.from || options?.to) {
+        filter.createdAt = {
+          ...(options.from ? { $gte: options.from } : {}),
+          ...(options.to ? { $lte: options.to } : {}),
+        };
+      }
+      const docs = await db
+        .collection(COLLECTIONS.piiScanLogs)
+        .find(filter)
+        .sort({ createdAt: -1, _id: -1 })
+        .skip(clampSkip(options?.skip))
+        .limit(sqlLimit(options?.limit, 50))
+        .toArray();
+      return docs.map((doc) => ({ ...doc, _id: doc._id.toString() })) as unknown as IPiiScanLog[];
     }
   };
 }

@@ -12,14 +12,17 @@ import { randomUUID } from 'node:crypto';
 import type { SmartAgentEvent as AgentSdkEvent } from '@cognipeer/agent-sdk';
 import { createLogger } from '@/lib/core/logger';
 import type { DatabaseProvider, IAgentTurnUsageSummary } from '@/lib/database';
-import type {
-  AgentCompactionEvent,
-  AgentPlanEvent,
-  AgentSubagentEvent,
-  AgentToolCallSubagentStamp,
+import {
+  delegationCallIdOf,
+  type AgentCompactionEvent,
+  type AgentPlanEvent,
+  type AgentSubagentEvent,
+  type AgentToolCallSubagentStamp,
 } from '@/lib/shared/agentTurnFlow';
+import type { IAgentCitationMark, IAgentCitationSource, IAgentRetrievedSource } from '@/lib/database/provider/types.domain';
 import { classifyAgentRunError } from './agentErrors';
 import { delegatedSubagentName } from './subagentEvents';
+import { thinCanvasToolArgs } from '@/enterprise/canvas';
 import { sessionUsageEventData, type SessionBudgetSettlement } from './sessionBudget';
 import {
   SESSION_EVENT_MAX_DATA_BYTES,
@@ -28,6 +31,7 @@ import {
   type SessionEventWriter,
   type SessionStopReason,
 } from './sessionEvents';
+import { createTurnTextParts } from './turnTextParts';
 
 const logger = createLogger('agents:session-turn-events');
 
@@ -61,10 +65,18 @@ export interface SessionTurnEventsOptions {
    */
   userMessage?: string | (() => string);
   trigger: 'message' | 'resume' | 'timeout' | 'reminder';
-  /** Extra fields of the `user.message` event (a reminder's wake turn: `origin` and the note). */
-  userMessageData?: Record<string, unknown>;
+  /**
+   * Extra fields of the `user.message` event (a reminder's wake turn: `origin` and the note; the message's place in the
+   * transcript; who wrote it in a room). A function is read when the event is written, like `userMessage`.
+   */
+  userMessageData?: Record<string, unknown> | (() => Record<string, unknown> | undefined);
   /** The model the turn runs on, for an agent that offers several (rides on `session.status_running`). */
   model?: { modelKey: string; reason: string };
+  /**
+   * The agent shows its reasoning (`agentShowsReasoning`): what it thinks while the turn runs is then kept in the log, as
+   * it is on the finished message. Absent or false: the reasoning is live only.
+   */
+  storeReasoning?: boolean;
   bus?: SessionEventBus;
   /**
    * True once this turn has been given up on (its deadline passed, or it was
@@ -74,6 +86,12 @@ export interface SessionTurnEventsOptions {
    * (`updateAgentConversationRuntime`'s `onlyIfTurn`).
    */
   superseded?: () => boolean;
+  /**
+   * Runs once the turn's end is recorded (the session reads as idle, or as waiting on a person), and only for the turn
+   * that still owns the session: a background group whose children all ended during the turn reports then
+   * (`backgroundGroupsAfterTurn`). Must not throw; nothing waits for it.
+   */
+  afterSettled?: () => void;
 }
 
 export interface SessionTurnFinish {
@@ -84,6 +102,11 @@ export interface SessionTurnFinish {
   content?: string;
   /** Index of the assistant message in `conversation.messages`. */
   messageIndex?: number;
+  /** The sources the answer cites (`config.citations`) and where each is cited; ride on `agent.message`. */
+  citations?: IAgentCitationSource[];
+  citationMarks?: IAgentCitationMark[];
+  /** The sources the turn's tools returned (`retrieved` citation mode); ride on `agent.message`. */
+  retrievedSources?: IAgentRetrievedSource[];
   usage?: Record<string, unknown>;
   /** The runtime's wording for a limit / pause. */
   detail?: string;
@@ -112,15 +135,24 @@ export interface SessionTurnEvents {
   onPlan(plan: AgentPlanEvent): void;
   /** One lifecycle step of a sub-agent (start, result, error, paused). */
   onSubagent(event: AgentSubagentEvent): void;
-  /** A text delta of the answer — live only. */
+  /** A text delta of the answer: sent live at once, and stored in parts for who joins the turn later (`turnTextParts.ts`). */
   onText(text: string): void;
-  /** A delta of the model's reasoning text — live only. */
+  /** A delta of the model's reasoning text: sent live, and stored in parts when the agent shows its reasoning (`storeReasoning`). */
   onReasoning(text: string): void;
   /**
    * Emit any persisted event directly (bookkeeping that happens before the
    * model is called, like cancelling a pending request for a new message).
    */
   emit: SessionEventWriter['emit'];
+  /**
+   * Writes the turn's opening events (`user.message`, `session.status_running`)
+   * now instead of at the first sign of the model call: for a turn whose message
+   * nothing can rewrite on the way to the model. Whoever watches the
+   * conversation then sees the message and the working agent at once, not when
+   * the model starts answering. Once only; after the bookkeeping `emit`s, so the
+   * log still reads in order.
+   */
+  begin(): void;
   /**
    * Emit an event that belongs after the turn's opening events (`action.required`
    * when the run stops for a person): the lazily written `user.message` /
@@ -189,7 +221,8 @@ export function startSessionTurnEvents(options: SessionTurnEventsOptions): Sessi
     if (options.userMessage !== undefined) {
       const text = persistedText
         ?? (typeof options.userMessage === 'function' ? options.userMessage() : options.userMessage);
-      writer.emit('user.message', { content: text, ...(options.userMessageData ?? {}) });
+      const extra = typeof options.userMessageData === 'function' ? options.userMessageData() : options.userMessageData;
+      writer.emit('user.message', { content: text, ...(extra ?? {}) });
     }
     writer.emit('session.status_running', { trigger: options.trigger, ...(options.model ? { model: options.model } : {}) });
   };
@@ -213,6 +246,8 @@ export function startSessionTurnEvents(options: SessionTurnEventsOptions): Sessi
   // A resumed leg reads the ids the earlier legs already wrote before it writes its own.
   const usedIds = new Set<string>();
   const resultIds = new Set<string>();
+  // The delegation calls that handed a task to a background sub-agent (its result comes back later, in a turn of its own).
+  const backgroundCalls = new Set<string>();
   // A plan version is told apart by its call as well: the SDK numbers versions from 1 again
   // when the session's state was reset, so a number alone would match an earlier turn's.
   const planKeys = new Set<string>();
@@ -252,6 +287,28 @@ export function startSessionTurnEvents(options: SessionTurnEventsOptions): Sessi
   }
 
   let finished = false;
+
+  // What the turn streamed, as the log keeps it. Stored on a clock of its own too, so each part asks whether the turn
+  // still owns the log.
+  const partsOf = (type: 'agent.message.part' | 'agent.reasoning.part') => createTurnTextParts((part) => {
+    guarded('text part', () => {
+      if (finished || isSuperseded()) return;
+      writer.emit(type, part);
+    });
+  });
+  const answerParts = partsOf('agent.message.part');
+  const reasoningParts = options.storeReasoning ? partsOf('agent.reasoning.part') : undefined;
+  /** The words said so far go into the log before the event they came before. The model thinks first, then writes. */
+  const storeWords = () => {
+    reasoningParts?.flush();
+    answerParts.flush();
+  };
+  /** The turn is over: its message carries what was not stored yet. */
+  const stopParts = () => {
+    reasoningParts?.stop();
+    answerParts.stop();
+  };
+
   /**
    * Records the turn's end: the status first, then the closing events, then the
    * last seq. The status goes in BEFORE the idle / action frames are written, so
@@ -290,6 +347,7 @@ export function startSessionTurnEvents(options: SessionTurnEventsOptions): Sessi
     } catch (error) {
       logger.warn('Could not record the last session event seq', { conversationId, error: String(error) });
     }
+    if (options.afterSettled) guarded('after the turn', options.afterSettled);
   };
   const isSuperseded = () => {
     try {
@@ -340,9 +398,14 @@ export function startSessionTurnEvents(options: SessionTurnEventsOptions): Sessi
     writer,
     turnId: turnToken,
     emit: (type, data) => guarded('emit', () => writer.emit(type, data)),
+    begin: () => guarded('begin', () => {
+      if (isSuperseded()) return;
+      ensureStarted();
+    }),
     emitInTurn: (type, data) => guarded('emit', () => {
       if (isSuperseded()) return;
       ensureStarted();
+      storeWords();
       writer.emit(type, data);
     }),
 
@@ -351,6 +414,7 @@ export function startSessionTurnEvents(options: SessionTurnEventsOptions): Sessi
       guarded('tool event', () => {
         if (isSuperseded()) return;
         ensureStarted();
+        storeWords();
         // A forwarded child event names its child; a delegation call names the one it handed the task to.
         const subagent = (event as { subagentName?: string }).subagentName
           ?? delegatedSubagentName(event.name, event.args, (event as { result?: unknown }).result);
@@ -370,7 +434,8 @@ export function startSessionTurnEvents(options: SessionTurnEventsOptions): Sessi
             writer.emit('agent.tool_use', {
               toolCallId: event.id,
               name: event.name,
-              ...(event.args !== undefined ? { args: event.args } : {}),
+              // A canvas call's text lives in the canvas, versioned (canvas/transcript.ts).
+              ...(event.args !== undefined ? { args: thinCanvasToolArgs(event.name, event.args) } : {}),
               ...(subagent ? { subagent } : {}),
               ...origin,
             });
@@ -386,6 +451,8 @@ export function startSessionTurnEvents(options: SessionTurnEventsOptions): Sessi
               ...(typeof event.durationMs === 'number' ? { durationMs: event.durationMs } : {}),
               ...(event.error?.message ? { error: event.error.message } : {}),
               ...(subagent ? { subagent } : {}),
+              // Ended only for this turn: the sub-agent works on in the background, so a reader shows it as handed over.
+              ...(id && event.phase === 'success' && backgroundCalls.has(id) ? { background: true } : {}),
               ...origin,
             });
           }
@@ -399,6 +466,7 @@ export function startSessionTurnEvents(options: SessionTurnEventsOptions): Sessi
       guarded('compaction', () => {
         if (isSuperseded()) return;
         ensureStarted();
+        storeWords();
         writer.emit('agent.compaction', { ...compaction });
       });
     },
@@ -407,6 +475,7 @@ export function startSessionTurnEvents(options: SessionTurnEventsOptions): Sessi
       guarded('plan', () => {
         if (isSuperseded()) return;
         ensureStarted();
+        storeWords();
         // A resumed leg first reads which versions the earlier legs wrote (like the tool ids above).
         const write = () => {
           const key = planKeyOf(plan.version, plan.toolCallId);
@@ -423,6 +492,10 @@ export function startSessionTurnEvents(options: SessionTurnEventsOptions): Sessi
       guarded('subagent', () => {
         if (isSuperseded()) return;
         ensureStarted();
+        storeWords();
+        if (event.phase === 'result' && event.status === 'started' && event.parentToolCallId) {
+          backgroundCalls.add(delegationCallIdOf(event.parentToolCallId) ?? event.parentToolCallId);
+        }
         writer.emit('agent.subagent', { ...event });
       });
     },
@@ -431,7 +504,7 @@ export function startSessionTurnEvents(options: SessionTurnEventsOptions): Sessi
       guarded('text delta', () => {
         if (isSuperseded()) return;
         ensureStarted();
-        writer.emitLive('agent.message.delta', { text });
+        writer.emitLive('agent.message.delta', { text, offset: answerParts.add(text) });
       });
     },
 
@@ -439,13 +512,14 @@ export function startSessionTurnEvents(options: SessionTurnEventsOptions): Sessi
       guarded('reasoning delta', () => {
         if (isSuperseded()) return;
         ensureStarted();
-        writer.emitLive('agent.reasoning.delta', { text });
+        writer.emitLive('agent.reasoning.delta', { text, ...(reasoningParts ? { offset: reasoningParts.add(text) } : {}) });
       });
     },
 
     async finish(result) {
       if (finished) return;
       finished = true;
+      stopParts();
       // A turn the runtime could not account for (cancelled, timed out) still spent what its ledger says.
       const spent = result.usage ? undefined : await ledgerUsage();
       try {
@@ -456,6 +530,9 @@ export function startSessionTurnEvents(options: SessionTurnEventsOptions): Sessi
             writer.emit('agent.message', {
               content: result.content,
               ...(result.messageIndex !== undefined ? { messageIndex: result.messageIndex } : {}),
+              ...(result.citations?.length ? { citations: result.citations } : {}),
+              ...(result.citationMarks?.length ? { citationMarks: result.citationMarks } : {}),
+              ...(result.retrievedSources?.length ? { retrievedSources: result.retrievedSources } : {}),
               ...(result.stopReason !== 'end_turn' ? { stopReason: result.stopReason } : {}),
               ...(result.usage ? { usage: result.usage } : {}),
             });
@@ -471,6 +548,7 @@ export function startSessionTurnEvents(options: SessionTurnEventsOptions): Sessi
           }
           writer.emit('session.status_idle', {
             stopReason: result.stopReason,
+            trigger: options.trigger,
             ...(spent ? { usage: spent } : {}),
             ...(result.pendingActionIds?.length ? { pendingActionIds: result.pendingActionIds } : {}),
             ...(result.detail ? { detail: result.detail } : {}),
@@ -485,6 +563,7 @@ export function startSessionTurnEvents(options: SessionTurnEventsOptions): Sessi
     async fail(error) {
       if (finished) return;
       finished = true;
+      stopParts();
       const spent = await ledgerUsage();
       try {
         await settle('error', () => {
@@ -496,7 +575,7 @@ export function startSessionTurnEvents(options: SessionTurnEventsOptions): Sessi
           const message = blocked ? (error as Error).message : classified.error.message;
           const code = blocked ? 'guardrail_block' : classified.error.code;
           writer.emit('session.error', { message, ...(code ? { code } : {}), ...(spent ? { usage: spent } : {}) });
-          writer.emit('session.status_idle', { stopReason: 'error', detail: message });
+          writer.emit('session.status_idle', { stopReason: 'error', trigger: options.trigger, detail: message });
         });
       } catch (settleError) {
         logger.warn('Session event recorder failed (fail)', { conversationId, error: String(settleError) });

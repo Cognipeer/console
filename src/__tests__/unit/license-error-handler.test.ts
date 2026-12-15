@@ -7,7 +7,8 @@
 
 // @vitest-environment jsdom
 import { createElement, Fragment } from 'react';
-import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { bindRecentApiErrors, clearRecentApiErrors, getRecentApiErrors } from '@/lib/support/recentApiErrors';
 import { Notifications, notifications } from '@mantine/notifications';
 import LicenseErrorHandler, {
   isAuthorizationUnavailablePayload,
@@ -110,5 +111,84 @@ describe('the dashboard\'s notice when the engine could not decide', () => {
     await settle(60);
     expect(text()).toContain('License required');
     await wait(0);
+  });
+});
+
+describe('the recent failures the fetch wrapper keeps', () => {
+  let mounted: Mounted;
+  const realFetch = window.fetch;
+
+  beforeAll(() => installDomStubs());
+  // The dashboard binds the list to the person signed in; without a binding nothing is kept.
+  const signedIn = () => bindRecentApiErrors('c'.repeat(64));
+  beforeEach(() => {
+    clearRecentApiErrors();
+    signedIn();
+  });
+  afterEach(async () => {
+    notifications.clean();
+    await mounted?.unmount();
+    window.fetch = realFetch;
+    clearRecentApiErrors();
+    vi.restoreAllMocks();
+  });
+
+  const answer = (body: unknown, status: number, headers: Record<string, string> = {}) =>
+    new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json', ...headers } });
+
+  async function install(respond: () => Response) {
+    window.fetch = vi.fn(async () => respond()) as unknown as typeof fetch;
+    mounted = await mount(createElement(Fragment, null, createElement(Notifications, null), createElement(LicenseErrorHandler)));
+  }
+
+  it('records a 500 with its request id and leaves the answer readable', async () => {
+    await install(() => answer({ error: 'Boom', code: 'internal_error' }, 500, { 'x-request-id': 'req-500' }));
+    const res = await window.fetch('/api/agents?limit=2', { method: 'POST' });
+    expect(res.status).toBe(500);
+    expect(await res.json()).toEqual({ error: 'Boom', code: 'internal_error' });
+    expect(getRecentApiErrors()).toEqual([
+      expect.objectContaining({ requestId: 'req-500', status: 500, code: 'internal_error', method: 'POST', path: '/api/agents' }),
+    ]);
+  });
+
+  it('records a refused change and still shows the licence notice', async () => {
+    await install(() => answer({ error: 'Forbidden', message: 'Your license does not include Guardrails', requiredLicense: 'ENTERPRISE' }, 403, { 'x-request-id': 'req-403' }));
+    await window.fetch('/api/a', { method: 'POST' });
+    await settle(60);
+    expect(text()).toContain('License required');
+    expect(getRecentApiErrors()).toEqual([expect.objectContaining({ requestId: 'req-403', status: 403, method: 'POST', path: '/api/a' })]);
+  });
+
+  it('still shows the licence notice for a refused read, without recording it', async () => {
+    await install(() => answer({ error: 'Forbidden', message: 'Your license does not include Guardrails', requiredLicense: 'ENTERPRISE' }, 403, { 'x-request-id': 'req-403' }));
+    await window.fetch('/api/a');
+    await settle(60);
+    expect(text()).toContain('License required');
+    expect(getRecentApiErrors()).toEqual([]);
+  });
+
+  it('still shows the notice when the engine could not decide, and records that too', async () => {
+    await install(() => answer({ error: 'Authorization is temporarily unavailable', code: 'authorization_unavailable', decisionId: 'd1' }, 503));
+    await window.fetch('/api/a');
+    await settle(60);
+    expect(text()).toContain('Authorization unavailable');
+    expect(getRecentApiErrors()).toEqual([expect.objectContaining({ status: 503, code: 'authorization_unavailable' })]);
+  });
+
+  it('records a failure whose body is not JSON, and nothing for a success, a 401 or a code-less 404', async () => {
+    await install(() => new Response('<html>', { status: 502 }));
+    await window.fetch('/api/a');
+    expect(getRecentApiErrors()).toEqual([expect.objectContaining({ status: 502 })]);
+    clearRecentApiErrors();
+    signedIn();
+
+    // Sent as changes, which are recorded when refused: what is left out here is left out for its status.
+    for (const [status, body] of [[200, { ok: true }], [401, { error: 'x' }], [404, { error: 'Not found' }]] as const) {
+      await mounted.unmount();
+      window.fetch = realFetch;
+      await install(() => answer(body, status));
+      await window.fetch('/api/a', { method: 'POST' });
+    }
+    expect(getRecentApiErrors()).toEqual([]);
   });
 });

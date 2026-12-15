@@ -4,6 +4,7 @@
 
 import type { IBatchJob, IBatchJobItem, BatchJobAggregateDelta } from '../provider.interface';
 import type { Constructor, SqliteRow } from './types';
+import { clampSkip, sqlLimit, sqlLimitOffset } from '../provider/paging';
 import { SQLiteProviderBase, TABLES } from './base';
 
 export function BatchJobMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: TBase) {
@@ -280,9 +281,8 @@ export function BatchJobMixin<TBase extends Constructor<SQLiteProviderBase>>(Bas
       const conds: string[] = ['batchId = @batchId'];
       const params: Record<string, unknown> = { batchId };
       if (options?.status) { conds.push('status = @status'); params.status = options.status; }
-      let sql = `SELECT * FROM ${TABLES.batchJobItems} WHERE ${conds.join(' AND ')} ORDER BY "index" ASC`;
-      if (options?.limit) sql += ` LIMIT ${Math.min(options.limit, 10000)}`;
-      if (options?.skip) sql += ` OFFSET ${options.skip}`;
+      const sql = `SELECT * FROM ${TABLES.batchJobItems} WHERE ${conds.join(' AND ')} ORDER BY "index" ASC`
+        + sqlLimitOffset(sqlLimit(options?.limit, 0, 10000), clampSkip(options?.skip));
       const rows = db.prepare(sql).all(params) as SqliteRow[];
       return rows.map((r) => this.mapBatchJobItem(r));
     }

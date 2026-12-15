@@ -269,6 +269,20 @@ export async function createS3FileRuntime(args: S3FileRuntimeArgs): Promise<S3Fi
     return { relativeKey: clean, storageKey: `${basePrefix}${clean}` };
   }
 
+  /**
+   * A listing that answered 200 without any listing field (see isListing): a web console or a proxy page, not an S3
+   * server. Depending on the SDK version such a page fails to parse or reads as an empty answer, so a listing's shape is
+   * checked before its contents are read: an empty answer must not pass for an empty bucket.
+   */
+  function notS3Listing(): S3OperationError {
+    return new S3OperationError({
+      code: 'not_s3',
+      message: `${endpoint ? new URL(endpoint).host : 'The endpoint'} answered HTTP 200 but not with an S3 bucket listing. Check the endpoint URL and port: a web console or a proxy page can answer 200 to every request.`,
+      statusCode: 200,
+      retryable: false,
+    });
+  }
+
   /** Every SDK call goes through here: what comes out says what to change and carries `statusCode` / `retryable`. */
   async function call<T>(operation: S3Operation, run: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     try {
@@ -440,14 +454,7 @@ export async function createS3FileRuntime(args: S3FileRuntimeArgs): Promise<S3Fi
           return fail('list', inner);
         }
       }
-      if (!isListing(listing)) {
-        return fail('list', new S3OperationError({
-          code: 'not_s3',
-          message: `${endpoint ? new URL(endpoint).host : 'The endpoint'} answered HTTP 200 but not with an S3 bucket listing. Check the endpoint URL and port: a web console or a proxy page can answer 200 to every request.`,
-          statusCode: 200,
-          retryable: false,
-        }));
-      }
+      if (!isListing(listing)) return fail('list', notS3Listing());
       steps.push({ step: 'list', ok: true });
 
       let deleteFailure: { message: string; timedOut: boolean } | undefined;
@@ -533,6 +540,7 @@ export async function createS3FileRuntime(args: S3FileRuntimeArgs): Promise<S3Fi
         // did it (`EncodingType`), and only then are the keys decoded, so a store that ignores the parameter is read as before.
         EncodingType: 'url',
       })));
+      if (!isListing(response)) throw notS3Listing();
 
       const decode = response.EncodingType === 'url' ? decodeListedKey : (key: string) => key;
       const contents: _Object[] = response.Contents ?? [];

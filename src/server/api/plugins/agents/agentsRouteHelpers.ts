@@ -10,8 +10,10 @@ import {
 } from '@/lib/services/agents';
 import { watchTurnCancellation } from '@/lib/services/agents/turnWatch';
 import { AgentBudgetReachedError } from '@/lib/services/agents/agentErrors';
+import { conversationBusyMode } from '@/lib/services/agents/agentBusyConfig';
 import { assertSessionBudgetAvailable } from '@/lib/services/agents/sessionBudget';
-import { getDatabase } from '@/lib/database';
+import { getDatabase, runWithTenantScope } from '@/lib/database';
+import { agentRoomsActive, queueBusyRoomMessage, RoomInboxFullError } from '@/enterprise/agent-rooms';
 import {
   listAgentRuns,
   reserveConversationForSyncTurn,
@@ -43,6 +45,7 @@ import {
   type SessionNeed,
 } from '../agent-session-access';
 import { type SessionOwner } from '@/lib/services/agents/sessionOwners';
+import { hasDeviceContent } from '@/lib/services/rag/access/exposure';
 import {
   readJsonBody,
   requireProjectContextForRequest,
@@ -65,7 +68,8 @@ export const logger = createLogger('api:agents');
  * credentials. Returns null for an out-of-scope id so it is indistinguishable
  * from a missing one. Owners and admins too: the active project decides, and
  * they reach another one by switching to it. Rows stored without a projectId
- * stay tenant-wide.
+ * stay tenant-wide. An agent a person made for themselves in a portal is
+ * managed there only: it does not exist for the dashboard.
  */
 export async function agentInProjectScope(
   tenantDbName: string,
@@ -73,7 +77,7 @@ export async function agentInProjectScope(
   projectId: string,
 ): Promise<IAgent | null> {
   const agent = await getAgentById(tenantDbName, agentId);
-  if (!agent) return null;
+  if (!agent || agent.owner?.kind === 'person') return null;
   if (!agent.projectId) return agent;
   return String(agent.projectId) === String(projectId) ? agent : null;
 }
@@ -311,7 +315,11 @@ async function readOnlySessionSource(tenantDbName: string, conversationId: unkno
   if (typeof conversationId !== 'string') return null;
   const conversation = await getConversationById(tenantDbName, conversationId);
   const source = conversation?.metadata?.source;
-  return typeof source === 'string' && source !== 'console' ? source : null;
+  // A room is shared on purpose: who may write into it is its own rule (Session Rooms module), not its source.
+  if (conversation?.scopeKind && await agentRoomsActive(conversation.tenantId)) return null;
+  // With the module off a room's session is an ordinary one: one the module opened (`room`) is continued like a
+  // console session; one that came in elsewhere stays read-only, as its source says.
+  return typeof source === 'string' && source !== 'console' && source !== 'room' ? source : null;
 }
 
 /** `attachments` from a chat body: an array of file ids (empty when absent); null when malformed. */
@@ -451,10 +459,60 @@ export async function prepareDashboardTurn(request: FastifyRequest, reply: Fasti
   }
   if (modelChoice && sessionConversation) await rememberSessionModel(session.tenantDbName, sessionConversation, modelChoice);
 
+  // Playground JSON editor: caller-supplied runtime context (downstream headers/metadata), stamped with the dashboard
+  // user's identity. The turn runs with it, and so does the follow-up run of a message queued while the agent works
+  // (on the playground surface, so the agent's own client tools are offered the same).
+  const runtimeContext = buildRuntimeContextFromRequest(body.runtime_context, request.headers, {
+    userId: session.userId,
+    source: 'playground',
+  });
+
   const reservation = await reserveDashboardSession({
     session, projectId, agentKey: agent.key, conversationId: body.conversationId, userMessage: body.message,
   });
   if (reservation === null) {
+    // A busy room takes the message into its inbox (the agent's `session.whenBusy`), and so does a single conversation
+    // of the person's own whose agent takes such messages (`config.busy`): the running turn takes it in between steps
+    // (`steer`) or the next turn starts with it (`queue`). Otherwise, or where the inbox is not available, a busy
+    // session answers 409.
+    const takesBusyMessages = Boolean(sessionConversation?.scopeKind) || conversationBusyMode(agent.config) !== 'off';
+    if (sessionConversation && takesBusyMessages && typeof body.conversationId === 'string') {
+      // The inbox carries text only: a message with files is refused whole, so the client keeps it and sends it again.
+      if (attachments.length > 0) {
+        void reply.code(409).send({
+          error: 'The assistant is working. A message with files cannot wait in its queue: send it once the turn is done.',
+          type: 'attachments_not_queued',
+          code: 'attachments_not_queued',
+        });
+        return null;
+      }
+      try {
+        const queued = await runWithTenantScope(session.tenantDbName, async (db) => {
+          const sender = await db.findUserById(session.userId).catch(() => null);
+          return queueBusyRoomMessage(db, {
+            conversation: sessionConversation,
+            config: agent.config,
+            text: String(body.message ?? ''),
+            from: {
+              kind: 'studio',
+              userId: session.userId,
+              display: (typeof sender?.name === 'string' && sender.name.trim()) || sender?.email || null,
+            },
+            ...(runtimeContext ? { runContext: { runtimeContext } } : {}),
+          });
+        });
+        if (queued) {
+          void reply.code(202).send({ queued: true, input: queued.body });
+          return null;
+        }
+      } catch (error) {
+        if (error instanceof RoomInboxFullError) {
+          void reply.code(429).send({ error: error.message, type: 'session_queue_full', code: 'session_queue_full' });
+          return null;
+        }
+        throw error;
+      }
+    }
     void reply.code(409).send(SESSION_BUSY_BODY);
     return null;
   }
@@ -464,12 +522,7 @@ export async function prepareDashboardTurn(request: FastifyRequest, reply: Fasti
     reservation,
     run: {
       agentKey: agent.key,
-      // Playground JSON editor: caller-supplied runtime context (downstream
-      // headers/metadata), stamped with the dashboard user's identity.
-      runtimeContext: buildRuntimeContextFromRequest(body.runtime_context, request.headers, {
-        userId: session.userId,
-        source: 'playground',
-      }),
+      runtimeContext,
       projectId,
       tenantDbName: session.tenantDbName,
       tenantId: session.tenantId,
@@ -501,11 +554,13 @@ export const WAITING_ROWS_ANSWERABILITY_LIMIT = 50;
 export function summariseConversation(
   // A full conversation or a list row that carries only message tallies - all a summary reads.
   conversation: Pick<IAgentConversation, '_id' | 'title' | 'createdAt' | 'updatedAt' | 'metadata' | 'createdBy' | 'runtimeStatus' | 'budget' | 'spentUsd'>
+    & Partial<Pick<IAgentConversation, 'kbRestricted'>>
     & { messages?: ReadonlyArray<IAgentConversationMessageTally> },
   owner?: SessionOwner,
   answerability?: { canResolve: boolean; resolveBlockedReason?: AnswerAbility['reason'] } | null,
   viewerId?: string,
   // The session drew on knowledge base documents this viewer may not read: the row says so, without its name.
+  // `restrictedDevice`: what it holds came from its owner's own device, which only the owner reads.
   contentHidden = false,
 ) {
   let inputTokens = 0;
@@ -546,7 +601,9 @@ export function summariseConversation(
 
   return {
     _id: String(conversation._id),
-    ...(contentHidden ? { restricted: true } : { title: conversation.title }),
+    ...(contentHidden
+      ? { restricted: true, ...(hasDeviceContent(conversation.kbRestricted) ? { restrictedDevice: true } : {}) }
+      : { title: conversation.title }),
     createdAt: conversation.createdAt,
     updatedAt: conversation.updatedAt,
     messageCount: conversation.messages?.length ?? 0,

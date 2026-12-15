@@ -16,13 +16,26 @@
 
 import { getFlowsHost } from '@/enterprise/flows';
 import { CHANNEL_TOOL_NAMES, isChannelToolName } from '@/enterprise/channel-tools';
+import { COWORK_NETWORK_SCOPES } from '@/enterprise/cowork';
 import { getConfig } from '@/lib/core/config';
 import { normalizeOcrSettings } from '@/lib/services/extraction/settings';
-import { REMINDER_INSTRUCTIONS_MAX_CHARS } from './agentRemindersConfig';
+import {
+    parseClock,
+    RECURRING_MIN_INTERVAL_FLOOR_MINUTES,
+    REMINDER_INSTRUCTIONS_MAX_CHARS,
+    type RecurringPlatformLimits,
+} from './agentRemindersConfig';
+import { isValidTriggerTimezone } from './agentTriggerSchedule';
+import type { IAgentRecurringRemindersConfig } from '@/lib/database/provider/types.domain';
+import { validateAgentSessionConfig } from '@/enterprise/agent-rooms';
+import { validateAgentBusyConfig } from './agentBusyConfig';
 import { hasKnowledgeConfigured } from './agentKnowledgeBindings';
 import { getCrawler, crawlerHasCredentials, crawlerHasHostScope } from '@/lib/services/crawler';
 import { getDatabase, type IAgentConfig, type IAgentToolBinding } from '@/lib/database';
+import { entityDaysAboveCap } from '@/lib/retention/caps';
+import { licensedPlanCaps } from '@/lib/retention/planCaps';
 import { getDisabledToolNames } from '@/lib/services/mcp/mcpService';
+import { bindsAllTools } from '@/lib/shared/agentToolBindings';
 import { AGENT_SANDBOX_SECRET_MASK } from './agentSandboxSecrets';
 import {
     resolveAgentBindingMcpServer,
@@ -35,21 +48,46 @@ import { unsuppliableRequiredVariables, validateVariableDeclaration } from './ag
 import { resolveSubagentTarget } from './subagentRoster';
 import { subagentConfigIssues } from './subagentConfigRules';
 import { SANDBOX_MODES, resolveSandboxMode } from './agentSandboxMode';
+import { MAX_PER_SOURCE_LIMIT, RETRIEVED_SOURCE_FROM } from './citationSettings';
+import { WEB_SEARCH_MAX_RESULTS, webSearchSafeSearchOf } from '@/lib/services/webSearch/agentLimits';
 
 /** What a sandbox instance id looks like (a UUID or a database id). */
 const SANDBOX_INSTANCE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 import { resolveSandboxAvailability } from './agentSandboxTools';
 import { validateHitlConfig } from './agentHumanInTheLoop';
+import { lethalTrifectaWarnings, type TrifectaWarningRecords } from './agentTrifectaWarning';
+import { resolveSourceType } from '@/lib/services/mcp/serverView';
+import { serverHintsTrusted } from '@/lib/services/tools/actionAnnotations';
+import { getToolAnnotationOverrides } from '@/lib/services/mcp/toolOverrides';
 import { checkEmbeddedClientTools } from './agentClientTools';
 import { normalizeAttachmentsFolder, SESSION_FILE_OUTPUTS_LIMITS } from './sessionFilesConfig';
 import { inspectFileBucket } from './sessionFilesBucket';
 import { reasoningConfigIssues } from './agentReasoning';
 import { resolveAgentMemoryStore } from './agentMemoryStore';
+import { isRetiredAgentConfigField } from './retiredAgentConfig';
+import { notInInstallationMessage, packageUpgradeMessage } from '@/lib/license/packageMessages';
+import { providerRegistry } from '@/lib/providers/registry';
+import { resolveModelCapabilities } from '@/lib/services/models/modelCapabilities';
+import {
+    MEDIA_SOURCE_KEY,
+    checkMediaBindingShape,
+    isMediaBinding,
+    mediaBindingOf,
+    mediaKindsOf,
+    mediaModelProblem,
+    mediaRequirementMet,
+    mediaUsesBucket,
+    onMediaKinds,
+    type MediaRequirement,
+} from './mediaCapabilities';
+import { resolveAttachmentsConfig } from './sessionFilesConfig';
 
 export interface AgentConfigIssue {
     /** Dotted path into the config, e.g. `runtime.limits.maxCostUsd`. */
     field: string;
     message: string;
+    /** A stable id for a warning a screen may treat on its own (`lethal_trifecta`). */
+    code?: string;
 }
 
 export interface AgentConfigValidation {
@@ -62,9 +100,42 @@ const PLANNING_MODES = new Set(['off', 'todo', 'planner_executor', 'reasoning_th
 const REPLAN_POLICIES = new Set(['never', 'on_failure', 'on_conflict', 'every_n_steps']);
 const PROFILES = new Set(['fast', 'balanced', 'deep', 'research']);
 const TOOL_RESPONSE_POLICIES = new Set(['keep_full', 'keep_structured', 'summarize_archive', 'drop']);
-const SYSTEM_TOOLS = new Set(['browser_use', 'web_search', 'crawler', 'channel']);
+const SYSTEM_TOOLS = new Set(['browser_use', 'web_search', 'crawler', 'channel', MEDIA_SOURCE_KEY]);
 
 type Issues = AgentConfigValidation;
+
+/** A Cowork internet list's id, as the module stores it (`cowork/lib/networkLists.ts`). */
+const COWORK_NETWORK_LIST_ID = /^[A-Za-z0-9_-]{1,64}$/;
+
+/**
+ * `config.cowork.network`: on or off, where (`restricted`, `list` with its list, `all`). Whether the list still exists
+ * is not checked here: a list that is gone means no internet for the commands (the module fails closed).
+ */
+function validateCoworkNetwork(network: unknown, issues: Issues): void {
+    if (network === undefined || network === null) return;
+    if (typeof network !== 'object' || Array.isArray(network)) {
+        issues.errors.push({ field: 'cowork.network', message: 'must be an object' });
+        return;
+    }
+    const value = network as Record<string, unknown>;
+    for (const key of Object.keys(value)) {
+        if (key !== 'enabled' && key !== 'scope' && key !== 'listId') {
+            issues.errors.push({ field: `cowork.network.${key}`, message: 'is not a Cowork internet setting (enabled, scope, listId)' });
+        }
+    }
+    if (value.enabled !== undefined && typeof value.enabled !== 'boolean') {
+        issues.errors.push({ field: 'cowork.network.enabled', message: 'must be true or false' });
+    }
+    if (value.scope !== undefined && !(COWORK_NETWORK_SCOPES as readonly unknown[]).includes(value.scope)) {
+        issues.errors.push({ field: 'cowork.network.scope', message: `must be one of ${COWORK_NETWORK_SCOPES.join(', ')}` });
+    }
+    if (value.listId !== undefined && (typeof value.listId !== 'string' || !COWORK_NETWORK_LIST_ID.test(value.listId))) {
+        issues.errors.push({ field: 'cowork.network.listId', message: 'must be the id of a Cowork internet list' });
+    }
+    if (value.scope === 'list' && value.enabled === true && value.listId === undefined) {
+        issues.errors.push({ field: 'cowork.network.listId', message: 'is required when the scope is a list' });
+    }
+}
 
 function isNumber(value: unknown): value is number {
     return typeof value === 'number' && Number.isFinite(value);
@@ -101,6 +172,55 @@ function checkEnum(issues: Issues, field: string, value: unknown, allowed: Set<s
     }
 }
 
+/** `reminders.recurring`: shape and ranges are errors; a value over the platform ceiling is a warning (the ceiling runs). */
+function validateRecurringReminders(issues: Issues, recurring: unknown, platform: RecurringPlatformLimits): void {
+    if (recurring === undefined || recurring === null) return;
+    if (typeof recurring !== 'object' || Array.isArray(recurring)) {
+        issues.errors.push({ field: 'reminders.recurring', message: 'must be an object' });
+        return;
+    }
+    const value = recurring as IAgentRecurringRemindersConfig;
+    if (value.enabled !== undefined && typeof value.enabled !== 'boolean') {
+        issues.errors.push({ field: 'reminders.recurring.enabled', message: 'must be true or false' });
+    }
+    checkNumber(issues, 'reminders.recurring.maxActiveSeriesPerUser', value.maxActiveSeriesPerUser, { min: 1, max: 100, integer: true });
+    checkNumber(issues, 'reminders.recurring.minIntervalMinutes', value.minIntervalMinutes, { min: RECURRING_MIN_INTERVAL_FLOOR_MINUTES, max: 31 * 24 * 60, integer: true });
+    checkNumber(issues, 'reminders.recurring.maxDurationDays', value.maxDurationDays, { min: 1, max: 366, integer: true });
+    checkNumber(issues, 'reminders.recurring.defaultDurationDays', value.defaultDurationDays, { min: 1, max: 366, integer: true });
+    checkNumber(issues, 'reminders.recurring.maxOccurrences', value.maxOccurrences, { min: 1, max: 1000, integer: true });
+    checkNumber(issues, 'reminders.recurring.maxPerMonth', value.maxPerMonth, { min: 1, max: 744, integer: true });
+    if (value.quietHours !== undefined && value.quietHours !== null) {
+        if (typeof value.quietHours !== 'object' || Array.isArray(value.quietHours)) {
+            issues.errors.push({ field: 'reminders.recurring.quietHours', message: 'must be an object' });
+        } else {
+            if (value.quietHours.enabled !== undefined && typeof value.quietHours.enabled !== 'boolean') {
+                issues.errors.push({ field: 'reminders.recurring.quietHours.enabled', message: 'must be true or false' });
+            }
+            for (const key of ['start', 'end'] as const) {
+                const clock = value.quietHours[key];
+                if (clock !== undefined && clock !== null && !parseClock(clock)) {
+                    issues.errors.push({ field: `reminders.recurring.quietHours.${key}`, message: 'must be a time as HH:MM (24 hours)' });
+                }
+            }
+        }
+    }
+    if (value.defaultTimezone !== undefined && value.defaultTimezone !== null && !isValidTriggerTimezone(value.defaultTimezone)) {
+        issues.errors.push({ field: 'reminders.recurring.defaultTimezone', message: 'must be an IANA timezone, e.g. Europe/Istanbul' });
+    }
+    const over = (field: string, setting: unknown, cap: number) => {
+        if (isNumber(setting) && setting > cap) {
+            issues.warnings.push({ field, message: `the platform allows at most ${cap}; ${cap} is used` });
+        }
+    };
+    over('reminders.recurring.maxActiveSeriesPerUser', value.maxActiveSeriesPerUser, platform.maxActiveSeriesPerUser);
+    over('reminders.recurring.maxDurationDays', value.maxDurationDays, platform.maxDurationDays);
+    over('reminders.recurring.maxOccurrences', value.maxOccurrences, platform.maxOccurrences);
+    over('reminders.recurring.maxPerMonth', value.maxPerMonth, platform.maxPerMonth);
+    if (value.enabled === true && !platform.enabled) {
+        issues.warnings.push({ field: 'reminders.recurring.enabled', message: 'repeating reminders are turned off on this server (AGENT_REMINDER_SERIES_ENABLED=false)' });
+    }
+}
+
 /** Whether the agent can call anything that returns a tool result (tools, knowledge, sub-agents, skills, memory, sandbox, client tools). */
 function agentHasTools(config: IAgentConfig): boolean {
     return Boolean(
@@ -111,6 +231,7 @@ function agentHasTools(config: IAgentConfig): boolean {
         || config.skills?.length
         || config.clientTools?.length
         || config.memory?.enabled
+        || config.memory?.history?.enabled
         || config.sandbox?.enabled,
     );
 }
@@ -133,6 +254,7 @@ export function validateAgentConfigShape(config: IAgentConfig): AgentConfigValid
 
     if (!config.modelKey) issues.errors.push({ field: 'modelKey', message: 'A model is required' });
     checkAdditionalModelsShape(issues, config);
+    checkCitationsShape(issues, config.citations);
     checkSkillPolicyShape(issues, config);
     issues.errors.push(...reasoningConfigIssues(config));
     if (config.systemPrompt && config.promptKey) {
@@ -189,8 +311,9 @@ export function validateAgentConfigShape(config: IAgentConfig): AgentConfigValid
         });
     }
 
-    // The SDK summarizes only tool results. With nothing that produces them, summarization never runs and
-    // the `hybrid` policy simply drops turns older than `lastTurnsToKeep`: facts from them are lost silently.
+    // The SDK summarizes only tool results. With nothing that produces them, summarization never runs: the `hybrid`
+    // policy drops turns older than a set `lastTurnsToKeep` (facts from them are lost silently), and without one keeps
+    // every turn until the context limit drops the oldest.
     const summarizationConfigured = (runtime.summarization !== undefined && summarization.enable !== false)
         || context.policy === 'summary_only' || context.policy === 'hybrid';
     if (summarizationConfigured && !agentHasTools(config)) {
@@ -199,9 +322,9 @@ export function validateAgentConfigShape(config: IAgentConfig): AgentConfigValid
             message: 'Summarization only compresses tool results, and this agent has no tools, so it never summarizes. '
                 + (context.policy === 'summary_only'
                     ? 'With "summary_only" the agent keeps only the current turn.'
-                    : context.policy === 'raw'
-                        ? 'Older turns are kept as they are until the context limit.'
-                        : `With the "hybrid" context policy, turns older than the last ${isNumber(context.lastTurnsToKeep) ? context.lastTurnsToKeep : 'few'} are dropped without a summary.`),
+                    : context.policy === 'raw' || !isNumber(context.lastTurnsToKeep)
+                        ? 'Older turns are kept as they are until the context limit, which then drops the oldest without a summary.'
+                        : `With the "hybrid" context policy, turns older than the last ${context.lastTurnsToKeep} are dropped without a summary.`),
         });
     }
 
@@ -216,7 +339,7 @@ export function validateAgentConfigShape(config: IAgentConfig): AgentConfigValid
     if (runtime.askUser) {
         issues.warnings.push({
             field: 'runtime.askUser',
-            message: 'Asking the user mid-run is not supported by any console channel and is ignored',
+            message: 'Asking the user mid-run is not supported by any Cognipeer channel and is ignored',
         });
     }
 
@@ -292,7 +415,10 @@ export function validateAgentConfigShape(config: IAgentConfig): AgentConfigValid
             issues.errors.push({ field: 'clientToolSurfaces', message: 'must be an object' });
         } else {
             for (const [key, value] of Object.entries(surfaces)) {
-                if (!['api', 'playground', 'portal'].includes(key)) issues.errors.push({ field: `clientToolSurfaces.${key}`, message: 'unknown surface (api, playground, portal)' });
+                // A page that embeds a portal is the portal's setting now (`agents[].agentClientTools`): a stored agent
+                // may still carry `portal`; it is accepted, ignored and dropped on save (`RETIRED_AGENT_CONFIG_FIELDS`).
+                if (isRetiredAgentConfigField('clientToolSurfaces', key)) continue;
+                if (!['api', 'playground'].includes(key)) issues.errors.push({ field: `clientToolSurfaces.${key}`, message: 'unknown surface (api, playground)' });
                 else if (typeof value !== 'boolean') issues.errors.push({ field: `clientToolSurfaces.${key}`, message: 'must be true or false' });
             }
         }
@@ -344,6 +470,11 @@ export function validateAgentConfigShape(config: IAgentConfig): AgentConfigValid
         }
     }
 
+    // Session rooms (`config.session`): scope, rotation, who may write, busy behaviour, invites.
+    for (const issue of validateAgentSessionConfig((config as { session?: unknown }).session)) issues.errors.push(issue);
+    // What the agent does with a message that arrives while it answers (`config.busy`).
+    for (const issue of validateAgentBusyConfig((config as { busy?: unknown }).busy)) issues.errors.push(issue);
+
     const reminders = config.reminders;
     if (reminders !== undefined && reminders !== null) {
         if (typeof reminders !== 'object' || Array.isArray(reminders)) {
@@ -380,6 +511,61 @@ export function validateAgentConfigShape(config: IAgentConfig): AgentConfigValid
             over('reminders.maxFiresPerSession', reminders.maxFiresPerSession, platform.maxFiresPerSession, 'max');
             if (reminders.enabled === true && !platform.enabled) {
                 issues.warnings.push({ field: 'reminders.enabled', message: 'reminders are turned off on this server (AGENT_REMINDERS_ENABLED=false)' });
+            }
+            validateRecurringReminders(issues, reminders.recurring, platform.recurring);
+        }
+    }
+
+    const canvas = config.canvas;
+    if (canvas !== undefined && canvas !== null) {
+        if (typeof canvas !== 'object' || Array.isArray(canvas)) {
+            issues.errors.push({ field: 'canvas', message: 'must be an object' });
+        } else if (canvas.enabled !== undefined && typeof canvas.enabled !== 'boolean') {
+            issues.errors.push({ field: 'canvas.enabled', message: 'must be true or false' });
+        } else if (canvas.enabled === true && !getConfig().agent.canvas.enabled) {
+            issues.warnings.push({ field: 'canvas.enabled', message: 'canvases are turned off on this server (AGENT_CANVAS_ENABLED=false)' });
+        }
+    }
+
+    const cowork = config.cowork;
+    if (cowork !== undefined && cowork !== null) {
+        if (typeof cowork !== 'object' || Array.isArray(cowork)) {
+            issues.errors.push({ field: 'cowork', message: 'must be an object' });
+        } else {
+            if (cowork.enabled !== undefined && typeof cowork.enabled !== 'boolean') {
+                issues.errors.push({ field: 'cowork.enabled', message: 'must be true or false' });
+            }
+            const groups = cowork.tools;
+            if (groups !== undefined && groups !== null) {
+                if (typeof groups !== 'object' || Array.isArray(groups)) {
+                    issues.errors.push({ field: 'cowork.tools', message: 'must be an object' });
+                } else {
+                    for (const [group, value] of Object.entries(groups)) {
+                        if (group !== 'read' && group !== 'write' && group !== 'shell') {
+                            issues.errors.push({ field: `cowork.tools.${group}`, message: 'is not a Cowork tool group (read, write, shell)' });
+                        } else if (value !== undefined && typeof value !== 'boolean') {
+                            issues.errors.push({ field: `cowork.tools.${group}`, message: 'must be true or false' });
+                        }
+                    }
+                }
+            }
+            validateCoworkNetwork(cowork.network, issues);
+        }
+    }
+
+    const background = config.backgroundSubagents;
+    if (background !== undefined && background !== null) {
+        if (typeof background !== 'object' || Array.isArray(background)) {
+            issues.errors.push({ field: 'backgroundSubagents', message: 'must be an object' });
+        } else {
+            if (background.enabled !== undefined && typeof background.enabled !== 'boolean') {
+                issues.errors.push({ field: 'backgroundSubagents.enabled', message: 'must be true or false' });
+            }
+            checkNumber(issues, 'backgroundSubagents.maxConcurrent', background.maxConcurrent, { min: 1, max: 50, integer: true });
+            checkNumber(issues, 'backgroundSubagents.maxPerSession', background.maxPerSession, { min: 1, max: 500, integer: true });
+            checkNumber(issues, 'backgroundSubagents.maxDepth', background.maxDepth, { min: 1, max: 5, integer: true });
+            if (background.instructions !== undefined && typeof background.instructions !== 'string') {
+                issues.errors.push({ field: 'backgroundSubagents.instructions', message: 'must be text' });
             }
         }
     }
@@ -453,6 +639,10 @@ export function validateAgentConfigShape(config: IAgentConfig): AgentConfigValid
             message: `An agent uses one memory store; ${memoryStore.ignoredStoreKeys.map((k) => `"${k}"`).join(', ')} are no longer used`,
         });
     }
+    const historyScope = memory?.history?.scope;
+    if (historyScope !== undefined && historyScope !== 'conversation' && historyScope !== 'user') {
+        issues.errors.push({ field: 'memory.history.scope', message: 'Conversation history scope must be "conversation" or "user"' });
+    }
 
     (config.toolBindings ?? []).forEach((binding, index) => checkBindingShape(issues, `toolBindings[${index}]`, binding));
 
@@ -480,8 +670,13 @@ export function validateAgentConfigShape(config: IAgentConfig): AgentConfigValid
         if (entry.kind === 'inline' && !entry.systemPrompt?.trim()) {
             issues.warnings.push({ field: `${field}.systemPrompt`, message: 'An inline sub-agent with no instructions' });
         }
-        (entry.toolBindings ?? []).forEach((binding, bindingIndex) =>
-            checkBindingShape(issues, `${field}.toolBindings[${bindingIndex}]`, binding));
+        (entry.toolBindings ?? []).forEach((binding, bindingIndex) => {
+            checkBindingShape(issues, `${field}.toolBindings[${bindingIndex}]`, binding);
+            // The Media tools save into the session's Files bucket, which only the agent itself writes to.
+            if (isMediaBinding(binding)) {
+                issues.warnings.push({ field: `${field}.toolBindings[${bindingIndex}]`, message: 'A sub-agent is not given Media tools; give them to the agent itself' });
+            }
+        });
     });
     issues.errors.push(...subagentConfigIssues(config));
 
@@ -540,6 +735,36 @@ function checkAdditionalModelsShape(issues: Issues, config: IAgentConfig): void 
     });
 }
 
+/** `citations`: on/off, or the mode with its options (see `citationSettings.ts`). */
+function checkCitationsShape(issues: Issues, value: unknown): void {
+    if (value === undefined || typeof value === 'boolean') return;
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+        issues.errors.push({ field: 'citations', message: 'must be true, false or { mode: "cited" | "retrieved" }' });
+        return;
+    }
+    const settings = value as Record<string, unknown>;
+    if (settings.mode !== 'cited' && settings.mode !== 'retrieved') {
+        issues.errors.push({ field: 'citations.mode', message: 'must be one of: cited, retrieved' });
+        return;
+    }
+    if (settings.include !== undefined && settings.include !== null) {
+        if (!Array.isArray(settings.include)) {
+            issues.errors.push({ field: 'citations.include', message: `must be a list of: ${RETRIEVED_SOURCE_FROM.join(', ')}` });
+        } else {
+            const unknown = settings.include.filter((item) => !(RETRIEVED_SOURCE_FROM as readonly unknown[]).includes(item));
+            if (unknown.length > 0) {
+                issues.errors.push({ field: 'citations.include', message: `Unknown source: ${unknown.map(String).join(', ')} (one of ${RETRIEVED_SOURCE_FROM.join(', ')})` });
+            } else if (settings.mode === 'retrieved' && settings.include.length === 0) {
+                issues.warnings.push({ field: 'citations.include', message: 'No source is listed: pick at least one' });
+            }
+        }
+    }
+    checkNumber(issues, 'citations.maxPerSource', settings.maxPerSource, { min: 1, max: MAX_PER_SOURCE_LIMIT, integer: true });
+    if (settings.markCited !== undefined && settings.markCited !== null && typeof settings.markCited !== 'boolean') {
+        issues.errors.push({ field: 'citations.markCited', message: 'must be true or false' });
+    }
+}
+
 function checkBindingShape(issues: Issues, field: string, binding: IAgentToolBinding): void {
     if (!binding || typeof binding !== 'object') {
         issues.errors.push({ field, message: 'Invalid tool binding' });
@@ -557,6 +782,14 @@ function checkBindingShape(issues: Issues, field: string, binding: IAgentToolBin
             issues.errors.push({ field: `${field}.config.browserId`, message: 'Pick the browser the agent should use' });
         } else if (binding.sourceKey === 'crawler' && typeof binding.config?.crawlerKey !== 'string') {
             issues.errors.push({ field: `${field}.config.crawlerKey`, message: 'Pick the crawler the agent should fetch pages with' });
+        } else if (binding.sourceKey === 'web_search') {
+            const safeSearch = binding.config?.safeSearch;
+            if (safeSearch !== undefined && safeSearch !== null && !webSearchSafeSearchOf(safeSearch)) {
+                issues.errors.push({ field: `${field}.config.safeSearch`, message: 'must be one of: off, moderate, strict' });
+            }
+            checkNumber(issues, `${field}.config.maxResults`, binding.config?.maxResults, { min: 1, max: WEB_SEARCH_MAX_RESULTS, integer: true });
+        } else if (binding.sourceKey === MEDIA_SOURCE_KEY) {
+            issues.errors.push(...checkMediaBindingShape(field, binding));
         } else if (binding.sourceKey === 'channel') {
             const names = Array.isArray(binding.toolNames) ? binding.toolNames : [];
             if (names.length === 0) {
@@ -645,9 +878,24 @@ export async function validateAgentConfig(input: {
     agentId?: string;
     /** For the license-gated parts (sandbox access). */
     tenantId?: string;
+    /** The config stored now, when this saves over one: a retention setting it does not raise is not refused. */
+    previous?: IAgentConfig;
 }): Promise<AgentConfigValidation> {
     const { config, projectId } = input;
     const issues = validateAgentConfigShape(config);
+    // Session files are `jobs` data (src/lib/retention/targets.ts, `session_files`): kept no longer than that class's
+    // cap (the deployment's, and the plan's when the tenant is known). A value saved before the cap stays saveable; the
+    // session-file sweep cuts what it keeps to the cap in force.
+    const attachmentDays = config.attachments?.retentionDays;
+    if (typeof attachmentDays === 'number') {
+        const message = entityDaysAboveCap(
+            'jobs',
+            attachmentDays,
+            input.tenantId ? await licensedPlanCaps(input.tenantId) : null,
+            input.previous?.attachments?.retentionDays,
+        );
+        if (message) issues.errors.push({ field: 'attachments.retentionDays', message });
+    }
     if (config.kind === 'external') return issues;
     if (config.kind === 'flow') {
         if (issues.errors.length === 0 && input.tenantId) await checkEntryFlow(issues, input.tenantDbName, input.tenantId, projectId, config);
@@ -687,8 +935,8 @@ export async function validateAgentConfig(input: {
             issues.errors.push({
                 field: 'sandbox.enabled',
                 message: availability.reason === 'license'
-                    ? 'Sandbox access requires an Enterprise license'
-                    : 'This edition has no sandbox module',
+                    ? packageUpgradeMessage('sandbox access')
+                    : notInInstallationMessage('the sandbox'),
             });
         } else if (resolveSandboxMode(config.sandbox.mode) === 'instance') {
             // The machine is an existing one: its template is its own, and it must be a persistent
@@ -725,7 +973,9 @@ export async function validateAgentConfig(input: {
 
     // Session files need a bucket that can take a file: it exists in this project, is
     // active, and its provider exists, is assigned here and is active.
-    const filesBucketKey = (config.attachments?.enabled === true || config.attachments?.outputs?.enabled === true) && typeof config.attachments.bucketKey === 'string'
+    // (the Media tools save into it too: a bucket named for them must work, though none is required)
+    const filesBucketKey = (config.attachments?.enabled === true || config.attachments?.outputs?.enabled === true || mediaUsesBucket(mediaBindingOf(config.toolBindings)))
+        && typeof config.attachments?.bucketKey === 'string'
         ? config.attachments.bucketKey.trim()
         : '';
     if (filesBucketKey && input.tenantId) {
@@ -765,6 +1015,8 @@ export async function validateAgentConfig(input: {
             issues.warnings.push({ field, message: `Model "${key}" does not accept images, but this agent takes attachments` });
         }
     }
+
+    await checkMediaModels(issues, db, projectId, config);
 
     if (!config.systemPrompt && config.promptKey) {
         const prompt = await db.findPromptByKey(config.promptKey, projectId).catch(() => null);
@@ -813,7 +1065,12 @@ export async function validateAgentConfig(input: {
         }
     }
 
-    await checkBindingReferences(issues, input.tenantDbName, input.tenantId, projectId, 'toolBindings', config.toolBindings, agentId);
+    const boundRecords: TrifectaWarningRecords = { tools: [], mcp: [] };
+    await checkBindingReferences(issues, input.tenantDbName, input.tenantId, projectId, 'toolBindings', config.toolBindings, agentId, boundRecords);
+    // Only a warning: private data + outside content + a way out, together, is what makes an agent open to prompt-injection data theft.
+    if (config.kind === undefined || config.kind === 'native') {
+        issues.warnings.push(...lethalTrifectaWarnings(config, boundRecords));
+    }
 
     for (const [index, entry] of (config.subagents ?? []).entries()) {
         const field = `subagents[${index}]`;
@@ -867,6 +1124,58 @@ export async function validateAgentConfig(input: {
 }
 
 
+const MEDIA_REQUIREMENT_WARNINGS: Record<MediaRequirement, string> = {
+    bucket: 'This agent has no Files bucket, so what it makes cannot be saved or shown; when asked, the agent says why without calling the model',
+    uploads: 'People cannot attach files to this agent (Files › Let people attach files), so there is nothing for it to read',
+};
+
+/**
+ * The Media binding's models (they exist here, are of the kind's category and can do what the kind needs) and what each
+ * kind that is on needs from the rest of the agent (warned, never refused: see `MediaRequirement`).
+ */
+async function checkMediaModels(issues: Issues, db: Awaited<ReturnType<typeof getDatabase>>, projectId: string, config: IAgentConfig): Promise<void> {
+    const index = (config.toolBindings ?? []).findIndex(isMediaBinding);
+    if (index < 0) return;
+    const field = `toolBindings[${index}]`;
+    // A binding the shape check refused is not looked into further.
+    if (issues.errors.some((issue) => issue.field === field || issue.field.startsWith(`${field}.`))) return;
+    const binding = config.toolBindings![index]!;
+    const kinds = mediaKindsOf(binding);
+    const files = resolveAttachmentsConfig(config.attachments);
+    const facts = {
+        hasBucket: Boolean(files.bucketKey),
+        uploads: files.enabled && Boolean(files.bucketKey),
+    };
+    const warned = new Set<MediaRequirement>();
+    for (const def of onMediaKinds(binding)) {
+        const at = `${field}.config.kinds.${def.id}`;
+        const modelKey = kinds[def.id]?.modelKey?.trim();
+        if (modelKey) {
+            const model = await db.findModelByKey(modelKey, projectId).catch(() => null);
+            if (!model) {
+                issues.errors.push({ field: `${at}.modelKey`, message: `Model "${modelKey}" does not exist in this project` });
+            } else {
+                let flags: Record<string, unknown> = {};
+                try {
+                    flags = (providerRegistry.getContract(model.providerDriver).capabilities ?? {}) as Record<string, unknown>;
+                } catch { /* a driver this build does not know: no flags */ }
+                const problem = mediaModelProblem(def, {
+                    key: model.key,
+                    category: model.category,
+                    inputModalities: resolveModelCapabilities(model).inputModalities,
+                    metadata: model.metadata,
+                }, flags);
+                if (problem) issues.errors.push({ field: `${at}.modelKey`, message: problem });
+            }
+        }
+        for (const requirement of def.requires) {
+            if (warned.has(requirement) || mediaRequirementMet(requirement, facts)) continue;
+            warned.add(requirement);
+            issues.warnings.push({ field: at, message: MEDIA_REQUIREMENT_WARNINGS[requirement] });
+        }
+    }
+}
+
 async function checkBindingReferences(
     issues: Issues,
     tenantDbName: string,
@@ -876,6 +1185,8 @@ async function checkBindingReferences(
     bindings: IAgentToolBinding[] | undefined,
     /** The agent being saved: its own MCP servers resolve. */
     agentId?: string,
+    /** Receives the records the bindings resolved to (for the lethal-trifecta warning). */
+    collect?: TrifectaWarningRecords,
 ): Promise<void> {
     for (const [index, binding] of (bindings ?? []).entries()) {
         const field = `${prefix}[${index}]`;
@@ -901,6 +1212,17 @@ async function checkBindingReferences(
                 continue;
             }
             if (tool.status !== 'active') issues.errors.push({ field, message: `Tool "${binding.sourceKey}" is not active` });
+            collect?.tools.push({
+                key: binding.sourceKey,
+                type: tool.type,
+                upstreamAuthType: tool.upstreamAuth?.type,
+                ...(tool.upstreamAuth?.type === 'connector' ? { managedBy: { kind: 'connector' } } : {}),
+                // A custom MCP tool's `trustServerHints` lives here (`toolHintsTrusted`).
+                ...(tool.metadata ? { metadata: tool.metadata as Record<string, unknown> } : {}),
+                actions: tool.actions,
+            });
+            // `*` ("All tools") names no action: whatever the tool has when a run starts is bound.
+            if (bindsAllTools(binding)) continue;
             for (const name of binding.toolNames ?? []) {
                 if (!tool.actions.some((action) => action.key === name || action.name === name)) {
                     issues.errors.push({ field: `${field}.toolNames`, message: `Tool "${binding.sourceKey}" has no action "${name}"` });
@@ -916,6 +1238,20 @@ async function checkBindingReferences(
                 continue;
             }
             if (server.status !== 'active') issues.errors.push({ field, message: `MCP server "${binding.sourceKey}" is not active` });
+            collect?.mcp.push({
+                key: binding.sourceKey,
+                sourceType: resolveSourceType(server),
+                // As `/api/mcp` serves it, so the save check and the builder read the server's hints alike.
+                hintsTrusted: serverHintsTrusted({ sourceType: resolveSourceType(server), metadata: server.metadata }),
+                upstreamAuth: { type: server.upstreamAuth?.type },
+                toolAnnotations: getToolAnnotationOverrides(server),
+                tools: server.tools,
+                metadata: server.metadata,
+                disabledTools: getDisabledToolNames(server),
+            });
+            // `*` ("All tools") names no tool: the server's enabled tools when a run starts are bound (none yet is fine:
+            // a server that signs in per person lists its tools only once someone connected).
+            if (bindsAllTools(binding)) continue;
             const disabled = new Set(getDisabledToolNames(server));
             for (const name of binding.toolNames ?? []) {
                 if (!server.tools.some((tool) => tool.name === name)) {
@@ -946,8 +1282,8 @@ async function checkFlowReference(
     const host = getFlowsHost();
     if (!host) {
         // Flows are not part of this edition: an entry flow cannot answer, a flow tool is ignored at run time.
-        if (role === 'entry') issues.errors.push({ field, message: 'Flows are part of the Enterprise edition' });
-        else issues.warnings.push({ field, message: `Flow "${label}" is ignored: Flows are part of the Enterprise edition` });
+        if (role === 'entry') issues.errors.push({ field, message: notInInstallationMessage('Flows') });
+        else issues.warnings.push({ field, message: `Flow "${label}" is ignored. ${notInInstallationMessage('Flows')}` });
         return;
     }
     const flow = await host.describeFlow({ tenantDbName, tenantId, projectId }, ref).catch(() => null);

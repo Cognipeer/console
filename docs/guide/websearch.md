@@ -147,6 +147,45 @@ the complete result set are written to the index.
 Settings are validated when saved: the vector provider/index and embedding
 model must exist in the active project, and the threshold must be within 0–1.
 
+## In an agent
+
+An agent's **Build** tab has a **Capabilities** group: **Web search**, **Web
+page fetch** and **Browser** each have a section of their own, next to
+Sandbox, Memory and Files. A section has an on/off switch and a list of the
+project's services:
+
+- **Web search**: the instance the agent searches with (or the project's
+  single active instance), plus two limits the model cannot change: **Safe
+  search** (off, moderate or strict; unset is the provider default) and **Most
+  results per search** (1–50).
+- **Web page fetch**: the crawler the agent fetches pages with; its host
+  rules decide what the agent can open.
+- **Browser**: the remote browser the agent drives. It can sign in and submit
+  forms, so pair it with approvals.
+
+Switching a capability off removes it from the agent; the section remembers
+the choice until the page is left. These are still `toolBindings` entries
+(`source: system`, with `config.providerKey` / `crawlerKey` / `browserId`, and
+`config.safeSearch` / `config.maxResults` for web search), so agents saved
+before the sections existed are unchanged.
+
+### Showing sources
+
+**General → Show sources** decides what an answer lists:
+
+- **Off**.
+- **Cited by the model**: the model marks the statements it bases on a knowledge
+  base, a web search, a fetched page or an MCP resource with `[n]`, and only
+  those sources are listed (`citations` on the message, `url_citation` /
+  `file_citation` annotations on the Responses API).
+- **Retrieved sources**: everything the turn's tools returned is listed as it
+  came back, grouped by kind: knowledge base documents with their score, web
+  results with their position, fetched pages and MCP resources. Choose which
+  kinds are listed and at most how many of each (default 5). The answer
+  carries no `[n]` markers unless **Also mark the ones the model used in the
+  answer** is on. The message stores the list as `retrievedSources` and the
+  Responses API returns it as `retrieved_sources`.
+
 ## API
 
 Token-authenticated endpoints live under `/api/client/v1/websearch/*`:

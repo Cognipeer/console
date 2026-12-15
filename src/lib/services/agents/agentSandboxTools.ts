@@ -28,8 +28,8 @@
  * items): the agent never passes those, so only output could show them.
  *
  * Enterprise only: the sandbox module ships in the enterprise overlay
- * (`agentSandboxRunner` seam) AND the tenant needs an active Enterprise
- * license, checked here, per run. A config that asks for a sandbox it cannot
+ * (`agentSandboxRunner` seam) AND the tenant's license package must include
+ * `sandbox`, checked here, per run. A config that asks for a sandbox it cannot
  * have runs without the tools and says why (a run warning), rather than fail.
  */
 
@@ -61,6 +61,7 @@ import { resolveUploadMimeType, saveAgentOutputFile } from './sessionFiles';
 import { readAgentSandboxSecrets, scrubSecretValues } from './agentSandboxSecrets';
 import { resolveAgentSandboxConfigVars } from './agentSandboxConfigVars';
 import { blockingConfigRefProblems, describeConfigRefProblems } from '@/lib/services/config/configRefs';
+import { notInInstallationMessage, packageUpgradeMessage } from '@/lib/license/packageMessages';
 
 const logger = createLogger('agent-sandbox');
 
@@ -92,8 +93,8 @@ export { resolveSandboxAvailability, type SandboxAvailability } from './sandboxA
 
 function sandboxUnavailableMessage(reason: 'edition' | 'license'): string {
     return reason === 'license'
-        ? 'Sandbox access requires an Enterprise license; the agent ran without its sandbox tools.'
-        : 'Sandbox access is configured, but this edition has no sandbox module; the agent ran without its sandbox tools.';
+        ? `${packageUpgradeMessage('sandbox access')} The agent ran without its sandbox tools.`
+        : `Sandbox access is configured. ${notInInstallationMessage('the sandbox')} The agent ran without its sandbox tools.`;
 }
 
 function clampTimeout(value: number | undefined): number {
@@ -575,7 +576,7 @@ export async function buildAgentSandboxTools(input: BuildAgentSandboxToolsInput)
             name: 'sandbox_preview_link',
             description: `Get a link to something your sandbox serves on a port — a web app, an HTML report, a dashboard — to give to the user. Start the server first, in the background and bound to 0.0.0.0 (e.g. sandbox_exec "nohup python3 -m http.server 8000 --bind 0.0.0.0 > /tmp/server.log 2>&1 &"), then call this with the port. ${preview.public
                 ? `The link is public: anyone who has it can open it for ${Math.round(preview.ttlSeconds / 3600)}h.`
-                : 'The link opens only for signed-in console users.'} The sandbox keeps running after your reply while the preview is in use, and stops after ${Math.round(preview.keepAliveSeconds / 60)} idle minutes.`,
+                : 'The link opens only for signed-in Cognipeer users.'} The sandbox keeps running after your reply while the preview is in use, and stops after ${Math.round(preview.keepAliveSeconds / 60)} idle minutes.`,
             schema: z.object({
                 port: z.number().int().min(1).max(65535).describe('The port the server listens on inside the sandbox.'),
             }),
@@ -716,7 +717,7 @@ export async function destroyConversationSandbox(input: {
     tenantDbName: string;
     tenantId: string;
     conversation: Pick<IAgentConversation, '_id' | 'agentKey' | 'projectId' | 'metadata'>;
-}): Promise<void> {
+}, options: { strict?: boolean } = {}): Promise<void> {
     const record = input.conversation.metadata?.sandbox as ConversationSandboxRecord | undefined;
     const runner = agentSandboxRunner?.current;
     if (!record?.instanceId || !runner) return;
@@ -729,6 +730,8 @@ export async function destroyConversationSandbox(input: {
             conversationId: String(input.conversation._id),
         }, record.instanceId);
     } catch (error) {
+        // `strict` (a retention cleanup, retried from its record until it succeeds): the failure is the caller's.
+        if (options.strict) throw error;
         logger.warn('Could not delete the sandbox of a deleted conversation', {
             conversationId: String(input.conversation._id),
             error: error instanceof Error ? error.message : String(error),

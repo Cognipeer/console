@@ -1,6 +1,6 @@
 import type { ObjectId } from 'mongodb';
 import type { IModelPricing, IUsageAttributionFields } from './types.base';
-import type { GuardrailAction, GuardrailHookId, GuardrailType, IAgentResourceOwner, IResourceAccessList } from './types.domain';
+import type { GuardrailAction, GuardrailHookId, GuardrailType, IMcpServerOwner, IResourceAccessList } from './types.domain';
 // ── Memory types ─────────────────────────────────────────────────────────
 
 export type MemoryScope = 'user' | 'agent' | 'session' | 'global';
@@ -116,6 +116,8 @@ export interface IGuardrailEvaluationLog extends IUsageAttributionFields {
   decision?: string;
   /** 0–100. Has no legacy column to live in, hence its own field. */
   riskScore?: number;
+  /** The agent whose run was evaluated (its text or a tool call); absent for every other caller and older rows. */
+  agentKey?: string;
   createdAt?: Date;
 }
 
@@ -221,8 +223,58 @@ export interface IConfigAuditLog {
 
 export type McpServerStatus = 'active' | 'disabled';
 
-/** `console_identity`: no stored secret; each call carries a token Console signs for the person behind it (lib/iam/consoleIdentity.ts). */
-export type McpAuthType = 'none' | 'token' | 'header' | 'basic' | 'console_identity';
+/**
+ * `console_identity`: no stored secret; each call carries a token Console signs for the person behind it (lib/iam/consoleIdentity.ts).
+ * `oauth2`: the upstream is an OAuth 2.0 protected resource; the access token comes from a connection of the server's
+ * workspace OAuth app (`IOAuthConnection`, lib/services/oauth/) and is renewed before it ends.
+ * `workload_grant`: no stored secret; Console signs a workload authorization grant for the agent making the call and
+ * exchanges it at the upstream's authorization server for an access token (lib/oauth/workloadGrantClient.ts).
+ */
+export type McpAuthType = 'none' | 'token' | 'header' | 'basic' | 'console_identity' | 'oauth2' | 'workload_grant';
+
+/**
+ * The settings of a `workload_grant` upstream (an MCP server or a connected agent); every field is optional.
+ * Validated by `parseWorkloadGrantConnectionConfig` (lib/oauth/workloadGrantClient.ts).
+ */
+export interface IWorkloadGrantConnectionConfig {
+  /** The authorization server's issuer identifier; absent: discovered from the upstream (RFC 9728). */
+  authorizationServer?: string;
+  /** RFC 8707 resource sent with the token request; absent: the protected resource metadata's, else the upstream URL. */
+  resource?: string;
+  /** Space-separated scope asked for. */
+  scope?: string;
+  /** `aud_tenant` claim put in the grant, for an authorization server that serves several tenants. */
+  audTenant?: string;
+}
+
+/** The grant an `oauth2` upstream is connected with. */
+export type McpOAuthGrant = 'authorization_code' | 'client_credentials';
+
+/**
+ * Whose connection a call uses: `tenant` one shared connection an administrator connects; `user` each person's
+ * own (connected by them, never shared); `user_then_tenant` the person's own, else the shared one.
+ */
+export type McpOAuthConnectionMode = 'tenant' | 'user' | 'user_then_tenant';
+
+/**
+ * How an `oauth2` upstream signs in: with a workspace OAuth app (Settings → OAuth apps, `IOAuthApp`), which holds the
+ * client and its secret. The server holds no client of its own; the tokens are the app's connections
+ * (`IOAuthConnection`), one per owner and resource.
+ */
+export interface IMcpOAuthConfig {
+  /**
+   * The OAuth app. An app Console registered for this server (dynamic registration) is one of its own, listed as
+   * automatic. Absent: none chosen yet, and the server cannot be called.
+   */
+  appId?: string;
+  grant: McpOAuthGrant;
+  /** What the server's calls ask for; within the app's allowed scopes. */
+  scopes?: string[];
+  /** RFC 8707 resource indicator sent with the authorization and token requests (default: the MCP server URL). */
+  resource?: string;
+  /** Absent: the deployment's default (`MCP_OAUTH_DEFAULT_CONNECTION_MODE`, `tenant` unless set). */
+  connectionMode?: McpOAuthConnectionMode;
+}
 
 export interface IMcpAuthConfig {
   type: McpAuthType;
@@ -234,6 +286,10 @@ export interface IMcpAuthConfig {
   /** For 'basic': username + password */
   username?: string;
   password?: string;
+  /** For 'oauth2': the client and the authorization server (never the tokens). */
+  oauth?: IMcpOAuthConfig;
+  /** For 'workload_grant': where the grant is exchanged (nothing secret). */
+  workloadGrant?: IWorkloadGrantConnectionConfig;
   /**
    * Encrypted-at-rest secret payload (AES-256-GCM). When set, the plaintext
    * secret fields above are absent from the stored record and must be
@@ -257,9 +313,25 @@ export type McpExposureProtocol = 'streamable-http' | 'sse';
 /** How callers authenticate against the exposed MCP endpoint. */
 export type McpAccessMode = 'token' | 'public';
 
+/**
+ * Optional header authentication of an exposed MCP endpoint: clients that can send one custom request header
+ * (not `Authorization: Bearer`) may carry their credential in it. Holds a header NAME only, never a secret.
+ */
+export interface IMcpHeaderAuthConfig {
+  /** Off unless exactly `true`. */
+  enabled: boolean;
+  /** The request header that carries the credential, as typed by the admin (compared case-insensitively). */
+  headerName: string;
+}
+
 export interface IMcpExposureConfig {
   protocols: McpExposureProtocol[];
   accessMode: McpAccessMode;
+  /**
+   * Optional. Absent, `null` (what a MongoDB write of `undefined` leaves) or malformed reads as off. Never write
+   * `undefined` or `null` inside `exposure`: omit the key.
+   */
+  headerAuth?: IMcpHeaderAuthConfig;
 }
 
 /** Upstream remote MCP server the gateway proxies. */
@@ -297,31 +369,18 @@ export interface IMcpStdioConfig {
 }
 
 /**
- * Aegis integration seam — enforcement was wired by the enterprise overlay.
- *
- * @deprecated Superseded by `IMcpGuardrailConfig`. NOT removed: every stored
- * MCP server row carries this object and the `aegis` column is still written,
- * so dropping the type would make existing rows unreadable. `shieldId` values
- * are already dead references — the read-time normaliser keeps `mode` and
- * falls back to the default tool guardrail.
- */
-export interface IMcpAegisConfig {
-  shieldId?: string;
-  mode: 'off' | 'monitor' | 'enforce';
-}
-
-/**
- * Guardrail binding for an MCP server's tool calls. Replaces IMcpAegisConfig.
+ * Guardrail binding for an MCP server's tool calls.
  *
  * The server selects a guardrail and the guardrail's own mode (enforce /
  * monitor / disabled) governs; such a binding is written as `mode: 'enforce'`
  * with the key, and 'off' means no guardrail. `mode` keeps the MCP vocabulary
- * ('off' rather than 'disabled') so the two fields are drop-in interchangeable
- * during the release where both are written.
+ * ('off' rather than 'disabled'); the read-time normaliser folds 'off' onto
+ * GuardrailMode.
  *
  * Bindings saved before a guardrail could be selected may still hold:
  *   · 'monitor': the server's calls are evaluated, never blocked;
- *   · a mode without `guardrailKey`: the tenant's default tool guardrail.
+ *   · a mode without `guardrailKey`: the tenant's default tool guardrail,
+ *     which is what keeps the sandbox toolbox armed without per-server setup.
  */
 export interface IMcpGuardrailConfig {
   guardrailKey?: string;
@@ -353,14 +412,15 @@ export interface IMcpServer {
   upstreamAuth: IMcpAuthConfig;
   /** Endpoint exposure: enabled protocols + access mode. Default: both + token. */
   exposure?: IMcpExposureConfig;
-  /** @deprecated Aegis shield binding. Read for one release, then dropped. */
-  aegis?: IMcpAegisConfig;
   /** Guardrail binding for tool.pre / tool.post enforcement. */
   guardrail?: IMcpGuardrailConfig;
   /** Who may use this server's tools in an agent run. Absent = everyone who can run the agent (`IResourceAccessList`). */
   access?: IResourceAccessList;
-  /** Present for a server created inside an agent: only that agent lists, uses and manages it (`IAgentResourceOwner`). */
-  owner?: IAgentResourceOwner;
+  /**
+   * Present for a server created inside an agent (only that agent lists, uses and manages it, `IAgentResourceOwner`)
+   * or added by a person in a portal (only that person's own agents use it, `IPersonResourceOwner`).
+   */
+  owner?: IMcpServerOwner;
   status: McpServerStatus;
   /** Unique slug used in the public MCP endpoint URL */
   endpointSlug: string;
@@ -372,6 +432,14 @@ export interface IMcpServer {
   updatedBy?: string;
   createdAt?: Date;
   updatedAt?: Date;
+}
+
+/**
+ * The server's `updatedAt` as it was read: a fenced `updateMcpServer` writes only if it is still that (nothing wrote
+ * the server since), atomically. Every write of a server moves `updatedAt`.
+ */
+export interface McpServerWriteFence {
+  updatedAt: Date | string | undefined;
 }
 
 /** MCP spec `ToolAnnotations` — behaviour hints clients use to gate approval. */
@@ -410,8 +478,11 @@ export interface IMcpTool {
   origin?: IMcpToolOrigin;
 }
 
-/** Who initiated an MCP tool call. */
-export type McpCallerType = 'dashboard' | 'api' | 'agent' | 'public';
+/**
+ * Who initiated an MCP tool call. `connector`: a client that authenticated with the server's own header secret (no
+ * person and no API token behind the call).
+ */
+export type McpCallerType = 'dashboard' | 'api' | 'agent' | 'public' | 'connector';
 
 /** Which surface the call arrived on. */
 export type McpCallTransport = 'rest' | 'jsonrpc' | 'sse' | 'internal';
@@ -462,7 +533,15 @@ export type McpAuditAction =
   | 'secrets_change'
   | 'tools_refresh'
   | 'tools_review'
-  | 'playground_execute';
+  | 'playground_execute'
+  | 'oauth_connect'
+  | 'oauth_disconnect'
+  | 'oauth_refresh_failed'
+  | 'oauth_revoke'
+  | 'header_secret_set'
+  | 'header_secret_rotate'
+  | 'header_secret_revoke'
+  | 'header_secret_denied';
 
 export interface IMcpAuditLog {
   _id?: ObjectId | string;
@@ -481,17 +560,39 @@ export interface IMcpAuditLog {
 }
 
 /**
- * Scopes an MCP request-log query to one server. `serverId` is the primary
- * match; `serverKey`/`projectId`/`createdAt` only extend the match to rows
- * written before `serverId` existed, and only up to this server's own
- * `createdAt` — so a deleted-and-recreated server's recycled key can't pull
- * in the predecessor's history. See `mcpLogScope` in mcpService.ts.
+ * Scopes an MCP request-log query to one server by its durable `serverId`.
+ * `serverKey` only labels the aggregate result; it is never matched, so a
+ * deleted-and-recreated server's recycled key can't pull in the
+ * predecessor's history. See `mcpLogScope` in mcp/requestLog.ts.
  */
 export interface McpLogServerScope {
   serverId: string;
   serverKey: string;
-  projectId?: string;
-  createdAt?: Date;
+}
+
+/** Filters of a server's request-log list and count. Every field is optional and ANDed. */
+export interface McpRequestLogFilter {
+  from?: Date;
+  to?: Date;
+  status?: string;
+  keyword?: string;
+  toolName?: string;
+  /** See `database/provider/mcpLogOutcome.ts`. */
+  outcome?: 'success' | 'error' | 'blocked' | 'rate_limited' | 'auth_required' | 'not_allowed';
+  callerType?: McpCallerType;
+  callerUserId?: string;
+  callerTokenId?: string;
+}
+
+/** One tool's calls over a window (the monitor's per-tool table). */
+export interface IMcpToolRequestSummary {
+  toolName: string;
+  calls: number;
+  /** Calls that failed for another reason than a refusal. */
+  errors: number;
+  blocked: number;
+  rateLimited: number;
+  avgLatencyMs: number | null;
 }
 
 export interface IMcpRequestAggregate {
@@ -632,7 +733,7 @@ export interface IExternalModelPricing {
   updatedAt?: Date;
 }
 
-// ── GPU fleet (tenant-scoped) ────────────────────────────────────────────
+// ── Device Center (tenant-scoped) ────────────────────────────────────────────
 
 export type GpuHostStatus =
   /** Created via console, awaiting first agent handshake. (legacy single-host flow) */
@@ -675,6 +776,12 @@ export interface IGpuHost {
   gpuFramework: GpuHostGpuFramework;
   /** IP/hostname the console + pool proxy use to reach this host's containers. */
   serviceAddress: string | null;
+  /**
+   * How the console reaches the models on this host (direct ports, the agent
+   * gateway, or the agent's outbound relay) plus the gateway credentials the
+   * agent reported. Null = direct, nothing reported yet (older agents report nothing).
+   */
+  connection?: IGpuHostConnection | null;
   /** When true, admins may open remote shell sessions. Defaults to false. */
   terminalEnabled: boolean;
   /** Free-form labels admin attaches. */
@@ -682,9 +789,35 @@ export interface IGpuHost {
   lastHeartbeatAt: Date | null;
   lastEventSequence: number;
   agentVersion: string | null;
+  /**
+   * Hash of the machine key: a secret the agent creates once and keeps in its state directory. It identifies the
+   * machine across reinstalls, whatever its name or hostname; unique per tenant. Null until an agent that has one
+   * enrols or heartbeats.
+   */
+  machineKeyHash?: string | null;
+  /** When the host was deleted (status `archived`, waiting for its agent's decommission). */
+  archivedAt?: Date | null;
   createdBy: string;
   createdAt?: Date;
   updatedAt?: Date;
+}
+
+export type GpuHostConnectionMode = 'direct' | 'gateway' | 'relay';
+
+export interface IGpuHostConnection {
+  mode: GpuHostConnectionMode;
+  /**
+   * Base URL of the agent gateway as the console must call it: a tunnel
+   * (ngrok, Cloudflare, Tailscale), an HTTPS name, a reverse proxy. Null =
+   * `http://<serviceAddress>:<gatewayPort>`.
+   */
+  endpointUrl: string | null;
+  /** Gateway port the agent reported; null when the agent has no gateway. */
+  gatewayPort: number | null;
+  /** Gateway secret (signs per-deployment tokens), encrypted with encryptObject. */
+  gatewaySecretEnc: string | null;
+  /** Hex SHA-256 of the gateway secret, to notice a rotation on the agent. */
+  gatewaySecretSha256: string | null;
 }
 
 export type GpuSliceKind = 'full-gpu' | 'mig';
@@ -712,7 +845,8 @@ export interface IGpuSlice {
   updatedAt?: Date;
 }
 
-export type LlmDeploymentRuntime = 'vllm' | 'tgi' | 'ollama' | 'custom';
+/** `mlx` = native process on Apple Silicon (Metal GPU); the others are Docker containers. */
+export type LlmDeploymentRuntime = 'vllm' | 'tgi' | 'ollama' | 'mlx' | 'custom';
 
 export type LlmDeploymentDesiredState = 'running' | 'stopped';
 
@@ -727,9 +861,50 @@ export type LlmDeploymentActualState =
   | 'draining'
   | 'removing';
 
+/** What a deployment is fetching before it can start. */
+export type LlmDeploymentPullPhase = 'preparing-runtime' | 'pulling-image' | 'downloading-weights';
+
+/** The agent's last progress report while a deployment is `pulling`. */
+export interface ILlmDeploymentPullProgress {
+  phase: LlmDeploymentPullPhase;
+  /** 0–100; null while the total size is unknown. */
+  percent: number | null;
+  bytesDownloaded: number;
+  bytesTotal: number | null;
+  /** Free-form status line from the agent ("Downloading model weights", a docker layer status…). */
+  status: string;
+  /** When the agent measured it. */
+  reportedAt: Date;
+}
+
+/**
+ * The ordered whole GPUs of one host that a single deployment is spread over. Stored as one JSON column; absent or
+ * null = the deployment uses the one GPU named by `ILlmDeployment.sliceUuid`.
+ */
+export interface ILlmDeploymentGpuGroup {
+  /** Whole-GPU slice UUIDs on the deployment's host, in rank order. The first one equals `ILlmDeployment.sliceUuid`. */
+  sliceUuids: string[];
+  /** Tensor-parallel size. */
+  tensorParallelSize: number;
+  /** Pipeline-parallel size (1 where the runtime has no pipeline mode). `tensorParallelSize * pipelineParallelSize` equals the member count. */
+  pipelineParallelSize: number;
+  /** Private shared memory of the container, MiB. Absent = the agent's default for a group. */
+  shmSizeMiB?: number;
+  /** True: the member GPUs are claimed whole. False: other deployments may share them. Absent = true. */
+  exclusive?: boolean;
+}
+
+/** What a Device Center deployment serves: decides the Model Hub category it is published under. */
+export type LlmDeploymentModality = 'llm' | 'embedding' | 'rerank' | 'stt' | 'tts' | 'ocr' | 'decision' | 'moderation';
+
 export interface ILlmDeployment {
   _id?: string;
   tenantId: string;
+  /**
+   * What the deployment serves. Chosen at deploy time (defaulted from the model library entry). Absent on a
+   * deployment created before the field existed: read it with `resolveDeploymentModality`, never directly.
+   */
+  modality?: LlmDeploymentModality | null;
   /** Stable UUID, used as the docker container name suffix. */
   id: string;
   /**
@@ -740,8 +915,13 @@ export interface ILlmDeployment {
    */
   projectId: string | null;
   hostId: string;
-  /** Slice UUID this deployment is pinned to. May be null when draining for MIG reconfig. */
+  /** Slice UUID this deployment is pinned to. May be null when draining for MIG reconfig. With a `gpuGroup`: its first member. */
   sliceUuid: string | null;
+  /**
+   * The GPUs the deployment is spread over, when it uses more than one. Absent or null = the single GPU `sliceUuid`
+   * (every deployment from before the field). Read it through the group helpers, never directly.
+   */
+  gpuGroup?: ILlmDeploymentGpuGroup | null;
   name: string;
   runtime: LlmDeploymentRuntime;
   image: string;
@@ -767,25 +947,68 @@ export interface ILlmDeployment {
    * this deployment. Storing the key here lets us tear it back down on stop.
    */
   inferenceServerKey: string | null;
+  /**
+   * Download progress of the current pull (runtime, image, model weights).
+   * Absent outside a pull: set from the agent's progress events, cleared on
+   * every state change.
+   */
+  pullProgress?: ILlmDeploymentPullProgress | null;
+  /**
+   * Lifecycle generation: raised by one atomic write together with every
+   * change of intent (start/restart, stop, delete). The commands of a change
+   * carry it, and only those of the current generation are acted on.
+   * Absent (0) on a deployment that has not changed since it was created.
+   */
+  generation?: number;
+  /**
+   * The agent incarnation (the host's `agentTokenVersion` when the agent authenticated) whose report last wrote the
+   * deployment. A report of an older incarnation never overwrites one of a newer. Absent until an agent report.
+   */
+  agentIncarnation?: number;
   createdBy: string;
   createdAt?: Date;
   updatedAt?: Date;
 }
 
-export type GpuFleetCommandStatus =
+/**
+ * The guard of an atomic lifecycle change: it applies only while the
+ * deployment is in these states.
+ */
+export interface LlmDeploymentTransitionGuard {
+  /** Refused while the deployment is in this state (e.g. 'removing'). */
+  notActualState?: LlmDeploymentActualState;
+  /** Applies only while the deployment should be in this state. */
+  desiredState?: LlmDeploymentDesiredState;
+}
+
+/**
+ * The guard of an agent's report on a deployment, checked in the same write: the deployment runs on the reporting
+ * host, and no report of a newer agent incarnation has written it.
+ */
+export interface LlmDeploymentAgentReportGuard {
+  hostId: string;
+  /** The reporting agent's incarnation (its host's `agentTokenVersion` when it authenticated). */
+  incarnation: number;
+  /** Refused while the deployment is in this state (e.g. 'removing'). */
+  notActualState?: LlmDeploymentActualState;
+  /** Applies only while the deployment is in one of these states. */
+  actualStateIn?: LlmDeploymentActualState[];
+}
+
+export type DeviceCenterCommandStatus =
   | 'pending'
   | 'delivered'
   | 'completed'
   | 'failed';
 
-export interface IGpuFleetCommand {
+export interface IDeviceCenterCommand {
   _id?: string;
   tenantId: string;
   id: string;
   hostId: string;
   kind: string;
   payload: Record<string, unknown>;
-  status: GpuFleetCommandStatus;
+  status: DeviceCenterCommandStatus;
   attempts: number;
   lastError: string | null;
   issuedAt: Date;
@@ -793,10 +1016,15 @@ export interface IGpuFleetCommand {
   completedAt: Date | null;
   /** Optional reference back to the entity being mutated (deployment id, gpuUuid…). */
   resourceRef: string | null;
+  /**
+   * For a deployment's lifecycle commands: the deployment's `generation`
+   * the command was queued for. Null for every other command.
+   */
+  generation?: number | null;
   createdBy: string;
 }
 
-export interface IGpuFleetEvent {
+export interface IDeviceCenterEvent {
   _id?: string;
   tenantId: string;
   hostId: string;
@@ -838,12 +1066,45 @@ export interface ILlmPool {
   /** Once auto-registration runs, these are the records the pool published. */
   providerKey: string | null;
   modelKey: string | null;
+  /**
+   * The Model Hub project every publication of the pool (its provider, model and decision model, and the provider's
+   * token) lives in, bound before the first of them is written. Sticky: a failed publication keeps it, and only an
+   * unpublish (`releaseLlmPoolPublicationProject`) releases it; otherwise written only by
+   * `claimLlmPoolPublicationProject`. Null or absent while unbound (a pool published before the binding existed is
+   * bound to the project its rows live in on its next publication).
+   */
+  publicationProjectId?: string | null;
+  /**
+   * Which publication the binding is: a new value each time an unbound pool is bound, kept while it stays bound, and
+   * written into the metadata of every Model Hub row the publication makes. Removing a publication touches only rows
+   * that carry its value (or none, made before it existed), and releases the binding only while it still has it, so a
+   * removal that read the pool before the pool was published again leaves the new publication alone. Written only by
+   * `claimLlmPoolPublicationProject` and `releaseLlmPoolPublicationProject`; null or absent while unbound.
+   */
+  publicationGeneration?: string | null;
+  /**
+   * `unpublishing` from the moment an unpublish starts removing the publication's rows until it releases the binding;
+   * null or absent otherwise. It has no expiry: while it is set nothing publishes the pool or makes a missing row again
+   * (the binding is refused, and a publication's final write is conditional on its absence), and an unpublish that
+   * stopped half way is finished by the next one. Written only by `markLlmPoolUnpublishing` and
+   * `releaseLlmPoolPublicationProject`.
+   */
+  publicationState?: 'unpublishing' | null;
+  /**
+   * Who may change the pool's publication now, and until when: publishing (which also makes a missing row again) and
+   * unpublishing take it before they read the publication, so they seldom interleave, on any instance. `owner` is a
+   * random value of the holder; once `until` has passed, anyone may take it. Correctness does not rest on it: the
+   * writes that decide the publication are conditional on the publication itself (`publicationGeneration`,
+   * `publicationState`). Written only by `acquireLlmPoolPublicationLease`, `renewLlmPoolPublicationLease` and
+   * `releaseLlmPoolPublicationLease`; null or absent while free.
+   */
+  publicationLease?: { owner: string; until: Date } | null;
   createdBy: string;
   createdAt?: Date;
   updatedAt?: Date;
 }
 
-export interface IGpuFleetSettings {
+export interface IDeviceCenterSettings {
   _id?: string;
   tenantId: string;
   /** SHA-256 hash of the tenant-wide fleet registration token. */
@@ -887,11 +1148,29 @@ export interface IGpuHostMetrics {
   createdAt?: Date;
 }
 
+/** One GPU's readings in one time bucket, averaged by the database: averages of the readings that have a value (null when none has). */
+export interface GpuHostMetricsBucket {
+  gpuUuid: string;
+  gpuIndex: number;
+  /** Start of the bucket, epoch ms. */
+  bucketMs: number;
+  /** Readings in the bucket, with or without values. */
+  samples: number;
+  utilizationGpuPercent: number | null;
+  utilizationMemoryPercent: number | null;
+  memoryUsedMiB: number | null;
+  memoryTotalMiB: number | null;
+  temperatureC: number | null;
+  temperatureMaxC: number | null;
+  powerDrawW: number | null;
+  powerLimitW: number | null;
+}
+
 // =====================================================================
 // Agent Runtime Sandbox
 //
-// A self-contained subsystem, independent of the GPU fleet types above.
-// Tables are prefixed `sandbox_` and share nothing with gpu-fleet/cluster.
+// A self-contained subsystem, independent of the Device Center types above.
+// Tables are prefixed `sandbox_` and share nothing with device-center/cluster.
 // =====================================================================
 
 export type SandboxRunnerStatus =
@@ -1766,7 +2045,18 @@ export type IamCollectionName = typeof IAM_COLLECTIONS[number];
 export interface RetentionWhere {
   field: string;
   in?: Array<string | number | boolean>;
+  /** A row whose field is missing or null is not in the list. */
   notIn?: Array<string | number | boolean>;
+  /** A number at least this; a missing or null field never matches. */
+  atLeast?: number;
+  /** `true`: the field holds a value (not absent, null or ''); `false`: it does not. */
+  present?: boolean;
+}
+
+/** One row read by `retentionSelectRows`: its id, and the named fields as stored (a JSON column as its text on SQL). */
+export interface RetentionRow {
+  id: string;
+  values: Record<string, unknown>;
 }
 
 export interface RetentionFilter {
@@ -1784,13 +2074,38 @@ export interface RetentionFilter {
 }
 
 /**
+ * Where a run of redaction batches has got to. A provider whose batches walk the time field in order (SQLite,
+ * Postgres) sets `after` to the time of the latest row a batch cleared. The engine starts the next batch there, so the
+ * run does not read again, batch after batch, the rows it already cleared (they still match the time range). A
+ * provider that leaves it unset gets the same filter again (MongoDB).
+ */
+export interface RetentionBatchCursor {
+  after?: Date;
+  /**
+   * How many rows the batch picked, when some of them may have been left because another statement changed them so
+   * they no longer match (Postgres). The engine reads "more to do" from this, not from the rows changed: a batch that
+   * picked a full page may have more after it even when it changed fewer.
+   */
+  picked?: number;
+}
+
+/**
  * A content field to clear. `null` removes it ($unset / NULL); `empty` writes ''
  * for columns the SQLite schema declares NOT NULL.
  */
 export interface RetentionRedactField {
   field: string;
   clearTo: 'null' | 'empty';
+  /**
+   * What survives of the field: the batch stores `derive(value)` in `keepAs.field` (when that is still empty)
+   * before it clears the field, so the trace keeps its shape when the content goes. A provider whose table lacks
+   * `keepAs.field` leaves this field alone.
+   */
+  keepAs?: { field: string; derive: RetentionKeepDerivation };
 }
+
+/** Content-free values a redaction keeps (../../shared/tracingSectionShells). */
+export type RetentionKeepDerivation = 'sectionShells' | 'errorType' | 'findingShells';
 
 export interface IIamDoc {
   id: string;
@@ -1844,6 +2159,8 @@ export interface IamUserFilter {
   invited?: boolean;
   /** Members of this group. */
   groupId?: string;
+  /** Members of any of these groups (at most 500). An empty list matches nothing. */
+  groupIds?: string[];
   /**
    * Members of this project: a direct membership, an entry of the legacy project list, or a group assigned to
    * the project. (Owners and admins are in every project; they match only when they are listed explicitly.)
@@ -1851,6 +2168,43 @@ export interface IamUserFilter {
   projectId?: string;
   /** true = only accounts that asked for access (`IUser.accessRequest` is set), false = leave those out. */
   accessRequested?: boolean;
+  /**
+   * Only accounts whose last sign-in is before this moment: `lastSeenAt` (an external account's last sign-in through its
+   * host application), else when the account was made.
+   */
+  lastSeenBefore?: Date;
+  /** Only disabled accounts whose `disabledAt` is before this moment. */
+  disabledBefore?: Date;
+  /**
+   * true = only accounts whose profile the retention rule already removed (no email, the name `Removed person`), false =
+   * leave those out.
+   */
+  profileRemoved?: boolean;
+}
+
+/**
+ * What an account must still be for `updateUser(id, data, guard)` to write. The check and the write are ONE atomic step on
+ * every provider (a conditional update on MongoDB; the provider's own exclusive write section on SQLite and PostgreSQL), so
+ * a decision made from an earlier read cannot overwrite what another writer did in between. Every field present must hold.
+ */
+export interface UserWriteGuard {
+  /** 'active' includes an account that never had a status. */
+  status?: 'active' | 'disabled';
+  /** Who disabled the account (null = nobody). */
+  disabledBy?: string | null;
+  /** When it was disabled (null = never): together with `disabledBy` the generation of one disable. */
+  disabledAt?: Date | null;
+  /** 'member' includes an account with no kind. */
+  kind?: 'member' | 'external';
+  /** Its last sign-in (`lastSeenAt`, else `createdAt`) is before this moment. */
+  lastSeenBefore?: Date;
+  /** Its role is exactly this one (a write decided from a role it read, or a take-back of a role it gave). */
+  role?: string;
+  /**
+   * It was last written at exactly this moment (`updatedAt`, which every write of the account sets): a revision. Any write of
+   * the account since then fails the guard, so what one write did can be taken back without undoing anything decided after it.
+   */
+  updatedAt?: Date;
 }
 
 export interface IamUserQuery extends IamUserFilter, IamPageRequest {

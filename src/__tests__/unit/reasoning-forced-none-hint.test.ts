@@ -68,10 +68,20 @@ describe('reasoningForcedNoneOnChat', () => {
     ['openai-compatible', 'gpt-6-luna'],
     ['together', 'gpt-6-luna'],
   ])('is true for %s / %s on Chat Completions', (driver, modelId) => {
-    expect(reasoningForcedNoneOnChat(driver, modelId, {})).toBe(true);
     expect(reasoningForcedNoneOnChat(driver, modelId, { upstreamApi: 'chat' })).toBe(true);
-    // Settings that say nothing about it are Chat Completions too.
-    expect(reasoningForcedNoneOnChat(driver, modelId, undefined)).toBe(true);
+    // Settings that say nothing about it follow the default of the provider: Chat Completions here, except on
+    // OpenAI itself (Responses). Azure's default depends on the provider's api-version, which is not at hand here:
+    // no hint rather than a guess.
+    const onChatByDefault = driver !== 'openai' && driver !== 'azure';
+    expect(reasoningForcedNoneOnChat(driver, modelId, {})).toBe(onChatByDefault);
+    expect(reasoningForcedNoneOnChat(driver, modelId, undefined)).toBe(onChatByDefault);
+  });
+
+  it('follows the provider\'s default when the model saves no choice', () => {
+    expect(reasoningForcedNoneOnChat('azure', 'gpt-6-luna', {}, { apiVersion: '2024-10-21' })).toBe(true);
+    expect(reasoningForcedNoneOnChat('azure', 'gpt-6-luna', {}, { apiVersion: '2025-04-01-preview' })).toBe(false);
+    expect(reasoningForcedNoneOnChat('azure', 'gpt-6-luna', {}, { apiVersion: 'v1' })).toBe(false);
+    expect(reasoningForcedNoneOnChat('openai', 'gpt-5.2', {}, { baseUrl: 'https://llm.internal.test/v1' })).toBe(true);
   });
 
   it.each([
@@ -84,7 +94,7 @@ describe('reasoningForcedNoneOnChat', () => {
     ['openai-compatible', 'gpt-oss-120b'],
     ['openai-compatible', 'qwen3-32b'],
   ])('is false for %s / %s: its rule takes an effort next to tools', (driver, modelId) => {
-    expect(reasoningForcedNoneOnChat(driver, modelId, {})).toBe(false);
+    expect(reasoningForcedNoneOnChat(driver, modelId, { upstreamApi: 'chat' })).toBe(false);
   });
 
   it('is false on the Responses upstream API, which keeps reasoning with tools', () => {
@@ -95,8 +105,8 @@ describe('reasoningForcedNoneOnChat', () => {
   });
 
   it('is false when the model has automatic detection switched off, as the gateway then sends what is set', () => {
-    expect(reasoningForcedNoneOnChat('azure', 'gpt-6-luna', { autoDropUnsupportedParams: false })).toBe(false);
-    expect(reasoningForcedNoneOnChat('azure', 'gpt-6-luna', { autoDropUnsupportedParams: true })).toBe(true);
+    expect(reasoningForcedNoneOnChat('azure', 'gpt-6-luna', { autoDropUnsupportedParams: false, upstreamApi: 'chat' })).toBe(false);
+    expect(reasoningForcedNoneOnChat('azure', 'gpt-6-luna', { autoDropUnsupportedParams: true, upstreamApi: 'chat' })).toBe(true);
   });
 
   it('is false for the drivers with their own reasoning envelope, an unknown model and no driver at all', () => {
@@ -115,12 +125,19 @@ describe('the Model Hub Reasoning section', () => {
   const hint = (c: HTMLElement) => c.querySelector('[data-testid="reasoning-forced-none"]');
 
   it('says that tools run the model without reasoning on Chat Completions', () => {
-    const c = section({ driver: 'azure', modelId: 'gpt-6-luna', settings: {} });
+    const c = section({ driver: 'azure', modelId: 'gpt-6-luna', settings: { upstreamApi: 'chat' } });
     expect(hint(c)?.textContent).toBe(en.modelReasoning.hint.forcedNoneOnChat);
   });
 
+  it('follows the provider\'s default when the model saves no choice: an old Azure api-version is Chat Completions', () => {
+    const at = (apiVersion: string) =>
+      hint(section({ driver: 'azure', modelId: 'gpt-6-luna', settings: {}, upstreamTarget: { driver: 'azure', apiVersion } }));
+    expect(at('2024-10-21')?.textContent).toBe(en.modelReasoning.hint.forcedNoneOnChat);
+    expect(at('2025-04-01-preview')).toBeNull();
+  });
+
   it('says it in Turkish for a Turkish console', () => {
-    const c = section({ driver: 'azure', modelId: 'gpt-6-luna', settings: {} }, 'tr');
+    const c = section({ driver: 'azure', modelId: 'gpt-6-luna', settings: { upstreamApi: 'chat' } }, 'tr');
     expect(hint(c)?.textContent).toBe(tr.modelReasoning.hint.forcedNoneOnChat);
   });
 
@@ -151,17 +168,21 @@ describe('the agent reasoning dropdown', () => {
   const hint = (c: HTMLElement) => c.querySelector('[data-testid="picker-forced-none-hint"]');
 
   it('says that tools run the model without reasoning on Chat Completions', () => {
-    const c = picker({ providerKey: 'azureProv', modelId: 'gpt-6-luna', settings: {} });
+    const c = picker({ providerKey: 'azureProv', modelId: 'gpt-6-luna', settings: { upstreamApi: 'chat' } });
     expect(hint(c)?.textContent).toBe(en.modelReasoning.hint.forcedNoneOnChat);
   });
 
+  it('keeps quiet for an Azure model with no saved choice: the list does not carry the api-version its default needs', () => {
+    expect(hint(picker({ providerKey: 'azureProv', modelId: 'gpt-6-luna', settings: {} }))).toBeNull();
+  });
+
   it('knows the driver from the model record as well as from the provider list', () => {
-    const c = picker({ providerDriver: 'openai', modelId: 'gpt-5.2', settings: {} });
+    const c = picker({ providerDriver: 'openai', modelId: 'gpt-5.2', settings: { upstreamApi: 'chat' } });
     expect(hint(c)?.textContent).toBe(en.modelReasoning.hint.forcedNoneOnChat);
   });
 
   it('says it in the row of a list too', () => {
-    const c = picker({ providerKey: 'azureProv', modelId: 'gpt-6-luna', settings: {} }, { compact: true });
+    const c = picker({ providerKey: 'azureProv', modelId: 'gpt-6-luna', settings: { upstreamApi: 'chat' } }, { compact: true });
     expect(hint(c)).not.toBeNull();
   });
 

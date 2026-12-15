@@ -202,9 +202,17 @@ export function PromptMixin<TBase extends Constructor<SQLiteProviderBase>>(Base:
       return rows.map((r) => this.mapCommentRow(r));
     }
 
-    async deletePromptComment(id: string): Promise<boolean> {
+    async deletePromptComment(
+      id: string,
+      scope?: { projectId?: string; promptId?: string; createdBy?: string },
+    ): Promise<boolean> {
       const db = this.getTenantDb();
-      return db.prepare(`DELETE FROM ${TABLES.promptComments} WHERE id = @id`).run({ id }).changes > 0;
+      const clauses = ['id = @id'];
+      const params: Record<string, unknown> = { id };
+      if (scope?.projectId) { clauses.push('projectId = @projectId'); params.projectId = scope.projectId; }
+      if (scope?.promptId) { clauses.push('promptId = @promptId'); params.promptId = scope.promptId; }
+      if (scope?.createdBy) { clauses.push('createdBy = @createdBy'); params.createdBy = scope.createdBy; }
+      return db.prepare(`DELETE FROM ${TABLES.promptComments} WHERE ${clauses.join(' AND ')}`).run(params).changes > 0;
     }
 
     async deletePromptCommentsByPromptId(promptId: string): Promise<number> {

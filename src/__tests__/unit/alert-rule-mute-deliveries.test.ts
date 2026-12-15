@@ -17,7 +17,7 @@ vi.mock('@/lib/services/webhooks/webhookService', () => ({
   publishWebhookEvent: vi.fn().mockResolvedValue({ eventId: null, deliveries: 0 }),
 }));
 vi.mock('@/lib/license/tenantLicense', () => ({
-  isTenantEnterpriseLicensed: vi.fn().mockResolvedValue(false),
+  isTenantModuleLicensed: vi.fn().mockResolvedValue(false),
 }));
 
 import {
@@ -42,8 +42,8 @@ const rule: IAlertRule = {
   tenantId: 'tenant-1',
   projectId: 'proj-1',
   name: 'High Error Rate',
-  module: 'models',
-  metric: 'error_rate',
+  module: 'guardrails',
+  metric: 'guardrail_fail_rate',
   condition: { operator: 'gt', threshold: 5 },
   windowMinutes: 15,
   cooldownMinutes: 60,

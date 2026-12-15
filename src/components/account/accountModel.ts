@@ -6,7 +6,7 @@
  * Pure: no React, no Next, no server imports beyond the shared identity facts.
  */
 
-import { isDirectoryManaged, providerOf } from '@/lib/iam/identity';
+import { isDirectoryManaged, providerOf, readOnlyFieldsOf, signsInWithPassword } from '@/lib/iam/identity';
 
 export interface AccountMe {
   userId: string;
@@ -17,7 +17,7 @@ export interface AccountMe {
   authProvider: string;
   /** A service account cannot sign in (it never reaches this page, but the payload says it). */
   canLogin: boolean;
-  /** The person can change their own password here (a local account that can sign in). */
+  /** The person can change their own password here (an account that signs in with one: local, or the owner). */
   canChangePassword: boolean;
   /** Fields a directory keeps: name, email, password. */
   managedFields: string[];
@@ -32,22 +32,22 @@ export function parseMe(raw: unknown): AccountMe | null {
   const userId = str(r.userId);
   if (!userId) return null;
   const authProvider = providerOf({ authProvider: r.authProvider });
-  const managed = isDirectoryManaged({ authProvider });
+  const role = str(r.role) || 'user';
   const canLogin = r.canLogin !== false;
   return {
     userId,
     name: str(r.name),
     email: str(r.email),
-    role: str(r.role) || 'user',
+    role,
     authProvider,
     canLogin,
-    // Trust the server's word; without one, a local account that can sign in may change its password.
-    canChangePassword: typeof r.canChangePassword === 'boolean' ? r.canChangePassword : !managed && canLogin,
+    // Trust the server's word; without one, an account that signs in with a password may change it.
+    canChangePassword: typeof r.canChangePassword === 'boolean'
+      ? r.canChangePassword
+      : signsInWithPassword({ authProvider, role }) && canLogin,
     managedFields: Array.isArray(r.managedFields)
       ? r.managedFields.filter((x): x is string => typeof x === 'string')
-      : managed
-        ? ['name', 'email', 'password']
-        : [],
+      : readOnlyFieldsOf({ authProvider, role }),
   };
 }
 

@@ -184,13 +184,17 @@ describe('the session gate of an upload', () => {
 
   it('looks for the file under the key the object lands on, in this bucket and project', async () => {
     await upload({ keyHint: '  chats//a\\b.txt  ' });
-    expect(listFileRecordsByKeys).toHaveBeenCalledTimes(1);
-    expect(listFileRecordsByKeys).toHaveBeenCalledWith({
-      providerKey: 'disk',
-      bucketKey: 'docs',
-      projectId: 'proj-1',
-      keys: ['chats/a/b.txt'],
-    });
+    // The session gate and the Knowledge Engine guard (ragOwnedResources) each read the occupant of the key: every
+    // read names the same bucket, project and key.
+    expect(listFileRecordsByKeys).toHaveBeenCalled();
+    for (const [lookup] of listFileRecordsByKeys.mock.calls) {
+      expect(lookup).toEqual({
+        providerKey: 'disk',
+        bucketKey: 'docs',
+        projectId: 'proj-1',
+        keys: ['chats/a/b.txt'],
+      });
+    }
   });
 
   it('lets the upload through when the token\'s owner may manage the session', async () => {

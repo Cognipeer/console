@@ -17,6 +17,8 @@ const hitl: IAgentHumanInTheLoopConfig = { toolApproval: { enabled: true, tools:
 
 const row = (over: Partial<HitlToolRow> = {}): HitlToolRow => ({
   name: 'send_email',
+  policyKey: 'send_email',
+  scope: {},
   origin: 'client',
   kind: 'writes',
   readOnly: false,
@@ -96,10 +98,29 @@ describe('AgentToolExceptionsModal', () => {
     expect(text()).toContain('Not a JSON object.');
   });
 
+  it('previews a tool of an MCP server by the settings that reach it: its own server\'s, not another\'s', async () => {
+    const scoped: IAgentHumanInTheLoopConfig = { toolApproval: { enabled: true, tools: { 'alpha/send_email': 'never' } } };
+    const preview = async (serverKey: string) => {
+      await mounted?.unmount();
+      mounted = await mount(h(AgentToolExceptionsModal, {
+        opened: true,
+        onClose: vi.fn(),
+        row: row({ origin: 'mcp', boundKind: 'writes', policyKey: `${serverKey}/send_email`, scope: { serverKey, ambiguous: true }, choice: 'default', effective: 'always' }),
+        hitl: scoped,
+        onApply: vi.fn(),
+      }));
+      await wait(0);
+      await setInput(q<HTMLTextAreaElement>('textarea[aria-label="Try a call"]')!, '{"to": "x@other.com"}');
+      return q('[data-testid="hitl-exception-preview"]')?.textContent ?? '';
+    };
+    expect(await preview('alpha')).toContain('Runs without approval');
+    expect(await preview('beta')).toContain('Asks for approval');
+  });
+
   it('fetches a bound tool\'s schema for the argument suggestions', async () => {
     const fetchMock = vi.fn(async () => new Response(JSON.stringify({
       tools: [{ key: 'mail', actions: [{ key: 'send_email', inputSchema: { properties: { recipient: {}, cc: {} } } }] }],
-    })));
+    }), { headers: { 'content-type': 'application/json' } }));
     vi.stubGlobal('fetch', fetchMock);
     await open({ origin: 'tool', sourceKey: 'mail', exceptions: [{ pattern: 'x', action: 'deny' }] });
     await wait(10);

@@ -26,9 +26,9 @@
  * finding from a SYNC policy stops the remaining work — no further
  * deterministic policy, no missing-model pre-pass, no model call. An ASYNC
  * policy never short-circuits, because it has by definition already let the
- * flow continue and so cannot be what stops it. Every legacy-lifted row and the
- * default tool guardrail set `shortCircuit: false` instead, to keep their whole
- * findings array for the audit trail and for the /v1/moderations category map.
+ * flow continue and so cannot be what stops it. The default tool guardrail sets
+ * `shortCircuit: false` instead, to keep its whole findings array for the audit
+ * trail and for the /v1/moderations category map.
  *
  * THE ORDER OF `findings` IS A USER-VISIBLE CONTRACT, not an implementation
  * detail: `logEvaluation` persists `findings[0]?.message` and both
@@ -66,8 +66,7 @@
  *
  * ── decision vs wouldBeDecision ────────────────────────────────────────────
  * `decision` is the EFFECTIVE outcome, already neutralised to 'allow' when the
- * guardrail is not in `enforce` mode, exactly as the enforcement plane this
- * replaces did (aegis/engine.ts:289). Callers therefore need no `enforced`
+ * guardrail is not in `enforce` mode, Callers therefore need no `enforced`
  * guard of their own, and must not add one — the ported interceptor and MCP
  * bridge have none, so a `decision` that meant "what the policies wanted" would
  * hard-403 every monitor-mode tenant the moment that plane was deleted.
@@ -111,6 +110,8 @@ import {
   allowVerdict,
   foldActions,
   mergeVerdicts,
+  policyNeedsModel,
+  readHooks,
   readPolicyList,
   toGuardrailMode,
   toLegacyAction,
@@ -126,6 +127,7 @@ import type {
   HookScope,
   HookSubject,
   HookVerdict,
+  PolicyScores,
   IGuardrailV2,
   Mutation,
   RenderedBlockMessage,
@@ -135,7 +137,6 @@ import type {
   SideEffect,
   ToolAccessPolicyConfig,
 } from './contract';
-import { ensureHooks, ensureLiftedPiiPolicy } from './legacy';
 import { BLOCK_REASON_FOR_FAMILY, resolveBlockMessage } from './messages';
 import { applyMutations } from './mutations';
 import { getCachedGuardrail, invalidateGuardrailCache } from './recordCache';
@@ -170,8 +171,7 @@ const SELF_FAILMODE_FAMILIES: ReadonlySet<PolicyFamily> = new Set<PolicyFamily>(
 ]);
 
 /**
- * Risk contribution per finding, carried over verbatim from the enforcement
- * plane (aegis/engine.ts:285) so a migrated policy's risk scores, alert
+ * Risk contribution per finding, so a policy's risk scores, alert
  * thresholds and dashboards keep meaning the same thing. `critical` is a flag
  * here rather than a fourth severity — widening `GuardrailFinding.severity`
  * would break the moderation API's `Record<severity, number>` and both
@@ -192,8 +192,7 @@ const LOGGED_INPUT_MAX_CHARS = 1500;
 // ═══════════════════════════════════════════════════════════════════════════
 
 /**
- * The enforcement plane's one-line contract guard, carried over verbatim
- * (aegis/engine.ts:204). An ABSENT version is accepted — an in-process caller
+ * The one-line contract guard. An ABSENT version is accepted — an in-process caller
  * that omits the field is making no claim about the wire shape — while a
  * PRESENT mismatch is refused rather than reinterpreted, because a caller
  * speaking a different contract is far more likely to be sending a differently
@@ -255,11 +254,10 @@ export async function resolveGuardrail(
 export const DEFAULT_TOOL_GUARDRAIL_KEY = 'tool-safety-default';
 
 /**
- * The side-effect classification of the sandbox toolbox, copied VERBATIM from
- * the enforcement plane's `BASELINE_SIDE_EFFECTS` (aegis/store.ts:46-52).
+ * The side-effect classification of the sandbox toolbox.
  *
- * Inlined rather than imported because that module lives in the enterprise
- * overlay and is being deleted — and because this table IS the reason the
+ * Inlined rather than imported because the toolbox lives in the enterprise
+ * overlay — and because this table IS the reason the
  * default guardrail exists: without it every sandbox tool is unclassified, and
  * an unclassified tool resolves to `defaultSideEffect` ('read'), i.e. to no
  * finding at all.
@@ -295,10 +293,9 @@ const SYNC_BLOCK = { timing: 'sync', onFail: 'block' } as const;
 /**
  * A policy's timing, falling back to the hook's binding and then to sync.
  *
- * `GuardrailPolicyBase.schedule` is typed as REQUIRED, and every policy the
- * legacy lift produces has one — but the write path never enforced it, so an
- * authored `hooks` config posted to the API without a per-policy `schedule`
- * persists happily and then reaches here as `undefined`. Reading `.timing` off
+ * `GuardrailPolicyBase.schedule` is typed as REQUIRED, but the write path never
+ * enforced it, so an authored `hooks` config posted to the API without a
+ * per-policy `schedule` persists happily and then reaches here as `undefined`. Reading `.timing` off
  * it threw, which surfaced as a 500 on every evaluation of that guardrail:
  * a caller treating 5xx as retryable then fails closed, so an authored
  * tool-hook config blocked every tool call and blamed the transport.
@@ -317,8 +314,7 @@ export function policyTiming(
 }
 
 /**
- * The three PII patterns the enforcement plane's DLP layer actually redacted
- * (aegis/engine.ts:17-21), reproduced as `regex` rules so the default protects
+ * The three PII patterns the default tool guardrail redacts, as `regex` rules so the default protects
  * something the moment it is created, with no PII policy to provision first.
  *
  * Every rule declares `maxMatchChars`: an undeclared bound makes the whole
@@ -436,7 +432,7 @@ export function defaultToolGuardrailHooks(): GuardrailHooksConfig {
  * WITHOUT THIS, DELETING THE ENFORCEMENT PLANE SILENTLY DISARMS THE TOOLBOX.
  * Its call site (client-sandbox-toolbox.ts:72-79) passes NO shield id and
  * depended entirely on a lazily-created `default` shield existing
- * (aegis/store.ts:54-63: `mode:'enforce'`, `BASELINE_SIDE_EFFECTS`, DLP on).
+ * (`mode:'enforce'`, `BASELINE_SIDE_EFFECTS`, DLP on).
  * All three properties are reproduced above.
  *
  * `action: 'block'` is REQUIRED, not a stylistic default. The enforcement plane
@@ -481,10 +477,7 @@ export async function ensureDefaultToolGuardrail(
         // policies that actually enforce this guardrail cannot fail that way.
         failMode: 'open',
         mode: 'enforce',
-        // 1, not 0: this config is AUTHORED. A 0 would make `ensureHooks`
-        // re-derive it from the (absent) legacy `policy` on every read, and the
-        // guardrail would evaluate nothing.
-        hooksVersion: 1,
+        hooksVersion: GUARDRAIL_CONTRACT_VERSION,
         hooks: defaultToolGuardrailHooks(),
         metadata: { managed: 'guardrail-hook-plane', purpose: 'tool-safety-default' },
         createdBy: 'system',
@@ -526,14 +519,18 @@ function withDefaultHooks(record: IGuardrailV2): IGuardrailV2 {
   // someone had turned down to `monitor` silently started blocking tool calls
   // on upgrade, while logging a persistence bug that had not happened.
   const policies = readPolicyList(record.hooks);
-  if ((record.hooksVersion ?? 0) >= 1 && policies?.length) return record;
+  if (policies?.length) return record;
   logger.error('Default tool guardrail persisted without its hook config', {
     guardrailKey: record.key,
-    hooksVersion: record.hooksVersion ?? 0,
     policyCount: policies?.length ?? 0,
     hint: 'the guardrail INSERT/UPDATE column whitelist is missing hooks/hooksVersion',
   });
-  return { ...record, hooks: defaultToolGuardrailHooks(), hooksVersion: 1, mode: 'enforce' };
+  return {
+    ...record,
+    hooks: defaultToolGuardrailHooks(),
+    hooksVersion: GUARDRAIL_CONTRACT_VERSION,
+    mode: 'enforce',
+  };
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -554,6 +551,8 @@ interface FamilyOutcome {
   degraded?: Array<{ policyId: string; family: PolicyFamily; reason: string }>;
   gated?: Array<{ policyId: string; family: PolicyFamily; reason: string }>;
   riskScore?: number;
+  /** Display-only raw scores of a Cognipeer Guardrail policy; see `HookVerdict.policyScores`. */
+  policyScores?: PolicyScores[];
   /**
    * ENGINE-INTERNAL, never set by a family: the dispatcher already built the
    * `failMode` finding for these degraded entries, so `collect` must not build
@@ -693,36 +692,12 @@ async function evaluateGuardrailHook<S extends HookSubject>(
 
   if (mode === 'disabled') return vacuousVerdict<S>(base);
 
-  // The lifted `pii` policy points at the deterministic key
-  // `pii-migrated-<guardrailKey>` whether or not provisioning has succeeded, so
-  // this has to run BEFORE `ensureHooks` for that policy to reference a PII
-  // policy that exists. It is memoised (60s success / 5s failure) and returns
-  // immediately when the record has no legacy PII policy, so the steady state
-  // is free — and it is skipped entirely for an AUTHORED config, which has no
-  // legacy columns to lift.
-  // `readPolicyList`, so this gate asks the same question `ensureHooks` asks two
-  // lines below (which normalises first). Reading only `hooks.policies` off the
-  // raw record made every PRE-RENAME authored row — `hooks.checks` on disk —
-  // look unauthored, and the false branch is a tenant WRITE: `ensureLiftedPiiPolicy`
-  // creates a `pii-migrated-<key>` PII policy from the legacy `policy.pii` blob
-  // that the downward projection keeps populated on every authored save. The
-  // lifted key is then discarded (`ensureHooks` correctly takes its authored
-  // branch), so the only trace was a phantom PII policy appearing in the
-  // customer's list, plus a DB round trip on the hook path.
-  const authored = (record.hooksVersion ?? 0) >= 1 && readPolicyList(record.hooks) !== undefined;
-  const piiPolicyKey = authored
-    ? undefined
-    : ((await ensureLiftedPiiPolicy(scope.tenantDbName, record.tenantId, record).catch(
-        () => null,
-      )) ?? undefined);
-
-  const { hooks } = ensureHooks(record, piiPolicyKey);
+  const hooks = readHooks(record);
 
   // A hook runs IFF its binding is enabled AND an enabled policy names it. The
-  // downward projection derives the legacy `target` column from that same rule
-  // and the save-time validator rejects an enabled policy whose hook has no
-  // enabled binding, so treating a MISSING binding as "run" here would make the
-  // three disagree.
+  // save-time validator rejects an enabled policy whose hook has no enabled
+  // binding, so treating a MISSING binding as "run" here would make the two
+  // disagree.
   const binding = hooks.bindings?.[hook];
   if (!binding?.enabled) return vacuousVerdict<S>(base);
 
@@ -743,11 +718,13 @@ async function evaluateGuardrailHook<S extends HookSubject>(
   const mutations: Mutation[] = [];
   const degraded: NonNullable<HookVerdict['degraded']> = [];
   const gated: Array<{ policyId: string; family: PolicyFamily; reason: string }> = [];
+  const policyScores: PolicyScores[] = [];
   let webhookRisk = 0;
 
   const collect = (policy: GuardrailPolicy, outcome: FamilyOutcome): void => {
     findings.push(...outcome.findings);
     mutations.push(...outcome.mutations);
+    if (outcome.policyScores) policyScores.push(...outcome.policyScores);
     if (outcome.gated) gated.push(...outcome.gated);
     if (typeof outcome.riskScore === 'number') {
       webhookRisk = Math.max(webhookRisk, outcome.riskScore);
@@ -766,9 +743,9 @@ async function evaluateGuardrailHook<S extends HookSubject>(
     }
   };
 
-  // Default TRUE. `false` is what every legacy-lifted row and the default tool
-  // guardrail carry, so that their whole findings array survives for the audit
-  // trail and for the /v1/moderations category map.
+  // Default TRUE. `false` is what the default tool guardrail carries, so that
+  // its whole findings array survives for the audit trail and for the
+  // /v1/moderations category map.
   const shortCircuit = hooks.shortCircuit !== false;
   let stopped = false;
 
@@ -816,8 +793,8 @@ async function evaluateGuardrailHook<S extends HookSubject>(
     if (stopped) break;
     if (runsInDeterministicPhase(policy)) continue;
     // `webhook` dispatches unconditionally; only an LLM policy can be missing a
-    // model.
-    if (!isLlmPolicy(policy) || llmPolicyModelKey(policy, record.modelKey)) {
+    // model, and not one whose detector runs in memory (`policyNeedsModel`).
+    if (!isLlmPolicy(policy) || !policyNeedsModel(policy) || llmPolicyModelKey(policy, record.modelKey)) {
       deferredPolicies.push(policy);
       continue;
     }
@@ -984,6 +961,7 @@ async function evaluateGuardrailHook<S extends HookSubject>(
     traceId: scope.traceId,
     latencyMs: Date.now() - startedAt,
     degraded: degraded.length > 0 ? degraded : undefined,
+    ...(policyScores.length > 0 ? { policyScores } : {}),
     // `cancelled` is deliberately not set: nothing here abandons a policy it
     // has started. `shortCircuit` decides what is never STARTED, which needs no
     // entry — see `HookVerdict.cancelled` for why the field stays anyway.
@@ -1284,7 +1262,7 @@ function foldDecision(findings: readonly SafetyFinding[]): SafetyAction {
  *
  * `undefined` must mean "unclassified", never "no side effect": an unknown tool
  * IS the risk signal the LLM judge was gated on
- * (`!shield.rules.sideEffects?.[name]`, aegis/engine.ts:253), so substituting
+ * so substituting
  * `defaultSideEffect` here would switch the judge off for exactly the calls it
  * was kept on for. Resolution mirrors `tool_access`'s own lookup — exact keys
  * beat globs, and among globs the one with the most literal text wins — so the
@@ -1571,6 +1549,7 @@ function logHookEvaluation<S extends HookSubject>(params: {
         inputText: maskTextForLogging(call.logText ?? subject.text, verdict.findings),
         latencyMs: verdict.latencyMs,
         source: scope.source,
+        ...(scope.agentKey ? { agentKey: scope.agentKey } : {}),
         requestId: scope.requestId,
         message: passed ? null : (findings[0]?.message ?? null),
         hook,

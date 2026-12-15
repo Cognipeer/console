@@ -17,6 +17,8 @@ import {
 } from '@/lib/quota/types';
 import { offeredQuotaDomains, offeredQuotaJobKinds } from '@/enterprise/quota-domains';
 import { validateQuotaIpRanges } from '@/lib/quota/ipScope';
+import { isValidTriggerTimezone } from '@/lib/services/agents/agentTriggerSchedule';
+import { personOwnerOf } from '@/lib/utils/ownedAgents';
 
 const logger = createLogger('quota-service');
 
@@ -56,10 +58,32 @@ async function invalidatePolicyCache(
   }
 }
 
+/**
+ * Limits no longer honoured. A policy may still store them; the API refuses
+ * them on write and leaves them out on read, so an edit drops them.
+ * `maxTracingRetentionDays`: tracing ages out under the tenant's retention
+ * policy (`trace` class), not under a quota.
+ */
+const RETIRED_QUOTA_LIMITS = ['maxTracingRetentionDays'] as const;
+
+function retiredLimitIn(limits: unknown): string | undefined {
+  const quotas = (limits as { quotas?: unknown } | null | undefined)?.quotas;
+  if (!quotas || typeof quotas !== 'object') return undefined;
+  return RETIRED_QUOTA_LIMITS.find((key) => Object.prototype.hasOwnProperty.call(quotas, key));
+}
+
+function withoutRetiredLimits(limits: QuotaLimits): QuotaLimits {
+  if (!retiredLimitIn(limits)) return limits;
+  const quotas: Record<string, unknown> = { ...limits.quotas };
+  for (const key of RETIRED_QUOTA_LIMITS) delete quotas[key];
+  return { ...limits, quotas: quotas as QuotaLimits['quotas'] };
+}
+
 function normalizePolicy(policy: IQuotaPolicy): QuotaPolicy {
   const { groupMode, ipMode, ipRanges, ...rest } = policy;
   return {
     ...rest,
+    limits: withoutRetiredLimits(policy.limits),
     _id: policy._id ? policy._id.toString() : undefined,
     // Only a group policy has a mode; a null/stale value on any other row (or a
     // MongoDB null) must not leak into the API.
@@ -128,6 +152,72 @@ export class QuotaPolicyValidationError extends Error {
   }
 }
 
+export const MAX_BUDGET_ALERT_THRESHOLDS = 10;
+
+const isSpendLimit = (value: unknown): boolean =>
+  typeof value === 'number' && Number.isFinite(value) && (value >= 0 || value === -1);
+
+/**
+ * Refuses a budget the guard could not honour: a spend limit that is not a
+ * non-negative number (or -1), an unknown period, a calendar window in a zone
+ * this runtime does not know, or alert thresholds that are not fractions of the
+ * limit. The time zone of a rolling budget is not read, so it is not checked.
+ */
+export function assertValidQuotaBudget(budget: unknown): void {
+  if (budget === undefined || budget === null) return;
+  if (typeof budget !== 'object' || Array.isArray(budget)) {
+    throw new QuotaPolicyValidationError('limits.budget must be an object', 'invalid_budget');
+  }
+  const { dailySpendLimit, monthlySpendLimit, window, timeZone, alertThresholds } = budget as Record<string, unknown>;
+
+  for (const [name, value] of [['dailySpendLimit', dailySpendLimit], ['monthlySpendLimit', monthlySpendLimit]] as const) {
+    if (value !== undefined && value !== null && !isSpendLimit(value)) {
+      throw new QuotaPolicyValidationError(`${name} must be a number of at least 0, or -1 for unlimited`, 'invalid_spend_limit');
+    }
+  }
+  if (window !== undefined && window !== null && window !== 'rolling' && window !== 'calendar') {
+    throw new QuotaPolicyValidationError('window must be "rolling" or "calendar"', 'invalid_budget_window');
+  }
+  if (window === 'calendar' && timeZone !== undefined && timeZone !== null && !isValidTriggerTimezone(timeZone)) {
+    throw new QuotaPolicyValidationError('timeZone must be an IANA time zone such as "Europe/Istanbul"', 'invalid_time_zone');
+  }
+  if (alertThresholds !== undefined && alertThresholds !== null) {
+    if (
+      !Array.isArray(alertThresholds)
+      || alertThresholds.length > MAX_BUDGET_ALERT_THRESHOLDS
+      || !alertThresholds.every((t) => typeof t === 'number' && Number.isFinite(t) && t > 0 && t <= 1)
+    ) {
+      throw new QuotaPolicyValidationError(
+        `alertThresholds must be at most ${MAX_BUDGET_ALERT_THRESHOLDS} fractions of the limit, each above 0 and at most 1`,
+        'invalid_alert_thresholds',
+      );
+    }
+  }
+}
+
+/**
+ * The budget as it is stored: no time zone on a rolling budget (so switching
+ * back to rolling never trips over a zone), thresholds de-duplicated and
+ * sorted. A budget that does not validate is returned as sent, for
+ * `assertValidQuotaBudget` to refuse.
+ */
+export function normalizeQuotaBudget<T extends Record<string, unknown> | undefined>(budget: T): T {
+  if (!budget || typeof budget !== 'object' || Array.isArray(budget)) return budget;
+  const normalized: Record<string, unknown> = { ...budget };
+  if (normalized.window !== 'calendar') delete normalized.timeZone;
+  const thresholds = normalized.alertThresholds;
+  if (Array.isArray(thresholds) && thresholds.every((t) => typeof t === 'number' && Number.isFinite(t))) {
+    normalized.alertThresholds = [...new Set(thresholds as number[])].sort((a, b) => a - b);
+  }
+  return normalized as T;
+}
+
+/** `limits` with its budget normalized (see `normalizeQuotaBudget`). */
+export function normalizeQuotaLimits<T extends QuotaLimits | undefined>(limits: T): T {
+  if (!limits || typeof limits !== 'object' || !limits.budget) return limits;
+  return { ...limits, budget: normalizeQuotaBudget(limits.budget as Record<string, unknown>) } as T;
+}
+
 /** Fields a create/update may carry. Anything else in a body is ignored, never written. */
 export function pickQuotaPolicyFields(body: Record<string, unknown>): Partial<QuotaPolicyInput> {
   const picked: Record<string, unknown> = {};
@@ -153,6 +243,7 @@ export function pickQuotaPolicyFields(body: Record<string, unknown>): Partial<Qu
     const ranges = validateQuotaIpRanges(picked.ipRanges);
     if (ranges.ok) picked.ipRanges = ranges.ranges;
   }
+  if (picked.limits && typeof picked.limits === 'object') picked.limits = normalizeQuotaLimits(picked.limits as QuotaLimits);
   return picked as Partial<QuotaPolicyInput>;
 }
 
@@ -207,6 +298,15 @@ export async function assertValidQuotaPolicy(
   if (patch.domain !== undefined && !offeredQuotaDomains().includes(patch.domain)) {
     throw new QuotaPolicyValidationError(`Unknown domain "${String(patch.domain)}"`, 'invalid_domain');
   }
+  const retired = retiredLimitIn(patch.limits);
+  if (retired) {
+    throw new QuotaPolicyValidationError(
+      `quotas.${retired} is no longer supported: tracing data is kept for the period set in the data retention policy`,
+      'retired_limit',
+    );
+  }
+
+  if (patch.limits !== undefined && patch.limits !== null) assertValidQuotaBudget(patch.limits.budget);
 
   // IP limits: ranges and a mode, rate limits only.
   if (patch.ipMode !== undefined) {
@@ -364,7 +464,8 @@ export async function describeQuotaPolicies(
     const agentPolicies = policies.filter((p) => p.domain === 'agent' && p.scope === 'resource' && p.scopeId);
     const agents = await mapBounded(agentPolicies, async (p) => {
       const agent = await db.findAgentByKey(String(p.scopeId), p.projectId || undefined).catch(() => null);
-      return [String(p._id), agent] as const;
+      // A person's own agent (made in a portal) does not exist for the dashboard: shown like a missing one.
+      return [String(p._id), agent && !personOwnerOf(agent) ? agent : null] as const;
     });
     const agentByPolicy = new Map(agents);
 

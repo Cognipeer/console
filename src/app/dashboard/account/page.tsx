@@ -4,13 +4,14 @@ import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { Alert, Button, Group, Loader, Paper, Stack, Text } from '@mantine/core';
-import { IconAlertTriangle, IconKey } from '@tabler/icons-react';
+import { IconAlertTriangle, IconKey, IconPlugConnected } from '@tabler/icons-react';
 import PageContainer, { PageHeader } from '@/components/common/ui/PageContainer';
 import { requestJson } from '@/components/account/accountApi';
 import { parseMe, type AccountMe } from '@/components/account/accountModel';
 import PasswordCard from '@/components/account/PasswordCard';
 import ProfileCard from '@/components/account/ProfileCard';
-import { TOKENS_HREF } from '@/components/iam/links';
+import UsageEmailPreferencesCard from '@/components/account/UsageEmailPreferencesCard';
+import { ACCOUNT_CONNECTIONS_HREF, TOKENS_HREF } from '@/components/iam/links';
 import { useTranslations } from '@/lib/i18n';
 
 /**
@@ -20,6 +21,7 @@ import { useTranslations } from '@/lib/i18n';
  */
 export default function AccountPage() {
   const t = useTranslations('accountPage');
+  const tm = useTranslations('mcpOAuth');
   const router = useRouter();
   const [me, setMe] = useState<AccountMe | null>(null);
   const [loading, setLoading] = useState(true);
@@ -70,6 +72,7 @@ export default function AccountPage() {
             }}
           />
           <PasswordCard me={me} />
+          <UsageEmailPreferencesCard />
           <Paper withBorder p="lg" radius="md" data-testid="tokens-card">
             <Group justify="space-between" align="flex-start" wrap="wrap" gap="md">
               <div style={{ flex: '1 1 320px', minWidth: 0 }}>
@@ -80,6 +83,19 @@ export default function AccountPage() {
               </div>
               <Button component={Link} href={TOKENS_HREF} variant="light" leftSection={<IconKey size={14} />}>
                 {t('tokens.open')}
+              </Button>
+            </Group>
+          </Paper>
+          <Paper withBorder p="lg" radius="md" data-testid="connections-card">
+            <Group justify="space-between" align="flex-start" wrap="wrap" gap="md">
+              <div style={{ flex: '1 1 320px', minWidth: 0 }}>
+                <Text fw={600}>{tm('mine.cardTitle')}</Text>
+                <Text size="sm" c="dimmed">
+                  {tm('mine.cardBody')}
+                </Text>
+              </div>
+              <Button component={Link} href={ACCOUNT_CONNECTIONS_HREF} variant="light" leftSection={<IconPlugConnected size={14} />}>
+                {tm('mine.cardOpen')}
               </Button>
             </Group>
           </Paper>

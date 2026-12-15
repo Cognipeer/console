@@ -3,7 +3,7 @@
  * `knowledgeEngineKey` into bindings, tool-name slugs, and merging hits from
  * several knowledge bases into one ranked list.
  */
-import type { IAgentKnowledgeBinding } from '@/lib/database/provider/types.domain';
+import type { IAgentKnowledgeBinding, IAgentSubagent } from '@/lib/database/provider/types.domain';
 
 export interface KnowledgeBindingSource {
     knowledgeEngineKey?: string;
@@ -31,6 +31,32 @@ export function normalizeKnowledgeBindings(config: KnowledgeBindingSource): IAge
         out.push({ ...binding, key });
     }
     return out;
+}
+
+/**
+ * An agent config as far as its knowledge goes: its own bindings and the sub-agents it can hand work to (a `ref` one
+ * names the agent it calls, and may pin that agent's version).
+ */
+export interface AgentKnowledgeSource extends KnowledgeBindingSource {
+    subagents?: ReadonlyArray<
+        | (Pick<IAgentSubagent, 'kind' | 'enabled' | 'knowledgeEngineKey'> & Partial<Pick<IAgentSubagent, 'agentKey' | 'agentVersion'>>)
+        | null
+        | undefined
+    >;
+}
+
+/**
+ * Whether the agent answers from a knowledge base of its own: one of its enabled bindings, or the knowledge engine of
+ * one of its enabled inline sub-agents. Read from the config alone: a sub-agent that is another agent (`ref`) answers
+ * from that agent's knowledge, which a caller that may read that agent checks on its own.
+ */
+export function agentHasKnowledge(config: AgentKnowledgeSource | null | undefined): boolean {
+    if (!config) return false;
+    if (normalizeKnowledgeBindings(config).length > 0) return true;
+    return (config.subagents ?? []).some((sub) => sub?.kind === 'inline'
+        && sub.enabled !== false
+        && typeof sub.knowledgeEngineKey === 'string'
+        && sub.knowledgeEngineKey.trim() !== '');
 }
 
 /** True when the agent has any knowledge base configured (enabled or not). */

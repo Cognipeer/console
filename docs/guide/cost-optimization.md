@@ -565,7 +565,7 @@ Override the rate per request with the `gpu_hourly_usd` query parameter.
 Read the `source` field before quoting the block. `fleet` means it was sized on an accelerator
 the tenant actually owns; `reference` means there was no readable fleet and an H100 PCIe stood
 in. A `reference` estimate answers "is this worth exploring", not "this is your bill". See
-[GPU Fleet](/guide/gpu-fleet/overview).
+[Device Center](/guide/device-center/overview).
 :::
 
 Snapshot dataset items also carry a `lang:<iso>` tag, so parity and matrix results can be read

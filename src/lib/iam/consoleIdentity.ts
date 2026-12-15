@@ -182,6 +182,8 @@ export function consoleIdentityDiscovery(tenantId: string): Record<string, unkno
     jwks_uri: `${issuer}/.well-known/jwks.json`,
     response_types_supported: ['token'],
     subject_types_supported: ['public'],
+    // Identity tokens only. The key set also holds the ES256 keys of the workspace's workload authorization grants
+    // (workloadGrantIssuer.ts), each with its own `alg`; a grant is no id token, so it is not listed here.
     id_token_signing_alg_values_supported: [CONSOLE_IDENTITY_ALG],
     token_endpoint_auth_signing_alg_values_supported: [CONSOLE_IDENTITY_ALG],
     claims_supported: [
@@ -282,11 +284,13 @@ export function consoleIdentityOfPausedTurn(input: {
 }
 
 /** A real person's id, not one of the synthetic actors written where a user id goes. */
-function isPersonId(id: unknown): id is string {
+export function isPersonId(id: unknown): id is string {
   if (typeof id !== 'string') return false;
   const value = id.trim();
   if (!value || value.length > 128) return false;
   if (value.startsWith('system:') || value.startsWith('agent:') || value === 'a2a-public') return false;
+  // Evaluation, red-team and flow runs write their own markers where a user id goes.
+  if (value === 'evaluation' || value === 'redteam' || value.startsWith('flow:')) return false;
   return true;
 }
 

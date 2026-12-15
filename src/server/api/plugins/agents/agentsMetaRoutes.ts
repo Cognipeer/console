@@ -19,6 +19,10 @@ import {
 import {
   validateAgentConfig,
 } from '@/lib/services/agents/agentConfigValidation';
+import { BG_META, pendingBackgroundChildren, reconcileBackgroundDeliveries } from '@/lib/services/agents/agentBackgroundSubagents';
+import { getConversationMessages } from '@/lib/services/agents/agentConversations';
+import { liftRunOutput } from '@/lib/services/agents/agentRunService';
+import { getAgentByKey } from '@/lib/services/agents/agentRecords';
 import {
   AGENT_RUN_TRIGGERS,
   getAgentRunStatus,
@@ -57,6 +61,7 @@ import {
   requireProjectContextForRequest,
   withApiRequestContext,
 } from '../../fastify-utils';
+import { queryLimit } from '../../utils/pagingQuery';
 import {
   requestHasSandboxRead,
   requestHasSandboxWrite,
@@ -120,7 +125,7 @@ export function registerAgentsMetaRoutes(app: FastifyInstance): void {
       const { session } = await requireProjectContextForRequest(request);
       return reply.code(200).send(consoleIdentityIssuerInfo(session.tenantId));
     } catch (error) {
-      return sendRouteError(reply, error, 'Agent Console identity error', 'Failed to read Console identity details');
+      return sendRouteError(reply, error, 'Agent Console identity error', 'Failed to read Cognipeer identity details');
     }
   }));
 
@@ -186,7 +191,7 @@ export function registerAgentsMetaRoutes(app: FastifyInstance): void {
         ...(trigger ? { trigger } : {}),
         ...(channels.length === 1 ? { channel: channels[0] } : {}),
         ...(scope.ownOnly ? { userId: scope.userId } : {}),
-        limit: Math.min(Number(query.limit) || 100, 500),
+        limit: queryLimit(query.limit, 100, 500),
       });
       const shown = channels.length > 1 ? runs.filter((run) => run.channel && channels.includes(run.channel)) : runs;
       const hidden = await runsWithHiddenContent(request, { tenantDbName: session.tenantDbName, userId: session.userId }, shown);
@@ -289,6 +294,48 @@ export function registerAgentsMetaRoutes(app: FastifyInstance): void {
       return reply.code(200).send({ run: serializeAgentRun(outcome.run), reminder: serializeReminder(outcome.run) });
     } catch (error) {
       return sendRouteError(reply, error, 'Fire agent reminder error', 'Failed to fire the reminder');
+    }
+  }));
+
+  // The background sub-agents a session lists, oldest first (the session page's strip above the composer). Each is a run
+  // of the sub-agent's own agent; `metadata` names it and links it to this session (agentBackgroundSubagents.ts).
+  app.get('/agents/:agentId/sessions/:sessionId/background-tasks', AGENT_SCOPED, withApiRequestContext(async (request, reply) => {
+    try {
+      const scoped = await requireScopedAgent(request, reply);
+      if (!scoped) return reply;
+      const { agent, projectId, session } = scoped;
+      const { sessionId } = request.params as { sessionId: string };
+      const actor = { tenantDbName: session.tenantDbName, projectId, userId: session.userId };
+      const loaded = await loadSessionForPrincipal(request, sessionId, { need: 'view', agentKey: agent.key, agent, projectId, actor });
+      if (!loaded.ok) return sendSessionRefusal(reply, request, loaded);
+      const runs = await listAgentRuns(session.tenantDbName, {
+        tenantId: session.tenantId,
+        projectId,
+        metadata: { [BG_META.parentConversation]: sessionId },
+        limit: 100,
+      });
+      // A finished child whose result never reached the session's inbox (it was full, or the server restarted) is
+      // written now; idempotent, so one that arrived adds nothing.
+      void reconcileBackgroundDeliveries(runs, liftRunOutput);
+      // What the strip lists: the ones at work, and the finished ones of a turn whose tasks have not reported yet. A
+      // result that arrived is in the transcript (the note of its message), not here.
+      const listed = pendingBackgroundChildren(runs, { _id: sessionId, messages: await getConversationMessages(session.tenantDbName, sessionId) });
+      // The session drew on knowledge base documents the viewer may not read: state and timing, not the answer.
+      const hidden = await runsWithHiddenContent(request, actor, listed);
+      // The id of each child's agent: the run routes (cancel) are addressed by it.
+      const agentIds = new Map<string, string>();
+      await Promise.all([...new Set(listed.map((run) => run.agentKey))].map(async (key) => {
+        const found = await getAgentByKey(session.tenantDbName, key, projectId).catch(() => null);
+        if (found?._id) agentIds.set(key, String(found._id));
+      }));
+      return reply.code(200).send({
+        tasks: listed.map((run) => {
+          const serialized = hidden.has(String(run._id)) ? withoutAgentRunContent(serializeAgentRun(run)) : serializeAgentRun(run);
+          return { ...serialized, name: run.metadata?.[BG_META.name] ?? run.agentKey, agent_id: agentIds.get(run.agentKey) ?? null };
+        }),
+      });
+    } catch (error) {
+      return sendRouteError(reply, error, 'List background sub-agents error', 'Failed to list the background sub-agents');
     }
   }));
 
@@ -397,6 +444,7 @@ export function registerAgentsMetaRoutes(app: FastifyInstance): void {
         projectId,
         config,
         agentKey: agent.key,
+        previous: agent.config,
       });
       return reply.code(200).send({ valid: validation.errors.length === 0, ...validation });
     } catch (error) {

@@ -1,6 +1,7 @@
 import { isQuotaExceededError, quotaExceededBody } from '@/lib/quota/serviceQuota';
 import type { FastifyPluginAsync } from 'fastify';
 import { createLogger } from '@/lib/core/logger';
+import { dateOf, parseDateQueryRange } from '@/lib/utils/dateQueryParam';
 import {
   createReranker,
   deleteReranker,
@@ -22,6 +23,7 @@ import {
   withApiRequestContext,
 } from '../fastify-utils';
 import { rowsWithHiddenContent } from '../restrictedKnowledgeRequest';
+import { queryLimit } from '../utils/pagingQuery';
 
 const logger = createLogger('api:reranker');
 
@@ -210,10 +212,12 @@ export const rerankerApiPlugin: FastifyPluginAsync = async (app) => {
         const { projectId, session } = await requireProjectContextForRequest(request);
         const { key } = request.params as { key: string };
         const query = (request.query ?? {}) as { from?: string; to?: string; limit?: string };
+        const range = parseDateQueryRange(query);
+        if ('error' in range) return reply.code(400).send({ error: range.error });
         const logs = await listRerankerRunLogs(session.tenantDbName, key, {
-          from: query.from ? new Date(query.from) : undefined,
-          to: query.to ? new Date(query.to) : undefined,
-          limit: query.limit ? Number(query.limit) : 50,
+          from: dateOf(range.from),
+          to: dateOf(range.to),
+          limit: queryLimit(query.limit, 50),
           projectId,
         });
         // A run over passages of knowledge base documents not open to everyone: its numbers, not what was asked.

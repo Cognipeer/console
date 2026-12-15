@@ -100,14 +100,21 @@ export interface IamEngineConfig {
   versionCheckMs: number;
 }
 
-const config: IamEngineConfig = {
-  validateRequests: getConfig().iam.validateRequests,
-  versionCheckMs: VERSION_CHECK_MS,
-};
+// Read on first use, not at import: importing the engine must not need the app config yet
+// (tests that mock getConfig partially, and modules that load before the config is set up).
+let config: IamEngineConfig | null = null;
+
+function engineConfig(): IamEngineConfig {
+  config ??= {
+    validateRequests: getConfig().iam.validateRequests,
+    versionCheckMs: VERSION_CHECK_MS,
+  };
+  return config;
+}
 
 export function configureIamEngine(patch: Partial<IamEngineConfig>): IamEngineConfig {
-  Object.assign(config, patch);
-  return { ...config };
+  Object.assign(engineConfig(), patch);
+  return { ...engineConfig() };
 }
 
 // ── public types ─────────────────────────────────────────────────────────
@@ -219,7 +226,7 @@ export function getIamEngineStats(): IamEngineStats {
     resourceAuthz: getResourceAuthzStats(),
     cedar: cedarInfo,
     uptimeMs: Date.now() - metrics.startedAt,
-    validateRequests: config.validateRequests,
+    validateRequests: engineConfig().validateRequests,
   };
 }
 
@@ -405,7 +412,7 @@ const generations = new Map<string, number>();
 /** One attempt at resolving (and refreshing when due) the tenant's policy sets. Rejects with StaleLoad when a policy write overtook the load. */
 async function loadTenantState(tenantDbName: string): Promise<TenantState> {
   const existing = tenantStates.get(tenantDbName);
-  if (existing && Date.now() - existing.checkedAt < config.versionCheckMs) return existing;
+  if (existing && Date.now() - existing.checkedAt < engineConfig().versionCheckMs) return existing;
   const inflight = pendingLoads.get(tenantDbName);
   if (inflight) return inflight;
 
@@ -581,7 +588,7 @@ export function buildAuthorizeCall(
       context: buildCedarContext(input.context),
       entities,
       schemaName: PREPARSED_SCHEMA_NAME,
-      validateRequest: config.validateRequests,
+      validateRequest: engineConfig().validateRequests,
     },
   };
 }
@@ -592,7 +599,7 @@ export async function authorize(input: AuthorizeInput): Promise<AuthorizeResult>
     const tenantDbName = normalizeTenant(input.tenant);
     const state = await getTenantState(tenantDbName);
 
-    if (config.validateRequests) {
+    if (engineConfig().validateRequests) {
       const schemaResult = ensureSchemaPreparsed();
       if (!schemaResult.ok) return failure(schemaResult.errors, started);
     }

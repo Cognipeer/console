@@ -5,7 +5,8 @@
  * that the PII service consumes for detect / redact / mask / scan operations.
  */
 
-import type { IPiiPolicy } from '../provider.interface';
+import type { IPiiPolicy, IPiiScanLog } from '../provider.interface';
+import { clampSkip, sqlLimit } from '../provider/paging';
 import type { Constructor, SqliteRow } from './types';
 import { SQLiteProviderBase, TABLES } from './base';
 
@@ -142,6 +143,82 @@ export function PiiPolicyMixin<TBase extends Constructor<SQLiteProviderBase>>(Ba
         updatedBy: r.updatedBy as string | undefined,
         createdAt: this.toDate(r.createdAt),
         updatedAt: this.toDate(r.updatedAt),
+      };
+    }
+
+    // ── PII scan logs (metadata only) ────────────────────────────────
+
+    async createPiiScanLog(log: Omit<IPiiScanLog, '_id' | 'createdAt'>): Promise<void> {
+      const db = this.getTenantDb();
+      db.prepare(`
+        INSERT INTO ${TABLES.piiScanLogs}
+        (id, tenantId, projectId, policyId, policyKey, policyName, operation, action, inputLength, findingCount,
+         categories, hasBlocking, languages, latencyMs, source, requestId, userId, apiTokenId, actorType, createdAt)
+        VALUES (@id, @tenantId, @projectId, @policyId, @policyKey, @policyName, @operation, @action, @inputLength, @findingCount,
+         @categories, @hasBlocking, @languages, @latencyMs, @source, @requestId, @userId, @apiTokenId, @actorType, @createdAt)
+      `).run({
+        id: this.newId(),
+        tenantId: log.tenantId,
+        projectId: log.projectId ?? null,
+        policyId: log.policyId ?? null,
+        policyKey: log.policyKey ?? null,
+        policyName: log.policyName ?? null,
+        operation: log.operation,
+        action: log.action ?? null,
+        inputLength: log.inputLength,
+        findingCount: log.findingCount,
+        categories: this.toJson(log.categories ?? {}),
+        hasBlocking: this.toBoolInt(log.hasBlocking),
+        languages: log.languages ? this.toJson(log.languages) : null,
+        latencyMs: log.latencyMs ?? null,
+        source: log.source,
+        requestId: log.requestId ?? null,
+        userId: log.userId ?? null,
+        apiTokenId: log.apiTokenId ?? null,
+        actorType: log.actorType ?? null,
+        createdAt: this.now(),
+      });
+    }
+
+    async listPiiScanLogs(
+      policyId: string,
+      options?: { limit?: number; skip?: number; from?: Date; to?: Date },
+    ): Promise<IPiiScanLog[]> {
+      const db = this.getTenantDb();
+      const clauses: string[] = ['policyId = @policyId'];
+      const params: Record<string, unknown> = { policyId };
+      if (options?.from) { clauses.push('createdAt >= @from'); params.from = options.from.toISOString(); }
+      if (options?.to) { clauses.push('createdAt <= @to'); params.to = options.to.toISOString(); }
+      const limit = sqlLimit(options?.limit, 50);
+      const skip = clampSkip(options?.skip);
+      const rows = db.prepare(
+        `SELECT * FROM ${TABLES.piiScanLogs} WHERE ${clauses.join(' AND ')} ORDER BY createdAt DESC, rowid DESC LIMIT ${limit} OFFSET ${skip}`,
+      ).all(params) as SqliteRow[];
+      return rows.map((r) => this.mapPiiScanLogRow(r));
+    }
+
+    protected mapPiiScanLogRow(r: SqliteRow): IPiiScanLog {
+      return {
+        _id: r.id as string,
+        tenantId: r.tenantId as string,
+        projectId: (r.projectId as string | null) ?? undefined,
+        policyId: (r.policyId as string | null) ?? undefined,
+        policyKey: (r.policyKey as string | null) ?? undefined,
+        policyName: (r.policyName as string | null) ?? undefined,
+        operation: r.operation as IPiiScanLog['operation'],
+        action: (r.action as IPiiScanLog['action'] | null) ?? undefined,
+        inputLength: Number(r.inputLength ?? 0),
+        findingCount: Number(r.findingCount ?? 0),
+        categories: this.parseJson(r.categories, {}),
+        hasBlocking: this.fromBoolInt(r.hasBlocking),
+        languages: r.languages ? this.parseJson(r.languages, undefined) : undefined,
+        latencyMs: r.latencyMs == null ? undefined : Number(r.latencyMs),
+        source: r.source as IPiiScanLog['source'],
+        requestId: (r.requestId as string | null) ?? undefined,
+        userId: (r.userId as string | null) ?? undefined,
+        apiTokenId: (r.apiTokenId as string | null) ?? undefined,
+        actorType: (r.actorType as IPiiScanLog['actorType'] | null) ?? undefined,
+        createdAt: this.toDate(r.createdAt),
       };
     }
   };

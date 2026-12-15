@@ -2,7 +2,8 @@
  * Unit tests - the postgres vector driver: the table-per-index layout, the shared-table layout (legacy SQL unchanged)
  * and the shared connection pools. pg is mocked; the tests read the SQL the driver sends.
  */
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ONPREM, restoreDeployment, useDeployment } from '../helpers/providerNetworks';
 
 const h = vi.hoisted(() => ({
   sql: [] as Array<{ sql: string; params?: unknown[] }>,
@@ -61,6 +62,10 @@ async function shared(extra: Record<string, unknown> = {}, credentials: Record<s
 const handle = (over: Partial<VectorIndexHandle> = {}): VectorIndexHandle =>
   ({ externalId: 'v_docs_0123abcd', name: 'docs', dimension: 3, metric: 'cosine', ...over });
 const sqls = () => h.sql.map((s) => s.sql);
+
+// The servers here are made up: no network policy, so none is looked up (see vector-endpoint-policy.test.ts for it).
+beforeAll(() => useDeployment(ONPREM));
+afterAll(restoreDeployment);
 
 beforeEach(() => {
   h.sql.length = 0;
@@ -220,6 +225,23 @@ describe('table-per-index: createIndex', () => {
   });
 });
 
+describe('shared-table: table identifier', () => {
+  it.each(['vecs; DROP TABLE x', 'a b', 'vecs"', 'x.y.z', '1abc'])('refuses a configured table name that is not a plain identifier: %s', async (name) => {
+    await expect(shared({ tableName: name })).rejects.toThrow(/plain identifier/);
+  });
+
+  it('accepts a schema-qualified table name', async () => {
+    await expect(shared({ tableName: 'app.vecs' })).resolves.toBeTruthy();
+  });
+
+  it('ignores a table name carried by index metadata', async () => {
+    const runtime = await shared();
+    h.sql.length = 0;
+    await runtime.upsertVectors(handle({ externalId: 'vectors', metadata: { tableName: 'x; DROP TABLE y' } }), [{ id: 'a', values: [1, 2, 3] }]);
+    expect(h.sql.map((s) => s.sql).join('|')).not.toContain('DROP');
+  });
+});
+
 describe('table-per-index: handle resolution', () => {
   it('ignores metadata.tableName', async () => {
     const runtime = await perIndex();
@@ -268,6 +290,30 @@ describe('table-per-index: upsert', () => {
     const ids = inserts.flatMap((s) => (s.params as unknown[]).filter((_, i) => i % 4 === 0));
     expect(new Set(ids).size).toBe(250);
     expect(h.released).toBe(1);
+  });
+
+  it('sends the chunk text and metadata without NUL or a lone surrogate (text cannot store them, jsonb refuses them)', async () => {
+    const metadata = { text: 'pa\u0000ge \uD800one', nested: { list: ['a\u0000b'], 'k\u0000': 1 } };
+    await (await perIndex()).upsertVectors(handle(), [{ id: 'a', values: [1, 2, 3], metadata }]);
+    const insert = h.sql.find((s) => s.sql.startsWith('INSERT'))!;
+    expect(insert.params).toEqual(['a', '[1,2,3]', JSON.stringify({ text: 'page �one', nested: { list: ['ab'], k: 1 } }), 'page �one']);
+    expect(String(insert.params![2])).not.toMatch(/\\u0000|\\ud800/i);
+
+    h.sql.length = 0;
+    await (await shared()).upsertVectors(handle({ externalId: 'vectors' }), [{ id: 'b', values: [1, 2, 3], metadata }]);
+    const legacy = h.sql.find((s) => s.sql.startsWith('INSERT'))!;
+    expect(legacy.params).toEqual(['b', '[1,2,3]', JSON.stringify({ text: 'page �one', nested: { list: ['ab'], k: 1 } }), 'page �one']);
+  });
+
+  it('keeps an own `__proto__` metadata key when another key is cleaned, in both layouts', async () => {
+    const expected = '{"__proto__":{"keep":true},"badkey":1,"also":{"__proto__":2}}';
+    const metadata = JSON.parse('{"__proto__":{"keep":true},"bad\\u0000key":1,"also":{"__pro\\u0000to__":2}}');
+    await (await perIndex()).upsertVectors(handle(), [{ id: 'a', values: [1, 2, 3], metadata }]);
+    expect(h.sql.find((s) => s.sql.startsWith('INSERT'))!.params![2]).toBe(expected);
+
+    h.sql.length = 0;
+    await (await shared()).upsertVectors(handle({ externalId: 'vectors' }), [{ id: 'b', values: [1, 2, 3], metadata }]);
+    expect(h.sql.find((s) => s.sql.startsWith('INSERT'))!.params![2]).toBe(expected);
   });
 
   it('casts to halfvec for a 3072 handle', async () => {
@@ -457,8 +503,8 @@ describe('shared-table layout keeps its SQL', () => {
     expect(h.sql[0].params).toEqual(['a', '[1,2,3]', '{"text":"hi"}', 'hi']);
 
     h.sql.length = 0;
-    await runtime.queryVectors(handle({ externalId: 'vectors', metadata: { tableName: 'other' } }), { topK: 3, vector: [1, 2, 3] });
-    expect(h.sql[0].sql).toBe('SELECT id, metadata, 1 - (other.vector <=> $1::vector) AS score FROM other ORDER BY vector <=> $1::vector LIMIT $2');
+    await runtime.queryVectors(handle({ externalId: 'vectors', metadata: { tableName: 'other; DROP TABLE x' } }), { topK: 3, vector: [1, 2, 3] });
+    expect(h.sql[0].sql).toBe('SELECT id, metadata, 1 - (vectors.vector <=> $1::vector) AS score FROM vectors ORDER BY vector <=> $1::vector LIMIT $2');
     expect(h.sql[0].params).toEqual(['[1,2,3]', 3]);
   });
 });

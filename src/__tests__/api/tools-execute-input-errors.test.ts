@@ -10,7 +10,11 @@ import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest }
 
 const hoisted = vi.hoisted(() => ({ safeFetch: vi.fn() }));
 
-vi.mock('@/lib/security/outboundFetch', () => ({ safeFetch: hoisted.safeFetch }));
+// The tool service reads an answer through the real capped reader, so only the network call is replaced.
+vi.mock('@/lib/security/outboundFetch', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/security/outboundFetch')>()),
+  safeFetch: hoisted.safeFetch,
+}));
 // The tool service asks whether the tools service is on; with no database in a
 // unit test that lookup would try to reach one on every call.
 vi.mock('@/lib/services/availability/serviceAvailability', async (importActual) => ({

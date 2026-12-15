@@ -33,7 +33,7 @@ import {
     imageParts,
     type ContentPart,
 } from './sessionAttachmentText';
-import { SESSION_FILES_VIEW_IMAGE_TOOL } from './sessionFilesConfig';
+import { READ_TOOL, SESSION_FILES_VIEW_IMAGE_TOOL } from './sessionFilesConfig';
 import { TOOL_MEDIA_ID_PREFIX, type ToolMediaStore } from './toolMedia';
 
 const logger = createLogger('agent-session-images');
@@ -82,9 +82,36 @@ function roleOf(message: LooseMessage): string | undefined {
 /** At most this many images one tool result can name. */
 const MAX_IMAGES_PER_RESULT = 16;
 
-/** The images a tool message names: the legacy `session_files_view_image` result, or any result with `attachedImages`. */
-function toolMessageImages(message: LooseMessage): Array<{ fileId: string; name: string }> {
+/**
+ * The tool a tool message answers: its `name`, else the name of the call it answers in the assistant message
+ * before it (`tool_call_id` ↔ the call's `id`, in the OpenAI shape too). Undefined when neither says.
+ */
+function toolNameOf(message: LooseMessage, calls: ReadonlyMap<string, string>): string | undefined {
+    if (typeof message.name === 'string' && message.name) return message.name;
+    const id = (message as { tool_call_id?: unknown }).tool_call_id;
+    return typeof id === 'string' ? calls.get(id) : undefined;
+}
+
+/** `tool_call_id` → tool name for the calls of one assistant message. */
+function callNamesOf(message: LooseMessage): Map<string, string> {
+    const names = new Map<string, string>();
+    const calls = (message as { tool_calls?: unknown }).tool_calls;
+    if (!Array.isArray(calls)) return names;
+    for (const call of calls) {
+        const entry = call as { id?: unknown; name?: unknown; function?: { name?: unknown } } | null;
+        const name = typeof entry?.name === 'string' ? entry.name : entry?.function?.name;
+        if (typeof entry?.id === 'string' && typeof name === 'string') names.set(entry.id, name);
+    }
+    return names;
+}
+
+/**
+ * The images a tool message names. Only the built-in `read` tool (and the legacy `session_files_view_image`
+ * result) names conversation files; every other tool's result names only this run's own tool images (`tm_…`).
+ */
+function toolMessageImages(message: LooseMessage, calls: ReadonlyMap<string, string> = new Map()): Array<{ fileId: string; name: string }> {
     if (roleOf(message) !== 'tool' || typeof message.content !== 'string' || !message.content.startsWith('{')) return [];
+    const toolName = toolNameOf(message, calls);
     let parsed: { ok?: unknown; fileId?: unknown; name?: unknown; attachedImages?: unknown };
     try {
         parsed = JSON.parse(message.content) as typeof parsed;
@@ -92,17 +119,19 @@ function toolMessageImages(message: LooseMessage): Array<{ fileId: string; name:
         return []; // a refusal ("not attached to this conversation") is plain text: nothing to show
     }
     if (!parsed || typeof parsed !== 'object') return [];
-    if (message.name === SESSION_FILES_VIEW_IMAGE_TOOL) {
+    if (toolName === SESSION_FILES_VIEW_IMAGE_TOOL) {
         if (parsed.ok === true && typeof parsed.fileId === 'string' && parsed.fileId) {
             return [{ fileId: parsed.fileId, name: typeof parsed.name === 'string' && parsed.name ? parsed.name : parsed.fileId }];
         }
         return [];
     }
     if (!Array.isArray(parsed.attachedImages)) return [];
+    const namesSessionFiles = toolName === READ_TOOL;
     const found: Array<{ fileId: string; name: string }> = [];
     for (const entry of parsed.attachedImages.slice(0, MAX_IMAGES_PER_RESULT)) {
         const item = entry as { fileId?: unknown; name?: unknown } | null;
         if (!item || typeof item.fileId !== 'string' || !item.fileId) continue;
+        if (!namesSessionFiles && !item.fileId.startsWith(TOOL_MEDIA_ID_PREFIX)) continue;
         found.push({ fileId: item.fileId, name: typeof item.name === 'string' && item.name ? item.name : item.fileId });
     }
     return found;
@@ -133,14 +162,16 @@ export function expandViewedImages(messages: unknown[], options: { keep?: (fileI
         });
         changed = true;
     };
+    let calls: ReadonlyMap<string, string> = new Map();
     for (const entry of messages) {
         const message = entry as LooseMessage | null;
         if (message && typeof message === 'object' && roleOf(message) === 'tool') {
             out.push(entry);
-            pending.push(...toolMessageImages(message));
+            pending.push(...toolMessageImages(message, calls));
             continue;
         }
         flush();
+        if (message && typeof message === 'object') calls = callNamesOf(message);
         out.push(entry);
     }
     flush();

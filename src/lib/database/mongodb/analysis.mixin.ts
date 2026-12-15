@@ -10,6 +10,7 @@ import type {
   IAnalysisDefinition,
   IAnalysisConversation,
   IAnalysisRun,
+  AnalysisRunUpdate,
   IAnalysisResult,
   IAnalysisResultReview,
   AnalysisResultFilter,
@@ -26,8 +27,17 @@ const ANALYSIS_RESULT_OPTIONAL_FIELDS = [
   'title', 'agentKey', 'ownerId', 'kbRestricted', 'sourceVersion', 'judge', 'accuracy', 'rationale', 'reviewReason',
 ] as const;
 
+import type { AlertAverage, AlertMetricWindow, AnalysisRunAggregateField } from '../provider/alertMetrics';
+import { mongoRunAggregateAverage } from './alertRunAggregate';
+import { idMatch } from './docIds';
+
 export function AnalysisMixin<TBase extends Constructor<MongoDBProviderBase>>(Base: TBase) {
   return class AnalysisOps extends Base {
+    /** Average of a completed run's `aggregate.<field>` over the window (alert metrics). */
+    async averageAnalysisRunAggregate(field: AnalysisRunAggregateField, window: AlertMetricWindow): Promise<AlertAverage> {
+      return mongoRunAggregateAverage(this.getTenantDb(), COLLECTIONS.analysisRuns, field, window);
+    }
+
 
     // ── Definitions ──────────────────────────────────────────────────
 
@@ -174,23 +184,49 @@ export function AnalysisMixin<TBase extends Constructor<MongoDBProviderBase>>(Ba
       return { ...doc, _id: result.insertedId.toString() };
     }
 
-    async updateAnalysisRun(
-      id: string,
-      data: Partial<Omit<IAnalysisRun, 'tenantId' | 'definitionKey' | 'createdBy'>>,
-    ): Promise<IAnalysisRun | null> {
+    async updateAnalysisRun(id: string, data: AnalysisRunUpdate): Promise<IAnalysisRun | null> {
       const db = this.getTenantDb();
       const updateData: Record<string, unknown> = { ...data, updatedAt: new Date() };
       delete updateData._id;
+      // `error: null` removes the field, as the SQL providers store NULL: a read gives no error on either.
+      const clearError = data.error === null;
+      if (clearError) delete updateData.error;
       const result = await db
         .collection<IAnalysisRun>(COLLECTIONS.analysisRuns)
-        .findOneAndUpdate({ _id: new ObjectId(id) }, { $set: updateData }, { returnDocument: 'after' });
+        .findOneAndUpdate(
+          { _id: new ObjectId(id) },
+          { $set: updateData, ...(clearError ? { $unset: { error: '' } } : {}) },
+          { returnDocument: 'after' },
+        );
       if (!result) return null;
       return { ...result, _id: result._id?.toString() } as IAnalysisRun;
     }
 
+    async failStoppedAnalysisRun(
+      id: string,
+      expected: { status: 'pending' | 'running'; staleBefore: Date },
+      failure: { error: string; finishedAt: Date },
+    ): Promise<IAnalysisRun | null> {
+      const db = this.getTenantDb();
+      const result = await db.collection(COLLECTIONS.analysisRuns).findOneAndUpdate(
+        {
+          _id: idMatch(id),
+          status: expected.status,
+          $or: [
+            { updatedAt: { $lt: expected.staleBefore } },
+            { updatedAt: null, createdAt: { $lt: expected.staleBefore } },
+          ],
+        },
+        { $set: { status: 'failed', error: failure.error, finishedAt: failure.finishedAt, updatedAt: new Date() } },
+        { returnDocument: 'after' },
+      );
+      if (!result) return null;
+      return { ...result, _id: result._id?.toString() } as unknown as IAnalysisRun;
+    }
+
     async findAnalysisRunById(id: string): Promise<IAnalysisRun | null> {
       const db = this.getTenantDb();
-      const doc = await db.collection(COLLECTIONS.analysisRuns).findOne({ _id: new ObjectId(id) });
+      const doc = await db.collection(COLLECTIONS.analysisRuns).findOne({ _id: idMatch(id) });
       return doc as unknown as IAnalysisRun | null;
     }
 

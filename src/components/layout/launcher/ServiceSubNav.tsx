@@ -7,13 +7,13 @@ import { ActionIcon, Text, Tooltip } from '@mantine/core';
 import {
   IconActivity,
   IconAlertTriangle,
+  IconDatabaseImport,
   IconArrowLeftRight,
   IconArrowsSort,
   IconArrowsSplit,
   IconBell,
   IconBook,
   IconBox,
-  IconBoxModel,
   IconBrain,
   IconBug,
   IconBulb,
@@ -22,13 +22,13 @@ import {
   IconClipboardText,
   IconCode,
   IconCoins,
-  IconCpu,
   IconDatabase,
+  IconDeviceLaptop,
+  IconDevices,
   IconExternalLink,
   IconFolder,
   IconHeartbeat,
   IconHistory,
-  IconKey,
   IconLayoutDashboard,
   IconLayoutGrid,
   IconListCheck,
@@ -36,6 +36,7 @@ import {
   IconMessages,
   IconMicrophone,
   IconPhone,
+  IconPigMoney,
   IconPin,
   IconPinFilled,
   IconPlayerPlay,
@@ -56,10 +57,10 @@ import {
   IconShieldLock,
   IconSparkles,
   IconStack2,
-  IconStackPush,
   IconTimeline,
   IconTool,
   IconTrendingUp,
+  IconUsersGroup,
   IconVector,
   IconVolume,
   IconWebhook,
@@ -270,6 +271,7 @@ export const SUBNAV_CONFIG: Record<string, SubNavItem[]> = {
           !p.startsWith('/dashboard/redteam/probes') &&
           !p.startsWith('/dashboard/redteam/overview') &&
           !p.startsWith('/dashboard/redteam/policy') &&
+          !p.startsWith('/dashboard/redteam/compliance') &&
           !p.startsWith('/dashboard/redteam/api')),
     },
     {
@@ -292,6 +294,14 @@ export const SUBNAV_CONFIG: Record<string, SubNavItem[]> = {
       href: '/dashboard/redteam/probes',
       icon: IconBug,
       matcher: (p) => p.startsWith('/dashboard/redteam/probes'),
+    },
+    {
+      id: 'compliance',
+      label: 'Compliance',
+      labelKey: 'redteamCompliance',
+      href: '/dashboard/redteam/compliance',
+      icon: IconScale,
+      matcher: (p) => p.startsWith('/dashboard/redteam/compliance'),
     },
     {
       id: 'api',
@@ -403,6 +413,8 @@ export const SUBNAV_CONFIG: Record<string, SubNavItem[]> = {
         p === '/dashboard/cost' ||
         (p.startsWith('/dashboard/cost') &&
           !p.startsWith('/dashboard/cost/agents') &&
+          !p.startsWith('/dashboard/cost/cost-centres') &&
+          !p.startsWith('/dashboard/cost/budgets') &&
           !p.startsWith('/dashboard/cost/pricing') &&
           !p.startsWith('/dashboard/cost/reports') &&
           !p.startsWith('/dashboard/cost/forecast') &&
@@ -417,6 +429,22 @@ export const SUBNAV_CONFIG: Record<string, SubNavItem[]> = {
       href: '/dashboard/cost/agents',
       icon: IconRobot,
       matcher: (p) => p.startsWith('/dashboard/cost/agents'),
+    },
+    {
+      id: 'cost-centres',
+      label: 'Cost centres',
+      labelKey: 'costCentres',
+      href: '/dashboard/cost/cost-centres',
+      icon: IconUsersGroup,
+      matcher: (p) => p.startsWith('/dashboard/cost/cost-centres'),
+    },
+    {
+      id: 'budgets',
+      label: 'Budgets',
+      labelKey: 'costBudgets',
+      href: '/dashboard/cost/budgets',
+      icon: IconPigMoney,
+      matcher: (p) => p.startsWith('/dashboard/cost/budgets'),
     },
     {
       id: 'analysis',
@@ -471,6 +499,77 @@ export const SUBNAV_CONFIG: Record<string, SubNavItem[]> = {
       href: '/dashboard/cost/forecast',
       icon: IconTrendingUp,
       matcher: (p) => p.startsWith('/dashboard/cost/forecast'),
+    },
+  ],
+
+  // Enterprise `governance` module: tracking only (a placeholder page in the community build). Grouped by three
+  // questions: what is in use, who uses it, what to do; Sources is the setup. Screens that belong to an item are its tabs.
+  governance: [
+    {
+      id: 'overview',
+      label: 'Overview',
+      href: '/dashboard/governance',
+      icon: IconLayoutDashboard,
+      matcher: (p) => p === '/dashboard/governance',
+    },
+    {
+      id: 'agents',
+      label: 'Agents',
+      sectionKey: 'govInUse',
+      href: '/dashboard/governance/agents',
+      icon: IconRobot,
+      matcher: (p) => p.startsWith('/dashboard/governance/agents'),
+    },
+    {
+      id: 'mcp',
+      label: 'MCP',
+      href: '/dashboard/governance/mcp',
+      icon: IconPlugConnected,
+      matcher: (p) => p.startsWith('/dashboard/governance/mcp'),
+    },
+    {
+      id: 'activity',
+      label: 'Activity',
+      sectionKey: 'govWhoUses',
+      href: '/dashboard/governance/activity',
+      icon: IconActivity,
+      matcher: (p) => p.startsWith('/dashboard/governance/activity'),
+    },
+    {
+      id: 'people',
+      label: 'People',
+      href: '/dashboard/governance/people',
+      icon: IconUsersGroup,
+      matcher: (p) => p.startsWith('/dashboard/governance/people'),
+    },
+    {
+      id: 'queue',
+      label: 'Work queue',
+      sectionKey: 'govToDo',
+      href: '/dashboard/governance/queue',
+      icon: IconAlertTriangle,
+      matcher: (p) =>
+        p.startsWith('/dashboard/governance/queue') ||
+        p.startsWith('/dashboard/governance/findings') ||
+        p.startsWith('/dashboard/governance/inbox'),
+    },
+    {
+      id: 'policies',
+      label: 'Policies',
+      href: '/dashboard/governance/policies',
+      icon: IconShieldCheck,
+      matcher: (p) => p.startsWith('/dashboard/governance/policies') || p.startsWith('/dashboard/governance/rules'),
+    },
+    {
+      id: 'sources',
+      label: 'Sources',
+      sectionKey: 'govSetup',
+      href: '/dashboard/governance/sources',
+      icon: IconDatabaseImport,
+      matcher: (p) =>
+        p.startsWith('/dashboard/governance/sources') ||
+        p.startsWith('/dashboard/governance/settings') ||
+        p.startsWith('/dashboard/governance/apps'),
     },
   ],
 
@@ -770,17 +869,7 @@ export const SUBNAV_CONFIG: Record<string, SubNavItem[]> = {
       matcher: (p) =>
         p === '/dashboard/connectors' ||
         (p.startsWith('/dashboard/connectors/') &&
-          !['catalog', 'oauth-apps'].some((segment) => p.startsWith(`/dashboard/connectors/${segment}`))),
-    },
-    {
-      id: 'oauth-apps',
-      label: 'OAuth apps',
-      labelKey: 'connectorsOauthApps',
-      sectionKey: 'connectorsSettings',
-      href: '/dashboard/connectors/oauth-apps',
-      icon: IconKey,
-      tenantAdminOnly: true,
-      matcher: (p) => p.startsWith('/dashboard/connectors/oauth-apps'),
+          !p.startsWith('/dashboard/connectors/catalog')),
     },
   ],
   alerts: [
@@ -819,54 +908,88 @@ export const SUBNAV_CONFIG: Record<string, SubNavItem[]> = {
       matcher: (p) => p.startsWith('/dashboard/alerts/channels'),
     },
   ],
-  'gpu-fleet': [
+  'device-center': [
     {
+      // Opens first: the load through the fleet, its capacity and health.
       id: 'overview',
       label: 'Overview',
-      href: '/dashboard/gpu-fleet',
-      icon: IconCpu,
-      // Host + deployment detail pages drill down from the overview list,
-      // so keep this item active there too (they're separate top-level
-      // route folders, not nested under /dashboard/gpu-fleet itself).
-      matcher: (p) =>
-        p === '/dashboard/gpu-fleet' ||
-        p.startsWith('/dashboard/gpu-fleet/hosts') ||
-        p.startsWith('/dashboard/gpu-fleet/deployments'),
+      labelKey: 'deviceCenterOverview',
+      href: '/dashboard/device-center',
+      icon: IconLayoutDashboard,
+      matcher: (p) => p === '/dashboard/device-center',
     },
     {
-      id: 'onboarding',
-      label: 'Onboarding',
-      href: '/dashboard/gpu-fleet/onboarding',
-      icon: IconSparkles,
-      matcher: (p) => p.startsWith('/dashboard/gpu-fleet/onboarding'),
+      // The machines and each machine's own page (`/hosts/<id>`).
+      id: 'machines',
+      label: 'Machines',
+      labelKey: 'deviceCenterMachines',
+      href: '/dashboard/device-center/hosts',
+      icon: IconServer,
+      matcher: (p) => p.startsWith('/dashboard/device-center/hosts'),
     },
     {
+      // Models and endpoints; a deployment's detail page and the old pool pages belong here.
       id: 'models',
-      label: 'Model Marketplace',
-      href: '/dashboard/gpu-fleet/models',
-      icon: IconBoxModel,
-      matcher: (p) => p.startsWith('/dashboard/gpu-fleet/models'),
+      label: 'Models',
+      labelKey: 'deviceCenterModels',
+      href: '/dashboard/device-center/models',
+      icon: IconStack2,
+      matcher: (p) =>
+        p.startsWith('/dashboard/device-center/models') ||
+        p.startsWith('/dashboard/device-center/deployments') ||
+        p.startsWith('/dashboard/device-center/pools'),
     },
     {
       id: 'planner',
       label: 'Planner',
-      href: '/dashboard/gpu-fleet/planner',
+      labelKey: 'deviceCenterPlanner',
+      href: '/dashboard/device-center/planner',
       icon: IconCalculator,
-      matcher: (p) => p.startsWith('/dashboard/gpu-fleet/planner'),
-    },
-    {
-      id: 'pools',
-      label: 'Pools',
-      href: '/dashboard/gpu-fleet/pools',
-      icon: IconStackPush,
-      matcher: (p) => p.startsWith('/dashboard/gpu-fleet/pools'),
+      matcher: (p) => p.startsWith('/dashboard/device-center/planner'),
     },
     {
       id: 'settings',
       label: 'Settings',
-      href: '/dashboard/gpu-fleet/settings',
+      labelKey: 'settings',
+      href: '/dashboard/device-center/settings',
       icon: IconSettings,
-      matcher: (p) => p.startsWith('/dashboard/gpu-fleet/settings'),
+      matcher: (p) => p.startsWith('/dashboard/device-center/settings'),
+    },
+  ],
+  // Personal devices (module `device-models`): models that run on people's own Macs. The pages show the package
+  // upgrade notice while the module is not in the package (DashboardLayout), so the entries stay visible.
+  'device-models': [
+    {
+      id: 'overview',
+      label: 'Overview',
+      labelKey: 'deviceModelsOverview',
+      href: '/dashboard/device-models',
+      icon: IconDeviceLaptop,
+      matcher: (p) => p === '/dashboard/device-models',
+    },
+    {
+      id: 'models',
+      label: 'Device models',
+      labelKey: 'deviceModelsModels',
+      href: '/dashboard/device-models/models',
+      icon: IconStack2,
+      matcher: (p) => p.startsWith('/dashboard/device-models/models'),
+    },
+    {
+      id: 'devices',
+      label: 'Devices',
+      labelKey: 'deviceModelsDevices',
+      href: '/dashboard/device-models/devices',
+      icon: IconDevices,
+      matcher: (p) => p.startsWith('/dashboard/device-models/devices'),
+    },
+    {
+      id: 'settings',
+      label: 'Settings',
+      labelKey: 'deviceModelsSettings',
+      href: '/dashboard/device-models/settings',
+      icon: IconSettings,
+      matcher: (p) => p.startsWith('/dashboard/device-models/settings'),
     },
   ],
 };

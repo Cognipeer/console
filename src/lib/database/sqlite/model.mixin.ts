@@ -150,20 +150,20 @@ export function ModelMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: 
 
     // ── Usage logs ──────────────────────────────────────────────────
 
-    async createModelUsageLog(log: Omit<IModelUsageLog, '_id' | 'createdAt'>): Promise<IModelUsageLog> {
+    async createModelUsageLog(log: Omit<IModelUsageLog, '_id' | 'createdAt'> & { createdAt?: Date }): Promise<IModelUsageLog> {
       const db = this.getTenantDb();
       const id = this.newId();
-      const now = this.now();
+      const now = log.createdAt instanceof Date && Number.isFinite(log.createdAt.getTime()) ? log.createdAt.toISOString() : this.now();
 
       db.prepare(`
         INSERT INTO ${TABLES.modelUsageLogs}
         (id, tenantId, projectId, modelKey, modelId, requestId, route, status,
          providerRequest, providerResponse, errorMessage, latencyMs,
-         inputTokens, outputTokens, cachedInputTokens, cachedWriteTokens, totalTokens, finishReason, reasoningTokens, toolCalls, cacheHit, pricingSnapshot, routing,
+         inputTokens, outputTokens, cachedInputTokens, cachedWriteTokens, totalTokens, finishReason, reasoningTokens, toolCalls, cacheHit, pricingSnapshot, routing, served, servedFor,
          userId, apiTokenId, actorType, agentKey, channel, conversationId, turnId, runId, traceSessionId, kbRestricted, createdAt)
         VALUES (@id, @tenantId, @projectId, @modelKey, @modelId, @requestId, @route, @status,
          @providerRequest, @providerResponse, @errorMessage, @latencyMs,
-         @inputTokens, @outputTokens, @cachedInputTokens, @cachedWriteTokens, @totalTokens, @finishReason, @reasoningTokens, @toolCalls, @cacheHit, @pricingSnapshot, @routing,
+         @inputTokens, @outputTokens, @cachedInputTokens, @cachedWriteTokens, @totalTokens, @finishReason, @reasoningTokens, @toolCalls, @cacheHit, @pricingSnapshot, @routing, @served, @servedFor,
          @userId, @apiTokenId, @actorType, @agentKey, @channel, @conversationId, @turnId, @runId, @traceSessionId, @kbRestricted, @createdAt)
       `).run({
         id,
@@ -199,6 +199,8 @@ export function ModelMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: 
         cacheHit: this.toBoolInt(log.cacheHit),
         pricingSnapshot: log.pricingSnapshot ? this.toJson(log.pricingSnapshot) : null,
         routing: log.routing ? this.toJson(log.routing) : null,
+        served: log.served ? this.toJson(log.served) : null,
+        servedFor: log.servedFor ?? null,
         createdAt: now,
       });
 
@@ -207,11 +209,11 @@ export function ModelMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: 
 
     async listModelUsageLogs(
       modelKey: string,
-      options?: { limit?: number; skip?: number; from?: Date; to?: Date },
+      options?: { limit?: number; skip?: number; from?: Date; to?: Date; includeServedFor?: boolean },
       projectId?: string,
     ): Promise<IModelUsageLog[]> {
       const db = this.getTenantDb();
-      const clauses: string[] = ['modelKey = @modelKey'];
+      const clauses: string[] = [options?.includeServedFor ? '(modelKey = @modelKey OR servedFor = @modelKey)' : 'modelKey = @modelKey'];
       const params: Record<string, unknown> = { modelKey };
 
       if (projectId) { clauses.push('projectId = @projectId'); params.projectId = projectId; }
@@ -223,7 +225,7 @@ export function ModelMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: 
       const where = `WHERE ${clauses.join(' AND ')}`;
 
       const rows = db.prepare(
-        `SELECT * FROM ${TABLES.modelUsageLogs} ${where} ORDER BY createdAt DESC LIMIT @limit OFFSET @skip`,
+        `SELECT * FROM ${TABLES.modelUsageLogs} ${where} ORDER BY createdAt DESC, id DESC LIMIT @limit OFFSET @skip`,
       ).all({ ...params, limit, skip }) as SqliteRow[];
 
       return rows.map((r) => this.mapUsageRow(r));
@@ -323,6 +325,7 @@ export function ModelMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: 
           SUM(CASE WHEN cacheHit = 1 THEN 1 ELSE 0 END) as cacheHits,
           SUM(CASE WHEN status = 'success' AND (cacheHit = 0 OR cacheHit IS NULL) THEN 1 ELSE 0 END) as cacheMisses,
           AVG(latencyMs) as avgLatencyMs,
+          COUNT(latencyMs) as latencySamples,
           SUM(COALESCE(json_extract(pricingSnapshot, '$.totalCost'), 0)) as totalCost,
           SUM(COALESCE(json_extract(pricingSnapshot, '$.inputCost'), 0)) as inputCost,
           SUM(COALESCE(json_extract(pricingSnapshot, '$.outputCost'), 0)) as outputCost,
@@ -357,6 +360,7 @@ export function ModelMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: 
         cacheHits: (agg.cacheHits as number) ?? 0,
         cacheMisses: (agg.cacheMisses as number) ?? 0,
         avgLatencyMs: (agg.avgLatencyMs as number) ?? null,
+        latencySamples: Number(agg.latencySamples ?? 0),
         // Mirrors the Mongo provider: omitted entirely when nothing is priced,
         // so callers can distinguish "no pricing configured" from "$0".
         ...(totalCost
@@ -489,6 +493,8 @@ export function ModelMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: 
         cacheHit: this.fromBoolInt(r.cacheHit),
         pricingSnapshot: r.pricingSnapshot ? this.parseJson(r.pricingSnapshot, undefined) : undefined,
         routing: r.routing ? this.parseJson(r.routing, undefined) : undefined,
+        served: r.served ? this.parseJson(r.served, undefined) : undefined,
+        servedFor: (r.servedFor as string | null) ?? undefined,
         userId: (r.userId as string | null) ?? undefined,
         apiTokenId: (r.apiTokenId as string | null) ?? undefined,
         actorType: (r.actorType as IModelUsageLog['actorType'] | null) ?? undefined,

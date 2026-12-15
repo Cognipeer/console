@@ -35,7 +35,8 @@ function mockReply() {
   return reply as unknown as FastifyReply & typeof reply;
 }
 
-const request = { ip: '203.0.113.9', cookies: {} } as unknown as FastifyRequest;
+// The limiter is keyed on the connection address (or the proxy-resolved one when proxies are trusted).
+const request = { ip: '203.0.113.9', raw: { socket: { remoteAddress: '203.0.113.9' } }, cookies: {} } as unknown as FastifyRequest;
 
 /** Throws if touched — proves the rate-limit guard short-circuits before any DB work. */
 const untouchableDb = new Proxy(
@@ -90,7 +91,7 @@ describe('issueSessionForAuthenticatedUser — session-issuance rate limit', () 
       resetAt: new Date(Date.now() + 60_000),
       retryAfterSeconds: 60,
     });
-    const odd = { ip: 'x'.repeat(12_000), cookies: {} } as unknown as FastifyRequest;
+    const odd = { ip: 'x'.repeat(12_000), raw: { socket: { remoteAddress: 'x'.repeat(12_000) } }, cookies: {} } as unknown as FastifyRequest;
 
     await issueSessionForAuthenticatedUser(untouchableDb, tenant, user, odd, mockReply());
 

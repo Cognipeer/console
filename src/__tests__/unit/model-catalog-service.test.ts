@@ -215,7 +215,7 @@ describe('getProviderCatalog for a platform provider', () => {
       metadata: {
         secretNote: 'must not be exposed',
         capabilities: { contextWindow: 128000, maxOutputTokens: 4096, supportsToolCalls: true, supportsReasoning: false, hidden: 1 },
-        credits: { perCall: 1, perMillionTokens: 2, internal: 'x' },
+        credits: { inputPer1K: 1.25, cachedInputPer1K: 0, outputPer1K: 5, minimumPerCall: 9, tierMultiplier: 3, internal: 'x' },
       },
     },
     { key: 'pm-2', name: 'PM 2', category: 'embedding', providerKey: 'plat', platform: true, metadata: { inactive: true } },
@@ -236,7 +236,8 @@ describe('getProviderCatalog for a platform provider', () => {
         {
           key: 'pm-1', name: 'PM 1', category: 'llm', description: 'd', unavailable: false, added: false, isMultimodal: true,
           capabilities: { contextWindow: 128000, maxOutputTokens: 4096, supportsToolCalls: true, supportsReasoning: false },
-          credits: { perCall: 1, perMillionTokens: 2 },
+          // Only the known credit fields; a free cache (0) is kept.
+          credits: { inputPer1K: 1.25, cachedInputPer1K: 0, outputPer1K: 5, minimumPerCall: 9 },
         },
         { key: 'pm-2', name: 'PM 2', category: 'embedding', description: undefined, unavailable: true, added: false },
       ],

@@ -28,6 +28,10 @@ import {
   clearServiceAvailabilityMemo,
   getDisabledServices,
 } from '@/lib/services/availability/serviceAvailability';
+import { isPackageModule, LICENSED_WITH, OPT_IN_SERVICES } from '@/lib/services/availability/catalog';
+
+// A permission service licensed with a package module (governance-content) is off with its parent: not a community service.
+const licensedWithPackageModule = (id: string) => isPackageModule(LICENSED_WITH[id] ?? '');
 
 const tenantWith = (licenseType: string, limits?: { maxProjects: number }, extra: Record<string, unknown> = {}) => ({
   _id: 't1',
@@ -103,8 +107,10 @@ describe('project limit', () => {
 });
 
 describe('service decision', () => {
-  it('changes nothing when nothing is registered', async () => {
-    expect((await getDisabledServices('t1')).size).toBe(0);
+  it('changes nothing when nothing is registered: the trial keeps the community services and gets no package module', async () => {
+    const off = await getDisabledServices('t1');
+    expect([...off.keys()].filter((id) => !OPT_IN_SERVICES.includes(id) && !isPackageModule(id) && !licensedWithPackageModule(id))).toEqual([]);
+    expect(off.get('portals')?.source).toBe('license');
   });
 
   it('applies the default claim to a free-tier tenant without a claim', async () => {
@@ -128,7 +134,11 @@ describe('service decision', () => {
     for (const licenseType of ['STARTER', 'PROFESSIONAL', 'ENTERPRISE']) {
       hoisted.license = { licenseType };
       clearServiceAvailabilityMemo();
-      expect((await getDisabledServices('t1')).size).toBe(0);
+      // The default claim would have left only models on; a paid license keeps every community service.
+      const off = await getDisabledServices('t1');
+      expect([...off.keys()].filter((id) => !OPT_IN_SERVICES.includes(id) && !isPackageModule(id) && !licensedWithPackageModule(id)), licenseType).toEqual([]);
+      // Package modules come from the license's own allow list; one issued before packages (ENTERPRISE) keeps them all.
+      expect(off.has('portals'), licenseType).toBe(licenseType !== 'ENTERPRISE');
     }
   });
 

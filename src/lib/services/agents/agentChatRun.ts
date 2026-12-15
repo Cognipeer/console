@@ -2,6 +2,7 @@
  * Agent chat run: the live (Responses-shaped) turn of an agent, from the quota gate and routing to the local run, plus the builder every local run goes through.
  */
 
+import { randomUUID } from 'node:crypto';
 import { getFlowsHost, FlowsUnavailableError, type FlowAgentTurnActivity } from '@/enterprise/flows';
 import type { AgentFlowReplyMeta } from '@/lib/flows/agentTypes';
 import {
@@ -20,22 +21,33 @@ import type {
     SmartAgentEvent as AgentSdkEvent,
     ToolInterface as AgentSdkToolInterface,
 } from '@cognipeer/agent-sdk';
-import { resolveAgentRuntimeOptions, resolveAgentSkillPolicy, resolveTurnOutputSchema } from './agentRuntimeConfig';
+import {
+    fitRuntimeToModelWindow,
+    keepRecoveredTurn,
+    resolveAgentRuntimeOptions,
+    resolveAgentSkillPolicy,
+    resolveTurnOutputSchema,
+    toolDefinitionTokens,
+} from './agentRuntimeConfig';
 import { buildAgentSkills } from './agentSkillService';
 import { buildAgentMemoryOption } from './agentMemoryAdapter';
 import { resolveAgentMemoryStore } from './agentMemoryStore';
-import type { IAgentConversationMessage } from '@/lib/database/provider/types.domain';
+import type { IAgentConversationMessage, IAgentConversationWithMessages } from '@/lib/database/provider/types.domain';
+import { findConversationWithMessages } from './conversationMessages';
 import { buildPromptVariables } from './promptVariables';
 import { hasKnowledgeConfigured } from './agentKnowledgeBindings';
 import { applyServiceAvailability, assertAgentsEnabled } from './agentServiceAvailability';
-import { getDatabase, type AgentResponseFormat, type IAgent, type IAgentConfig, type IAgentConversation } from '@/lib/database';
-import { KnowledgeExposure, kbReaderOfFollowUp, runWithKnowledgeExposure } from '@/lib/services/rag/access';
+import { getDatabase, type AgentResponseFormat, type DatabaseProvider, type IAgent, type IAgentConfig, type IAgentConversation } from '@/lib/database';
+import { KnowledgeExposure, currentKnowledgeExposure, hasDeviceContent, kbReaderOfFollowUp, runWithKnowledgeExposure } from '@/lib/services/rag/access';
 // Imported BY PATH because the barrel does not re-export it. `resolveBindings`
 // is the ONE implementation of "which guardrails run on this hook"; a
 // hand-rolled legacy fallback here would drift from the gateway's and produce a
 // guardrail that silently stops running on one surface while the UI still shows
 // it attached.
 import { resolveBindings } from '@/lib/services/guardrail/hooks/binding';
+import { deliverRoomTurnSoon, roomSteeringTap, systemSessionInputAvailable, type RoomSteeringTap } from '@/enterprise/agent-rooms';
+import { roomInputId, roomTurnAuthor, mergeMessageMetadata } from './agentRoomTurn';
+import { mayRewriteUserTurn } from './agentGuardrails';
 import type { PluginMessageRewrite } from '@/lib/services/guardrail/sdkAdapter';
 import type { GuardrailBindingSource } from '@/lib/services/guardrail/hooks/binding';
 import { consoleIdentityCallerOf, consoleIdentityPersonOf, type ConsoleIdentityCaller, type ConsoleIdentityPerson } from '@/lib/iam/consoleIdentity';
@@ -47,11 +59,20 @@ import { normalizePlaygroundUsage } from './playgroundUsage';
 import { createOutputLimitTap } from './outputLimitNotice';
 import { createImageAwareTokenCounter } from './imageTokenCounter';
 import { withSessionImages, type SessionImagesOptions } from './sessionImages';
-import { createCompositeImageSource, createToolMediaStore, withToolMedia, type ToolMediaContext } from './toolMedia';
+import { createCompositeImageSource, createToolMediaStore, MAX_TOOL_IMAGE_BYTES, withToolMedia, type ToolMediaContext } from './toolMedia';
 import { buildReadTool, readToolDefinition, READ_TOOL } from './readTool';
 import { buildMemoryTools, memoryToolDefinitions } from './agentMemoryTools';
+import {
+    buildConversationHistoryTools,
+    CONVERSATION_HISTORY_PROMPT,
+    conversationHistoryPreamble,
+    conversationHistoryToolDefinitions,
+    resolveConversationHistoryAccess,
+} from './agentConversationHistory';
 import { annotateAgentRunError } from './agentErrors';
-import { toClientOutputFiles, toClientPendingAction, toFileAnnotations } from './clientWire';
+import { CITATION_INSTRUCTION, citationAnnotationsOf, createCitationStreamFilter, retrievedSourcesWireOf, runWithCitations } from './citations';
+import { citationFieldsOf, citationRegistryFor, citeAnswer } from './agentCitationRun';
+import { toClientAnswerOutputs, toClientPendingAction, toFileAnnotations } from './clientWire';
 import {
     agentTakesAttachments,
     buildSessionFileTools,
@@ -60,6 +81,7 @@ import {
     createSessionImageSource,
     resolveAttachmentsConfig,
     sessionFileToolDefinitions,
+    type AgentOutputTurn,
 } from './sessionFiles';
 import { neutralizeAttachmentMarker } from './sessionAttachmentText';
 import { resolveModelCapabilities } from '@/lib/services/models/modelCapabilities';
@@ -79,11 +101,21 @@ import { createRunUsageSink, runWithUsageSink } from './runUsage';
 import { buildAgentSandboxTools } from './agentSandboxTools';
 import { withSandboxOutputsPrompt } from './agentSandboxOutputs';
 import { buildFileOutputTools, fileOutputsPrompt, mergeOutputCollectors, type FileOutputTools } from './agentFileOutputTools';
-import { buildReminderTools, reminderApprovalMode, reminderNoteText, remindersPrompt, type ReminderTools, type ReminderWake } from './agentReminderTools';
+import { buildConnectorConversationFiles } from './connectorConversationFiles';
+import { CONNECTOR_FILES_PROMPT } from './connectorFileMedia';
+import { REMINDER_SET_TOOL, buildReminderTools, reminderApprovalMode, reminderNoteText, remindersPrompt, type ReminderTools, type ReminderWake } from './agentReminderTools';
+import { buildDeviceEgressGate, coworkIsolation, deviceEgressDestinations, sandboxReachesOut } from './agentDeviceContentEgress';
 import { resolveRemindersConfig } from './agentRemindersConfig';
+import { BG_CONVERSATION_KEY, answeredBackgroundRunIds, backgroundGroupsAfterTurn, backgroundSubagentsNote, backgroundTurnVersion, buildBackgroundSubagentDispatch, buildBackgroundTasksTool } from './agentBackgroundSubagents';
+import { backgroundResultOrigin } from './agentBackgroundResults';
+import { resolveBackgroundSubagentsConfig } from './agentBackgroundSubagentsConfig';
+import { applyInlineSubagentTarget, inlineSubagentReachContext, inlineSubagentReachOf } from './agentInlineSubagentRun';
 import { getConfig } from '@/lib/core/config';
+import { createRunCheckpointer, runLeaseHolds, stampRunTurn, withCheckpointBeforeTool, type CheckpointTurn, type RunCheckpointer } from './runCheckpoint';
 import { inspectFileBucket } from './sessionFilesBucket';
-import { outputsAvailability } from './sessionFilesConfig';
+import { outputsAvailability, resolveOutputsConfig, withoutReservedToolNames } from './sessionFilesConfig';
+import { mediaBindingOf, runnableMediaKinds } from './mediaCapabilities';
+import { buildMediaTools, DESCRIBE_IMAGE_TOOL, type MediaTools } from './mediaTools';
 import {
     buildTurnInputState,
     compactedToolResults,
@@ -111,6 +143,7 @@ import {
     applyToolBlocks,
     clientApprovalConfig,
     denyUnattendedTools,
+    innerCallRefusal,
     resolveHitlConfig,
     resolveHitlRunMode,
     sessionAllowedTools,
@@ -151,6 +184,8 @@ import {
     evaluateBoundGuardrails,
     warnUnservableStreamBinding,
     buildAgentGuardrailPlugins,
+    delegationBlockNoticePlugin,
+    DELEGATION_TOOLS,
     MessageRewriteLedger,
     persistedUserTurn,
     warnUnservableExternalBindings,
@@ -158,6 +193,7 @@ import {
 } from './agentGuardrails';
 import { buildTracingMetadata, reconcileTraceTotals, markTraceSessionFailed, createInternalTracingSink } from './agentTracing';
 import { resolveAgentPrompt } from './agentPrompt';
+import { embedContextPrompt } from './agentEmbedContext';
 import { assertOwnedAgentReachable, ownedAgentFlowTags, buildAgentSubagents } from './agentSubagents';
 import { buildBoundTools, runBoundToolCleanup } from './agentBoundTools';
 import { endRunsOfDroppedPause, buildAgentChatModel, describeRunOutcome } from './agentRecords';
@@ -165,6 +201,9 @@ import { answeredWithMetadata, createReasoningTap, liveStreamOptions, createTurn
 import { resolveMessageAttachments, assembleMessageAttachments, earlierAttachments, outputFileEvents, mergeSessionRuntimeContext } from './agentAttachments';
 import { extractPlaygroundSteps, describeStructuredOutputError } from './agentPlaygroundSteps';
 import { createLogger } from '@/lib/core/logger';
+import { getCanvasHost, type CanvasChange, type CanvasRunTools } from '@/enterprise/canvas';
+import { getCoworkHost, type CoworkPendingActionRef, type CoworkRunTools } from '@/enterprise/cowork';
+import { coworkDeviceLookup, coworkDispatchLookup, createRunPlaceTracker, type AgentRunPlace } from './agentRunPlace';
 
 const logger = createLogger('agents');
 
@@ -267,7 +306,7 @@ export async function runExternalAgentTurn(input: {
     warnUnservableExternalBindings(config, agentKey);
 
     const userMessage = await evaluateBoundGuardrails({
-        tenantDbName, tenantId, projectId, config, hook: 'input.pre', text: input.userMessage, source,
+        tenantDbName, tenantId, projectId, config, hook: 'input.pre', text: input.userMessage, source, agentKey,
     });
     const sentAt = new Date();
     const streamChunks = onTextChunk && agentMayStreamAnswer(config) ? onTextChunk : undefined;
@@ -296,7 +335,7 @@ export async function runExternalAgentTurn(input: {
         return { userMessage, sentAt, content: streamChunks ? reply.content : '', cancelled };
     }
     const content = await evaluateBoundGuardrails({
-        tenantDbName, tenantId, projectId, config, hook: 'output.pre', text: reply.content, source,
+        tenantDbName, tenantId, projectId, config, hook: 'output.pre', text: reply.content, source, agentKey,
     });
     if (onTextChunk && !reply.streamed && !cancelled && content) {
         try {
@@ -351,7 +390,7 @@ export async function runFlowAgentTurn(input: {
     if (!config.flow?.entryFlowId) throw new Error('This FlowBase agent has no flow configured');
 
     const userMessage = await evaluateBoundGuardrails({
-        tenantDbName, tenantId, projectId, config, hook: 'input.pre', text: input.userMessage, source,
+        tenantDbName, tenantId, projectId, config, hook: 'input.pre', text: input.userMessage, source, agentKey,
     });
     const sentAt = new Date();
     const lastReply = [...(input.priorMessages ?? [])].reverse().find((message) => message.role === 'assistant');
@@ -375,7 +414,7 @@ export async function runFlowAgentTurn(input: {
         ...(previousFlow ? { previous: { runId: previousFlow.runId, ...(previousFlow.eventSeq !== undefined ? { eventSeq: previousFlow.eventSeq } : {}) } } : {}),
     });
     const content = await evaluateBoundGuardrails({
-        tenantDbName, tenantId, projectId, config, hook: 'output.pre', text: turn.content, source,
+        tenantDbName, tenantId, projectId, config, hook: 'output.pre', text: turn.content, source, agentKey,
     });
     if (input.onTextChunk && content) {
         try {
@@ -425,6 +464,8 @@ export async function buildLocalAgentRun(input: {
     requestReasoning?: NormalizedReasoning;
     /** Operator view: the provider is asked for thought text even when the agent hides it from its API. */
     revealReasoning?: boolean;
+    /** The turn cites its sources with `[n]` markers (`config.citations`): the system prompt says how. */
+    citations?: boolean;
     /** Thought text as it streams (live view only; see `AgentPlaygroundChatRequest.onReasoningChunk`). */
     onReasoningChunk?: (text: string) => void;
     db: Awaited<ReturnType<typeof getDatabase>>;
@@ -442,8 +483,11 @@ export async function buildLocalAgentRun(input: {
     route: 'agent.chat' | 'agent.playground';
     userId?: string;
     version?: number | null;
-    /** The Session / API conversation — required for a persistent sandbox. */
-    conversation: IAgentConversation | null;
+    /**
+     * The Session / API conversation — required for a persistent sandbox. A turn passes it with its transcript; a
+     * caller that only builds the agent (to read a tool's schema) passes the conversation alone.
+     */
+    conversation: IAgentConversationWithMessages | IAgentConversation | null;
     memoryConversationId?: string;
     threadId?: string;
     onMessageRewrite?: (rewrite: PluginMessageRewrite) => void;
@@ -461,7 +505,10 @@ export async function buildLocalAgentRun(input: {
      * `deny`.
      */
     canPause?: boolean;
-    /** The host page this run is embedded in — its client tools are offered. See `AgentPlaygroundChatRequest.embedded`. */
+    /**
+     * The host page this run is embedded in — its client tools are offered, and the context the host signed is a data
+     * block of the system prompt. See `AgentPlaygroundChatRequest.embedded`.
+     */
     embedded?: EmbeddedRunContext;
     /**
      * Whose spend this run is: every model request it makes is debited to the
@@ -493,6 +540,21 @@ export async function buildLocalAgentRun(input: {
     accountableUserId?: string;
     /** The person a continued pause is for (stored with the pause): replaces the runtime context's caller, who may be the approver. */
     identity?: ConsoleIdentityPerson;
+    /** Durable runs: every tool waits for the turn's checkpoint before it runs (runCheckpoint.ts). */
+    checkpointer?: RunCheckpointer;
+    /** A recovered turn's steps so far: the model is shown all of them (see `keepRecoveredTurn`). */
+    recoveredTurnSteps?: number;
+    /**
+     * Canvases (`config.canvas`): the canvas the person has open (its text goes into the turn's canvas state), the run
+     * the writes are tagged with, and who hears of each write as it lands (the session event `agent.canvas`).
+     */
+    canvas?: {
+        activeCanvasId?: string;
+        runId?: string;
+        onChange?: (change: CanvasChange) => void;
+    };
+    /** Told where the agent's model runs while the run goes (a personal-device model only; `AgentPlaygroundChatRequest.onRunPlace`). */
+    onRunPlace?: (place: AgentRunPlace) => void;
 }) {
     const { db, tenantDbName, tenantId, projectId, agentKey, agent, runtimeContext, actorId, source } = input;
     // Who MCP servers and connected agents set up for Console identity are told this run is for.
@@ -508,6 +570,7 @@ export async function buildLocalAgentRun(input: {
     const config = await applyServiceAvailability(tenantId, migrateAgentReasoning(input.config), { agentKey });
     const hitl = resolveHitlConfig(config.humanInTheLoop);
     const hitlMode = resolveHitlRunMode(hitl, { unattended: input.unattended, canPause: input.canPause });
+    const allowedTools = sessionAllowedTools(input.conversation?.metadata);
     // What the approval gates decide during the run, read back when the turn is stored.
     const hitlLog = createHitlCallLog();
 
@@ -524,6 +587,11 @@ export async function buildLocalAgentRun(input: {
     if (!config.modelKey) throw new Error('Agent has no model configured');
     // How the main model's calls end at the output limit, read when the turn's outcome is described.
     const outputLimit = createOutputLimitTap();
+    // Which concrete model answers the agent's own calls (kept with the answer) and, for a personal-device model, where
+    // it runs as the run goes.
+    const runPlace = createRunPlaceTracker(input.onRunPlace, (error) => {
+        logger.warn('A run place callback threw', { agentKey, error: error instanceof Error ? error.message : String(error) });
+    });
     const { model, chatModel } = await buildAgentChatModel(tenantDbName, tenantId, projectId, config.modelKey, {
         ...(config.temperature !== undefined ? { temperature: config.temperature } : {}),
         ...(config.topP !== undefined ? { top_p: config.topP } : {}),
@@ -544,6 +612,7 @@ export async function buildLocalAgentRun(input: {
             : {}),
         ...(spend ? { onCost: agentSpendSettler(spend, config.modelKey) } : {}),
         outputLimitTap: outputLimit,
+        onModelCall: runPlace.noteModelCall,
     });
 
     // System prompt
@@ -604,9 +673,23 @@ export async function buildLocalAgentRun(input: {
             ? `${KNOWLEDGE_FIRST_INSTRUCTION}\n\n${systemPrompt}`
             : KNOWLEDGE_FIRST_INSTRUCTION;
     }
+    if (input.citations) {
+        systemPrompt = systemPrompt ? `${systemPrompt}\n\n${CITATION_INSTRUCTION}` : CITATION_INSTRUCTION;
+    }
+
+    // A connector action's ctx.files (an attachment it fetched, a file it sends): the files of this conversation.
+    const connectorFiles = input.conversation?._id
+        ? buildConnectorConversationFiles({
+            scope: { tenantDbName, tenantId, projectId },
+            conversation: { _id: input.conversation._id, agentKey },
+            agentConfig: config,
+            actorId,
+            ...(runtimeContext?.tokenId ? { tokenId: runtimeContext.tokenId } : {}),
+        })
+        : undefined;
 
     // Bound tools from toolBindings (MCP, future sources)
-    const { cleanupTasks, tools: boundTools, definitions: boundToolDefinitions } = await buildBoundTools(
+    const { cleanupTasks, tools: boundTools, definitions: boundToolDefinitions, storesConversationFiles } = await buildBoundTools(
         tenantDbName,
         tenantId,
         projectId,
@@ -622,6 +705,9 @@ export async function buildLocalAgentRun(input: {
             ...(input.accountableUserId ? { accountableUserId: input.accountableUserId } : {}),
         },
         agent._id ? String(agent._id) : undefined,
+        // The agent's own MCP calls may wait for the person to connect their account (a sub-agent's do not), on a
+        // run with a session to keep the pause in.
+        { mcpOAuthPause: input.unattended !== true && Boolean(input.conversation?._id), ...(connectorFiles ? { conversationFiles: connectorFiles } : {}) },
     );
     tools.push(...boundTools);
     toolDefinitions.push(...boundToolDefinitions);
@@ -660,19 +746,45 @@ export async function buildLocalAgentRun(input: {
         toolDefinitions.push(...memoryToolDefinitions(allowWrites));
     }
 
+    // Conversation history (`memory.history`): `conversation_search` over the transcripts, as far as the operator's
+    // scope reaches in this run (agentConversationHistory.ts). The agent is told it can look things up, never where.
+    // Sub-agents do not get it.
+    const historyAccess = resolveConversationHistoryAccess({
+        config: config.memory?.history,
+        conversation: input.conversation,
+        userId: input.userId,
+        agentKey,
+        projectId,
+        readsAsNoOne: runtimeContext?.kbReader === 'anonymous',
+    });
+    if (historyAccess) {
+        tools.push(...buildConversationHistoryTools({ access: historyAccess, tenantDbName, createToolFn: createTool, zod: z, guard: toolGuard }));
+        toolDefinitions.push(...conversationHistoryToolDefinitions());
+        systemPrompt = systemPrompt ? `${systemPrompt}\n\n${CONVERSATION_HISTORY_PROMPT}` : CONVERSATION_HISTORY_PROMPT;
+        if (config.memory?.history?.recentConversations === true) {
+            const preamble = await conversationHistoryPreamble(db, historyAccess);
+            if (preamble) systemPrompt = `${systemPrompt}\n\n${preamble}`;
+        }
+    }
+
     // Files attached to the session: the agent can list them (`session_files_list`) and read
     // them, images included, with `read` (built below next to the sandbox). Offered whenever the
     // conversation holds a file and the agent takes uploads or writes files (then they are its
-    // own outputs).
+    // own outputs), and from the first call when a bound connector stores what it fetches (a mail
+    // attachment) in a conversation that has a files bucket: the model reads it in the turn that
+    // fetched it (a trigger run has only that turn). Only the agent's own bindings count: a
+    // sub-agent's connector stores into this conversation too, but the sub-agents are built after
+    // these tools, so what only a sub-agent fetches is read from the next turn.
     const modelTakesImages = resolveModelCapabilities(model).inputModalities.includes('image');
     const filesCfg = resolveAttachmentsConfig(config.attachments);
     const sessionFilesScope = { tenantDbName, tenantId, projectId };
     const outputsOn = outputsAvailability(config);
+    const connectorFilesReadable = Boolean(connectorFiles) && storesConversationFiles && Boolean(filesCfg.bucketKey);
     // What this run's tools showed the model (screenshots, rendered pages): shared with its sub-agents.
     const toolMedia: ToolMediaContext = {
         store: createToolMediaStore(),
         modelTakesImages,
-        maxImageBytes: Math.min(filesCfg.maxBytes, 5 * 1024 * 1024),
+        maxImageBytes: Math.min(filesCfg.maxBytes, MAX_TOOL_IMAGE_BYTES),
     };
     let sessionFacts: Awaited<ReturnType<typeof conversationFileFacts>> = { any: false, images: false };
     if (input.conversation) {
@@ -680,7 +792,7 @@ export async function buildLocalAgentRun(input: {
         sessionFacts = agentTakesAttachments(config) || outputsOn.available
             ? await conversationFileFacts(db, conversationId)
             : { any: false, images: false };
-        if (sessionFacts.any) {
+        if (sessionFacts.any || connectorFilesReadable) {
             tools.push(...buildSessionFileTools({
                 createToolFn: createTool,
                 zod: z,
@@ -696,10 +808,13 @@ export async function buildLocalAgentRun(input: {
     // session to attach them to and a files bucket that works. Built before the client tools so their name
     // reservation (`taken`, below) covers these too.
     let fileOutputs: FileOutputTools | undefined;
+    // One count of the files the turn stores, for the file tools and the Media tools together ("Files per turn").
+    const outputTurn: AgentOutputTurn = { saved: 0, maxFiles: resolveOutputsConfig(config.attachments).maxFilesPerTurn };
     if (input.conversation && outputsOn.available) {
         const bucket = await inspectFileBucket(db, tenantId, projectId, outputsOn.cfg.bucketKey).catch(() => null);
         if (bucket?.usable) {
             fileOutputs = buildFileOutputTools({
+                turn: outputTurn,
                 createToolFn: createTool,
                 zod: z,
                 guard: toolGuard,
@@ -716,6 +831,47 @@ export async function buildLocalAgentRun(input: {
                 ? `${systemPrompt}\n\n${fileOutputsPrompt(outputsOn.outputs)}`
                 : fileOutputsPrompt(outputsOn.outputs);
         }
+    }
+
+    // Media (Build › Media): image tools that call Model Hub models and save what they make in the
+    // Files bucket. Given even when nothing can be saved: the tool then tells the agent why, without calling the model.
+    const mediaToolBinding = mediaBindingOf(config.toolBindings);
+    // The run's pictures by id: the session's files and what its tools showed (read at the model call, and by Image › Describe).
+    const runImages = createCompositeImageSource(
+        toolMedia.store,
+        input.conversation ? createSessionImageSource(sessionFilesScope, String(input.conversation._id)) : null,
+    );
+    let mediaTools: MediaTools | undefined;
+    if (mediaToolBinding && runnableMediaKinds(mediaToolBinding).length > 0) {
+        let cannotSave: string | null = null;
+        if (!input.conversation) {
+            cannotSave = 'this call has no session to save the file in.';
+        } else if (!filesCfg.bucketKey) {
+            cannotSave = 'this agent has no Files bucket to save it in. An administrator has to pick one in the agent\'s Files settings.';
+        } else {
+            const bucket = await inspectFileBucket(db, tenantId, projectId, filesCfg.bucketKey).catch(() => null);
+            if (!bucket?.usable) cannotSave = `the agent's Files bucket cannot take a file right now${bucket ? ` (${bucket.message})` : ''}.`;
+        }
+        mediaTools = buildMediaTools({
+            createToolFn: createTool,
+            zod: z,
+            guard: toolGuard,
+            binding: mediaToolBinding,
+            scope: sessionFilesScope,
+            ...(input.conversation ? { conversation: { _id: input.conversation._id, agentKey } } : {}),
+            agentConfig: config,
+            actorId,
+            ...(runtimeContext?.tokenId ? { tokenId: runtimeContext.tokenId } : {}),
+            turn: outputTurn,
+            cannotSave,
+            uploadCeilingMb: getConfig().limits.fileUploadMaxMb,
+            ...(spend ? { spend } : {}),
+            images: runImages,
+            modelTakesImages,
+        });
+        tools.push(...mediaTools.tools);
+        toolDefinitions.push(...mediaTools.definitions);
+        if (mediaTools.prompt) systemPrompt = systemPrompt ? `${systemPrompt}\n\n${mediaTools.prompt}` : mediaTools.prompt;
     }
 
     // Sandbox access (Enterprise). Provisioned on first use; cleaned up with
@@ -742,7 +898,7 @@ export async function buildLocalAgentRun(input: {
     toolDefinitions.push(...sandboxTools.definitions);
     cleanupTasks.push(sandboxTools.cleanup);
     // `read`: one tool for the sandbox's files and the conversation's (images, PDFs, video included).
-    const readSession = input.conversation && sessionFacts.any
+    const readSession = input.conversation && (sessionFacts.any || connectorFilesReadable)
         ? { scope: sessionFilesScope, conversationId: String(input.conversation._id), readPageChars: filesCfg.readPageChars, maxImageBytes: filesCfg.maxBytes }
         : undefined;
     const readTool = buildReadTool({
@@ -753,6 +909,12 @@ export async function buildLocalAgentRun(input: {
         ...(readSession ? { session: readSession } : {}),
         media: { store: toolMedia.store },
         modelTakesImages,
+        ...(mediaTools?.describer
+            ? {
+                describe: mediaTools.describer,
+                describeRefusal: (fileId: string) => innerCallRefusal(hitl, hitlMode, allowedTools, DESCRIBE_IMAGE_TOOL, { fileId }),
+            }
+            : {}),
     });
     if (readTool) {
         tools.push(readTool);
@@ -761,16 +923,16 @@ export async function buildLocalAgentRun(input: {
             ...(readSession ? { session: readSession } : {}),
             media: { store: toolMedia.store },
         }));
+        if (readSession && connectorFilesReadable) {
+            systemPrompt = systemPrompt ? `${systemPrompt}\n\n${CONNECTOR_FILES_PROMPT}` : CONNECTOR_FILES_PROMPT;
+        }
     }
     // Images in this session's context are references (a session file, or a tool's image of this run); the
     // bytes are read at the model call. Wrapped even for an agent that no longer takes files (its saved
     // state can still hold references) and for a stateless run, which still shows what its tools return.
     const sessionImages: SessionImagesOptions | undefined = input.conversation || modelTakesImages
         ? {
-            source: createCompositeImageSource(
-                toolMedia.store,
-                input.conversation ? createSessionImageSource(sessionFilesScope, String(input.conversation._id)) : null,
-            ),
+            source: runImages,
             maxImages: filesCfg.maxImages,
             maxBytes: filesCfg.maxBytes,
             viewImageTool: Boolean(readTool),
@@ -779,6 +941,112 @@ export async function buildLocalAgentRun(input: {
         : undefined;
     if (sandboxTools.promptNote) {
         systemPrompt = systemPrompt ? `${systemPrompt}\n\n${sandboxTools.promptNote}` : sandboxTools.promptNote;
+    }
+
+    // The turn's exposure: the session's marks, and what the turn's tools note (device content among them).
+    const turnExposure = currentKnowledgeExposure() ?? null;
+    /** Whether the session holds files or results from the person's own device by now. */
+    const sessionHoldsDeviceContent = (): boolean =>
+        hasDeviceContent(input.conversation?.kbRestricted) || hasDeviceContent(turnExposure?.list());
+
+    // Canvases (`canvas_create` / `_edit` / `_rewrite` / `_read`, module `canvas` through its seam): off unless the agent
+    // turns them on, and only for a run with a session and a person: a canvas belongs to the person, in that session (and
+    // portal). The module answers null when the `canvas` service is off.
+    let canvasTools: CanvasRunTools | null = null;
+    const canvasHost = config.canvas?.enabled === true && input.conversation && input.userId ? getCanvasHost() : null;
+    if (canvasHost && input.conversation && input.userId) {
+        const portalId = typeof input.conversation.metadata?.portalId === 'string' ? input.conversation.metadata.portalId : undefined;
+        const runId = input.canvas?.runId ?? input.reminders?.runId;
+        canvasTools = await canvasHost.buildRunTools({
+            db,
+            tenantDbName,
+            tenantId,
+            projectId,
+            agentKey,
+            userId: input.userId,
+            conversationId: String(input.conversation._id),
+            ...(portalId ? { portalId } : {}),
+            ...(input.canvas?.activeCanvasId ? { activeCanvasId: input.canvas.activeCanvasId } : {}),
+            ...(runId ? { runId } : {}),
+            createToolFn: createTool,
+            zod: z,
+            guard: toolGuard,
+            ...(input.canvas?.onChange ? { onChange: input.canvas.onChange } : {}),
+            // A canvas written once the session holds device content is marked: sharing it warns.
+            holdsDeviceContent: sessionHoldsDeviceContent,
+        });
+        if (canvasTools) {
+            tools.push(...canvasTools.tools);
+            toolDefinitions.push(...canvasTools.definitions);
+            systemPrompt = systemPrompt ? `${systemPrompt}\n\n${canvasTools.prompt}` : canvasTools.prompt;
+        }
+    }
+
+    // The person's turn is inside a host page (an embedded portal): the run's `embedded` is set only when the page offers
+    // tools or a signed context, the portal's stamp on the turn always.
+    const embeddedTurn = Boolean(input.embedded) || runtimeContext?.metadata?.embedded === true;
+    // The portal a reminder set in this turn is set in (`ReminderCreator.portalId`): the person's own turn in a portal,
+    // not inside a host page, in that portal's conversation. A reminder's own turn passes on the one it was set in.
+    const servingPortalId = typeof runtimeContext?.metadata?.portalId === 'string' ? runtimeContext.metadata.portalId : undefined;
+    const conversationPortalId = typeof input.conversation?.metadata?.portalId === 'string' ? input.conversation.metadata.portalId : undefined;
+    const reminderPortalId = input.reminders?.wake
+        ? runtimeContext?.reminderPortalId
+        : runtimeContext?.source === 'portal' && !embeddedTurn && servingPortalId && servingPortalId === conversationPortalId
+            ? servingPortalId
+            : undefined;
+
+    // Cowork (`cowork_*`, module `cowork` through its seam): the person's own device runs file and shell tools for this
+    // agent. Only for an agent that declares it, on a person's own interactive turn in a session (a call may wait for
+    // their approval), never on another unattended run or one that cannot pause; or on the turn of a reminder the person
+    // set in their own portal chat, which only reads and asks nobody (the module allows it only when their device allows
+    // scheduled runs). The module decides the rest (the `cowork` service, the person's account, the portal serving the
+    // turn and the agent's row there, the person's device). When the agent declares Cowork but may not use it in this
+    // turn, the module answers no tools and a short note for the model with the reason.
+    let coworkTools: CoworkRunTools | null = null;
+    const scheduledTurn = Boolean(input.reminders?.wake);
+    const coworkHost = config.cowork?.enabled === true && input.conversation && input.userId
+        && (scheduledTurn || (input.unattended !== true && input.canPause !== false))
+        ? getCoworkHost()
+        : null;
+    if (coworkHost && input.conversation && input.userId) {
+        const modelContextTokens = resolveModelCapabilities(model).contextWindow;
+        coworkTools = await coworkHost.buildRunTools({
+            db,
+            tenantDbName,
+            tenantId,
+            projectId,
+            agentKey,
+            ...(agent._id ? { agentId: String(agent._id) } : {}),
+            ...(agent.owner ? { agentOwner: agent.owner } : {}),
+            config,
+            ...(modelContextTokens ? { modelContextTokens } : {}),
+            userId: input.userId,
+            conversation: input.conversation,
+            actorId,
+            ...(runtimeContext?.tokenId ? { tokenId: runtimeContext.tokenId } : {}),
+            run: {
+                unattended: input.unattended === true,
+                canPause: input.canPause !== false,
+                ...(runtimeContext?.source ? { source: runtimeContext.source } : {}),
+                // The portal backend names the portal it serves the turn for; the module checks it against the session's.
+                ...(servingPortalId ? { portalId: servingPortalId } : {}),
+                embedded: embeddedTurn,
+                wake: scheduledTurn,
+                ...(scheduledTurn && reminderPortalId ? { reminderPortalId } : {}),
+            },
+            createToolFn: createTool,
+            zod: z,
+            guard: toolGuard,
+        }).catch((error: unknown) => {
+            // Cowork never fails the turn: the agent answers without the device.
+            logger.warn('Cowork tools were not offered: building them failed', { agentKey, error: error instanceof Error ? error.message : String(error) });
+            return null;
+        });
+        if (coworkTools) {
+            tools.push(...coworkTools.tools);
+            toolDefinitions.push(...coworkTools.definitions);
+            systemPrompt = systemPrompt ? `${systemPrompt}\n\n${coworkTools.prompt}` : coworkTools.prompt;
+        }
     }
 
     // Reminders the agent sets itself (`reminder_set` / `_list` / `_cancel`): off unless the agent turns them on,
@@ -805,6 +1073,7 @@ export async function buildLocalAgentRun(input: {
                 ...(runtimeContext?.tokenId ? { tokenId: runtimeContext.tokenId } : {}),
                 ...(runtimeContext?.via ? { via: runtimeContext.via } : {}),
                 ...(wakeReader ? { kbReader: wakeReader } : {}),
+                ...(reminderPortalId ? { portalId: reminderPortalId } : {}),
                 ...(input.reminders?.runId ? { runId: input.reminders.runId } : {}),
                 ...(input.reminders?.version != null ? { version: input.reminders.version } : {}),
                 ...(input.reminders?.usePublished !== undefined ? { usePublished: input.reminders.usePublished } : {}),
@@ -812,11 +1081,59 @@ export async function buildLocalAgentRun(input: {
             ...(input.reminders?.wake ? { wake: input.reminders.wake } : {}),
             startsTainted: input.reminders?.startsTainted === true,
             approvalMode: reminderApprovalMode(hitl, { unattended: input.unattended, canPause: input.canPause }),
+            unattended: input.unattended === true,
+            ...(runtimeContext?.timezone ? { timezone: runtimeContext.timezone } : {}),
         });
         tools.push(...reminderTools.tools);
         toolDefinitions.push(...reminderTools.definitions);
         const note = remindersPrompt(remindersOn, input.reminders?.wake);
         systemPrompt = systemPrompt ? `${systemPrompt}\n\n${note}` : note;
+    }
+
+    // Background sub-agents: off unless the agent turns them on; only for a run with a session to report back to and a
+    // person. The model's own delegation tools stay as they are: each sub-agent gets a `dispatch` (passed to the roster
+    // below) that starts its tasks as background runs and answers `started` at once.
+    const backgroundOn = resolveBackgroundSubagentsConfig(config.backgroundSubagents);
+    let backgroundDispatch: ReturnType<typeof buildBackgroundSubagentDispatch> | undefined;
+    // Without a session inbox to report into (the community build, a workspace without it) the result could never
+    // come back: every sub-agent runs in the turn, as without the setting.
+    if (input.conversation && backgroundOn.available && input.userId && activeSubagentEntries(config).length > 0
+        && await systemSessionInputAvailable(input.conversation)) {
+        const own = input.conversation.metadata?.[BG_CONVERSATION_KEY] as { depth?: unknown; rootRunId?: unknown } | undefined;
+        // An agent only some surfaces may run (a flow's, a person's own): its inline children carry this turn's reach.
+        const ownerReach = agent.owner ? inlineSubagentReachOf(runtimeContext) : undefined;
+        backgroundDispatch = buildBackgroundSubagentDispatch({
+            scope: { tenantDbName, tenantId, projectId },
+            agentKey,
+            // (a portal turn runs the published version without handing a `version` here: read it as its reminders do)
+            agentVersion: backgroundTurnVersion(input),
+            parentConfig: config,
+            ...(ownerReach ? { ownerReach } : {}),
+            conversationId: String(input.conversation._id),
+            settings: backgroundOn,
+            ...(input.reminders?.runId ? { runId: input.reminders.runId } : {}),
+            depth: typeof own?.depth === 'number' && own.depth > 0 ? own.depth : 0,
+            ...(typeof own?.rootRunId === 'string' ? { rootRunId: own.rootRunId } : {}),
+            userId: input.userId,
+            ...(input.reminders?.accountableUserId ? { accountableUserId: input.reminders.accountableUserId } : {}),
+            ...(runtimeContext?.tokenId ? { tokenId: runtimeContext.tokenId } : {}),
+            ...(runtimeContext?.via ? { via: runtimeContext.via } : {}),
+            // The child reads no more than this turn does: as no one, unless its own context reads as this turn's caller.
+            ...(kbReaderOfFollowUp(kbCaller, { userId: input.userId, tokenId: runtimeContext?.tokenId, via: runtimeContext?.via }) ? { kbReader: 'anonymous' as const } : {}),
+            // A child started once the session holds device content is marked the same way.
+            holdsDeviceContent: sessionHoldsDeviceContent,
+        });
+        // How they are doing, for when the person asks before their results arrive (read-only).
+        tools.push(buildBackgroundTasksTool({
+            createToolFn: createTool,
+            zod: z,
+            guard: toolGuard,
+            scope: { tenantDbName, tenantId, projectId },
+            conversationId: String(input.conversation._id),
+            answered: answeredBackgroundRunIds('messages' in input.conversation ? input.conversation : null),
+        }));
+        const note = backgroundSubagentsNote(backgroundOn);
+        if (note) systemPrompt = systemPrompt ? `${systemPrompt}\n\n${note}` : note;
     }
 
     // Tools the CALLER runs. Two sources: the ones the agent declares itself
@@ -828,14 +1145,18 @@ export async function buildLocalAgentRun(input: {
     // out of the approval pass below, which only knows the tools built above; their own
     // approval follows the agent's policy (see `clientToolNeedsApproval`), unless the tool
     // is exempted by its declaration.
-    const allowedTools = sessionAllowedTools(input.conversation?.metadata);
     let clientTools: AgentSdkToolInterface[] = [];
-    // The agent's own declaration is offered on three surfaces, each switchable by the author
-    // (`clientToolSurfaces`, all on by default): the client API (its caller answers on the actions
-    // endpoint, from the agent's callback, or with a `tool` message), the dashboard playground, and
-    // a portal embedded in a host page. Never on A2A, MCP, realtime, schedules, evaluations or a
+    // The agent's own declaration is offered on three surfaces, all on by default: the client API
+    // (its caller answers on the actions endpoint, from the agent's callback, or with a `tool`
+    // message) and the dashboard playground, each switchable by the author (`clientToolSurfaces`),
+    // and a portal embedded in a host page, switchable by the portal's administrator for the agent
+    // (`embedded.agentClientTools`). Never on A2A, MCP, realtime, schedules, evaluations or a
     // non-embedded portal chat: nobody there can run a tool.
-    const callerCanAnswer = clientToolsOnSurface(config.clientToolSurfaces, clientToolSurfaceOf({ source: input.runtimeContext?.source, embedded: input.embedded }));
+    const callerCanAnswer = clientToolsOnSurface(
+        config.clientToolSurfaces,
+        clientToolSurfaceOf({ source: input.runtimeContext?.source, embedded: input.embedded }),
+        input.embedded,
+    );
     const ownClientTools = callerCanAnswer
         ? (config.clientTools ?? []).filter((tool) => tool.enabled !== false).map(({ enabled: _enabled, ...tool }) => tool as Omit<typeof tool, 'needsApproval'>)
         : [];
@@ -907,6 +1228,10 @@ export async function buildLocalAgentRun(input: {
         tenantId,
         projectId,
         ...(agent._id ? { agentId: String(agent._id) } : {}),
+        // Background sub-agents: each entry's tasks start as background runs (`dispatch`) while there is room.
+        ...(backgroundDispatch ? { dispatch: backgroundDispatch } : {}),
+        mcpOAuthPause: input.unattended !== true && Boolean(input.conversation?._id),
+        ...(connectorFiles ? { conversationFiles: connectorFiles } : {}),
         subagents: activeSubagentEntries(config),
         createToolFn: createTool,
         zod: z,
@@ -942,13 +1267,40 @@ export async function buildLocalAgentRun(input: {
     });
     cleanupTasks.push(...subagentCleanupTasks);
 
-    // A skill whose access list keeps this run's person out is left out of the catalog (managed:access:*).
-    const skills = await buildAgentSkills(tenantDbName, projectId, config.skills, {
-        tenantDbName,
-        tenantId,
-        caller: identity,
-        source: runtimeContext?.source,
-    }, agent._id ? String(agent._id) : undefined);
+    // Content from the person's own device (Cowork): once the session holds some, the tools that can carry data out
+    // of it follow the agent's isolation in the portal: off, or asking every time (agentDeviceContentEgress.ts).
+    const deviceEgress = buildDeviceEgressGate({
+        exposure: turnExposure,
+        sessionMarks: input.conversation?.kbRestricted,
+        egress: deviceEgressDestinations({
+            bound: boundTools,
+            client: clientTools,
+            sandbox: { tools: sandboxTools.tools, reachesOut: sandboxReachesOut(config.sandbox) },
+            reminderSet: reminderTools ? REMINDER_SET_TOOL : null,
+            delegation: subagents.length > 0 ? [...DELEGATION_TOOLS] : [],
+        }),
+        // A change to a canvas somebody else can open (shared, or open in another room) sends data out; a new one does not.
+        conditional: canvasTools?.reach
+            ? {
+                tools: canvasTools.reach.tools,
+                judge: canvasTools.reach.judge,
+                bindingArg: canvasTools.reach.bindingArg,
+                description: 'changing a canvas other people can open (shared with them, or in a room; a new canvas is fine)',
+            }
+            : null,
+        isolated: coworkIsolation(coworkTools),
+        // A canvas the run reads may carry content from the person's device: the canvas module marks the session first.
+        // So may a passage of the person's other conversations (conversation_search marks the session first too).
+        deviceContentMayEnter: canvasTools !== null || historyAccess?.scope === 'user',
+        // The person's own turn in a session, as for the Cowork tools: the run pauses for them whatever the agent's
+        // approval settings are (the call is not one of the agent's own approvals).
+        canAsk: input.unattended !== true && input.canPause !== false && Boolean(input.conversation),
+        coworkOffered: Boolean(coworkTools && coworkTools.tools.length > 0),
+    });
+    if (deviceEgress?.promptNote) {
+        systemPrompt = systemPrompt ? `${systemPrompt}\n\n${deviceEgress.promptNote}` : deviceEgress.promptNote;
+    }
+
     const outputSchema = resolveTurnOutputSchema(config, input.responseFormat);
     const skillPolicy = resolveAgentSkillPolicy(config);
     // A hidden agent a flow owns is traced under its flow even when no flow run started the turn (the Build editor's playground).
@@ -991,10 +1343,10 @@ export async function buildLocalAgentRun(input: {
     // (`allow`, the owner's explicit choice).
     // `read` is exempt from approval by name, so no other tool may carry it (an MCP/custom tool called
     // `read` could be state-changing): the built-in wins and the other is left out.
-    const approvable = tools.filter((tool) => {
-        const clash = tool !== readTool && (tool as { name?: unknown }).name === READ_TOOL;
-        if (clash) warnings.add(`A tool named "${READ_TOOL}" was left out: the name is reserved for the built-in read tool.`);
-        return !clash;
+    const approvable = withoutReservedToolNames(tools, [readTool], (name) => {
+        warnings.add(name === READ_TOOL
+            ? `A tool named "${READ_TOOL}" was left out: the name is reserved for the built-in read tool.`
+            : `A tool named "${name}" was left out: the name is reserved for the platform's own tools.`);
     });
     const ownTools = reminderTools ? reminderTools.watchTools(approvable) : approvable;
     const policyGated = hitlMode === 'ask'
@@ -1005,20 +1357,65 @@ export async function buildLocalAgentRun(input: {
     const gatedTools = reminderTools ? reminderTools.gate(policyGated) : policyGated;
     if (reminderTools) clientTools = reminderTools.watchTools(clientTools);
 
+    // A skill whose access list keeps this run's person out is left out of the catalog (managed:access:*).
+    // Built after the gates: the tools a skill names are only those this run ends up with.
+    const skills = await buildAgentSkills(tenantDbName, projectId, config.skills, {
+        tenantDbName,
+        tenantId,
+        caller: identity,
+        source: runtimeContext?.source,
+    }, agent._id ? String(agent._id) : undefined, new Set([...gatedTools, ...clientTools].map((tool) => tool.name)));
+
+    // What the host that embeds a portal signed about the person (`EmbeddedRunContext.context`, from the verified embed
+    // session only): a delimited data block, checked again where it is written (agentEmbedContext.ts). Last, after every
+    // note of the agent's own, so the part of the prompt that is the same for everybody stays one prefix.
+    const signedContext = embedContextPrompt(input.embedded?.context);
+    if (signedContext) {
+        systemPrompt = systemPrompt ? `${systemPrompt}\n\n${signedContext}` : signedContext;
+    }
+
     const sdkAgent = createSmartAgent({
         name: agent.name,
         version: input.version != null ? String(input.version) : undefined,
         model: sdkModel,
-        ...(gatedTools.length + clientTools.length > 0 ? { tools: [...gatedTools.map((tool) => withToolMedia(tool, toolMedia)), ...clientTools] } : {}),
+        // A durable run's checkpoint is written before a tool can act (runCheckpoint.ts). Client
+        // tools are not wrapped: the host page runs them, the turn only pauses for them.
+        ...(gatedTools.length + clientTools.length > 0
+            ? {
+                tools: [
+                    ...gatedTools.map((tool) => {
+                        const withMedia = withToolMedia(tool, toolMedia);
+                        return input.checkpointer ? withCheckpointBeforeTool(withMedia, input.checkpointer) : withMedia;
+                    }),
+                    ...clientTools,
+                ],
+            }
+            : {}),
         // Nobody to ask in the other modes, so the question tool is not offered.
         ...(hitlMode === 'ask' && hitl.askUserEnabled ? { humanInTheLoop: { askUser: { allowFreeText: hitl.allowFreeText } } } : {}),
         // Omitted entirely when empty: an empty array and no key mean the same
         // thing to the host, and the shorter option object is what every other
         // conditional field here does.
-        ...(guardrailPlugins.length > 0 ? { plugins: guardrailPlugins } : {}),
+        // A delegation a guardrail refused must read as refused to this agent's model, not as empty.
+        ...(guardrailPlugins.length > 0 || subagents.length > 0 || deviceEgress
+            ? {
+                plugins: [
+                    ...guardrailPlugins,
+                    ...(subagents.length > 0 ? [delegationBlockNoticePlugin()] : []),
+                    ...(deviceEgress ? [deviceEgress.plugin] : []),
+                ],
+            }
+            : {}),
         // Carries the module defaults for every knob an operator left untouched
-        // — see `agentRuntimeConfig.CONSOLE_AGENT_DEFAULTS`.
-        ...resolveAgentRuntimeOptions(config),
+        // — see `agentRuntimeConfig.CONSOLE_AGENT_DEFAULTS` — fitted to the model's
+        // own window when that is too small for them (`fitRuntimeToModelWindow`).
+        ...fitRuntimeToModelWindow(
+            input.recoveredTurnSteps
+                ? keepRecoveredTurn(resolveAgentRuntimeOptions(config), input.recoveredTurnSteps)
+                : resolveAgentRuntimeOptions(config),
+            resolveModelCapabilities(model),
+            toolDefinitionTokens(toolDefinitions),
+        ),
         ...(outputSchema ? { outputSchema } : {}),
         ...(subagents.length > 0 ? { subagents } : {}),
         ...(skills.length > 0 ? { skills } : {}),
@@ -1045,9 +1442,33 @@ export async function buildLocalAgentRun(input: {
         /** Who the run's Console identity tokens are for; a pause stores it for its continuation. */
         identity,
         // Files of both kinds ride on the answer: what the agent left in the sandbox's /outputs/ and what it wrote with the file tools.
-        collectOutputs: mergeOutputCollectors(sandboxTools.collectOutputs, ...(fileOutputs ? [fileOutputs.collectOutputs] : [])),
+        collectOutputs: mergeOutputCollectors(
+            sandboxTools.collectOutputs,
+            ...(fileOutputs ? [fileOutputs.collectOutputs] : []),
+            // What the Media tools made (pictures).
+            ...(mediaTools ? [mediaTools.collectOutputs] : []),
+            // The files the person's device sent this turn (Cowork), already stored as conversation files.
+            ...(coworkTools ? [coworkTools.collectOutputs] : []),
+            // The files connector actions fetched this turn (a mail attachment), already stored as conversation files.
+            ...(connectorFiles ? [connectorFiles.collectOutputs] : []),
+        ),
+        /**
+         * After the run paused: the Cowork approvals it opened are bound to the device, the policy generation and the
+         * call's arguments (an approved Cowork call runs only on them). Never throws.
+         */
+        notePausedActions: async (actions: ReadonlyArray<CoworkPendingActionRef>): Promise<void> => {
+            await coworkTools?.notePendingApprovals(actions);
+        },
         tappedUsd: () => tappedUsd,
         routedModel: () => routedModelKey,
+        /** The concrete model that produced the answer and, for a personal-device model, whose device. */
+        answeredBy: runPlace.answerSource,
+        /** The person's device a call of this tool runs on: a Cowork tool of the agent's own loop; undefined for any other. */
+        coworkDeviceOf: coworkDeviceLookup(coworkTools),
+        /** What a stored step keeps of it: the device, only for a call this run really sent there (by its call id). */
+        coworkRanOn: coworkDispatchLookup(coworkTools),
+        /** The canvas writes of this turn, in order (empty when canvases are off). */
+        canvasChanges: (): CanvasChange[] => canvasTools?.changes() ?? [],
         /** How the main model's last call ended at its output limit (`describeRunOutcome`). */
         outputLimit,
         /** After the turn: the trace session's totals take in the sub-agents' calls (see `reconcileTraceTotals`). */
@@ -1100,6 +1521,27 @@ export function firstTurnTitle(
 }
 
 /**
+ * Stores a turn's messages at the end of the transcript (the message store gives them their places) and names a
+ * conversation from its first turn, unless it was named in the meantime. Returns the transcript as the turn read it
+ * followed by its own messages as stored, and the place of the last one.
+ */
+export async function storeTurnMessages(
+    db: Pick<DatabaseProvider, 'appendAgentConversationMessages' | 'setAgentConversationTitleIf'>,
+    conversation: IAgentConversationWithMessages,
+    turnMessages: IAgentConversationMessage[],
+    title: { userText: string; attachments?: ReadonlyArray<{ name: string }> },
+): Promise<{ messages: IAgentConversationMessage[]; lastIndex: number }> {
+    const conversationId = String(conversation._id);
+    const stored = await db.appendAgentConversationMessages(conversationId, turnMessages);
+    const named = firstTurnTitle(conversation, conversation.messages.length + turnMessages.length, title.userText, title.attachments);
+    if (named !== undefined && named !== conversation.title) {
+        await db.setAgentConversationTitleIf(conversationId, named, conversation.title ?? null);
+    }
+    const messages = [...conversation.messages, ...stored];
+    return { messages, lastIndex: stored.length > 0 ? stored[stored.length - 1].seq : messages.length - 1 };
+}
+
+/**
  * The session stop reason of a turn. A pause that could be opened is
  * `requires_action`; one that could not (state too large to keep) has nothing to
  * wait on, so the session is not left "waiting".
@@ -1138,7 +1580,8 @@ export function toAgentChatResponse(input: {
     agentName: string;
     version: number | null;
     content: string;
-    messages: IAgentConversation['messages'];
+    /** The transcript ending with this turn (its stored messages carry their ids). */
+    messages: IAgentConversationMessage[];
     reasoning?: string;
     outcome?: { stopReason: AgentStopReason | 'budget_reached'; stopDetail?: string };
     usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number; cachedInputTokens?: number; reasoningTokens?: number };
@@ -1158,7 +1601,14 @@ export function toAgentChatResponse(input: {
         : `msg_${Date.now().toString(36)}`;
     const reasoningId = `rs_${Date.now().toString(36)}`;
     const stopped = outcome && outcome.stopReason !== 'completed' ? outcome : undefined;
-    const outputFiles = answerIndex >= 0 ? toClientOutputFiles(input.conversationId, input.messages[answerIndex]?.attachments) : [];
+    // The files the answer produced and the canvases it wrote (`type: "canvas"`)
+    const outputFiles = answerIndex >= 0 ? toClientAnswerOutputs(input.conversationId, input.messages[answerIndex]) : [];
+    const annotations = [
+        ...(outputFiles.length > 0 ? toFileAnnotations(outputFiles) : []),
+        ...citationAnnotationsOf(answerIndex >= 0 ? input.messages[answerIndex] : undefined),
+    ];
+    // The sources an agent in `retrieved` citation mode lists: not annotations (they have no place in the text).
+    const retrievedSources = retrievedSourcesWireOf(answerIndex >= 0 ? input.messages[answerIndex] : undefined);
 
     return {
         id: responseId,
@@ -1169,7 +1619,7 @@ export function toAgentChatResponse(input: {
             ...(reasoning
                 ? [{ id: reasoningId, type: 'reasoning' as const, summary: [{ type: 'summary_text' as const, text: reasoning }] }]
                 : []),
-            { id: msgId, type: 'message', role: 'assistant', content: [{ type: 'output_text', text: input.content, ...(outputFiles.length > 0 ? { annotations: toFileAnnotations(outputFiles) } : {}) }] },
+            { id: msgId, type: 'message', role: 'assistant', content: [{ type: 'output_text', text: input.content, ...(annotations.length > 0 ? { annotations } : {}) }] },
         ],
         status: requiresAction ? 'requires_action' : stopped ? (stopped.stopReason === 'error' ? 'failed' : 'incomplete') : 'completed',
         ...(requiresAction
@@ -1200,6 +1650,7 @@ export function toAgentChatResponse(input: {
         ...(input.outputParsed !== undefined ? { output_parsed: input.outputParsed } : {}),
         ...(input.outputError ? { output_error: input.outputError } : {}),
         ...(outputFiles.length > 0 ? { output_files: outputFiles } : {}),
+        ...(retrievedSources.length > 0 ? { retrieved_sources: retrievedSources } : {}),
         ...(input.warnings && input.warnings.size > 0 ? { warnings: [...input.warnings] } : {}),
         _conversation_messages: input.messages,
     };
@@ -1269,6 +1720,8 @@ async function runAgentChatTurn(
     const reminderMeta = request.reminder
         ? { origin: 'reminder' as const, reminder: { runId: request.reminder.runId, message: request.reminder.message, setAt: request.reminder.setAt } }
         : undefined;
+    // A turn that answers only background sub-agent results: screens show a note of them, not a message of the person's.
+    const backgroundOrigin = backgroundResultOrigin(request.roomInputs);
 
     // 1. Load agent config (use published version for API/SDK calls)
     const db = await getDatabase();
@@ -1296,10 +1749,13 @@ async function runAgentChatTurn(
         agent = foundAgent;
         config = foundAgent.config;
     }
-    assertOwnedAgentReachable(agent, request.runtimeContext);
+    // An inline sub-agent's background run of this agent reaches it as its parent's turn did (sealed with the run).
+    assertOwnedAgentReachable(agent, inlineSubagentReachContext(agent.key, request.inlineSubagent, request.runtimeContext));
+    // A background run of an inline sub-agent runs the config pinned when its parent delegated, not the agent itself.
+    config = applyInlineSubagentTarget(config, request.inlineSubagent);
 
-    // 2. Load conversation
-    let conversation = await db.findAgentConversationById(conversationId);
+    // 2. Load conversation (and its transcript, from the message store)
+    let conversation = await findConversationWithMessages(db, conversationId);
     // findAgentConversationById resolves purely by _id — it has no projectId
     // parameter — so without this check, any caller who can produce another
     // project's conversationId (a previous_response_id / A2A contextId / any
@@ -1363,9 +1819,19 @@ async function runAgentChatTurn(
         ...(request.runId ? { runId: request.runId } : {}),
         userMessage: () => rewriteLedger.resolve(userMessage),
         trigger: request.reminder ? 'reminder' : 'message',
-        ...(reminderMeta ? { userMessageData: reminderMeta } : {}),
+        // Read when the event is written (after a dropped pause changed the transcript): where step 6 stores the
+        // message, and in a room who wrote it - so a client that follows the turn shows it, named, before it ends.
+        userMessageData: () => ({
+            ...(reminderMeta ?? {}),
+            ...(backgroundOrigin ?? {}),
+            messageIndex: (conversation?.messages ?? []).length,
+            ...(roomTurnAuthor(conversation, request) ?? {}),
+        }),
         ...(modelChoice ? { model: modelChoice } : {}),
+        storeReasoning: agentShowsReasoning(config),
         superseded: () => request.cancellationCell?.abandoned === true,
+        // Background sub-agents whose group ended while this turn ran report once it is over.
+        afterSettled: backgroundGroupsAfterTurn(resolveBackgroundSubagentsConfig(config.backgroundSubagents), { tenantDbName, tenantId, projectId }, conversationId),
     });
     scope.events = turnEvents;
     noteRoutingRun({ conversationId, turnId: turnEvents.turnId });
@@ -1374,15 +1840,21 @@ async function runAgentChatTurn(
         conversation = await cancelPendingForNewMessage(db, conversation, turnEvents.emit);
         await endRunsOfDroppedPause(db, { tenantId, projectId, conversationId });
     }
+    // A message no guardrail can rewrite is final now: the others in the conversation see it (and the agent working) at
+    // once rather than when the model starts answering.
+    if (!mayRewriteUserTurn(config)) turnEvents.begin();
     // Text deltas ride the caller's own stream callback: a caller that did not
-    // ask for text must not switch the model call into streaming mode.
-    const onTextChunk = request.onTextChunk
+    // ask for text must not switch the model call into streaming mode. A room
+    // is the exception: its people follow every turn in it (one a channel, a
+    // trigger or its inbox started too), so its answer streams to the session
+    // log even when the caller does not take the text.
+    const onTextChunk = request.onTextChunk || conversation.scopeKind
         ? (text: string) => {
             turnEvents.onText(text);
             request.onTextChunk?.(text);
         }
         : undefined;
-    // Same for the thinking: live to the caller and to a session follower, never stored as an event.
+    // Same for the thinking: live to the caller and to a session follower.
     const onReasoningChunk = request.onReasoningChunk
         ? (text: string) => {
             turnEvents.onReasoning(text);
@@ -1419,25 +1891,23 @@ async function runAgentChatTurn(
             ? { stopReason: 'cancelled' as const, stopDetail: CALLER_ABORT_DETAIL }
             : undefined;
 
-        const updatedMessages: IAgentConversation['messages'] = [
-            ...(conversation.messages || []),
+        const externalTurn: IAgentConversationMessage[] = [
             { role: 'user', content: turn.userMessage, timestamp: turn.sentAt },
             { role: 'assistant', content: turn.content, ...(externalOutcome ?? {}), timestamp: new Date() },
         ];
+        let updatedMessages: IAgentConversationMessage[] = [...conversation.messages, ...externalTurn];
+        let lastIndex = updatedMessages.length - 1;
         // §12.12: a deadline/cancel decision made about this turn while the
         // external HTTP call was in flight must not be overwritten by a late
         // write once it finally returns.
         const externalSuperseded = isCancellationCellTripped(request.cancellationCell);
         if (!externalSuperseded) {
-            await db.updateAgentConversation(conversationId, {
-                messages: updatedMessages,
-                title: firstTurnTitle(conversation, updatedMessages.length, turn.userMessage),
-            });
+            ({ messages: updatedMessages, lastIndex } = await storeTurnMessages(db, conversation, externalTurn, { userText: turn.userMessage }));
         }
         await turnEvents.finish({
             stopReason: toSessionStopReason(turn.cancelled || externalSuperseded ? 'cancelled' : 'completed'),
             content: turn.content,
-            messageIndex: updatedMessages.length - 1,
+            messageIndex: lastIndex,
             userMessage: turn.userMessage,
             ...(externalOutcome?.stopDetail ? { detail: externalOutcome.stopDetail } : {}),
         });
@@ -1473,8 +1943,7 @@ async function runAgentChatTurn(
             source: 'agent',
             onTextChunk,
         });
-        const flowMessages: IAgentConversation['messages'] = [
-            ...(conversation.messages || []),
+        const flowTurnMessages: IAgentConversationMessage[] = [
             { role: 'user', content: flowTurn.userMessage, timestamp: flowTurn.sentAt },
             {
                 role: 'assistant',
@@ -1484,17 +1953,16 @@ async function runAgentChatTurn(
                 timestamp: new Date(),
             },
         ];
+        let flowMessages: IAgentConversationMessage[] = [...conversation.messages, ...flowTurnMessages];
+        let flowLastIndex = flowMessages.length - 1;
         const flowSuperseded = isCancellationCellTripped(request.cancellationCell);
         if (!flowSuperseded) {
-            await db.updateAgentConversation(conversationId, {
-                messages: flowMessages,
-                title: firstTurnTitle(conversation, flowMessages.length, flowTurn.userMessage),
-            });
+            ({ messages: flowMessages, lastIndex: flowLastIndex } = await storeTurnMessages(db, conversation, flowTurnMessages, { userText: flowTurn.userMessage }));
         }
         await turnEvents.finish({
             stopReason: toSessionStopReason(flowSuperseded ? 'cancelled' : 'completed'),
             content: flowTurn.content,
-            messageIndex: flowMessages.length - 1,
+            messageIndex: flowLastIndex,
             userMessage: flowTurn.userMessage,
         });
 
@@ -1508,8 +1976,32 @@ async function runAgentChatTurn(
         });
     }
 
+    // Durable runs: the turn checkpoints itself so another node can continue it (runCheckpoint.ts).
+    // What it records about the user turn is filled in once that turn is built (below).
+    let checkpointTurn: (state: { messages?: unknown[] }) => CheckpointTurn = () => ({ kind: 'chat' });
+    const checkpointer = request.durable && request.runId
+        ? createRunCheckpointer({
+            db,
+            runId: request.runId,
+            tenantId,
+            conversationId,
+            generation: request.durable.generation,
+            deadlineAt: request.cancellationCell?.deadlineAt ?? Date.now() + getConfig().agent.backgroundMaxDurationMs,
+            intervalMs: getConfig().agent.checkpointIntervalMs,
+            turn: (state) => checkpointTurn(state),
+            onFenced: () => {
+                if (request.cancellationCell) request.cancellationCell.cancelled = true;
+            },
+            leaseHolds: () => runLeaseHolds(request.cancellationCell),
+        })
+        : undefined;
+    if (checkpointer && request.cancellationCell) request.cancellationCell.checkpointer = checkpointer;
+
+    // The sources this turn's tools can hand to the model (an agent with `config.citations` on).
+    const citationRegistry = citationRegistryFor(config, conversation.messages);
+
     // 3. Model, prompt, guardrails and tools — see `buildLocalAgentRun`.
-    const { sdkAgent, model, cleanupTasks, warnings, hitl, costEstimator, tappedUsd, routedModel, outputLimit, collectOutputs, reconcileTrace, failTrace, noteSdkEvent, identity, hitlLog } = await buildLocalAgentRun({
+    const { sdkAgent, model, cleanupTasks, warnings, hitl, costEstimator, tappedUsd, routedModel, answeredBy, coworkRanOn, outputLimit, collectOutputs, reconcileTrace, failTrace, noteSdkEvent, identity, hitlLog, notePausedActions } = await buildLocalAgentRun({
         db,
         tenantDbName,
         tenantId,
@@ -1522,6 +2014,7 @@ async function runAgentChatTurn(
         source: 'agent',
         route: 'agent.chat',
         userId: request.userId,
+        ...(citationRegistry?.labels ? { citations: true } : {}),
         ...(request.accountableUserId ? { accountableUserId: request.accountableUserId } : {}),
         version: resolvedVersion,
         conversation,
@@ -1529,7 +2022,9 @@ async function runAgentChatTurn(
         threadId: conversationId,
         onMessageRewrite: (rewrite) => rewriteLedger.record(rewrite),
         unattended: request.unattended,
+        ...(checkpointer ? { checkpointer } : {}),
         ...(request.answersClientTools ? { answersClientTools: true } : {}),
+        ...(request.embedded ? { embedded: request.embedded } : {}),
         ...(spend ? { spend } : {}),
         ...(modelChoice ? { modelChoice } : {}),
         ...(request.requestReasoning ? { requestReasoning: request.requestReasoning } : {}),
@@ -1544,6 +2039,11 @@ async function runAgentChatTurn(
             ...(request.usePublished !== undefined ? { usePublished: request.usePublished } : {}),
             ...(request.reminder ? { wake: request.reminder } : {}),
             startsTainted: request.externalContent === true,
+        },
+        // Each canvas write is logged as it lands (`agent.canvas`): a portal following the session sees it.
+        canvas: {
+            ...(request.runId ? { runId: request.runId } : {}),
+            onChange: (change) => turnEvents.emitInTurn('agent.canvas', { ...change }),
         },
     });
 
@@ -1563,6 +2063,32 @@ async function runAgentChatTurn(
         attachments: await earlierAttachments({ db, conversation, config, model }),
     });
     const userTurnIndex = inputState.messages.length - 1;
+    // What the stored user message carries besides its words: the same in the checkpoint as at the end of the turn, so a
+    // turn recovered from the checkpoint stores the room messages it answers (else they are answered again) and who wrote them.
+    const roomInputIds = (request.roomInputs ?? []).map(roomInputId).filter((id): id is string => id !== undefined);
+    const userMessageMeta = mergeMessageMetadata(
+        reminderMeta,
+        backgroundOrigin,
+        roomInputIds.length > 0 ? { roomInputIds } : undefined,
+        roomTurnAuthor(conversation, request),
+    );
+    // The user turn the transcript gets, read the way the end of the turn reads it.
+    checkpointTurn = (state) => ({
+        kind: 'chat',
+        userTurnIndex,
+        userMessage: {
+            role: 'user',
+            content: persistedUserTurn({
+                result: { messages: (state.messages ?? []) as Array<{ role?: string; content?: unknown }> },
+                index: userTurnIndex,
+                fallback: userMessage,
+                ledger: rewriteLedger,
+            }),
+            ...(attached.attachments.length > 0 ? { attachments: attached.attachments } : {}),
+            ...(userMessageMeta ? { metadata: userMessageMeta } : {}),
+            timestamp: now,
+        },
+    });
     // Tool calls the carried state already holds belong to earlier turns.
     const priorExecutionIds = new Set(
         (carried?.toolHistory ?? [])
@@ -1570,28 +2096,48 @@ async function runAgentChatTurn(
             .filter((id): id is string => typeof id === 'string'),
     );
 
+    // Steered messages a turn took in but did not store go back to the room inbox (see `release`).
+    let steeringTap: RoomSteeringTap | undefined;
     try {
         // 5. Invoke
         const flow = createTurnFlowTracker({ targets: subagentTargets(activeSubagentEntries(config)) });
         const flowSink = createTurnFlowSink({ tracker: flow, turnEvents, agentKey });
         const cancellationBridge = bridgeCancellationCell(request.cancellationCell, request.signal);
         const streamed = captureStreamedText(onTextChunk);
+        // A cited answer streams without its `[3]` markers (the stored text has none either).
+        const citationFilter = citationRegistry?.labels && streamed.onTextChunk ? createCitationStreamFilter(streamed.onTextChunk) : undefined;
+        const streamedText = citationFilter ? citationFilter.push : streamed.onTextChunk;
         const reasoningTap = createReasoningTap(onReasoningChunk, agentKey, agentShowsReasoning(config));
+        // Room steering: messages written into this session while the turn works are taken in between steps.
+        const steering = roomSteeringTap({
+            db,
+            tenantId,
+            conversation,
+            claimId: request.runId ?? `turn_${randomUUID()}`,
+            config,
+            onTaken: (items) => {
+                for (const item of items) turnEvents.emitInTurn('user.message', { message_id: item.id, content: item.content, injected: true, inputId: item.id, from: item.from });
+            },
+        });
+        steeringTap = steering;
         const liveInvokeConfig = {
             onEvent: (event: AgentSdkEvent) => {
                 reasoningTap.onEvent(event);
                 noteSdkEvent(event);
                 flowSink(event);
             },
-            ...liveStreamOptions(agentMayStreamAnswer(config) ? streamed.onTextChunk : undefined, reasoningTap, agentKey),
+            ...steering.invokeOptions,
+            ...liveStreamOptions(agentMayStreamAnswer(config) ? streamedText : undefined, reasoningTap, agentKey),
             ...(cancellationBridge.signal ? { cancellationToken: cancellationBridge.signal } : {}),
             ...(request.cancellationCell?.deadlineAt !== undefined
                 ? { timeoutMs: Math.max(0, request.cancellationCell.deadlineAt - Date.now()) }
                 : {}),
             ...sessionBudgetInvokeOptions(budgetPlan),
+            ...(checkpointer ? { onStateChange: checkpointer.onStateChange } : {}),
         };
 
-        const settled: AgentSdkInvokeResult | null = await runWithTurnSignal(cancellationBridge.signal, () => sdkAgent.invoke(inputState, liveInvokeConfig))
+        const invokeTurn = () => runWithTurnSignal(cancellationBridge.signal, () => sdkAgent.invoke(inputState, liveInvokeConfig));
+        const settled: AgentSdkInvokeResult | null = await (citationRegistry ? runWithCitations(citationRegistry, invokeTurn) : invokeTurn())
             .catch((error: unknown) => {
                 // The caller aborted and the in-flight model call threw for
                 // it: an aborted turn resolves with what it had streamed.
@@ -1599,6 +2145,7 @@ async function runAgentChatTurn(
                 throw annotateAgentRunError(error, { modelKey: model.key, providerKey: model.providerKey });
             })
             .finally(() => cancellationBridge.stop());
+        citationFilter?.flush();
 
         if (!settled) {
             // No result means no final state and no `result.messages` to read a
@@ -1606,8 +2153,8 @@ async function runAgentChatTurn(
             // persisted (the conversation keeps its previous state, as for a
             // superseded turn). The caller gets the text it already streamed.
             const outcome = { stopReason: 'cancelled' as const, stopDetail: CALLER_ABORT_DETAIL };
-            const partialMessages: IAgentConversation['messages'] = [
-                ...(conversation.messages || []),
+            const partialMessages: IAgentConversationMessage[] = [
+                ...conversation.messages,
                 { role: 'user', content: rewriteLedger.resolve(userMessage), ...(reminderMeta ? { metadata: reminderMeta } : {}), timestamp: now },
                 { role: 'assistant', content: streamed.text(), ...outcome, timestamp: new Date() },
             ];
@@ -1669,12 +2216,17 @@ async function runAgentChatTurn(
             ? settleSessionBudget(budgetPlan, turnCostUsd, isSessionBudgetBreach(budgetPlan, turnOutcome), turnOutcome.stopReason)
             : undefined;
         let outcome = budgetAwareOutcome(turnOutcome, budget);
+        // The answer without its markers, and the sources it cites. (`output.pre` already ran inside the agent, so the
+        // text the markers are read from is the one that is stored.)
+        const cited = citeAnswer(outcome.content, citationRegistry);
+        const answerText = cited?.text ?? outcome.content;
         const outputParsed = result.output;
         const outputError = result.outputError ? describeStructuredOutputError(result.outputError) : undefined;
         const flowRecord = turnFlowRecord(flow, () => compactedToolResults(inputState.messages, result.state?.messages as AgentSdkMessage[] | undefined));
         // The same per-call detail a dashboard session stores, so a conversation
         // started over the API shows its tool calls when it is opened there.
-        const steps = extractPlaygroundSteps(result, priorExecutionIds, hitlLog);
+        const steps = extractPlaygroundSteps(result, priorExecutionIds, hitlLog, flow, coworkRanOn);
+        const producedBy = answeredBy();
 
         // §12.12: the deadline (sync ceiling, §5) or an async cancel flag
         // (background mode, §7 step 6) may have already decided this turn's
@@ -1710,25 +2262,31 @@ async function runAgentChatTurn(
                 warnings.add(PAUSE_UNAVAILABLE_WARNING);
                 outcome = pauseUnavailableOutcome(outcome);
                 await failTrace(PAUSE_UNAVAILABLE_WARNING);
+            } else {
+                await notePausedActions(pause.actions);
             }
         }
 
-        // 6. Update conversation with new messages — the REWRITTEN user turn,
-        // and the title cut from the same string.
-        const updatedMessages: IAgentConversation['messages'] = [
-            ...(conversation.messages || []),
+        // 6. Store the turn's messages — the REWRITTEN user turn, and the title
+        // cut from the same string.
+        const turnMessages: IAgentConversationMessage[] = [
             {
                 role: 'user',
                 content: persistedUserMessage,
                 ...(attached.attachments.length > 0 ? { attachments: attached.attachments } : {}),
-                ...(reminderMeta ? { metadata: reminderMeta } : {}),
+                ...(userMessageMeta ? { metadata: userMessageMeta } : {}),
                 timestamp: now,
             },
+            // Messages the turn took in while it worked, in the order it took them.
+            ...steering.transcriptMessages(result.state?.messages as unknown[] | undefined),
             {
                 role: 'assistant',
-                content: outcome.content,
+                content: answerText,
+                ...citationFieldsOf(cited),
                 ...(assistantReasoning ? { reasoning: assistantReasoning } : {}),
                 ...(steps.length > 0 ? { steps } : {}),
+                // The words before its calls streamed as the agent wrote them: a reload may show them where the live view did.
+                ...(steps.length > 0 && agentMayStreamAnswer(config) ? { textStreamed: true as const } : {}),
                 ...(outputFiles.attachments.length > 0 ? { attachments: outputFiles.attachments } : {}),
                 ...(outcome.stopReason !== 'completed'
                     ? { stopReason: outcome.stopReason, ...(outcome.stopDetail ? { stopDetail: outcome.stopDetail } : {}) }
@@ -1740,15 +2298,20 @@ async function runAgentChatTurn(
                 ...(outputParsed !== undefined ? { output: outputParsed } : {}),
                 ...(outputError ? { outputError } : {}),
                 ...answeredWithMetadata(model.key, Boolean(modelChoice), routedModel()),
+                ...(producedBy ? { producedBy } : {}),
                 timestamp: new Date(),
             },
         ];
 
+        if (request.durable) stampRunTurn(turnMessages[turnMessages.length - 1], request.durable.turnKey);
+        let updatedMessages: IAgentConversationMessage[] = [...conversation.messages, ...turnMessages];
+        let lastIndex = updatedMessages.length - 1;
         if (!supersededByDeadlineOrCancel) {
-            await db.updateAgentConversation(conversationId, {
-                messages: updatedMessages,
-                title: firstTurnTitle(conversation, updatedMessages.length, persistedUserMessage, attached.attachments),
-            });
+            ({ messages: updatedMessages, lastIndex } = await storeTurnMessages(db, conversation, turnMessages, {
+                userText: persistedUserMessage,
+                attachments: attached.attachments,
+            }));
+            steering.keep();
             // The turn's cost joins the session total; added, not set, so a turn
             // that overlaps this one cannot erase it (see `addSessionTurnSpend`).
             await addSessionTurnSpend({ db, conversationId, plan: spendAccount, spentUsd: budget?.turnCostUsd ?? turnCostUsd ?? 0 });
@@ -1761,6 +2324,19 @@ async function runAgentChatTurn(
                 messageCount: updatedMessages.length,
                 ...(pause ? { pausedSnapshot: pause.snapshot } : {}),
             });
+            // People who wrote into the room from a channel get this answer there too. A turn waiting for an approval
+            // has no answer yet: the turn that continues it delivers, to the messages this one stored.
+            if (!pause) {
+                deliverRoomTurnSoon(db, {
+                    tenantDbName,
+                    tenantId,
+                    conversation,
+                    text: outcome.content,
+                    items: [...(request.roomInputs ?? []), ...steering.taken],
+                    originBindingKey: request.originBindingKey ?? null,
+                    runId: request.runId ?? null,
+                });
+            }
         }
 
         logger.info(supersededByDeadlineOrCancel ? 'Agent chat completed but superseded (not persisted)' : 'Agent chat completed', {
@@ -1771,15 +2347,17 @@ async function runAgentChatTurn(
             ...(outcome.stopReason !== 'completed' ? { stopReason: outcome.stopReason, stopDetail: outcome.stopDetail } : {}),
         });
 
-        for (const event of outputFileEvents(conversationId, outputFiles.attachments)) turnEvents.emitInTurn('agent.output_file', event);
+        for (const event of outputFileEvents(conversationId, outputFiles.attachments, steps)) turnEvents.emitInTurn('agent.output_file', event);
         for (const action of pause?.actions ?? []) turnEvents.emitInTurn('action.required', actionRequiredEventData(action));
         await turnEvents.finish({
             // A turn the deadline or an async cancel already decided was not
             // persisted; the log says what the caller was told.
             stopReason: supersededByDeadlineOrCancel ? 'cancelled' : sessionStopReason(outcome.stopReason, pause, budget),
             ...(pause ? { pendingActionIds: pause.actions.map((action) => String(action._id)) } : {}),
-            content: outcome.content,
-            messageIndex: updatedMessages.length - 1,
+            content: answerText,
+            ...(cited?.citations.length ? { citations: cited.citations, citationMarks: cited.citationMarks } : {}),
+            ...(cited?.retrievedSources?.length ? { retrievedSources: cited.retrievedSources } : {}),
+            messageIndex: lastIndex,
             userMessage: persistedUserMessage,
             ...(usage ? { usage: { ...usage } } : {}),
             ...(outcome.stopDetail ? { detail: outcome.stopDetail } : {}),
@@ -1791,7 +2369,7 @@ async function runAgentChatTurn(
             priorMessageCount: conversation.messages?.length ?? 0,
             agentName: agent.name,
             version: resolvedVersion,
-            content: outcome.content,
+            content: answerText,
             messages: updatedMessages,
             reasoning: assistantReasoning,
             outcome: budget?.reached ? { stopReason: 'budget_reached', stopDetail: outcome.stopDetail } : outcome,
@@ -1802,6 +2380,7 @@ async function runAgentChatTurn(
             ...(pause ? { pendingActions: pause.actions.map(toPublicPendingAction) } : {}),
         });
     } finally {
+        await steeringTap?.release();
         await recordSessionTurnSpend({ db, conversationId, plan: spendAccount, tappedUsd: tappedUsd() });
         await runBoundToolCleanup(cleanupTasks, { agentKey, mode: 'chat' });
     }

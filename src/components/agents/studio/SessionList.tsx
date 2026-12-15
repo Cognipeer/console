@@ -65,6 +65,8 @@ import type { AnswerBlockedReason } from '../session/pendingActions';
 import { waitingFor } from '../session/sessionActivityUi';
 import type { SessionOwnerView } from '../session/sessionTypes';
 import { reminderRowHint } from './reminderUi';
+import { apiPost } from '@/lib/api/client';
+import { httpErrorOr } from '@/lib/api/queries/agents';
 import classes from './SessionList.module.css';
 
 
@@ -196,6 +198,8 @@ export interface SessionListItem {
      * refuses to open it.
      */
     restricted?: boolean;
+    /** With `restricted`: it holds content from its owner's own device, which only the owner opens. */
+    restrictedDevice?: boolean;
 }
 
 const SOURCE_LABELS: Record<string, { label: string; color: string }> = {
@@ -210,6 +214,8 @@ const SOURCE_LABELS: Record<string, { label: string; color: string }> = {
     portal: { label: 'Portal', color: 'pink' },
     slack: { label: 'Slack', color: 'grape' },
     teams: { label: 'Teams', color: 'cyan' },
+    // A session shared by scope (`config.session`): a personal, workspace, trigger or keyed room.
+    room: { label: 'Room', color: 'dark' },
 };
 
 export function sessionSourceLabel(source: string | undefined): string {
@@ -219,10 +225,12 @@ export function sessionSourceLabel(source: string | undefined): string {
 /**
  * Only a console session can be continued from the UI — the rest are real
  * traffic. Sessions recorded before sources existed have none; they keep the
- * old behaviour (continuable) rather than suddenly locking.
+ * old behaviour (continuable) rather than suddenly locking. A session room
+ * (`room`) is shared on purpose: who may write in it is its own rule, which
+ * the server applies.
  */
 export function isContinuableSession(source: string | undefined): boolean {
-    return source === undefined || source === 'console';
+    return source === undefined || source === 'console' || source === 'room';
 }
 
 /** The source a stored session carries (`metadata.source`); undefined for one recorded before sources existed. */
@@ -324,13 +332,11 @@ export default function SessionList({
     const stopRun = async (ownerAgentId: string, runId: string) => {
         setStopping(runId);
         try {
-            const res = await fetch(`/api/agents/${ownerAgentId}/runs/${runId}/cancel`, { method: 'POST' });
-            const data = await res.json().catch(() => ({}));
-            if (!res.ok) throw new Error(typeof data.error === 'string' ? data.error : `HTTP ${res.status}`);
+            await apiPost(`/api/agents/${ownerAgentId}/runs/${runId}/cancel`);
             notifications.show({ color: 'teal', message: tr('runStopRequested') });
             onRunStopped?.();
         } catch (error) {
-            notifications.show({ color: 'red', message: `${tr('runStopFailed')}: ${error instanceof Error ? error.message : String(error)}` });
+            notifications.show({ color: 'red', message: `${tr('runStopFailed')}: ${httpErrorOr(error)}` });
         } finally {
             setStopping(null);
         }
@@ -589,7 +595,7 @@ export default function SessionList({
                             <Group gap={6} wrap="nowrap" miw={showAgent ? WIDE_NAME_MIN_WIDTH : undefined}>
                                 <UnstyledButton onClick={(event) => { event.stopPropagation(); onOpen(session._id); }} className={classes.nameButton}>
                                     {session.restricted ? (
-                                        <Tooltip label={ts('restrictedTooltip')} withArrow multiline w={320}>
+                                        <Tooltip label={ts(session.restrictedDevice ? 'restrictedDeviceTooltip' : 'restrictedTooltip')} withArrow multiline w={320}>
                                             <Group gap={4} wrap="nowrap" data-testid="session-restricted">
                                                 <IconLock size={12} />
                                                 <Text size="sm" fw={500} c="dimmed" lineClamp={1}>{ts('restrictedTitle')}</Text>

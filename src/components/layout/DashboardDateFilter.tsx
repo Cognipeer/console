@@ -12,6 +12,7 @@ import {
   parseLocalDate,
   type DashboardDateFilterState,
   type DashboardDatePeriod,
+  type DashboardDefaultPeriod,
 } from '@/lib/utils/dashboardDateFilter';
 
 interface DashboardDateFilterProps {
@@ -32,8 +33,9 @@ const periodOptions: Array<{ value: DashboardDatePeriod; label: string }> = [
  * Initializes from ?period/&from/&to, writes changes back with
  * router.replace (shareable links, filter survives drill-down navigation)
  * and follows external URL changes (back/forward, links from other pages).
+ * `defaultPeriod` is what the page shows when the URL names no period.
  */
-export function useDashboardDateFilterState(): [
+export function useDashboardDateFilterState(defaultPeriod: DashboardDefaultPeriod = 'total'): [
   DashboardDateFilterState,
   (next: DashboardDateFilterState) => void,
 ] {
@@ -41,28 +43,29 @@ export function useDashboardDateFilterState(): [
   const pathname = usePathname()!;
   const searchParams = useSearchParams()!;
   const [filter, setFilter] = useState<DashboardDateFilterState>(() =>
-    dashboardDateFilterFromSearchParams(new URLSearchParams(searchParams.toString())));
+    dashboardDateFilterFromSearchParams(new URLSearchParams(searchParams.toString()), defaultPeriod));
 
   const update = useCallback(
     (next: DashboardDateFilterState) => {
       setFilter(next);
       const params = new URLSearchParams(searchParams.toString());
-      applyDashboardDateFilterToSearchParams(next, params);
+      applyDashboardDateFilterToSearchParams(next, params, defaultPeriod);
       const qs = params.toString();
       router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false });
     },
-    [router, pathname, searchParams],
+    [router, pathname, searchParams, defaultPeriod],
   );
 
   useEffect(() => {
     const parsed = dashboardDateFilterFromSearchParams(
       new URLSearchParams(searchParams.toString()),
+      defaultPeriod,
     );
     // Keep object identity stable unless the URL actually changed the filter,
     // so effects keyed on the filter don't refetch after our own replace().
     setFilter((prev) =>
       dashboardDateFilterKey(prev) === dashboardDateFilterKey(parsed) ? prev : parsed);
-  }, [searchParams]);
+  }, [searchParams, defaultPeriod]);
 
   return [filter, update];
 }

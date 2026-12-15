@@ -45,6 +45,12 @@ vi.mock('@/lib/services/pii', () => ({
   updatePiiPolicy: vi.fn(),
 }));
 
+vi.mock('@/lib/services/pii/scanLog', () => ({
+  listPiiScanLogs: vi.fn(),
+  logPiiDetokenize: vi.fn(),
+  logPiiScan: vi.fn(),
+}));
+
 vi.mock('@/lib/services/projects/projectContext', () => {
   class ProjectContextError extends Error {
     status: number;
@@ -77,6 +83,7 @@ import {
   scanWithPolicy,
   updatePiiPolicy,
 } from '@/lib/services/pii';
+import { listPiiScanLogs, logPiiDetokenize, logPiiScan } from '@/lib/services/pii/scanLog';
 import { getDatabase } from '@/lib/database';
 import { createMockDb } from '../helpers/db.mock';
 import { createFastifyApiTestApp, parseJsonBody } from '../helpers/fastify-api';
@@ -160,9 +167,11 @@ beforeEach(() => {
     hasBlocking: false,
     action: 'detect',
     languages: ['global'],
+    policyId: 'p-1',
     policyKey: 'default-pii-scan',
     policyName: 'Default PII Scan',
   });
+  (listPiiScanLogs as ReturnType<typeof vi.fn>).mockResolvedValue([]);
 });
 
 describe('GET /api/pii/categories', () => {
@@ -288,7 +297,10 @@ describe('POST /api/pii/detect', () => {
       payload: { text: 'a@b.com', locale: 'tr' },
     });
     expect(res.statusCode).toBe(200);
-    expect(detectPii).toHaveBeenCalled();
+    // No engine in the request: the route names the default, Cognipeer.
+    expect(detectPii).toHaveBeenCalledWith(expect.objectContaining({ engine: 'cognipeer' }));
+    // A draft test run (no stored policy) is not logged.
+    expect(logPiiScan).not.toHaveBeenCalled();
   });
 
   it('forwards an unsaved detection (the test panel\'s draft threshold)', async () => {
@@ -383,6 +395,23 @@ describe('POST /api/pii/detokenize', () => {
     expect(detokenizePii).toHaveBeenCalled();
     const body = parseJsonBody<{ outputText: string }>(res.body);
     expect(body.outputText).toBe('a@b.com');
+    // Logged without the text or the vault: their sizes only.
+    expect(logPiiDetokenize).toHaveBeenCalledWith(
+      { tenantDbName: 'tenant_acme', tenantId: 'tenant-1', source: 'dashboard' },
+      { inputLength: 9, vaultSize: 1 },
+      expect.any(Number),
+    );
+  });
+
+  it('logs nothing for a refused call', async () => {
+    const app = await createFastifyApiTestApp(piiApiPlugin);
+    await app.inject({
+      method: 'POST',
+      url: '/api/pii/detokenize',
+      headers: { ...HEADERS, 'content-type': 'application/json' },
+      payload: { text: '[EMAIL_1]', vault: [] },
+    });
+    expect(logPiiDetokenize).not.toHaveBeenCalled();
   });
 });
 
@@ -422,5 +451,66 @@ describe('POST /api/pii/scan', () => {
       policyKey: 'default-pii-scan',
       text: 'a@b.com',
     }));
+    expect(logPiiScan).toHaveBeenCalledWith(
+      { tenantDbName: 'tenant_acme', tenantId: 'tenant-1', projectId: 'proj-1', source: 'dashboard' },
+      'scan',
+      expect.objectContaining({ policyId: 'p-1', policyKey: 'default-pii-scan' }),
+      expect.any(Number),
+    );
+  });
+
+  it('logs nothing when the policy is not found', async () => {
+    (scanWithPolicy as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error('PII policy with key "x" not found'));
+    const app = await createFastifyApiTestApp(piiApiPlugin);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/pii/scan',
+      headers: { ...HEADERS, 'content-type': 'application/json' },
+      payload: { policy_key: 'x', text: 'a@b.com' },
+    });
+    expect(res.statusCode).toBe(404);
+    expect(logPiiScan).not.toHaveBeenCalled();
+  });
+});
+
+describe('GET /api/pii/policies/:id/scans', () => {
+  it('lists the policy\'s logged calls with clamped paging', async () => {
+    (getPiiPolicy as ReturnType<typeof vi.fn>).mockResolvedValue(MOCK_POLICY);
+    (listPiiScanLogs as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: 's-1', policyId: 'p-1', operation: 'redact', action: 'redact', inputLength: 40, findingCount: 2, categories: { email: 2 }, hasBlocking: false, source: 'api' },
+    ]);
+    const app = await createFastifyApiTestApp(piiApiPlugin);
+    const res = await app.inject({
+      method: 'GET',
+      url: '/api/pii/policies/p-1/scans?limit=1000&skip=20&from=2026-12-01&to=2026-12-09',
+      headers: HEADERS,
+    });
+    expect(res.statusCode).toBe(200);
+    const body = parseJsonBody<{ scans: Array<{ id: string }>; limit: number; skip: number }>(res.body);
+    expect(body.scans.map((s) => s.id)).toEqual(['s-1']);
+    expect(body.limit).toBe(200);
+    expect(body.skip).toBe(20);
+    expect(listPiiScanLogs).toHaveBeenCalledWith('tenant_acme', 'p-1', {
+      limit: 200,
+      skip: 20,
+      from: new Date('2026-12-01T00:00:00.000Z'),
+      to: expect.any(Date),
+    });
+  });
+
+  it('answers 404 for another project\'s policy and reads no log', async () => {
+    (getPiiPolicy as ReturnType<typeof vi.fn>).mockResolvedValue({ ...MOCK_POLICY, projectId: 'proj-other' });
+    const app = await createFastifyApiTestApp(piiApiPlugin);
+    const res = await app.inject({ method: 'GET', url: '/api/pii/policies/p-1/scans', headers: HEADERS });
+    expect(res.statusCode).toBe(404);
+    expect(listPiiScanLogs).not.toHaveBeenCalled();
+  });
+
+  it('refuses an unreadable date', async () => {
+    (getPiiPolicy as ReturnType<typeof vi.fn>).mockResolvedValue(MOCK_POLICY);
+    const app = await createFastifyApiTestApp(piiApiPlugin);
+    const res = await app.inject({ method: 'GET', url: '/api/pii/policies/p-1/scans?from=not-a-date', headers: HEADERS });
+    expect(res.statusCode).toBe(400);
+    expect(listPiiScanLogs).not.toHaveBeenCalled();
   });
 });

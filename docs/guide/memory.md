@@ -188,3 +188,21 @@ An agent's **Memory** section picks one store from this module. The agent reads 
 - **tenant** - shared by every agent that uses the store. Pick it when several agents should share memory.
 
 **Agents saved with several stores:** agents could briefly mount several stores. They now use only the first one, with its access and scope; the other stores are no longer read or written, and their facts stay in this module. Those agents keep the project-wide `workspace` namespace they wrote to. Saving the agent from its Memory section stores the first store as its only one.
+
+## Searching past conversations
+
+An agent's **Memory** section also has **Conversation history**. Turned on, the agent gets a `conversation_search` tool: it looks up what was said before, in the person's own words and with the date it was said. It reads the conversations themselves, so it needs no memory store.
+
+**Where it searches** is your choice, and the agent is not told which:
+
+- **All of the person's conversations with this agent** (the default). Only the person's own private conversations count: the ones they started in Studio or a portal, and their direct messages to the agent in Slack or Teams (when the channel matches people to users). In a room, a Slack or Teams channel or group, or an API, A2A or trigger session, the agent searches that conversation only, so nobody reads another person's history through it.
+- **This conversation only.** Useful for long conversations whose early turns were summarised away.
+
+**Show recent conversations** (with the first option) starts every turn with the titles and dates of the person's latest other conversations with the agent, so it knows what was talked about lately without searching. A conversation that used restricted knowledge or files from the person's device is not named there.
+
+How it matches:
+
+- Words, not meaning: the agent gives a few key words, and each matches inside longer words (`fatura` finds `faturası`), whatever their case.
+- Only what the person and the agent wrote is searched, not tool results. The latest messages of the current conversation are left out, as the agent has them already.
+- A passage from a conversation that used knowledge base documents not open to everyone, or files from the person's device, marks the current conversation the same way.
+- A deleted conversation, or messages removed by data retention, are no longer found.

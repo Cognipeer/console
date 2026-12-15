@@ -5,6 +5,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   assignableRoles,
+  checkAttributeChange,
   canActOnPerson,
   canAdministerPeople,
   canSeeTokensOf,
@@ -303,9 +304,9 @@ describe('what the viewer is offered', () => {
     expect(reasonOf(actions.revokeTokens)).toBe('higher_privileges');
   });
 
-  it('a directory account: nothing to edit, nothing to delete, but a role, a status and groups', () => {
+  it('a directory account: no name or email to edit, nothing to delete, but a role, a status, groups and the attributes the directory does not fill', () => {
     const actions = computeAllowedActions(ADMIN, T_LDAP);
-    expect(reasonOf(actions.editProfile)).toBe('directory_managed');
+    expect(actions.editProfile.allowed).toBe(true);
     expect(reasonOf(actions.delete)).toBe('directory_managed');
     expect(actions.changeRole.allowed).toBe(true);
     expect(actions.disable.allowed).toBe(true);
@@ -315,7 +316,7 @@ describe('what the viewer is offered', () => {
   it('a directory account whose connection syncs roles: the role is the directory\'s, the rest stays', () => {
     const actions = computeAllowedActions(ADMIN, T_LDAP_SYNCED);
     expect(reasonOf(actions.changeRole)).toBe('directory_managed');
-    expect(reasonOf(actions.editProfile)).toBe('directory_managed');
+    expect(actions.editProfile.allowed).toBe(true);
     expect(actions.editPermissions.allowed).toBe(true);
     expect(actions.disable.allowed).toBe(true);
     expect(actions.manageGroups.allowed).toBe(true);
@@ -351,9 +352,42 @@ describe('what the viewer is offered', () => {
         expect(actions.editPermissions.allowed, `${who.role} permissions ${to.id}`).toBe(checkPermissionsEdit(who, to).ok);
         expect(actions.disable.allowed, `${who.role} disable ${to.id}`).toBe(checkStatusChange(who, to).ok);
         expect(actions.changeRole.allowed, `${who.role} role ${to.id}`).toBe(assignableRoles(who, to).length > 0);
-        expect(actions.editProfile.allowed, `${who.role} profile ${to.id}`).toBe(checkProfileChange(who, to, ['name']).ok);
+        // (the profile can be opened while the name, the email or an attribute the directory does not fill can be changed)
+        const profileOpen = checkProfileChange(who, to, ['name']).ok || checkAttributeChange(who, to, ['department', 'costCenter']).ok;
+        expect(actions.editProfile.allowed, `${who.role} profile ${to.id}`).toBe(profileOpen);
       }
     }
+  });
+});
+
+describe('department and cost centre', () => {
+  const reasonOf = (a: { allowed: boolean; reason?: string }) => (a.allowed ? 'ok' : a.reason);
+  const T_LDAP_DEPT = target({ id: 'ldap-3', role: 'user', authProvider: 'ldap', lockedAttributes: ['department'] });
+  const T_LDAP_BOTH = target({ id: 'ldap-4', role: 'user', authProvider: 'oidc', lockedAttributes: ['department', 'costCenter'] });
+
+  it('a local account and a directory account the connection does not map are editable', () => {
+    expect(checkAttributeChange(ADMIN, T_USER, ['department', 'costCenter']).ok).toBe(true);
+    expect(checkAttributeChange(ADMIN, T_LDAP, ['department', 'costCenter']).ok).toBe(true);
+  });
+
+  it('a mapped attribute is the directory\'s (409 directory_managed); the other one stays editable', () => {
+    expect(checkAttributeChange(ADMIN, T_LDAP_DEPT, ['department'])).toMatchObject({ ok: false, status: 409, code: 'directory_managed' });
+    expect(checkAttributeChange(ADMIN, T_LDAP_DEPT, ['costCenter']).ok).toBe(true);
+    expect(computeAllowedActions(ADMIN, T_LDAP_DEPT).editProfile.allowed).toBe(true);
+  });
+
+  it('the profile cannot be opened when everything in it is the directory\'s', () => {
+    expect(reasonOf(computeAllowedActions(ADMIN, T_LDAP_BOTH).editProfile)).toBe('directory_managed');
+  });
+
+  it('keeps the base rule: nobody edits upward, and only admins edit at all', () => {
+    expect(code(checkAttributeChange(ADMIN, T_OWNER, ['department']))).toBe('higher_privileges');
+    expect(code(checkAttributeChange(USER, T_USER, ['department']))).toBe('forbidden');
+  });
+
+  it('an external account takes its profile from the host application', () => {
+    const external = target({ id: 'ext-1', role: 'user', kind: 'external', canLogin: false });
+    expect(code(checkAttributeChange(ADMIN, external, ['costCenter']))).toBe('external_user');
   });
 });
 

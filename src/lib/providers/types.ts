@@ -70,6 +70,12 @@ export interface ProviderContext<TCredentials = Record<string, unknown>, TSettin
   providerKey: string;
   credentials: TCredentials;
   settings: TSettings;
+  /**
+   * The connection is the operator's own (the backend of a platform storage provider), not one an organization typed in.
+   * Set by `managedStorage` only, never from a stored record or a request. The vector drivers read it: the operator may
+   * place such a backend inside the deployment's network.
+   */
+  operatorConnection?: boolean;
   metadata?: Record<string, unknown>;
   logger?: {
     debug: (...args: unknown[]) => void;

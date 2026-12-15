@@ -10,9 +10,6 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
 
 const hoisted = vi.hoisted(() => ({
   getDatabase: vi.fn(),
@@ -53,7 +50,8 @@ import { z } from 'zod';
 import { createTool } from '@cognipeer/agent-sdk';
 import { getDatabase } from '@/lib/database';
 import type { IAgentConfig, IAgentConversation, IAgentPendingAction } from '@/lib/database';
-import { SQLiteProvider } from '@/lib/database/sqlite.provider';
+import type { SQLiteProvider } from '@/lib/database/sqlite.provider';
+import { openTestDatabase, type TestDatabase } from '@/__tests__/helpers/testDatabase';
 import { reloadConfig } from '@/lib/core/config';
 import { executeAgentChatLocal, executePlaygroundChatLocal } from '@/lib/services/agents/agentService';
 import { classifyAgentRunError } from '@/lib/services/agents/agentErrors';
@@ -70,8 +68,17 @@ import { truncateSessionAfterMessage } from '@/lib/services/agents/sessionTrunca
 import { parsePausedState } from '@/lib/services/agents/agentPendingActions';
 import { decodeStoredState, encodeStoredState } from '@/lib/services/agents/agentTurnState';
 import { queueAgentRun } from '../helpers/agent-runs';
+import { readConversation } from '../helpers/conversationMessages';
 import { decryptObject } from '@/lib/utils/crypto';
 import type { AgentRuntimeContext } from '@/lib/services/runtimeContext';
+import type { IAgentConversationState } from '@/lib/database/provider.interface';
+
+/** A stored state as `saveAgentConversationState` takes it: without the fields the store owns (MongoDB refuses them in $set). */
+function writableState(stored: IAgentConversationState): Omit<IAgentConversationState, '_id' | 'createdAt' | 'updatedAt'> {
+  const { _id, createdAt, updatedAt, ...rest } = stored;
+  void _id; void createdAt; void updatedAt;
+  return rest;
+}
 
 const DB_NAME = 'tenant_hitl';
 const PROJECT_ID = 'proj-1';
@@ -104,18 +111,22 @@ class ScriptedModel {
 }
 
 let db: SQLiteProvider;
-let tmpDir: string;
+let testDb: TestDatabase<SQLiteProvider>;
 let tenantId: string;
 let executed: Array<{ tool: string; args: Record<string, unknown> }>;
+/** Runs inside `sandbox_exec` while the call executes (a test reads the session the way a reload in that moment does). */
+let duringExec: (() => Promise<void>) | undefined;
 
 function buildTools() {
   executed = [];
+  duringExec = undefined;
   const exec = createTool({
     name: 'sandbox_exec',
     description: 'Run a command',
     schema: z.object({ command: z.string() }),
     func: async (args: { command: string }) => {
       executed.push({ tool: 'sandbox_exec', args });
+      await duringExec?.();
       return { exitCode: 0, stdout: `ran ${args.command}` };
     },
   });
@@ -160,7 +171,6 @@ async function newConversation(metadata?: Record<string, unknown>): Promise<IAge
     projectId: PROJECT_ID,
     agentKey: AGENT_KEY,
     title: 'New conversation',
-    messages: [],
     ...(metadata ? { metadata } : {}),
     createdBy: OWNER,
   });
@@ -233,7 +243,7 @@ function extractAnswer(response: { output?: Array<{ type: string; content?: Arra
 }
 
 async function storedConversation(id: string) {
-  return (await db.findAgentConversationById(id))!;
+  return readConversation(db, id);
 }
 
 async function events(conversationId: string) {
@@ -242,9 +252,8 @@ async function events(conversationId: string) {
 
 beforeEach(async () => {
   vi.clearAllMocks();
-  tmpDir = mkdtempSync(path.join(tmpdir(), 'agent-hitl-'));
-  db = new SQLiteProvider(tmpDir, 'test_main');
-  await db.connect();
+  testDb = await openTestDatabase<SQLiteProvider>();
+  db = testDb.db;
   hoisted.getDatabase.mockResolvedValue(db);
   hoisted.db.current = db;
   (getDatabase as unknown as ReturnType<typeof vi.fn>).mockResolvedValue(db);
@@ -271,8 +280,7 @@ afterEach(async () => {
   delete process.env.AGENT_BACKGROUND_MAX_DURATION_MS;
   delete process.env.AGENT_RUN_HEARTBEAT_INTERVAL_MS;
   reloadConfig();
-  await db.disconnect();
-  rmSync(tmpDir, { recursive: true, force: true });
+  await testDb.close();
 });
 
 describe('a tool that needs approval pauses the turn', () => {
@@ -607,6 +615,8 @@ describe('unattended callers', () => {
     expect(String(reopened._id)).toBe(actionId);
     expect(reopened.resolvedBy ?? null).toBeNull();
     expect(reopened.resolution ?? null).toBeNull();
+    // ...and the session waits on it again
+    expect((await storedConversation(id)).pendingActionIds).toEqual([actionId]);
 
     scriptModel(() => ({ role: 'assistant', content: 'done' }));
     expect((await resolve(id, actionId, { decision: 'allow' })).kind).toBe('resumed');
@@ -722,6 +732,35 @@ describe('resolving an approval', () => {
     expect(executed.map((e) => e.args.command)).toEqual(['first', 'second']);
   });
 
+  it.each(['sync', 'background'] as const)(
+    'approving with "don\'t ask again": while the approved call runs, the session waits on nobody (%s)',
+    async (mode) => {
+      await createAgent({ humanInTheLoop: HITL_ON });
+      scriptModel(oneToolScript('ls'));
+      const id = String((await newConversation())._id);
+      const paused = await chat(id, 'go');
+      const actionId = paused.required_action!.actions[0].id;
+      expect((await storedConversation(id)).pendingActionIds).toEqual([actionId]);
+      let during: IAgentConversation | undefined;
+      duringExec = async () => { during = await storedConversation(id); };
+      if (mode === 'background') {
+        // the worker runs the continuation (here: before the queueing returns)
+        hoisted.publish.mockImplementation(async (_queue: unknown, jobName: unknown, payload: unknown) => {
+          if (jobName === 'resume') await runAgentJobLocal({ runId: (payload as { runId: string }).runId, tenantId, tenantDbName: DB_NAME });
+        });
+      }
+
+      const outcome = await resolve(id, actionId, { decision: 'allow', rememberForSession: true }, ownerActor, mode);
+      expect(outcome.kind).toBe(mode === 'sync' ? 'resumed' : 'queued');
+      expect(executed.map((e) => e.args.command)).toEqual(['ls']);
+      // A reload while the approved call runs: the turn is running, the approval is not asked again, and it is remembered.
+      expect(during).toMatchObject({ runtimeStatus: 'running', pendingActionIds: [] });
+      expect(during?.metadata?.hitlAllowedTools).toEqual(['sandbox_exec']);
+      expect(await db.findAgentPendingActionById(actionId)).toMatchObject({ status: 'resolved', resolution: { decision: 'allow', rememberForSession: true } });
+      expect(await storedConversation(id)).toMatchObject({ runtimeStatus: 'idle', pendingActionIds: [] });
+    },
+  );
+
   it('refuses an answer for an action that is already answered (409) or unknown (404)', async () => {
     await createAgent({ humanInTheLoop: HITL_ON });
     scriptModel(oneToolScript('ls'));
@@ -793,6 +832,30 @@ describe('(d) a question to the user', () => {
     expect(String(toolMessage?.content)).toContain('answered');
     expect(String(toolMessage?.content)).toContain('prod');
     if (outcome.kind === 'resumed') expect(outcome.result.content).toContain('deploying to');
+  });
+
+  it('while the answered turn carries on, the session waits on nobody (a reload does not show the question again)', async () => {
+    await createAgent({ humanInTheLoop: HITL_ON });
+    let id = '';
+    let during: IAgentConversation | undefined;
+    scriptModel((call, messages) => {
+      if (call === 0) return askScript(call, messages);
+      // The model call of the continuation: read the session the way a reload in this moment does.
+      return (async () => {
+        during = await storedConversation(id);
+        return askScript(call, messages);
+      })() as unknown as Reply;
+    });
+    id = String((await newConversation())._id);
+
+    const paused = await chat(id, 'deploy');
+    const actionId = paused.required_action!.actions[0].id;
+    expect((await storedConversation(id)).pendingActionIds).toEqual([actionId]);
+
+    const outcome = await resolve(id, actionId, { answers: { 'Which environment?': 'prod' } });
+    expect(outcome.kind).toBe('resumed');
+    expect(during?.pendingActionIds ?? []).toEqual([]);
+    expect(await storedConversation(id)).toMatchObject({ runtimeStatus: 'idle', pendingActionIds: [] });
   });
 
   it('skipping (cancelled) still lets the turn continue', async () => {
@@ -880,7 +943,7 @@ describe('(e) several requests', () => {
       id: 'sdk-second', toolCallId: 'c2', toolName: 'sandbox_exec', args: { command: 'two' }, status: 'pending',
       requestedAt: new Date().toISOString(),
     });
-    await db.saveAgentConversationState({ ...stored, pausedSnapshot: encodeStoredState(JSON.stringify(paused)) });
+    await db.saveAgentConversationState({ ...writableState(stored), pausedSnapshot: encodeStoredState(JSON.stringify(paused)) });
     const [secondAction] = await db.createAgentPendingActions([{
       tenantId, projectId: PROJECT_ID, agentKey: AGENT_KEY, conversationId: id, kind: 'tool_approval',
       sdkId: 'sdk-second', toolCallId: 'c2', toolName: 'sandbox_exec', args: { command: 'two' },
@@ -899,6 +962,76 @@ describe('(e) several requests', () => {
     const two = await resolve(id, String(secondAction._id), { decision: 'allow' });
     expect(two.kind).toBe('resumed');
     expect(executed.map((e) => e.args.command).sort()).toEqual(['one', 'two']);
+  });
+
+  it('two answers of one pause at once: the later one does not erase what the continuation paused on next', async () => {
+    await createAgent({ humanInTheLoop: HITL_ON });
+    scriptModel((call) => call === 0
+      ? { role: 'assistant', content: '', tool_calls: [toolCall('c1', 'sandbox_exec', { command: 'one' }), toolCall('c2', 'sandbox_exec', { command: 'two' })] }
+      : call === 1
+        ? { role: 'assistant', content: '', tool_calls: [toolCall('c3', 'sandbox_exec', { command: 'three' })] }
+        : { role: 'assistant', content: 'all done' });
+    const id = String((await newConversation())._id);
+    await chat(id, 'do both');
+    const firstAction = (await db.listAgentPendingActions(id, { status: 'pending' }))[0];
+    // A second request in the same pause (as in the test above).
+    const stored = (await db.findAgentConversationState(id))!;
+    const paused = JSON.parse(decodeStoredState(stored.pausedSnapshot!));
+    paused.state.pendingApprovals.push({
+      id: 'sdk-second', toolCallId: 'c2', toolName: 'sandbox_exec', args: { command: 'two' }, status: 'pending',
+      requestedAt: new Date().toISOString(),
+    });
+    await db.saveAgentConversationState({ ...writableState(stored), pausedSnapshot: encodeStoredState(JSON.stringify(paused)) });
+    const [secondAction] = await db.createAgentPendingActions([{
+      tenantId, projectId: PROJECT_ID, agentKey: AGENT_KEY, conversationId: id, kind: 'tool_approval',
+      sdkId: 'sdk-second', toolCallId: 'c2', toolName: 'sandbox_exec', args: { command: 'two' },
+      status: 'pending', requestedAt: new Date(), createdBy: OWNER,
+    }]);
+    await db.updateAgentConversationRuntime(id, { pendingActionIds: [String(firstAction._id), String(secondAction._id)] });
+
+    // The first continuation queued runs at once (a worker does not wait for the publication to return); later ones wait.
+    let ran = false;
+    hoisted.publish.mockImplementation(async (_queue: unknown, jobName: unknown, payload: unknown) => {
+      if (jobName !== 'resume' || ran) return;
+      ran = true;
+      await runAgentJobLocal({ runId: (payload as { runId: string }).runId, tenantId, tenantDbName: DB_NAME });
+    });
+    // Both answers are recorded before either reads what is still open, so both read "nothing". The second read returns
+    // only once the first answer's continuation has run and paused again, on a new request.
+    const list = db.listAgentPendingActions.bind(db);
+    let arrivals = 0;
+    let bothArrived!: () => void;
+    const barrier = new Promise<void>((done) => { bothArrived = done; });
+    let releaseLater!: () => void;
+    const later = new Promise<void>((done) => { releaseLater = done; });
+    const spy = vi.spyOn(db, 'listAgentPendingActions').mockImplementation(async (conversationId, filter) => {
+      if (filter?.status !== 'pending' || arrivals >= 2) return list(conversationId, filter);
+      const order = ++arrivals;
+      if (order === 2) bothArrived();
+      await barrier;
+      const read = await list(conversationId, filter);
+      if (order === 2) await later;
+      return read;
+    });
+
+    const answers = [
+      resolve(id, String(firstAction._id), { decision: 'allow' }, ownerActor, 'background'),
+      resolve(id, String(secondAction._id), { decision: 'allow' }, ownerActor, 'background'),
+    ];
+    // The one not held settles first, once its continuation has paused again.
+    const first = await Promise.race(answers);
+    expect(first.kind).toBe('queued');
+    const [next] = await list(id, { status: 'pending' });
+    expect(next).toMatchObject({ toolCallId: 'c3' });
+    expect(await storedConversation(id)).toMatchObject({ runtimeStatus: 'requires_action', pendingActionIds: [String(next._id)] });
+
+    releaseLater();
+    await Promise.all(answers);
+    spy.mockRestore();
+    expect(executed.map((e) => e.args.command).sort()).toEqual(['one', 'two']);
+    // The later answer's write came from what it read before the continuation ran: refused.
+    expect(await storedConversation(id)).toMatchObject({ runtimeStatus: 'requires_action', pendingActionIds: [String(next._id)] });
+    expect((await list(id, { status: 'pending' })).map((action) => String(action._id))).toEqual([String(next._id)]);
   });
 });
 
@@ -1313,6 +1446,30 @@ describe('timeouts', () => {
     expect((await events(id)).find((e) => e.type === 'session.status_running' && (e.data as { trigger?: string }).trigger === 'timeout')).toBeTruthy();
   });
 
+  it('a continuation that pauses again before its queueing returns keeps the new request open', async () => {
+    await createAgent({ humanInTheLoop: HITL_ON });
+    scriptModel((call) => call === 0
+      ? { role: 'assistant', content: '', tool_calls: [toolCall('c1', 'sandbox_exec', { command: 'ls' })] }
+      : call === 1
+        ? { role: 'assistant', content: '', tool_calls: [toolCall('c2', 'sandbox_exec', { command: 'pwd' })] }
+        : { role: 'assistant', content: 'done' });
+    const id = String((await newConversation())._id);
+    const paused = await chat(id, 'go');
+    const firstId = paused.required_action!.actions[0].id;
+    await expire(firstId);
+    // The worker runs the continuation before the publication returns (it does not wait for it in production either)
+    hoisted.publish.mockImplementation(async (_queue: unknown, jobName: unknown, payload: unknown) => {
+      if (jobName === 'resume') await runAgentJobLocal({ runId: (payload as { runId: string }).runId, tenantId, tenantDbName: DB_NAME });
+    });
+
+    expect(await sweepExpiredPendingActions(db, DB_NAME, new Date())).toMatchObject({ denied: 1, continued: 1 });
+
+    const [second] = await db.listAgentPendingActions(id, { status: 'pending' });
+    expect(second).toBeTruthy();
+    expect(String(second._id)).not.toBe(firstId);
+    expect(await storedConversation(id)).toMatchObject({ runtimeStatus: 'requires_action', pendingActionIds: [String(second._id)] });
+  });
+
   it('timeoutMinutes 0 never expires', async () => {
     await createAgent({ humanInTheLoop: { ...HITL_ON, timeoutMinutes: 0 } });
     scriptModel(oneToolScript('ls'));
@@ -1414,7 +1571,7 @@ describe('background runs', () => {
       const envelope = JSON.parse(decodeStoredState(stored.pausedSnapshot!));
       expect(envelope.turn.variablesInPrompt).toBe(false);
       delete envelope.turn.variablesInPrompt;
-      await db.saveAgentConversationState({ ...stored, pausedSnapshot: encodeStoredState(JSON.stringify(envelope)) });
+      await db.saveAgentConversationState({ ...writableState(stored), pausedSnapshot: encodeStoredState(JSON.stringify(envelope)) });
       expect((await db.getAgentRunById(runId, tenantId, PROJECT_ID))?.externalContent).toBe(true);
 
       const outcome = await resolve(id, actionId, { decision: 'allow' }, ownerActor, 'sync');
@@ -1492,7 +1649,7 @@ describe('background runs', () => {
         const envelope = JSON.parse(decodeStoredState(stored.pausedSnapshot!));
         expect(envelope.turn).toMatchObject({ variablesInPrompt: false, literalVariables: ['team'] });
         delete envelope.turn.literalVariables;
-        await db.saveAgentConversationState({ ...stored, pausedSnapshot: encodeStoredState(JSON.stringify(envelope)) });
+        await db.saveAgentConversationState({ ...writableState(stored), pausedSnapshot: encodeStoredState(JSON.stringify(envelope)) });
         expect((await db.getAgentRunById(runId, tenantId, PROJECT_ID))?.literalVariables).toEqual(['team']);
 
         expect((await resolve(id, actionId, { decision: 'allow' }, ownerActor, 'sync')).kind).toBe('resumed');
@@ -1865,7 +2022,7 @@ describe('a paused run follows its pause', () => {
       const { run, session, types } = await logs(id, runId);
       expect(types.slice(-2)).toEqual(['action.resolved', 'session.status_idle']);
       expect(run.at(-2)?.data).toMatchObject({ actionId, expired: true, cancelled: true, channel: 'timeout' });
-      expect(run.at(-1)?.data).toEqual({ stopReason: 'cancelled' });
+      expect(run.at(-1)?.data).toEqual({ stopReason: 'cancelled', trigger: 'timeout' });
       expect(run.filter((event) => event.type === 'session.status_idle' && (event.data as { stopReason?: string }).stopReason === 'cancelled')).toHaveLength(1);
       expect(run.map((event) => event.seq)).toEqual(session.map((event) => event.seq));
     });

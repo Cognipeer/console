@@ -9,6 +9,7 @@ import type {
   ICrawlResult,
 } from '../provider.interface';
 import type { Constructor, SqliteRow } from './types';
+import { clampSkip } from '../provider/paging';
 import { SQLiteProviderBase, TABLES } from './base';
 
 /** Every crawl_results column except the (potentially large) bodyMarkdown. */
@@ -281,16 +282,51 @@ export function CrawlerMixin<TBase extends Constructor<SQLiteProviderBase>>(Base
       id: string,
       tenantId: string,
       data: Partial<Omit<ICrawlJob, '_id' | 'tenantId' | 'createdAt'>>,
+      guard?: { startedAt?: Date; updatedBefore?: Date },
     ): Promise<ICrawlJob | null> {
       const db = this.getTenantDb();
       const now = this.now();
       const { sets, params } = this.buildCrawlJobSetClause(data, id, now);
       params.tenantId = tenantId;
+      const where = ['id = @id', 'tenantId = @tenantId', "status = 'running'"];
+      if (guard?.startedAt) {
+        where.push('startedAt = @guardStartedAt');
+        params.guardStartedAt = guard.startedAt.toISOString();
+      }
+      if (guard?.updatedBefore) {
+        where.push('updatedAt < @guardUpdatedBefore');
+        params.guardUpdatedBefore = guard.updatedBefore.toISOString();
+      }
       const result = db.prepare(
-        `UPDATE ${TABLES.crawlJobs} SET ${sets.join(', ')} WHERE id = @id AND tenantId = @tenantId AND status = 'running'`,
+        `UPDATE ${TABLES.crawlJobs} SET ${sets.join(', ')} WHERE ${where.join(' AND ')}`,
       ).run(params);
       if (result.changes !== 1) return null;
       return this.findCrawlJobById(id);
+    }
+
+    async touchCrawlJob(id: string, tenantId: string, startedAt: Date): Promise<ICrawlJob | null> {
+      const db = this.getTenantDb();
+      const result = db.prepare(`
+        UPDATE ${TABLES.crawlJobs} SET updatedAt = @updatedAt
+        WHERE id = @id AND tenantId = @tenantId AND status = 'running' AND startedAt = @startedAt
+      `).run({ id, tenantId, startedAt: startedAt.toISOString(), updatedAt: this.now() });
+      if (result.changes !== 1) return null;
+      return this.findCrawlJobById(id);
+    }
+
+    async clearCrawlJobPublishPending(
+      id: string,
+      tenantId: string,
+      token: string,
+      metadata: Record<string, unknown>,
+    ): Promise<boolean> {
+      const db = this.getTenantDb();
+      const result = db.prepare(`
+        UPDATE ${TABLES.crawlJobs} SET metadata = @metadata, updatedAt = @updatedAt
+        WHERE id = @id AND tenantId = @tenantId AND status = 'queued'
+          AND json_extract(metadata, '$.publishPending') = @token
+      `).run({ id, tenantId, token, metadata: this.toJson(metadata), updatedAt: this.now() });
+      return result.changes === 1;
     }
 
     private buildCrawlJobSetClause(
@@ -466,7 +502,7 @@ export function CrawlerMixin<TBase extends Constructor<SQLiteProviderBase>>(Base
       // rowid breaks createdAt ties (same-millisecond inserts) so pages never overlap.
       let sql = `SELECT ${columns} FROM ${TABLES.crawlResults} WHERE ${where} ORDER BY createdAt ASC, rowid ASC`;
       const limit = options?.limit ? Math.min(Math.trunc(options.limit), 5000) : 0;
-      const skip = options?.skip ? Math.max(Math.trunc(options.skip), 0) : 0;
+      const skip = clampSkip(options?.skip);
       // SQLite only takes OFFSET after a LIMIT; -1 means "no limit".
       if (limit > 0 || skip > 0) sql += ` LIMIT ${limit > 0 ? limit : -1}`;
       if (skip > 0) sql += ` OFFSET ${skip}`;
@@ -531,6 +567,12 @@ export function CrawlerMixin<TBase extends Constructor<SQLiteProviderBase>>(Base
         `DELETE FROM ${TABLES.crawlResults} WHERE jobId = @jobId`,
       ).run({ jobId });
       return Number(info.changes) || 0;
+    }
+
+    async deleteCrawlResult(id: string): Promise<boolean> {
+      const db = this.getTenantDb();
+      const info = db.prepare(`DELETE FROM ${TABLES.crawlResults} WHERE id = @id`).run({ id });
+      return Number(info.changes) === 1;
     }
 
     private mapCrawlResult(row: SqliteRow): ICrawlResult {

@@ -138,7 +138,7 @@ describe('createTurnFlowSink: summarization', () => {
   });
 });
 
-describe('delegation steps (CON-8)', () => {
+describe('delegation steps', () => {
   const step = (toolName: string, args: unknown, output: unknown, status = 'success') => extractPlaygroundSteps({
     state: { toolHistory: [{ executionId: 'e1', toolName, args, output, status, tool_call_id: 't1' }], messages: [] },
   } as never)[0];
@@ -198,6 +198,63 @@ describe('the step ids of a stored turn', () => {
   it('still leaves out the calls of earlier turns, by their execution id', () => {
     const steps = stepsOf([entry('ex_old', 'lookup', 'call_0'), entry('ex_new', 'lookup', 'call_1')], new Set(['ex_old']));
     expect(steps.map((s) => s.id)).toEqual(['call_1']);
+  });
+
+  it('keeps when each call began, from the leg\'s own tool events, beside the SDK\'s end time', () => {
+    let clock = Date.parse('2026-11-27T10:00:00.000Z');
+    const flow = createTurnFlowTracker({ now: () => new Date(clock) });
+    flow.noteToolCall({ type: 'tool_call', phase: 'start', name: 'lookup', id: 'call_1' });
+    clock += 2000;
+    flow.noteToolCall({ type: 'tool_call', phase: 'start', name: 'lookup', id: 'call_2' });
+    clock += 1000;
+    // a start seen again (a replayed frame) does not move it; a sub-agent's own call is not the agent's
+    flow.noteToolCall({ type: 'tool_call', phase: 'start', name: 'lookup', id: 'call_1' });
+    flow.noteToolCall({ type: 'tool_call', phase: 'start', name: 'lookup', id: 'call_child', ...child });
+    flow.noteToolCall({ type: 'tool_call', phase: 'success', name: 'lookup', id: 'call_1' });
+    const steps = extractPlaygroundSteps({
+      state: {
+        toolHistory: [
+          entry('ex_1', 'lookup', 'call_1', { timestamp: '2026-11-27T10:00:03.000Z' }),
+          entry('ex_2', 'lookup', 'call_2', { timestamp: '2026-11-27T10:00:04.000Z' }),
+          // refused before it ran: no start
+          entry('ex_3', 'lookup', 'call_3', { status: 'rejected', timestamp: '2026-11-27T10:00:05.000Z' }),
+        ],
+        messages: [],
+      },
+    } as never, undefined, undefined, flow);
+    expect(steps.map((s) => [s.id, s.startedAt, s.timestamp])).toEqual([
+      ['call_1', '2026-11-27T10:00:00.000Z', '2026-11-27T10:00:03.000Z'],
+      ['call_2', '2026-11-27T10:00:02.000Z', '2026-11-27T10:00:04.000Z'],
+      ['call_3', undefined, '2026-11-27T10:00:05.000Z'],
+    ]);
+    expect(flow.callStartedAt('call_child')).toBeUndefined();
+    // without the tracker the steps are as before
+    expect(stepsOf([entry('ex_1', 'lookup', 'call_1')])[0]).not.toHaveProperty('startedAt');
+  });
+
+  it('keeps the order the calls began in when parallel calls end out of order, even at the same instant', () => {
+    // The model wrote a line, then asked for `slow` and `fast` at once; both began at 10:00:01, `fast` ended first, so the
+    // SDK's history lists `fast` before `slow`. The live stream showed the line, then `slow`, then `fast`.
+    const flow = createTurnFlowTracker({ now: () => new Date('2026-11-27T10:00:01.000Z') });
+    flow.noteToolCall({ type: 'tool_call', phase: 'start', name: 'lookup', id: 'slow' });
+    flow.noteToolCall({ type: 'tool_call', phase: 'start', name: 'lookup', id: 'fast' });
+    expect([flow.callStartOrder('slow'), flow.callStartOrder('fast'), flow.callStartOrder('nope')]).toEqual([0, 1, undefined]);
+    const steps = extractPlaygroundSteps({
+      state: {
+        toolHistory: [
+          entry('ex_f', 'lookup', 'fast', { timestamp: '2026-11-27T10:00:02.000Z' }),
+          // refused before it ran (no start): it keeps its place
+          entry('ex_r', 'lookup', 'refused', { status: 'rejected', timestamp: '2026-11-27T10:00:03.000Z' }),
+          entry('ex_s', 'lookup', 'slow', { timestamp: '2026-11-27T10:00:05.000Z' }),
+        ],
+        messages: [{ role: 'assistant', content: 'Let me look both up.', tool_calls: [{ id: 'slow' }, { id: 'fast' }] }],
+      },
+    } as never, undefined, undefined, flow);
+    expect(steps.map((s) => [s.id, s.narration ?? null, s.startedAt, s.timestamp])).toEqual([
+      ['slow', 'Let me look both up.', '2026-11-27T10:00:01.000Z', '2026-11-27T10:00:05.000Z'],
+      ['refused', null, undefined, '2026-11-27T10:00:03.000Z'],
+      ['fast', null, '2026-11-27T10:00:01.000Z', '2026-11-27T10:00:02.000Z'],
+    ]);
   });
 
   it('lets the plan, the sub-agent group and the pass of the turn find the step they follow', () => {

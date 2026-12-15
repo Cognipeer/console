@@ -177,15 +177,13 @@ describe('unsupported and local drivers', () => {
     expect(createRuntime).not.toHaveBeenCalled();
   });
 
-  it('a connection string whose hosts cannot be read at all is not dialled (ok:null)', async () => {
+  it('a connection string whose hosts cannot be read at all is refused, not dialled', async () => {
     const createRuntime = vi.fn();
     for (const uri of ['mongodb+srv://h1.example.net,h2.example.net/db', 'mongodb+srv://h1.example.net:27017/db', 'mongodb://', 'mongodb://%2Ftmp%2Fmongodb-27017.sock/db']) {
-      const result = await testProviderConnection(
+      await expect(testProviderConnection(
         base({ type: 'vector', driver: 'mongodb', credentials: { uri } }),
         { createRuntime: createRuntime as never },
-      );
-      expect(result.ok, uri).toBeNull();
-      expect(result.message, uri).toMatch(/cannot be checked/);
+      ), uri).rejects.toMatchObject({ field: 'uri' });
     }
     expect(createRuntime).not.toHaveBeenCalled();
   });

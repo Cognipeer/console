@@ -51,6 +51,7 @@ vi.mock('@/lib/services/users/userAuthState', async (importOriginal) => ({
 
 import DashboardRouteLayout from '@/app/dashboard/layout';
 import ProjectLayout from '@/app/dashboard/projects/[projectId]/layout';
+import { recentErrorsOwnerOf } from '@/lib/support/recentErrorsOwner';
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -83,6 +84,22 @@ describe('dashboard layout', () => {
   });
 });
 
+describe('dashboard layout (whose recent failed requests)', () => {
+  // The layout returns the dashboard's element; its props are what the page is given.
+  const propsOf = async () => ((await DashboardRouteLayout({ children: null })) as unknown as { props: Record<string, unknown> }).props;
+
+  it('hands the page a digest of the workspace and the account, never the email', async () => {
+    h.db.findUserById.mockResolvedValue({ _id: 'u1', role: 'admin', status: 'active' });
+    const props = await propsOf();
+    expect(props.recentErrorsOwner).toBe(recentErrorsOwnerOf('t1', 'u1'));
+    expect(props.recentErrorsOwner).toMatch(/^[0-9a-f]{64}$/);
+
+    h.headerValues['x-user-id'] = 'u2';
+    expect((await propsOf()).recentErrorsOwner).toBe(recentErrorsOwnerOf('t1', 'u2'));
+    expect((await propsOf()).recentErrorsOwner).not.toBe(props.recentErrorsOwner);
+  });
+});
+
 describe('dashboard layout (which projects count)', () => {
   const asMember = () => {
     h.headerValues['x-user-role'] = 'user';
@@ -94,6 +111,15 @@ describe('dashboard layout (which projects count)', () => {
   it('sends a member with no project of any kind to /no-project', async () => {
     asMember();
     h.db.findUserById.mockResolvedValue({ _id: 'u1', role: 'user', status: 'active', projectIds: [] });
+    await expect(DashboardRouteLayout({ children: null })).rejects.toThrow('REDIRECT:/no-project');
+  });
+
+  it('lets a member with no project in when an admin granted them a service for the whole workspace', async () => {
+    asMember();
+    h.db.findUserById.mockResolvedValue({ _id: 'u1', role: 'user', status: 'active', projectIds: [], servicePermissions: { governance: 'read' } });
+    await expect(DashboardRouteLayout({ children: null })).resolves.toBeTruthy();
+    // A grant of "none" is no grant.
+    h.db.findUserById.mockResolvedValue({ _id: 'u1', role: 'user', status: 'active', projectIds: [], servicePermissions: { governance: 'none' } });
     await expect(DashboardRouteLayout({ children: null })).rejects.toThrow('REDIRECT:/no-project');
   });
 

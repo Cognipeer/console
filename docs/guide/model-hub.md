@@ -13,7 +13,7 @@ The landing page summarises everything deployed in the active project: total end
 What to look for on this screen:
 
 - **Total models / LLM / Embedding / Multimodal** counters reflect the active project only. Switch projects from the header pill (top right) to see another scope.
-- The **status badge** in the table is a hardcoded "Active" indicator — models do not carry a status field. When a request names a model key the runtime can't resolve, it throws and the call surfaces as an HTTP 500 from `/v1/chat/completions`.
+- The **status badge** in the table is a hardcoded "Active" indicator — models do not carry a status field. A request that names a model key the project does not have is answered with HTTP 404 and the code `model_not_found`.
 - **Calls, Avg latency, Spend, Pricing** are sourced from the rolling tracing window. The default is "Total" but the date-range picker above the table narrows the report.
 - **Browse providers** jumps to the provider list (described below). **Create Model** opens the provider catalog and then the deployment dialog, both described in [Deploy a model](#deploy-a-model).
 
@@ -107,15 +107,24 @@ Clicking a row from the overview opens the model's detail screen. This is the su
 
 ![Model detail page](/screenshots/model-hub/04-model-detail.png)
 
+The buttons at the top work from every tab:
+
+- **Endpoint** copies the address clients call for this kind of model. A rerank model has none: it is called through a [reranker](/guide/reranker).
+- **Test** opens the Playground. It is shown only where the model has one.
+- **Edit settings** opens the Settings tab.
+- The `⋯` menu has **Edit all settings** (every field in one form), the documentation, a refresh, and the delete action.
+
 The page is organised in tabs:
 
-- **Overview** (shown above) — performance over the chosen window, a ready-to-paste `curl` against the local runtime, recent requests, and the static metadata panel on the right (pricing, settings, status, timestamps).
-- **Playground** — a chat sandbox bound to this model. The system prompt and runtime settings come from the model definition, so the playground exactly mirrors what production traffic experiences.
-- **Configure** — read-only access to the underlying definition with edit-in-place affordances for the fields that don't require a redeploy (description, key, status, pricing).
+- **Overview** (shown above) — performance over the chosen window (the page opens on the last 24 hours; **7d**, **30d** and **All** show more, and the Logs tab follows the same window), recent requests, where the model is used, and a **Configuration** card. Each row of that card shows the current value of one group of settings and opens that group in the Settings tab.
+- **Playground** — try the model with the settings it is saved with. Shown for LLM, embedding, speech-to-text, text-to-speech, OCR, image generation and decision models.
+- **Routing** — shown only for a Dynamic LLM: its rules and targets, and the recent routing decisions.
+- **Replicas** — other deployments of the same model. Requests are split between them by weight, and a deployment that is down or rate-limited is skipped. Shown for LLM models, except a Dynamic LLM and models on personal devices.
+- **Settings** — every setting of the model in sections, each with its own **Edit**. See [Editing a model](#editing-a-model).
 - **Logs** — request-level entries with prompts, completions, token usage, and tool calls. Streams from the same store as [Agent Tracing](/guide/tracing). Each entry is `success`, `error`, or `cancelled`. **Cancelled** is a streamed call whose client disconnected before the answer finished — a user pressing stop, a closed tab, a request timing out on the caller's side. It is deliberately neither of the other two: it does not count towards the error rate, because nothing failed on our side or the provider's, and it does not count as a success, because the answer was never delivered. The output tokens generated up to that point are still recorded and billed — the provider charges for them — but when the provider never reported a count (it rides on the terminal chunk the client did not wait for) the figure is estimated from the streamed text and the log entry is marked `output_tokens_estimated`.
-- **Usage** — aggregated cost and call counts grouped by token, API token, and time bucket.
+- **API** — the model key with a copy button, the endpoint address, and ready-to-paste snippets. An LLM has a switch between the **OpenAI** and **Anthropic Messages** dialects; an embedding model has cURL, TypeScript and Python snippets; the other kinds show the endpoint address.
 
-The `Endpoint` panel exposes the canonical `curl` snippet:
+For an LLM, the cURL snippet of the API tab comes down to:
 
 ```bash
 curl -X POST http://localhost:3000/api/client/v1/chat/completions \
@@ -131,18 +140,41 @@ curl -X POST http://localhost:3000/api/client/v1/chat/completions \
 
 ## Editing a model
 
-Use the `…` menu on a row or **Configure → Edit** inside the detail page to reach the edit screen. The fields mirror the create dialog but apply changes in-place — no need to delete and recreate.
+Open the model and choose the **Settings** tab (or **Edit settings** at the top). The settings are grouped in sections; the list on the left jumps to one.
 
-![Edit model](/screenshots/model-hub/05-model-edit.png)
+![Settings tab of a model](/screenshots/model-hub/06-model-settings.png)
 
-Common edits:
+To change something, choose **Edit** on its section, change the fields and save. Only that section is changed.
 
-- **Pricing** — when the upstream provider updates rates, edit here so spend reports stay accurate.
-- **Status** — flip to `inactive` to immediately stop accepting traffic for a model without removing the definition (useful during incident response).
-- **Settings** — adjust `temperature`, `maxTokens`, and provider-specific runtime defaults. These apply when clients don't override them in the request body.
-- **Guardrails** — bind input and/or output guardrail keys defined in the [Guardrails](/guide/guardrails) module.
+| Section | What you change there | Shown for |
+|---|---|---|
+| **General** | Name, key, description | every model |
+| **Provider & model** | The provider and the model ID sent to it | every model |
+| **Limits & capabilities** | What the model accepts, and how much input and output it handles | every model |
+| **Pricing** | The rates used for spend. Update them when the provider changes its prices, so spend reports stay accurate | every model |
+| **Reasoning** | Reasoning controls | LLM |
+| **Prompt caching** | Explicit caching. It can be edited only where the provider supports it | LLM |
+| **Upstream API** | The OpenAI endpoint Console calls, see [below](#upstream-api-openai-schema-models) | LLM on an OpenAI-schema driver |
+| **Request parameters** | Defaults such as temperature and max tokens, used when the client does not send its own | LLM |
+| **Semantic cache** | Whether similar requests are answered from the cache | LLM |
+| **Guardrails** | The input and output [guardrails](/guide/guardrails) of the model | LLM |
+| **PII protection** | How personal data in requests and answers is handled | LLM |
+| **Danger zone** | Delete the model | every model you can delete |
+
+A Dynamic LLM has **General**, **Routing**, **Guardrails** and **Danger zone**.
+
+To change several sections at once, use **Edit all settings** in the `⋯` menu. It opens every field in one form, like the create form:
+
+![Edit all settings of a model](/screenshots/model-hub/05-model-edit.png)
 
 Changes apply on save. There is no separate publish step.
+
+Some models are read-only here:
+
+- A model **provided by the platform** keeps the platform's settings. You can only remove it from the project.
+- A model that runs on personal devices is managed in **Personal Devices**; the page links to it.
+
+A model has no on/off switch. To stop its traffic, delete it or point the callers at another model.
 
 ### Public alias and canonical model ID
 
@@ -159,15 +191,22 @@ Models served by the `openai`, `azure`, `openai-compatible` and `together` drive
 
 | Value | Endpoint | When to use it |
 | --- | --- | --- |
-| **Chat Completions** (default) | `/chat/completions` | Every OpenAI-compatible server, and any model that does not need anything else. |
+| **Chat Completions** | `/chat/completions` | Every OpenAI-compatible server, and any model that does not need anything else. |
 | **Responses** | `/responses` | Models that are only served on the Responses API, or when you want the upstream's reasoning summaries. The upstream must implement the Responses API. |
+
+A model that has no choice saved follows the default of its provider, and the first option of the select says which API that is:
+
+- **OpenAI** (the `openai` driver, calling OpenAI itself): Responses, except for the models that only Chat Completions serves (the audio and search-preview models).
+- **Azure OpenAI**: Responses when the provider's API version has the Responses route (`2025-03-01-preview` or later, or `v1`) and the deployment is a GPT-4o, GPT-4.1, GPT-5 (or later), o-series or codex model, judged by the model ID (the deployment name). Any other deployment, such as GPT-3.5, GPT-4 0613, a non-OpenAI model or a name that does not say which model it is, stays on Chat Completions, and so does every deployment on an older dated API version.
+- **OpenAI-compatible, Together and every other provider**: Chat Completions, because a self-hosted server may not serve `/responses`. An `openai` provider that points at a base URL other than `api.openai.com` also stays on Chat Completions.
 
 Things to know:
 
-- **It is always your choice.** Console never switches APIs on its own, and it does not look at the model id. A model id that is "Responses-first" still uses Chat Completions until you pick Responses.
+- **A saved choice always wins.** The model ID only narrows the default. Pick Chat Completions to keep a model on `/chat/completions` where Responses is the default, or Responses to use it where the default is Chat Completions (an Azure deployment whose name does not show its model, say).
+- **Responses storage is off on OpenAI.** Requests to OpenAI (the `openai` driver) over the Responses API carry `store: false`, so OpenAI does not keep the response as stored application state that a later request could refer to. Console sends every turn's full input, so it needs none. This is not a zero-retention guarantee: OpenAI's own data retention policies for API requests (abuse monitoring, for example) still apply. A `store` value you set yourself in the model's extra body is kept, and a model that lists `store` among its unsupported parameters sends none. Azure keeps its own default, because Console's Azure client refers back to earlier output items by their IDs.
 - **Clients are not affected.** The gateway endpoints (`/chat/completions`, `/messages`) keep answering in the format the client asked for. A chat-completions client talking to a model whose upstream API is Responses still gets a normal `chat.completion` back, with reasoning text and reasoning-token usage included under the usual rules (see below).
 - **Only these drivers.** Saving `Responses` for an Anthropic, Bedrock or Vertex model is rejected with HTTP 400. Those drivers use their own native APIs.
-- **Stored as** `settings.upstreamApi` (`"responses"`; absent means Chat Completions). Clearing the field in the edit screen removes the key.
+- **Stored as** `settings.upstreamApi` (`"chat"` or `"responses"`; absent means the provider's default). Choosing the default option in the edit screen removes the key.
 - Streaming works over the Responses API too, including reasoning summaries.
 
 ### Reasoning visibility and Claude thinking
@@ -185,7 +224,7 @@ When a client calls `/api/client/v1/chat/completions` with `model: "gpt-4o-mini"
 
 1. Authenticate the API token and resolve the tenant + project.
 2. Look up the **key** `gpt-4o-mini` in the active project's Model Hub.
-3. If the key cannot be resolved to a model definition, the runtime throws and the request returns HTTP 500.
+3. If the project has no model with that key, the request returns HTTP 404 with the code `model_not_found`.
 4. Pull the linked provider configuration, decrypt credentials, and instantiate the provider runtime (see [Providers](/guide/providers)).
 5. Apply input guardrails, forward the request using the model's `modelId`, then apply output guardrails before responding.
 6. Persist tracing and usage records, including the pricing snapshot from the model definition.

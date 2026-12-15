@@ -17,7 +17,7 @@ let tmpDir = '';
 let db: SQLiteProvider;
 
 beforeAll(async () => {
-  tmpDir = mkdtempSync(path.join(tmpdir(), 'cognipeer-platform-records-'));
+  tmpDir = mkdtempSync(path.join(tmpdir(), 'cognipeer-records-'));
   db = new SQLiteProvider(tmpDir, 'platform_records_main');
   await db.connect();
   await db.switchToTenant('platform_records_tenant');

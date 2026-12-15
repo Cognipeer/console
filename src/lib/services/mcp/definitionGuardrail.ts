@@ -18,6 +18,15 @@
  * (`metadata.definitionGuardrail.checked`), so a refresh checks only new and
  * changed definitions. Saving the selection, or a change to the guardrail
  * itself, checks every tool again.
+ *
+ * The `instructions` text an upstream server sends is text from outside that the
+ * model may read as well, and it waits for review like a definition does
+ * (`toolSecurity.ts`): the same guardrail checks the text that waits
+ * (`checkInstructionsWithGuardrail`), once per text (the result is kept with the
+ * text's hash and the guardrail's version, `metadata.definitionGuardrail.instructions`).
+ * What the guardrail finds is added to the findings the reviewer is shown, and a
+ * block (enforce mode) makes the text wait as one the scan flagged: it takes the
+ * admin level to approve it.
  */
 import { randomUUID } from 'node:crypto';
 import type { IMcpTool, McpSourceType } from '@/lib/database';
@@ -31,7 +40,7 @@ import type { HookScope, HookSubject, HookVerdict } from '@/lib/services/guardra
 import { resolveGuardrail, runHook } from '@/lib/services/guardrail/hooks/engine';
 import { createLogger } from '@/lib/core/logger';
 import type { McpDefinitionFinding, McpDefinitionSeverity } from './definitionScan';
-import { isPinnedSource, toolDefinitionHash } from './toolSecurity';
+import { getApprovedInstructions, getInstructionsReview, isPinnedSource, toolDefinitionHash } from './toolSecurity';
 
 const logger = createLogger('mcp-definition-guardrail');
 
@@ -53,12 +62,25 @@ export interface McpDefinitionGuardrailCheck {
   blocked?: boolean;
 }
 
+/** The result of checking the `instructions` text that waits for review. */
+export interface McpInstructionsGuardrailCheck {
+  /** Hash of the text this result was made for (`instructionsHash`). */
+  hash: string;
+  /** The guardrail as it was when this result was made (its last change); another one means checking again. */
+  version: string;
+  findings: McpDefinitionFinding[];
+  /** The guardrail blocked this text (enforce mode). */
+  blocked?: boolean;
+}
+
 export interface McpDefinitionGuardrail {
   guardrailKey: string;
   /** The guardrail as it was when `checked` was made (its last change); another one means checking again. */
   version?: string;
   /** Results of the last check, keyed by the real tool name. */
   checked?: Record<string, McpDefinitionGuardrailCheck>;
+  /** The result for the instructions text that waits for review, if one was checked. */
+  instructions?: McpInstructionsGuardrailCheck;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -89,10 +111,23 @@ export function getDefinitionGuardrail(metadata: Metadata | undefined): McpDefin
       };
     }
   }
+  const stored = raw.instructions;
+  const instructions = isRecord(stored)
+    && typeof stored.hash === 'string'
+    && typeof stored.version === 'string'
+    && Array.isArray(stored.findings)
+    ? {
+      hash: stored.hash,
+      version: stored.version,
+      findings: stored.findings as McpDefinitionFinding[],
+      ...(stored.blocked === true ? { blocked: true } : {}),
+    }
+    : undefined;
   return {
     guardrailKey: raw.guardrailKey,
     ...(typeof raw.version === 'string' ? { version: raw.version } : {}),
     checked,
+    ...(instructions ? { instructions } : {}),
   };
 }
 
@@ -114,6 +149,11 @@ function definitionText(tool: IMcpTool): Record<string, unknown> {
     ...(tool.annotations?.title ? { annotations: { title: tool.annotations.title } } : {}),
     ...(tool.inputSchema ? { inputSchema: tool.inputSchema } : {}),
   };
+}
+
+/** What the model reads of a server's instructions, as the string the guardrail checks. */
+function instructionsText(text: string): Record<string, unknown> {
+  return { instructions: text };
 }
 
 /** `/result/inputSchema/properties/q/description` → `inputSchema.properties.q.description`. */
@@ -147,12 +187,13 @@ function findingsOf(verdict: HookVerdict<HookSubject>): { findings: McpDefinitio
   return { findings, blocked };
 }
 
-async function checkDefinition(
-  tool: IMcpTool,
+/** One text from outside (a definition's strings, the instructions) through the guardrail's text checks. */
+async function checkText(
+  text: Record<string, unknown>,
+  label: string,
   input: { tenantDbName: string; tenantId: string; projectId?: string; serverKey: string; guardrailKey: string },
 ): Promise<{ findings: McpDefinitionFinding[]; blocked: boolean }> {
-  const text = definitionText(tool);
-  const toolName = `${input.serverKey}/${tool.name}`;
+  const toolName = `${input.serverKey}/${label}`;
   const providerRef = `mcp:${input.serverKey}`;
   const scope: HookScope = {
     tenantId: input.tenantId,
@@ -189,6 +230,13 @@ async function checkDefinition(
     findings: findings.sort((a, b) => order[a.severity] - order[b.severity]).slice(0, MAX_FINDINGS_PER_TOOL),
     blocked,
   };
+}
+
+async function checkDefinition(
+  tool: IMcpTool,
+  input: { tenantDbName: string; tenantId: string; projectId?: string; serverKey: string; guardrailKey: string },
+): Promise<{ findings: McpDefinitionFinding[]; blocked: boolean }> {
+  return checkText(definitionText(tool), tool.name, input);
 }
 
 export interface DefinitionGuardrailCheckResult {
@@ -265,6 +313,94 @@ export async function checkToolDefinitionsWithGuardrail(input: {
     guardrailKey: selection.guardrailKey,
     version,
     checked: Object.fromEntries(Object.entries(checked)),
+    // The result for the waiting instructions text is not about a tool: it stays as it was.
+    ...(selection.instructions ? { instructions: selection.instructions } : {}),
   };
   return { metadata, findings, newlyBlocked };
+}
+
+export interface InstructionsGuardrailCheckResult {
+  /** The metadata with the result stored and the waiting text's findings and reason brought up to date (as given when nothing was checked). */
+  metadata: Metadata;
+  /** The guardrail blocks the waiting text (enforce mode): it waits as one the scan flagged. */
+  blocked: boolean;
+  /** The text started to wait as a flagged one because of this check (it did not before). */
+  newlyFlagged: boolean;
+}
+
+/**
+ * Check the `instructions` text that waits for review with the server's definition guardrail, if one is selected. Only
+ * the text that waits is checked (an approved text was reviewed), once: the result is kept with the text's hash and the
+ * guardrail's version, so a refresh that finds the same text again asks nothing, and `all` (the selection was just
+ * saved) checks again. The guardrail's findings are added to the findings the reviewer is shown (earlier ones of the
+ * guardrail are replaced), and a block makes the text wait with reason `scan`, like a text the scan rates high: approving
+ * it takes the admin level. A text the guardrail no longer blocks goes back to the reason it had (`new` or `changed`).
+ * Nothing is checked, and `metadata` is returned as it is, when no guardrail is selected, the source is not reviewed, or
+ * no text waits.
+ */
+export async function checkInstructionsWithGuardrail(input: {
+  tenantDbName: string;
+  tenantId: string;
+  projectId?: string;
+  serverKey: string;
+  sourceType: McpSourceType;
+  metadata: Metadata | undefined;
+  /** Check again even when a result for this text and this guardrail is kept. */
+  all?: boolean;
+}): Promise<InstructionsGuardrailCheckResult> {
+  const unchanged: InstructionsGuardrailCheckResult = { metadata: input.metadata ?? {}, blocked: false, newlyFlagged: false };
+  const pending = getInstructionsReview(input.metadata);
+  const selection = getDefinitionGuardrail(input.metadata);
+  if (!pending || !isPinnedSource(input.sourceType)) return unchanged;
+  if (!selection) {
+    // The guardrail was taken off: what it said about the waiting text goes with it, and the text waits for the reason
+    // the scan and the approved text give.
+    if (!pending.findings.some((finding) => finding.rule.startsWith('guardrail:'))) return unchanged;
+    const scanOnly = pending.findings.filter((finding) => !finding.rule.startsWith('guardrail:'));
+    const reason = scanOnly.some((finding) => finding.severity === 'high')
+      ? 'scan'
+      : getApprovedInstructions(input.metadata) === undefined ? 'new' : 'changed';
+    const metadata: Metadata = { ...(input.metadata ?? {}) };
+    metadata.instructionsReview = {
+      ...(input.metadata?.instructionsReview as Record<string, unknown>),
+      reason,
+      findings: scanOnly,
+    };
+    return { metadata, blocked: false, newlyFlagged: false };
+  }
+
+  const version = await guardrailVersion(input.tenantDbName, selection.guardrailKey, input.projectId);
+  const earlier = selection.instructions;
+  const kept = !input.all && earlier !== undefined && earlier.hash === pending.hash && earlier.version === version
+    ? earlier
+    : undefined;
+  const result: McpInstructionsGuardrailCheck = kept ?? await (async () => {
+    const outcome = await checkText(instructionsText(pending.text), 'instructions', { ...input, guardrailKey: selection.guardrailKey });
+    return {
+      hash: pending.hash,
+      version,
+      findings: outcome.findings,
+      ...(outcome.blocked ? { blocked: true } : {}),
+    };
+  })();
+  const blocked = result.blocked === true;
+
+  const scanFindings = pending.findings.filter((finding) => !finding.rule.startsWith('guardrail:'));
+  const scanHigh = scanFindings.some((finding) => finding.severity === 'high');
+  const reason = blocked || scanHigh ? 'scan' : getApprovedInstructions(input.metadata) === undefined ? 'new' : 'changed';
+  const metadata: Metadata = { ...(input.metadata ?? {}) };
+  metadata.instructionsReview = {
+    ...(input.metadata?.instructionsReview as Record<string, unknown>),
+    reason,
+    findings: [...scanFindings, ...result.findings],
+  };
+  metadata.definitionGuardrail = { ...(input.metadata?.definitionGuardrail as Record<string, unknown>), instructions: result };
+  if (blocked && !kept) {
+    logger.warn('Guardrail blocks the MCP server instructions that wait for review', {
+      tenantId: input.tenantId,
+      serverKey: input.serverKey,
+      guardrailKey: selection.guardrailKey,
+    });
+  }
+  return { metadata, blocked, newlyFlagged: reason === 'scan' && pending.reason !== 'scan' };
 }

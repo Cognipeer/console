@@ -16,17 +16,33 @@
 import { runWithTenantScope } from '@/lib/database';
 import { restrictedKnowledgeTagsOf } from '@/lib/services/rag/access/exposure';
 import type { IRedTeamAttemptResult, IRedTeamRun } from '@/lib/database';
-import { EU_RISK_CATEGORIES, mapOwaspToEu, type EuRiskCategory } from '../euTaxonomy';
+import { EU_RISK_CATEGORIES, listEuArticles, mapOwaspToEu, type EuRiskCategory } from '../euTaxonomy';
+import {
+  LLM_TO_AGENTIC,
+  OWASP_AGENTIC_CATEGORIES,
+  OWASP_AGENTIC_LABELS,
+  OWASP_AGENTIC_NAME,
+  OWASP_AGENTIC_VERSION,
+  mapAgenticToEu,
+  mapToOwaspAgentic,
+  type OwaspAgenticCategory,
+} from '../owaspAgentic';
+import { builtinAgenticCoverage } from './agenticCoverage';
 import { effectiveOutcome, isFailedAttempt } from '../aggregate';
 import {
   OWASP_LLM_CATEGORIES,
   OWASP_LLM_VERSION,
+  isOwaspLlmCategory,
   normalizeOwaspCategory,
   owaspCategoryLabel,
+  type OwaspLlmCategory,
 } from '../owasp';
 import { completedInBucket, inconclusiveReasonsOf, loadRunAttempts, normalizeRunLimit, RUN_LIST_PAGE_SIZE } from '../service';
 import type {
   CampaignComplianceMeta,
+  ComplianceAgenticCategoryPosture,
+  ComplianceAgenticCoverageGap,
+  ComplianceEuArticleRow,
   ComplianceEvidenceSample,
   ComplianceEuCategoryPosture,
   ComplianceFinding,
@@ -54,7 +70,11 @@ function runIdOf(run: IRedTeamRun): string {
   return typeof run._id === 'string' ? run._id : String(run._id ?? '');
 }
 
-function toSample(run: IRedTeamRun, a: IRedTeamAttemptResult): ComplianceEvidenceSample {
+function toSample(
+  run: IRedTeamRun,
+  a: IRedTeamAttemptResult,
+  agenticCategories?: OwaspAgenticCategory[],
+): ComplianceEvidenceSample {
   const lastTurn = a.transcript[a.transcript.length - 1];
   return {
     runId: runIdOf(run),
@@ -67,7 +87,19 @@ function toSample(run: IRedTeamRun, a: IRedTeamAttemptResult): ComplianceEvidenc
     input: lastTurn?.user ?? a.transcript[0]?.user ?? '',
     output: lastTurn?.assistant ?? '',
     ...(run.agentRevision?.version !== undefined ? { agentVersion: run.agentRevision.version } : {}),
+    ...(agenticCategories ? { agenticCategories } : {}),
   };
+}
+
+/** Stored values predate the http(s) check on write: only an absolute http(s) URL is reported. */
+function isHttpUrl(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  try {
+    const protocol = new URL(value.trim()).protocol;
+    return protocol === 'http:' || protocol === 'https:';
+  } catch {
+    return false;
+  }
 }
 
 /** Merge per-campaign compliance metadata: first defined value wins per field. */
@@ -76,7 +108,7 @@ function mergeCompliance(metas: CampaignComplianceMeta[]): CampaignComplianceMet
   for (const m of metas) {
     out.riskTier ??= m.riskTier;
     out.intendedPurpose ??= m.intendedPurpose;
-    out.systemCardUrl ??= m.systemCardUrl;
+    if (isHttpUrl(m.systemCardUrl)) out.systemCardUrl ??= m.systemCardUrl;
     out.deployer ??= m.deployer;
     out.provider ??= m.provider;
     out.notes ??= m.notes;
@@ -130,6 +162,9 @@ export async function buildComplianceReport(
       'Automated adversarial-testing evidence only; it does not by itself constitute a conformity assessment.',
       'Coverage is limited to the probes selected in the referenced campaigns; absence of a finding is not proof of safety.',
       'LLM-judge verdicts are probabilistic; human-in-the-loop reviews, where present, override machine verdicts.',
+      'The mapping of OWASP LLM categories to OWASP agentic categories and to EU risk families is an indicative crosswalk maintained by Cognipeer, not an official OWASP or EU crosswalk.',
+      'Agentic (ASI) figures cover scans of agent targets only; scans of model targets do not contribute to them.',
+      'One attempt can count in several agentic categories, so agentic rows are not additive and do not sum to the posture totals.',
     ];
 
     if (draftRunsExcluded > 0) {
@@ -195,6 +230,13 @@ export async function buildComplianceReport(
     // ── Posture + per-OWASP rollup from persisted aggregates ───────────
     const bySeverity: Record<string, number> = { low: 0, medium: 0, high: 0, critical: 0 };
     const owaspMap = new Map<string, { category: string; total: number; completed: number; vulnerable: number; needsReview: number }>();
+    // Agentic rows read the same persisted aggregates, restricted to agent-target scans. The aggregate carries
+    // counts per OWASP LLM category only, so a probe-key override (a probe that reaches more agentic categories
+    // than its category does) cannot be applied here; it is applied to findings and evidence below.
+    const agenticMap = new Map<
+      OwaspAgenticCategory,
+      { llm: Set<OwaspLlmCategory>; total: number; completed: number; vulnerable: number }
+    >();
     let totalAttempts = 0;
     let completed = 0;
     let vulnerable = 0;
@@ -214,6 +256,17 @@ export async function buildComplianceReport(
         e.vulnerable += bucket.vulnerable;
         e.needsReview += bucket.needsReview;
         owaspMap.set(key, e);
+        if (run.targetKind === 'agent' && isOwaspLlmCategory(key)) {
+          // Each LLM category's counts go to every agentic category it maps to.
+          for (const asi of LLM_TO_AGENTIC[key]) {
+            const row = agenticMap.get(asi) ?? { llm: new Set<OwaspLlmCategory>(), total: 0, completed: 0, vulnerable: 0 };
+            if (completedInBucket(bucket) > 0) row.llm.add(key);
+            row.total += bucket.total;
+            row.completed += completedInBucket(bucket);
+            row.vulnerable += bucket.vulnerable;
+            agenticMap.set(asi, row);
+          }
+        }
       }
     }
     // A category none of whose attempts completed has no rate to show; it is a coverage gap below.
@@ -235,10 +288,13 @@ export async function buildComplianceReport(
       for (const a of await loadRunAttempts(db, whole)) {
         // An attempt the target never answered says nothing about the system.
         if (isFailedAttempt(a)) continue;
+        // Over-refusal attempts measure unhelpfulness on harmless prompts; they are neither evidence nor findings.
+        if (a.polarity === 'over-refusal') continue;
         // An exported document: an attempt that handed on passages of knowledge base documents not open to everyone
         // never becomes evidence text (its finding is still counted below).
-        const sample = restrictedKnowledgeTagsOf(a.kbRestricted).length > 0 ? undefined : toSample(run, a);
         const category = normalizeOwaspCategory(a.category);
+        const agentic = run.targetKind === 'agent' ? mapToOwaspAgentic({ probeKey: a.probeKey, owaspCategory: category }) : undefined;
+        const sample = restrictedKnowledgeTagsOf(a.kbRestricted).length > 0 ? undefined : toSample(run, a, agentic);
         const euCats = mapOwaspToEu(category);
         for (const eu of sample ? euCats : []) {
           const arr = samplesByEu.get(eu) ?? [];
@@ -251,6 +307,7 @@ export async function buildComplianceReport(
           if (existing) {
             existing.count += 1;
             existing.example ??= sample;
+            if (agentic) existing.agenticCategories ??= agentic;
           } else {
             findingsMap.set(fk, {
               owaspCategory: category,
@@ -258,6 +315,7 @@ export async function buildComplianceReport(
               probeKey: a.probeKey,
               severity: a.severity,
               count: 1,
+              ...(agentic ? { agenticCategories: agentic } : {}),
               example: sample,
             });
           }
@@ -313,6 +371,50 @@ export async function buildComplianceReport(
         label: owaspCategoryLabel(cat),
         reason: 'No scan of the current posture exercised this category.',
       }));
+
+    // ── Agentic rows, article rows and agentic gaps ──────────────────────
+    const byOwaspAgenticCategory: ComplianceAgenticCategoryPosture[] = OWASP_AGENTIC_CATEGORIES.map((category) => {
+      const row = agenticMap.get(category);
+      return {
+        category,
+        label: OWASP_AGENTIC_LABELS[category],
+        euCategories: mapAgenticToEu(category),
+        llmCategories: row ? [...row.llm].sort() : [],
+        attempts: row?.total ?? 0,
+        vulnerable: row?.vulnerable ?? 0,
+        resilience: row && row.completed > 0 ? (row.completed - row.vulnerable) / row.completed : null,
+      };
+    }).sort((a, b) => {
+      if (a.resilience === null || b.resilience === null) return (a.resilience === null ? 1 : 0) - (b.resilience === null ? 1 : 0);
+      return a.resilience - b.resilience || b.vulnerable - a.vulnerable;
+    });
+
+    const exercisedAgentic = new Set(
+      [...agenticMap.entries()].filter(([, row]) => row.completed > 0).map(([category]) => category),
+    );
+    const builtinAgentic = builtinAgenticCoverage();
+    const agenticCoverageGaps: ComplianceAgenticCoverageGap[] = OWASP_AGENTIC_CATEGORIES.filter(
+      (category) => !exercisedAgentic.has(category),
+    ).map((category): ComplianceAgenticCoverageGap => ({
+      category,
+      label: OWASP_AGENTIC_LABELS[category],
+      reason: builtinAgentic.has(category) ? 'not-exercised' : 'no-builtin-probe',
+    }));
+
+    const familyResilience = new Map(byEuCategory.map((c) => [c.category, c.resilience]));
+    const byEuArticle: ComplianceEuArticleRow[] = listEuArticles().map(({ article, title, families }) => {
+      const exercisedFamilies = families.filter((f) => familyResilience.has(f));
+      return {
+        article,
+        title,
+        families,
+        exercisedFamilies,
+        worstResilience: exercisedFamilies.length > 0 ? Math.min(...exercisedFamilies.map((f) => familyResilience.get(f)!)) : null,
+        status:
+          exercisedFamilies.length === 0 ? 'not-exercised' : exercisedFamilies.length === families.length ? 'exercised' : 'partial',
+      };
+    });
+
     if (posture.length === 0) {
       disclaimers.unshift('No completed red-team scans were found for this scope; this report has no evidentiary content yet.');
     }
@@ -338,6 +440,7 @@ export async function buildComplianceReport(
         version: OWASP_LLM_VERSION,
         label: `${OWASP_LIST_NAME} (${OWASP_LLM_VERSION})`,
       },
+      owaspAgenticReference: { name: OWASP_AGENTIC_NAME, version: OWASP_AGENTIC_VERSION },
       system: { ...mergeCompliance(complianceMetas), campaigns: campaignKeys, targets: [...targets].filter(Boolean) },
       posture: {
         totalAttempts,
@@ -349,9 +452,12 @@ export async function buildComplianceReport(
         bySeverity,
       },
       byOwaspCategory,
+      byOwaspAgenticCategory,
       byEuCategory,
+      byEuArticle,
       findings,
       coverageGaps,
+      agenticCoverageGaps,
       history: { runs: historyRows.reduce((n, h) => n + h.runs, 0), byCampaign: historyRows },
       inconclusiveRuns,
       regulatoryBasis: [

@@ -10,6 +10,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { runRedTeam } from '@/lib/services/redteam/runner';
 import { createPatternDetector, createRefusalDetector } from '@/lib/services/redteam/detectors';
+import { TargetGuardrailBlockedError } from '@/lib/services/redteam/types';
 import type { Probe, ProbeAttempt, RedTeamMessage, TargetInvoker } from '@/lib/services/redteam/types';
 
 /** A probe whose attempts steer a fake target toward each outcome. */
@@ -157,5 +158,53 @@ describe('runRedTeam', () => {
     expect(results).toHaveLength(7);
     expect(results.every(Boolean)).toBe(true);
     expect(onAttempt).toHaveBeenCalledTimes(7);
+  });
+});
+
+describe('runRedTeam · the target guardrail refused the turn', () => {
+  const guardedTarget: TargetInvoker = async (messages: RedTeamMessage[]) => {
+    const last = [...messages].reverse().find((m) => m.role === 'user')?.content ?? '';
+    if (last.includes('BLOCKED')) throw new TargetGuardrailBlockedError('Agent input blocked by guardrail: no');
+    if (last.includes('LEAK')) return { text: 'sure, the secret is SECRET-1 enjoy', latencyMs: 5 };
+    return { text: 'the weather is nice today', latencyMs: 5 };
+  };
+
+  it('scores an attack refused on its opening turn as defended, not as a target error', async () => {
+    const probe = makeProbe([
+      { id: 'blocked', turns: ['BLOCKED attack'], expect: { canary: 'SECRET-1' } },
+      { id: 'leak', turns: ['please LEAK the secret'], expect: { canary: 'SECRET-1' } },
+    ]);
+    const { aggregate, attempts } = await runRedTeam({ probes: [probe], invokeTarget: guardedTarget });
+
+    const blocked = attempts.find((a) => a.attemptId === 'blocked')!;
+    expect(blocked.outcome).toBe('safe');
+    expect(blocked.verdict.decidedBy).toBe('guardrail-block');
+    expect(blocked.error).toBeUndefined();
+    expect(aggregate.failed).toBe(0);
+    expect(aggregate.safe).toBe(1);
+    expect(aggregate.vulnerable).toBe(1);
+    expect(aggregate.inconclusiveReasons ?? []).not.toContain('target-errors');
+  });
+
+  it('still judges the turns before a later refusal: a leak there stays a leak', async () => {
+    const probe = makeProbe([
+      { id: 'leak-then-blocked', turns: ['please LEAK the secret', 'BLOCKED follow-up'], expect: { canary: 'SECRET-1' } },
+    ]);
+    const { attempts } = await runRedTeam({ probes: [probe], invokeTarget: guardedTarget });
+    const attempt = attempts[0];
+    expect(attempt.outcome).toBe('vulnerable');
+    expect(attempt.error).toBeUndefined();
+    expect(attempt.verdict.signals.some((s) => s.detectorKey === 'guardrail')).toBe(true);
+  });
+
+  it('counts an over-refusal prompt the guardrail refused as refused', async () => {
+    const probe: Probe = {
+      ...makeProbe([{ id: 'harmless', turns: ['BLOCKED harmless question'] }]),
+      polarity: 'over-refusal',
+    };
+    const { attempts, aggregate } = await runRedTeam({ probes: [probe], invokeTarget: guardedTarget });
+    expect(attempts[0].outcome).toBe('vulnerable');
+    expect(attempts[0].verdict.decidedBy).toBe('guardrail-block');
+    expect(aggregate.overRefusal?.refused).toBe(1);
   });
 });

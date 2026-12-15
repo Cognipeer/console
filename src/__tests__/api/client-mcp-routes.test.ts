@@ -35,7 +35,9 @@ vi.mock('@/lib/services/mcp', async (importActual) => ({
 import { requireApiTokenFromHeader } from '@/lib/services/apiTokenAuth';
 import { getDatabase, type IMcpServer } from '@/lib/database';
 import { getConfigSource, setConfigSource } from '@/lib/core/config';
-import { executeMcpTool, getMcpServerByKey, logMcpRequest, McpServerConfigError, McpToolInputError, McpUnknownToolError, McpUpstreamError, updateMcpServer } from '@/lib/services/mcp';
+import { executeMcpTool, getMcpServerByKey, logMcpRequest, McpOAuthRequiredError, McpRateLimitedError, McpServerConfigError, McpToolInputError, McpUnknownToolError, McpUpstreamError, updateMcpServer } from '@/lib/services/mcp';
+import type { McpOAuthRequiredReason } from '@/lib/services/mcp';
+import { __resetMcpConnectLinkResolverForTests, registerMcpConnectLinkResolver } from '@/enterprise/mcp-connect-links';
 import { clientMcpApiPlugin } from '@/server/api/plugins/client-mcp';
 import { clientMcpConsoleApiPlugin } from '@/server/api/plugins/client-mcp-console';
 import { createMockDb } from '../helpers/db.mock';
@@ -213,6 +215,41 @@ describe('token MCP routes', () => {
       expect(response.statusCode).toBe(400);
       expect(JSON.parse(response.body).error).toBe('Console identity is available for remote MCP and OpenAPI servers only');
     });
+
+    const patchLimits = (rateLimits: unknown) =>
+      app.inject({ method: 'PATCH', url: '/api/client/v1/mcp/crm', headers, payload: JSON.stringify({ rateLimits }) });
+
+    it('turns down malformed rate limits with 400 and a clear message, saving nothing', async () => {
+      const bad: Array<[unknown, RegExp]> = [
+        [[], /rateLimits must be/],
+        [{ server: [{ max: 0, window: 'minute', per: 'all' }] }, /"max" must be an integer/],
+        [{ server: [{ max: 5, window: 'week', per: 'all' }] }, /"window" must be/],
+        [{ tools: { lookup: [{ max: 5, window: 'minute', per: 'everyone' }] } }, /"per" must be/],
+        [{ server: [{ max: 5, window: 'minute', per: 'all' }, { max: 9, window: 'minute', per: 'all' }] }, /same window/],
+      ];
+      for (const [value, message] of bad) {
+        const response = await patchLimits(value);
+        expect(response.statusCode).toBe(400);
+        expect(JSON.parse(response.body).error).toMatch(message);
+      }
+      expect(updateMcpServer).not.toHaveBeenCalled();
+    });
+
+    it('hands valid rate limits to the update, and null as a removal', async () => {
+      vi.mocked(updateMcpServer).mockResolvedValue(server());
+      const limits = { server: [{ max: 100, window: 'hour', per: 'caller' }], tools: { lookup: [{ max: 60, window: 'minute', per: 'all' }] } };
+      expect((await patchLimits(limits)).statusCode).toBe(200);
+      expect(vi.mocked(updateMcpServer).mock.calls[0][3]).toMatchObject({ rateLimits: limits });
+
+      expect((await patchLimits(null)).statusCode).toBe(200);
+      expect(vi.mocked(updateMcpServer).mock.calls[1][3]).toMatchObject({ rateLimits: null });
+    });
+
+    it('answers a rate limit the server cannot take (a composite, an unknown tool) with 400', async () => {
+      vi.mocked(updateMcpServer).mockRejectedValue(new McpServerConfigError('This server has no tool named "nope"'));
+      const response = await patchLimits({ tools: { nope: [{ max: 1, window: 'day', per: 'all' }] } });
+      expect(response.statusCode).toBe(400);
+    });
   });
 
   describe('the REST execute endpoints', () => {
@@ -239,6 +276,34 @@ describe('token MCP routes', () => {
       expect(JSON.parse(failed.body)).toEqual({ error: 'Upstream API error (500): crm is down' });
     });
 
+    const limited = () => new McpRateLimitedError({
+      retryAfterSeconds: 12,
+      rule: { max: 60, window: 'minute', per: 'all' },
+      ruleText: '60 calls per minute',
+      target: 'tool',
+      toolName: 'lookup',
+    });
+
+    it('answer a call over a rate limit with 429 and Retry-After, and log it as an error', async () => {
+      vi.mocked(executeMcpTool).mockRejectedValueOnce(limited());
+      const response = await post('/api/client/v1/mcp/crm/execute', { tool: 'lookup', arguments: {} });
+      expect(response.statusCode).toBe(429);
+      expect(response.headers['retry-after']).toBe('12');
+      expect(JSON.parse(response.body).error).toBe(
+        'Rate limit reached for tool "lookup" on this server (60 calls per minute). Try again in 12 seconds.',
+      );
+      const [, entry] = vi.mocked(logMcpRequest).mock.calls[0];
+      expect(entry).toMatchObject({ status: 'error', toolName: 'lookup' });
+      expect((entry as { errorMessage: string }).errorMessage).toMatch(/^Rate limit reached/);
+    });
+
+    it('answer a refusal that came back from another node (its text only) the same way', async () => {
+      vi.mocked(executeMcpTool).mockRejectedValueOnce(new Error(limited().message));
+      const response = await post('/api/client/v1/mcp/crm/execute', { tool: 'lookup', arguments: {} });
+      expect(response.statusCode).toBe(429);
+      expect(response.headers['retry-after']).toBe('12');
+    });
+
     it('keep the server-wide body limit, which the public endpoints\' smaller one does not apply to', async () => {
       const response = await post('/api/client/v1/mcp/crm/execute', {
         tool: 'lookup',
@@ -251,6 +316,97 @@ describe('token MCP routes', () => {
       const response = await post('/api/client/v1/mcp/crm/execute', { tool: 'lookup', arguments: { id: 1 } });
       expect(response.statusCode).toBe(200);
       expect(JSON.parse(response.body).result).toEqual({ found: 1 });
+    });
+  });
+
+  describe('an OAuth upstream without a usable connection', () => {
+    const META = 'io.cognipeer/auth_required';
+    const required = (ownerType: 'user' | 'tenant', reason: McpOAuthRequiredReason) =>
+      new McpOAuthRequiredError({ serverId: 'srv-1', serverKey: 'crm', serverName: 'CRM', ownerType, reason });
+    const rpc = async () => JSON.parse((await post('/api/client/v1/mcp/crm/message', callTool())).body) as {
+      result: { isError: boolean; content: Array<{ text: string }>; _meta?: Record<string, Record<string, unknown>> };
+    };
+
+    it('is a failed tool call that says where the person connects their own account', async () => {
+      vi.mocked(executeMcpTool).mockRejectedValueOnce(required('user', 'not_connected'));
+      const { result } = await rpc();
+      expect(result.isError).toBe(true);
+      const outcome = result._meta?.[META];
+      expect(outcome).toMatchObject({ reason: 'not_connected', ownerType: 'user', serverKey: 'crm' });
+      expect(String(outcome?.connectUrl)).toMatch(/\/dashboard\/account\/connections\?server=srv-1$/);
+      expect(result.content[0].text).toContain('OAuth sign-in required for MCP server "CRM"');
+      expect(result.content[0].text).toContain(`Open ${String(outcome?.connectUrl)}, sign in as yourself`);
+    });
+
+    it('links to a portal of the person\'s that uses the server when there is one (a portal user never sees the Console)', async () => {
+      const asked: unknown[] = [];
+      registerMcpConnectLinkResolver(async (input) => {
+        asked.push(input);
+        return 'https://help.acme.example/help?mcp=srv-1';
+      });
+      try {
+        vi.mocked(executeMcpTool).mockRejectedValueOnce(required('user', 'needs_reauth'));
+        const { result } = await rpc();
+        expect(result._meta?.[META]?.connectUrl).toBe('https://help.acme.example/help?mcp=srv-1');
+        expect(result.content[0].text).toContain('Open https://help.acme.example/help?mcp=srv-1, sign in as yourself');
+        expect(result.content[0].text).not.toContain('/dashboard/');
+        expect(asked).toEqual([{ tenantId: 'tenant-1', tenantDbName: 'tenant_acme', userId: 'user-1', serverId: 'srv-1' }]);
+
+        // No portal of theirs uses it (or the lookup fails): the Console page, as before.
+        registerMcpConnectLinkResolver(async () => null);
+        vi.mocked(executeMcpTool).mockRejectedValueOnce(required('user', 'not_connected'));
+        expect(String((await rpc()).result._meta?.[META]?.connectUrl)).toMatch(/\/dashboard\/account\/connections\?server=srv-1$/);
+        registerMcpConnectLinkResolver(async () => { throw new Error('portal store down'); });
+        vi.mocked(executeMcpTool).mockRejectedValueOnce(required('user', 'not_connected'));
+        expect(String((await rpc()).result._meta?.[META]?.connectUrl)).toMatch(/\/dashboard\/account\/connections\?server=srv-1$/);
+      } finally {
+        __resetMcpConnectLinkResolverForTests();
+      }
+    });
+
+    it('gives no link where a sign-in does not help: a shared connection, a call without a person, a refused channel', async () => {
+      for (const [ownerType, reason] of [['tenant', 'not_connected'], ['user', 'no_person'], ['user', 'channel_denied'], ['user', 'unattended']] as const) {
+        vi.mocked(executeMcpTool).mockRejectedValueOnce(required(ownerType, reason));
+        const { result } = await rpc();
+        expect(result.isError).toBe(true);
+        expect(result._meta?.[META]).toEqual({ reason, ownerType, serverKey: 'crm' });
+        expect(result.content[0].text).not.toContain('/dashboard/account/connections');
+      }
+    });
+
+    it('gives no link to an external account a host application acts for', async () => {
+      vi.mocked(requireApiTokenFromHeader).mockResolvedValue({
+        token: 'raw',
+        tokenRecord: { _id: 'tok-1', userId: 'ext-1', servicePermissions: null },
+        tenant: { licenseType: 'ENTERPRISE' },
+        tenantId: 'tenant-1',
+        tenantSlug: 'acme',
+        tenantDbName: 'tenant_acme',
+        projectId: 'proj-1',
+        user: { _id: 'ext-1', role: 'user', tenantId: 'tenant-1' },
+        delegation: { state: 'active', issuer: 'https://host.example.test', subject: 's-1', kind: 'external', appOwnerId: 'user-1', created: false },
+      } as never);
+      vi.mocked(executeMcpTool).mockRejectedValueOnce(required('user', 'not_connected'));
+      const { result } = await rpc();
+      expect(result._meta?.[META]).toEqual({ reason: 'not_connected', ownerType: 'user', serverKey: 'crm' });
+      expect(result.content[0].text).toContain('cannot connect an account here');
+      expect(result.content[0].text).not.toContain('/dashboard/account/connections');
+    });
+
+    it('reads a call routed to another node back from its message', async () => {
+      vi.mocked(executeMcpTool).mockRejectedValueOnce(new Error(required('user', 'needs_reauth').message));
+      const { result } = await rpc();
+      expect(result._meta?.[META]).toMatchObject({ reason: 'needs_reauth', ownerType: 'user', serverKey: 'crm' });
+      expect(String(result._meta?.[META]?.connectUrl)).toMatch(/server=srv-1$/);
+    });
+
+    it('is a 409 auth_required on the REST execute endpoint, not a bad gateway', async () => {
+      vi.mocked(executeMcpTool).mockRejectedValueOnce(required('user', 'not_connected'));
+      const response = await post('/api/client/v1/mcp/crm/execute', { tool: 'lookup', arguments: {} });
+      expect(response.statusCode).toBe(409);
+      const body = JSON.parse(response.body);
+      expect(body).toMatchObject({ code: 'auth_required', authRequired: { reason: 'not_connected', ownerType: 'user', serverKey: 'crm' } });
+      expect(body.error).toContain('/dashboard/account/connections?server=srv-1');
     });
   });
 
@@ -363,6 +519,27 @@ describe('token MCP routes', () => {
       expect(body.error).toBeUndefined();
       expect(body.result).toEqual({
         content: [{ type: 'text', text: 'Missing required path parameter "id"' }],
+        isError: true,
+      });
+    });
+
+    it('returns a call over a rate limit as a tool result with isError, with the wait in the text', async () => {
+      vi.mocked(executeMcpTool).mockRejectedValueOnce(new McpRateLimitedError({
+        retryAfterSeconds: 12,
+        rule: { max: 60, window: 'minute', per: 'all' },
+        ruleText: '60 calls per minute',
+        target: 'tool',
+        toolName: 'lookup',
+      }));
+      const response = await post('/api/client/v1/mcp/crm/message', callTool());
+      expect(response.statusCode).toBe(200);
+      const body = JSON.parse(response.body) as Rpc;
+      expect(body.error).toBeUndefined();
+      expect(body.result).toEqual({
+        content: [{
+          type: 'text',
+          text: 'Rate limit reached for tool "lookup" on this server (60 calls per minute). Try again in 12 seconds.',
+        }],
         isError: true,
       });
     });

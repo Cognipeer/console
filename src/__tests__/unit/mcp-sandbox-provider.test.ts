@@ -11,7 +11,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 const licensed = vi.hoisted(() => ({ value: true }));
 vi.mock('@/lib/license/tenantLicense', () => ({
-  isTenantEnterpriseLicensed: vi.fn(async () => licensed.value),
+  isTenantModuleLicensed: vi.fn(async () => licensed.value),
 }));
 
 import { agentSandboxRunner, type AgentSandboxInstanceInfo, type AgentSandboxRunner } from '@/enterprise/registry';
@@ -92,16 +92,16 @@ describe('both providers', () => {
     expect(tokenOnlyProviderOf(on('sandbox-instance'))?.label).toBe('Persistent sandbox');
   });
 
-  it('are available only with the sandbox module and an Enterprise license', async () => {
+  it('are available only with the sandbox module in the build and in the license package', async () => {
     expect(await sandboxProvider.isAvailable!({ tenantId: 't1' })).toBe(true);
     licensed.value = false;
     expect(await sandboxProvider.isAvailable!({ tenantId: 't1' })).toBe(false);
-    await expect(sandboxProvider.execute(CALL, 'multi-base', {}, 'sandbox_create', {})).rejects.toThrow(/Enterprise license/);
+    await expect(sandboxProvider.execute(CALL, 'multi-base', {}, 'sandbox_create', {})).rejects.toThrow('Your package doesn\'t include sandbox tools. Upgrade your package to use it.');
     licensed.value = true;
     agentSandboxRunner.current = null;
     expect(await sandboxInstanceProvider.isAvailable!({ tenantId: 't1' })).toBe(false);
     expect(await sandboxInstanceProvider.listInstances(CTX)).toEqual([]);
-    await expect(sandboxInstanceProvider.validateInstance(CTX, 'shared', {})).rejects.toThrow(/no sandbox module/);
+    await expect(sandboxInstanceProvider.validateInstance(CTX, 'shared', {})).rejects.toThrow('This installation doesn\'t include sandbox tools.');
   });
 
   it('must be called through an MCP server', async () => {

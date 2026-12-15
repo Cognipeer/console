@@ -22,12 +22,18 @@
  * `tool.post` guardrails see memory traffic too. That matters more here than
  * for most tools: memory is where a prompt-injected instruction would try to
  * plant something durable.
+ *
+ * Two more controls for the same reason (`agentToolProvenance.ts`): a fact records which tools the turn had used
+ * when it was written, and a write that reaches beyond the session (user, workspace or tenant scope: other people
+ * read it) waits for a person while the turn has used a tool of an outside source, whatever the tool's own
+ * approval setting says (`hitlAsksWhen`, applied by `agentHumanInTheLoop.ts` on a run where approval is on).
  */
 
 import type { MemoryStore, ToolInterface as AgentSdkToolInterface } from '@cognipeer/agent-sdk';
 import { createLogger } from '@/lib/core/logger';
 import { currentKnowledgeExposure } from '@/lib/services/rag/access/exposure';
 import type { TraceToolDefinition } from '@/lib/services/tracingToolDefinitions';
+import { turnProvenanceTags, turnUsedOutsideTool } from './agentToolProvenance';
 
 const logger = createLogger('agent-memory-tools');
 
@@ -114,7 +120,7 @@ export function buildMemoryTools(deps: MemoryToolDeps): AgentSdkToolInterface[] 
 
     if (!allowWrites) return tools;
 
-    tools.push(createToolFn({
+    const memoryWrite = createToolFn({
         name: 'memory_write',
         description: [
             'Remember a durable fact so it survives into later turns and later sessions.',
@@ -148,13 +154,18 @@ export function buildMemoryTools(deps: MemoryToolDeps): AgentSdkToolInterface[] 
                         sourceTurn: 0,
                         confidence: args.confidence ?? 0.8,
                         obsolete: false,
-                        tags: ['agent_tool'],
+                        // Where the fact came from: the tools the turn used (the first of them, outside ones first).
+                        tags: ['agent_tool', ...turnProvenanceTags()],
                     }]);
                     return `Remembered "${key}".`;
                 });
             },
         ),
-    }) as AgentSdkToolInterface);
+    }) as AgentSdkToolInterface;
+    // Others read a fact kept beyond the session: after a tool of an outside source was used, it waits for a person.
+    tools.push(Object.assign(memoryWrite, {
+        hitlAsksWhen: () => scope !== 'session' && turnUsedOutsideTool(),
+    }));
 
     tools.push(createToolFn({
         name: 'memory_forget',

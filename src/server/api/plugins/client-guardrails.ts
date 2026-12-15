@@ -1,6 +1,6 @@
 import { enforceServiceQuota, isQuotaExceededError, quotaExceededBody } from '@/lib/quota/serviceQuota';
 import { randomUUID } from 'node:crypto';
-import type { FastifyPluginAsync, FastifyReply } from 'fastify';
+import type { FastifyPluginAsync } from 'fastify';
 import type { GuardrailType, IUser } from '@/lib/database';
 import { createLogger } from '@/lib/core/logger';
 import {
@@ -10,11 +10,11 @@ import {
   listGuardrails,
 } from '@/lib/services/guardrail';
 import type { GuardrailView } from '@/lib/services/guardrail';
-import { ensureHooks } from '@/lib/services/guardrail/hooks/legacy';
 import {
   POLICY_VALID_HOOKS,
   HOOK_IDS,
   STREAM_ELIGIBLE_FAMILIES,
+  readHooks,
   toGuardrailMode,
 } from '@/lib/services/guardrail/hooks/contract';
 import type {
@@ -26,22 +26,21 @@ import type {
   HookId,
   SafetyAction,
 } from '@/lib/services/guardrail/hooks/contract';
-// The dashboard plugin owns the shared half of this surface. These two files
-// are the TWO DOORS onto one hook plane, and a remote enforcement point is
-// expected to work against either: if the request shapes, the verdict keys or
-// the response headers drifted apart, a point written against one would
+// `../guardrails/` owns the shared half of this surface. The dashboard plugin
+// and this one are the TWO DOORS onto one hook plane, and a remote enforcement
+// point is expected to work against either: if the request shapes, the verdict
+// keys or the response headers drifted apart, a point written against one would
 // silently mis-parse the other. Everything load-bearing on the wire is shared by
 // import.
+import { guardrailByKeyInScope } from '../guardrails/scope';
 import {
   applyVerdictHeaders,
   buildHookSubject,
-  guardrailByKeyInScope,
   parseHookId,
   readHookEvaluationOptions,
   resolveVerdictVisibility,
   respondWithHookVerdict,
-  toGuardrailRecord,
-} from './guardrails';
+} from '../guardrails/hookVerdict';
 import {
   VALID_TYPES,
   buildUserMessage,
@@ -52,8 +51,14 @@ import {
   updateGuardrailFromRequest,
 } from './guardrail-write';
 import {
+  guardrailWebhookCredentialForbiddenBody,
+  isGuardrailWebhookCredentialForbiddenError,
+  requestCanApproveWebhookCredentials,
+} from './guardrail-webhook-credentials';
+import {
   getApiTokenContextForRequest,
   parseBooleanQuery,
+  RbacAuthorizationError,
   readJsonBody,
   safeReadJsonBody,
   sendApiTokenError,
@@ -71,9 +76,6 @@ type GuardrailsListQuery = {
 /** What a listed guardrail says about its hook plane. */
 interface GuardrailHooksSummary {
   contractVersion: number;
-  /** false = this config was DERIVED from the legacy columns on read, and will
-   *  be re-derived on the next one. */
-  authored: boolean;
   /** The hooks `/guardrails/hooks/evaluate` will actually evaluate against this
    *  guardrail. A hook outside this list answers with a vacuous allow. */
   servable: HookId[];
@@ -136,20 +138,14 @@ function dispatchesOn(policy: GuardrailPolicy, hook: HookId): boolean {
 }
 
 /** A hook runs iff its binding is enabled AND an enabled policy names it —
- *  hooks/engine.ts states the rule, hooks/legacy.ts's downward projection and
- *  the save-time validator both depend on it. */
+ *  hooks/engine.ts states the rule, and the save-time validator depends on it. */
 function servesHook(hooks: GuardrailHooksConfig, hook: HookId): boolean {
   if (hooks.bindings?.[hook]?.enabled !== true) return false;
   return (hooks.policies ?? []).some((policy) => dispatchesOn(policy, hook));
 }
 
 function summarizeHooks(view: GuardrailView): GuardrailHooksSummary {
-  // A LEGACY row summarises too: `ensureHooks` lifts it exactly as the engine
-  // does, so what a caller reads is what would actually be enforced rather than
-  // "no hooks". Nothing is written — a GET must not provision the lifted PII
-  // policy, which the engine does for itself on the evaluate path.
-  const resolved = ensureHooks(toGuardrailRecord(view));
-  const hooks = resolved.hooks;
+  const hooks = readHooks(view);
 
   const bindings: GuardrailHooksSummary['bindings'] = {};
   for (const hook of HOOK_IDS) {
@@ -166,7 +162,6 @@ function summarizeHooks(view: GuardrailView): GuardrailHooksSummary {
 
   return {
     contractVersion: hooks.contractVersion,
-    authored: resolved.hooksVersion >= 1,
     servable: HOOK_IDS.filter((hook) => servesHook(hooks, hook)),
     bindings,
     policies: (hooks.policies ?? []).map((policy) => ({
@@ -187,7 +182,7 @@ function toClientGuardrailListItem(view: GuardrailView): ClientGuardrailListItem
   const item: ClientGuardrailListItem & { hooks?: GuardrailHooksConfig } = {
     ...view,
     // `mode` with `enabled` folded in, by the same rule the engine applies. A
-    // legacy row has no mode column at all, so a caller reading `mode: null`
+    // row can have no mode column at all, so a caller reading `mode: null`
     // cannot tell "unset, therefore enforcing" from "not enforcing".
     effectiveMode: toGuardrailMode(view.mode, view.enabled),
     hooksSummary: summarizeHooks(view),
@@ -262,35 +257,6 @@ function readGuardrailKeysField(
     return { error: 'guardrail_key (or guardrail_keys) is required' };
   }
   return { keys };
-}
-
-/** A retired-surface answer. `replacement` is a path on this same API, or
- *  null when nothing token-facing replaces the call. */
-interface AegisGoneAnswer {
-  replacement: string | null;
-  message: string;
-}
-
-/**
- * 410 Gone, in the shape a deployed `@cognipeer/console-sdk` ≤ 1.7.x surfaces
- * as `CognipeerAPIError(410)`. `Deprecation: true` is the draft-era boolean
- * form, which is what deployed tooling recognises; `Link rel=successor-version`
- * names the replacement when there is one. No `Sunset`: the sunset has already
- * happened — that is what the status says.
- */
-function sendAegisGone(reply: FastifyReply, answer: AegisGoneAnswer) {
-  reply.header('Deprecation', 'true');
-  if (answer.replacement) {
-    reply.header('Link', `<${answer.replacement}>; rel="successor-version"`);
-  }
-  return reply.code(410).send({
-    error: {
-      type: 'gone',
-      code: 'aegis_removed',
-      message: answer.message,
-      replacement: answer.replacement,
-    },
-  });
 }
 
 export const clientGuardrailsApiPlugin: FastifyPluginAsync = async (app) => {
@@ -415,7 +381,7 @@ export const clientGuardrailsApiPlugin: FastifyPluginAsync = async (app) => {
       // a caller that enabled them on the guardrail it cares about and still
       // gets a 200 because another key in the same call had not.
       const visibility = records
-        .map((record) => resolveVerdictVisibility(ensureHooks(toGuardrailRecord(record)).hooks))
+        .map((record) => resolveVerdictVisibility(readHooks(record)))
         .reduce((merged, next) => ({
           headers: merged.headers || next.headers,
           useVerdictStatusCodes: merged.useVerdictStatusCodes || next.useVerdictStatusCodes,
@@ -527,12 +493,16 @@ export const clientGuardrailsApiPlugin: FastifyPluginAsync = async (app) => {
           tenantId: ctx.tenantId,
           projectId: ctx.projectId,
           actorId: ctx.tokenRecord.userId,
+          canApproveWebhookCredentials: requestCanApproveWebhookCredentials(request, ctx.projectId, ctx),
         },
         parsed.value,
       );
 
       return reply.code(201).send({ guardrail });
     } catch (error) {
+      if (isGuardrailWebhookCredentialForbiddenError(error)) return reply.code(403).send(guardrailWebhookCredentialForbiddenBody(error));
+      // The approval check could not be decided (503): answered as the gate answers it.
+      if (error instanceof RbacAuthorizationError) throw error;
       logger.error('Create client guardrail error', { error });
       return sendApiTokenError(reply, error)
         ?? reply.code(500).send({ error: error instanceof Error ? error.message : 'Internal error' });
@@ -562,6 +532,7 @@ export const clientGuardrailsApiPlugin: FastifyPluginAsync = async (app) => {
           tenantId: ctx.tenantId,
           projectId: ctx.projectId,
           actorId: ctx.tokenRecord.userId,
+          canApproveWebhookCredentials: requestCanApproveWebhookCredentials(request, ctx.projectId, ctx),
         },
         existing,
         parsed.value,
@@ -576,6 +547,8 @@ export const clientGuardrailsApiPlugin: FastifyPluginAsync = async (app) => {
       }
       return reply.code(200).send({ guardrail });
     } catch (error) {
+      if (isGuardrailWebhookCredentialForbiddenError(error)) return reply.code(403).send(guardrailWebhookCredentialForbiddenBody(error));
+      if (error instanceof RbacAuthorizationError) throw error;
       logger.error('Update client guardrail error', { error });
       return sendApiTokenError(reply, error)
         ?? reply.code(500).send({ error: error instanceof Error ? error.message : 'Internal error' });
@@ -604,43 +577,4 @@ export const clientGuardrailsApiPlugin: FastifyPluginAsync = async (app) => {
         ?? reply.code(500).send({ error: error instanceof Error ? error.message : 'Internal error' });
     }
   }));
-
-  // ── Retired Aegis client surface: 410 Gone for one release ────────────────
-  // `@cognipeer/console-sdk` ≤ 1.7.x still calls these three paths. Without a
-  // route here Fastify answers a bare 404 — which an SDK consumer's catch block
-  // cannot tell from a typo, so a tool gate that treats transport errors as an
-  // outage fails OPEN on the very call meant to gate it. A 410 that names the
-  // replacement is unambiguous: the surface is gone on purpose, and this is
-  // where it went. Removed with contract v3.
-  //
-  // Same wrapper as every other route in this file: an unauthenticated caller
-  // still gets 401, and RBAC still applies (`/api/client/v1/aegis` maps to the
-  // `guardrails` service in lib/security/rbac.ts) — a retired path must not
-  // become an unauthenticated probe.
-  app.post('/client/v1/aegis/evaluate', withClientApiRequestContext(async (_request, reply) =>
-    sendAegisGone(reply, {
-      replacement: '/api/client/v1/guardrails/hooks/evaluate',
-      message: 'The Aegis enforcement plane was removed. Evaluate a tool call with '
-        + 'POST /api/client/v1/guardrails/hooks/evaluate (hook "tool.pre" or "tool.post"); '
-        + 'the verdict carries decision, riskScore, codes and traceId. '
-        + 'Upgrade to @cognipeer/console-sdk 2.x (client.guardrails.hooks.evaluate).',
-    })));
-
-  app.get('/client/v1/aegis/shields', withClientApiRequestContext(async (_request, reply) =>
-    sendAegisGone(reply, {
-      replacement: '/api/client/v1/guardrails',
-      message: 'Aegis shields were folded into guardrails. List them with '
-        + 'GET /api/client/v1/guardrails; hooksSummary.servable says which hooks each one '
-        + 'evaluates. Upgrade to @cognipeer/console-sdk 2.x (client.guardrails.list).',
-    })));
-
-  app.get('/client/v1/aegis/shields/:id/audit', withClientApiRequestContext(async (_request, reply) =>
-    sendAegisGone(reply, {
-      replacement: null,
-      message: 'The Aegis audit log was removed with the shields it indexed. Guardrail '
-        + 'decisions are recorded as evaluation logs (hook, decision, riskScore, traceId) and '
-        + 'read in the dashboard under Guardrails > Evaluations '
-        + '(GET /api/guardrails/:id/evaluations, cookie session); there is no API-token read '
-        + 'of that log yet. Correlate a call through the traceId of its verdict.',
-    })));
 };

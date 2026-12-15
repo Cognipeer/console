@@ -175,6 +175,52 @@ describe('AgentHumanInTheLoopPanel', () => {
     expect(html).toContain('does not ask');
   });
 
+  describe('lethal trifecta warning', () => {
+    const trifectaConfig = {
+      toolBindings: [
+        { source: 'system', sourceKey: 'web_search', toolNames: ['web_search'] },
+        { source: 'system', sourceKey: 'channel', toolNames: ['slack_send_channel_message'] },
+      ],
+      knowledgeEngineKey: 'kb',
+    };
+    const trifecta = (value: Parameters<typeof AgentHumanInTheLoopPanel>[0]['value']) =>
+      render(h(AgentHumanInTheLoopPanel, { value, onChange: noop, toolConfig: trifectaConfig }));
+
+    it('is red when the exit runs without approval, with the tool badges and the mitigations', () => {
+      const html = trifecta({ toolApproval: { enabled: true, tools: { slack_send_channel_message: 'never' } } });
+      expect(html).toContain('This agent has the lethal trifecta');
+      expect(html).toContain('Runs without approval: slack_send_channel_message.');
+      expect(html).toContain('data-testid="lethal-trifecta"');
+      expect(html).toContain('--alert-color:var(--mantine-color-red');
+      expect(html).toContain('>sends out<');
+      expect(html).toContain('>outside content<');
+      expect(html).toContain('>private data<');
+      expect(html).toContain('Injection in tool results');
+    });
+
+    it('is yellow when every exit asks for approval', () => {
+      const html = trifecta(undefined);
+      expect(html).toContain('Every tool that sends data out asks for approval first.');
+      expect(html).toContain('--alert-color:var(--mantine-color-yellow');
+    });
+
+    it('is shown, red, when approval is switched off', () => {
+      const html = trifecta({ toolApproval: { enabled: false } });
+      expect(html).toContain('This agent has the lethal trifecta');
+      expect(html).toContain('--alert-color:var(--mantine-color-red');
+    });
+
+    it('is absent, with no row badges, without all three classes', () => {
+      const html = render(h(AgentHumanInTheLoopPanel, {
+        value: undefined,
+        onChange: noop,
+        toolConfig: { toolBindings: [{ source: 'system', sourceKey: 'web_search', toolNames: ['web_search'] }] },
+      }));
+      expect(html).not.toContain('lethal trifecta');
+      expect(html).not.toContain('>outside content<');
+    });
+  });
+
   it('does not show the unattended policy when there is nothing that can pause', () => {
     expect(panel({ toolApproval: { enabled: false } })).not.toContain('When nobody can answer');
   });

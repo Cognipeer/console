@@ -5,13 +5,13 @@ import '@mantine/dates/styles.css';
 import "@mantine/notifications/styles.css";
 import "@mantine/charts/styles.css";
 import "./globals.css";
-import { ColorSchemeScript, MantineProvider } from "@mantine/core";
+import { ColorSchemeScript } from "@mantine/core";
+import { AppMantineProvider } from "@/components/providers/AppMantineProvider";
 import { Notifications } from "@mantine/notifications";
 import { ReactQueryProvider } from "@/components/providers/ReactQueryProvider";
 import LicenseErrorHandler from "@/components/providers/LicenseErrorHandler";
 import { I18nProvider } from "@/lib/i18n";
 import { ConfirmProvider } from "@/components/common/confirm/ConfirmProvider";
-import { theme } from "@/theme/theme";
 
 // Self-hosted (OFL, see ./fonts/LICENSE-*): next/font/google downloads at build time and
 // broke release builds whenever the fetch returned an unexpected response.
@@ -84,7 +84,7 @@ const jetbrainsMonoExt = localFont({
 });
 
 export const metadata: Metadata = {
-  title: "Cognipeer Console",
+  title: "Cognipeer",
   description: "Multi-tenant AI and agentic services platform",
   icons: {
     icon: [
@@ -134,7 +134,7 @@ export default function RootLayout({
         <ColorSchemeScript defaultColorScheme="light" />
       </head>
       <body className={lexendDeca.className}>
-        <MantineProvider theme={theme} defaultColorScheme="light">
+        <AppMantineProvider>
           <I18nProvider locale="en">
             <ReactQueryProvider>
               <Notifications position="top-right" />
@@ -142,7 +142,7 @@ export default function RootLayout({
               <ConfirmProvider>{children}</ConfirmProvider>
             </ReactQueryProvider>
           </I18nProvider>
-        </MantineProvider>
+        </AppMantineProvider>
       </body>
     </html>
   );

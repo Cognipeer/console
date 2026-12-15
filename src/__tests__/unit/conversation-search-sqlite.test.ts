@@ -10,16 +10,17 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { SQLiteProvider } from '@/lib/database/sqlite.provider';
 import { buildSnippet, normalizeConversationSearch } from '@/lib/database/provider/conversationSearch';
+import { createConversationWithMessages } from '../helpers/conversationMessages';
 
 let tmpDir = '';
 let db: SQLiteProvider;
 const project = 'proj-1';
 const wait = () => new Promise((resolve) => setTimeout(resolve, 5));
 
-const msg = (role: string, content: string, id?: string) => ({ ...(id ? { id } : {}), role, content, timestamp: new Date() });
+const msg = (role: string, content: string) => ({ role, content, timestamp: new Date() });
 
 async function make(title: string, messages: ReturnType<typeof msg>[], over: Record<string, unknown> = {}) {
-  const row = await db.createAgentConversation({
+  const row = await createConversationWithMessages(db, {
     tenantId: 't1', projectId: project, agentKey: 'bot-a', title, messages, createdBy: 'ann', ...over,
   } as never);
   await wait();
@@ -41,14 +42,15 @@ afterAll(async () => {
 describe('searchAgentConversations (sqlite)', () => {
   it('finds by title and by message text, newest activity first, with the match', async () => {
     const byTitle = await make('Quarterly Budget review', [msg('user', 'hello')]);
-    const byMessage = await make('Untitled', [msg('user', 'hi', 'm1'), msg('assistant', 'The budget is approved for next year', 'm2')]);
+    const byMessage = await make('Untitled', [msg('user', 'hi'), msg('assistant', 'The budget is approved for next year')]);
+    const answerId = (await db.listAgentConversationMessages(byMessage))[1].id;
     await make('Other', [msg('user', 'nothing here')]);
 
     const hits = await db.searchAgentConversations({ projectId: project, search: 'BUDGET' });
     expect(hits.map((h) => String(h._id))).toEqual([byMessage, byTitle]);
     expect(hits[0]).not.toHaveProperty('messages');
     expect(hits[0].messageCount).toBe(2);
-    expect(hits[0].searchMatch).toMatchObject({ field: 'message', messageId: 'm2', role: 'assistant' });
+    expect(hits[0].searchMatch).toMatchObject({ field: 'message', messageId: answerId, role: 'assistant' });
     expect(hits[0].searchMatch?.snippet).toContain('budget is approved');
     expect(hits[1].searchMatch).toEqual({ field: 'title', snippet: 'Quarterly Budget review' });
   });

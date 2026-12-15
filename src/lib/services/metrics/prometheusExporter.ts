@@ -8,6 +8,9 @@
  */
 
 import { getTenantDatabase, type DatabaseProvider } from '@/lib/database';
+import { RETENTION_CLASS_IDS, type RetentionClassId } from '@/lib/retention/classes';
+import { getLastSweep, type SweepSummary } from '@/lib/retention/scheduler';
+import { getRetentionTargets, policyDrivenClasses } from '@/lib/retention/targets';
 
 // ── Prometheus text format helpers ─────────────────────────────────────────
 
@@ -181,6 +184,69 @@ async function collectHealthWindowFamilies(
     });
   healthInflight.set(cacheKey, promise);
   return promise;
+}
+
+// ── Retention ───────────────────────────────────────────────────────────────
+
+/**
+ * The tenant's last scheduled retention sweep (slice), from the cache: when it ran, what it removed per class, what
+ * the classes not enforced would remove (the backlog enforcing them would clear) and which classes are enforced.
+ */
+export function retentionFamilies(sweep: SweepSummary): MetricFamily[] {
+  // Every class/action the engine runs, in both modes, zero included: a backlog that drains to zero reads 0, not
+  // a missing series.
+  const combos = new Map<string, { cls: RetentionClassId; action: 'delete' | 'redact' }>();
+  for (const target of getRetentionTargets()) {
+    for (const phase of target.phases) combos.set(`${phase.class}:${phase.action}`, { cls: phase.class, action: phase.action });
+  }
+  const rows: MetricSample[] = [];
+  for (const id of RETENTION_CLASS_IDS) {
+    for (const action of ['delete', 'redact'] as const) {
+      if (!combos.has(`${id}:${action}`)) continue;
+      const totals = sweep.byClass?.[id];
+      const enforcedRows = action === 'delete' ? totals?.deleted : totals?.redacted;
+      const dryRows = action === 'delete' ? totals?.wouldDelete : totals?.wouldRedact;
+      rows.push({ labels: { class: id, action, mode: 'enforced' }, value: enforcedRows ?? 0 });
+      rows.push({ labels: { class: id, action, mode: 'dry_run' }, value: dryRows ?? 0 });
+    }
+  }
+  const editable = policyDrivenClasses();
+  const enforced = sweep.enforced === 'all' ? null : new Set(sweep.enforced ?? []);
+  return [
+    {
+      name: 'console_retention_last_sweep_timestamp_seconds',
+      help: 'When the last scheduled retention sweep (slice) ran, Unix seconds.',
+      type: 'gauge',
+      samples: [{ value: Math.floor(Date.parse(sweep.at) / 1000) }],
+    },
+    {
+      name: 'console_retention_last_sweep_done',
+      help: 'Whether the last sweep slice finished every item (0 = it continues in another slice).',
+      type: 'gauge',
+      samples: [{ value: sweep.done ? 1 : 0 }],
+    },
+    {
+      name: 'console_retention_last_sweep_rows',
+      help: 'Rows the last sweep slice deleted or redacted (mode="enforced"), or would have for a class not enforced (mode="dry_run").',
+      type: 'gauge',
+      samples: rows,
+    },
+    {
+      name: 'console_retention_last_sweep_errors',
+      help: 'Items of the last sweep slice that failed.',
+      type: 'gauge',
+      samples: [{ value: sweep.errors }],
+    },
+    {
+      name: 'console_retention_class_enforced',
+      help: 'Whether scheduled sweeps act on a retention class for this tenant (0 = they only count).',
+      type: 'gauge',
+      samples: RETENTION_CLASS_IDS.filter((id) => editable.has(id)).map((id) => ({
+        labels: { class: id },
+        value: enforced === null || enforced.has(id) ? 1 : 0,
+      })),
+    },
+  ];
 }
 
 // ── Metrics collection ──────────────────────────────────────────────────────
@@ -745,6 +811,14 @@ export async function collectPrometheusMetrics(
       type: 'gauge',
       samples: [{ value: prompts.length }],
     });
+  } catch {
+    // non-fatal
+  }
+
+  // ── Retention ─────────────────────────────────────────────────────────
+  try {
+    const sweep = await getLastSweep(tenantDbName);
+    if (sweep) families.push(...retentionFamilies(sweep));
   } catch {
     // non-fatal
   }

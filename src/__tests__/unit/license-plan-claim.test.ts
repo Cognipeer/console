@@ -26,6 +26,7 @@ const FULL = {
     storageGb: 12.5,
     realtimeMaxSessionMinutes: 30,
     sandboxMaxSize: { cpu: 1.5, memoryMb: 2048 },
+    retention: { content: 30, telemetry: 90, trace: 90, jobs: 90, results: 365, alerts: 180, metrics: 45, usage: 760, audit: 365 },
   },
   credits: { includedPerMonth: 100 },
 } as const;
@@ -52,6 +53,21 @@ describe('normalizePlanClaim', () => {
       credits: {},
     });
     expect(claim).toEqual({ id: 'p', limits: { monthly: { searches: 0 } } });
+  });
+
+  it('keeps the portal seat ceiling beside the portal seats, and a claim without one stays without one', () => {
+    expect(normalizePlanClaim({ id: 'p', seats: { portal: 100, portalCeiling: 150 } })).toEqual({
+      id: 'p',
+      seats: { portal: 100, portalCeiling: 150 },
+    });
+    // no ceiling in the claim: none appears (a soft portal seat with no ceiling is never refused)
+    expect(normalizePlanClaim({ id: 'p', seats: { portal: 100 } })).toEqual({ id: 'p', seats: { portal: 100 } });
+    expect(normalizePlanClaim({ id: 'p', seats: { console: 3 } })).toEqual({ id: 'p', seats: { console: 3 } });
+    // (read back defensively from a stored licence, too)
+    expect(readStoredPlanClaim({ id: 'p', seats: { portal: 100, portalCeiling: 150 } })).toEqual({
+      id: 'p',
+      seats: { portal: 100, portalCeiling: 150 },
+    });
   });
 
   it('trims the id and name', () => {
@@ -95,6 +111,8 @@ describe('normalizePlanClaim', () => {
     ['capacityPacks', { capacityPacks: -1 }],
     ['seats.console', { seats: { console: -1 } }],
     ['seats.portal', { seats: { portal: 'many' } }],
+    ['seats.portalCeiling', { seats: { portalCeiling: -5 } }],
+    ['seats.portalCeiling', { seats: { portal: 10, portalCeiling: 1.5 } }],
     ['limits.apiRequestsPerMinute', { limits: { apiRequestsPerMinute: Number.NaN } }],
     ['limits.concurrent.agentSessions', { limits: { concurrent: { agentSessions: 1.5 } } }],
     ['limits.concurrent.crawlers', { limits: { concurrent: { crawlers: -1 } } }],
@@ -121,6 +139,19 @@ describe('normalizePlanClaim', () => {
     expect(() =>
       normalizePlanClaim({ id: 'p', limits: { sandboxMaxSize: { cpu: 1, memoryMb: 512.5 } } }),
     ).toThrow(/sandboxMaxSize\.memoryMb/);
+  });
+
+  it('reads retention caps: whole days 1..3650 per class, unknown classes ignored, an empty section absent', () => {
+    expect(normalizePlanClaim({ id: 'p', limits: { retention: { content: 7, delivery: 9, conversations: 30 } } })?.limits)
+      .toEqual({ retention: { content: 7 } });
+    expect(normalizePlanClaim({ id: 'p', limits: { retention: {} } })).toEqual({ id: 'p' });
+    expect(normalizePlanClaim({ id: 'p', limits: { retention: { audit: 3650 } } })?.limits?.retention).toEqual({ audit: 3650 });
+    for (const days of [0, 3651, 1.5, -1, '30']) {
+      expect(() => normalizePlanClaim({ id: 'p', limits: { retention: { trace: days } } })).toThrow(/plan\.limits\.retention\.trace/);
+    }
+    expect(() => normalizePlanClaim({ id: 'p', limits: { retention: 30 } })).toThrow(/plan\.limits\.retention must be an object/);
+    // A stored claim that no longer validates reads as absent (the default plan applies).
+    expect(readStoredPlanClaim({ id: 'p', limits: { retention: { trace: 0 } } })).toBeUndefined();
   });
 
   it('needs both cpu and memoryMb for sandboxMaxSize', () => {

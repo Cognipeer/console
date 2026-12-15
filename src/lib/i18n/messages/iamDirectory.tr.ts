@@ -23,7 +23,7 @@ export const iamDirectoryTr: typeof iamDirectoryEn = {
       admin: 'Sahiplik dışında tam erişim. Kişileri, grupları, token\'ları ve tüm projeleri yönetir.',
       project_admin: 'Çalışma alanında kullanıcı gibi çalışır ve üyesi olduğu projeleri yönetir.',
       user: 'Rolünün izin verdiği hizmetleri kullanır. Kişileri veya ayarları yönetemez.',
-      portal_user: 'Yalnızca kendisiyle paylaşılan portalları açmak için giriş yapar. Console\'un kendisine erişimi yoktur.',
+      portal_user: 'Yalnızca kendisiyle paylaşılan portalları açmak için giriş yapar. Cognipeer\'in kendisine erişimi yoktur.',
     },
   },
   badges: {
@@ -235,6 +235,7 @@ export const iamDirectoryTr: typeof iamDirectoryEn = {
     identity_taken: 'Bu kimliğe sahip bir hesap zaten var.',
     already_has_access: 'Zaten bir projeye erişiminiz var.',
     implicit_access: 'Sahipler ve yöneticiler zaten tüm projelere erişir.',
+    user_changed: 'Bu kişi bu arada başka biri tarafından değiştirildi. Sayfayı yenileyip tekrar deneyin.',
     unauthorized: 'Oturumunuzun süresi doldu. Yeniden giriş yapın.',
     notFound: 'Bu kayıt artık mevcut değil.',
     generic: 'Bir şeyler ters gitti. Tekrar deneyin.',
@@ -248,6 +249,8 @@ export const iamDirectoryTr: typeof iamDirectoryEn = {
     fieldHint: '{provider} tarafından yönetiliyor. Değişikliği dizininizde yapın.',
     personFieldsRole:
       'Adı, e-postası, parolası ve rolü dizinde tutulduğu için burada salt okunurdur. Rol, her oturum açılışında dizinden yeniden belirlenir. Yine de erişimini değiştirebilir veya hesabı devre dışı bırakabilirsiniz.',
+    attributesHint:
+      'Kilit simgesi olan departman veya masraf merkezi, her oturum açılışında dizinden doldurulur. Diğeri burada yine de değiştirilebilir.',
     roleHint: 'Dizininiz tarafından yönetiliyor. Rol, her oturum açılışında dizinden belirlenir.',
     groupHint: 'Dizininiz tarafından yönetiliyor ({source})',
   },
@@ -377,6 +380,15 @@ export const iamDirectoryTr: typeof iamDirectoryEn = {
     fileHint:
       'Satır başına bir hesap. Başlık satırı isteğe bağlıdır; virgül, noktalı virgül veya sekme kullanılabilir. Okunamayan satırlar geri bildirilir.',
     chooseFile: 'Dosya seç',
+    columnsHint:
+      'Departman ve masraf merkezi için başlık satırı kullanın. Örnek: name,email,department,cost_center',
+    updateExisting: 'Mevcut kişilerin departman ve masraf merkezini de güncelle',
+    updateExistingHint:
+      'Kişiler e-posta adresine göre eşleşir. Yalnızca dolu hücreler yazılır; ad, rol ve diğer alanlar değişmez. Dizinin doldurduğu alanlar atlanır.',
+    updated: 'Güncellendi',
+    lockedSkipped: 'Atlandı (dizin tarafından yönetiliyor)',
+    updatedBody: '{count} kişinin departmanı veya masraf merkezi güncellendi.',
+    lockedSkippedBody: '{count} alan dizin tarafından yönetildiği için atlandı.',
     roleSection: 'Rol',
     roleHint: 'Dosyadaki herkese uygulanır.',
     submit: 'İçe aktar',
@@ -406,6 +418,11 @@ export const iamDirectoryTr: typeof iamDirectoryEn = {
     email: 'E-posta adresi',
     nameInvalid: '2 ile 120 karakter arasında olmalı.',
     emailInvalid: 'Geçerli bir e-posta adresi girin',
+    allocationSection: 'Maliyet dağıtımı',
+    allocationHint: 'Yapay zekâ harcamasını departman ve masraf merkezine göre gruplamak için kullanılır. Temizlemek için alanı boş bırakın.',
+    department: 'Departman',
+    costCenter: 'Masraf merkezi',
+    attributeInvalid: 'En fazla 120 karakter kullanın.',
     save: 'Değişiklikleri kaydet',
     saved: 'Profil kaydedildi',
     summary: 'Profil',

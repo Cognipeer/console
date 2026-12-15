@@ -10,6 +10,7 @@ import {
   resolveEdge,
 } from '@/lib/resources/references';
 import { communityResourceTypes } from '@/lib/resources/providers';
+import { extractRagModuleEdges } from '@/lib/resources/providers/knowledge';
 import type { ResourceEdgeInput, ResourceRecord } from '@/lib/resources/types';
 
 function rec(over: Partial<ResourceRecord> & { type: string; id: string }): ResourceRecord {
@@ -63,6 +64,8 @@ describe('edge kind registry', () => {
       'guardrail.model', 'guardrail.wordList',
       // degraded policy + failMode 'open' = unscanned traffic (safety control lost)
       'guardrail.piiPolicy',
+      // a missing policy fails the ingest / query; a disabled one passes text unscreened
+      'rag.piiPolicy', 'rag.guardrail',
       // resolveTemplateIdByKey throws "Sandbox template not found" on the first sandbox call
       'agent.sandboxTemplate', 'mcp.sandboxTemplate',
       // An instance searches through its provider: without it every search fails.
@@ -195,6 +198,17 @@ describe('resolution per scope rule', () => {
       expect(resolve(guardrailIn('p1'), e, [pii('p1')]).status).toBe('ok');
       expect(resolve(guardrailIn(null), e, [pii('p1')]).status).toBe('ok');
       expect(EDGE_KINDS['guardrail.piiPolicy'].severity).toBe('error');
+    });
+    it('rag.piiPolicy: strict project lookup; a disabled policy passes text unscreened (inactive)', () => {
+      const e = edge('rag.piiPolicy', 'pp');
+      expect(resolve(ragIn('p1'), e, [pii(null)]).status).toBe('cross-project');
+      expect(resolve(ragIn('p1'), e, [pii('p1')]).status).toBe('ok');
+      expect(resolve(ragIn('p1'), e, [rec({ type: 'pii-policy', id: 'pp', key: 'pp', projectId: 'p1', status: 'disabled', statusTone: 'off' })]).status).toBe('inactive');
+    });
+    it('rag.guardrail: the project row first, else the tenant-wide one', () => {
+      const e = edge('rag.guardrail', 'g');
+      expect(resolve(ragIn('p1'), e, [guardrailIn(null)]).status).toBe('ok');
+      expect(resolve(ragIn('p1'), e, [guardrailIn('p2')]).status).not.toBe('ok');
     });
     it('agent.subagent: a draft/inactive target agent is skipped by the run, so it is inactive', () => {
       const e = edge('agent.subagent', 'sub');
@@ -562,5 +576,28 @@ describe('i18n coverage of the registry', () => {
       for (const type of ENTERPRISE_TYPES) expect(typeLabels[type], `${name}:types.${type}`).toBeTruthy();
       expect((messages as any).resources.categories.infrastructure).toBeTruthy();
     }
+  });
+});
+
+describe('knowledge base screening references', () => {
+  it('lists every PII policy and guardrail a stage names, with the field it sits in', () => {
+    const edges = extractRagModuleEdges({
+      embeddingModelKey: 'emb',
+      safety: {
+        ingest: { piiPolicyKey: 'kvkk' },
+        query: { guardrailKey: 'shield' },
+        retrieval: { piiPolicyKey: 'kvkk', guardrailKey: 'shield', onViolation: 'drop' },
+      },
+    }) ?? [];
+    const screening = edges
+      .filter((e) => e.kind === 'rag.piiPolicy' || e.kind === 'rag.guardrail')
+      .map((e) => [e.kind, e.target, e.field]);
+    expect(screening).toEqual([
+      ['rag.piiPolicy', 'kvkk', 'safety.ingest.piiPolicyKey'],
+      ['rag.guardrail', 'shield', 'safety.query.guardrailKey'],
+      ['rag.piiPolicy', 'kvkk', 'safety.retrieval.piiPolicyKey'],
+      ['rag.guardrail', 'shield', 'safety.retrieval.guardrailKey'],
+    ]);
+    expect((extractRagModuleEdges({ embeddingModelKey: 'emb' }) ?? []).some((e) => e.kind.startsWith('rag.pii'))).toBe(false);
   });
 });

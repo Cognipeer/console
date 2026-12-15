@@ -11,6 +11,7 @@ import type {
   IRagQueryLog,
   RagDocumentAccessFilter,
   RagDocumentListFilters,
+  RagQueryLogListOptions,
 } from '../provider.interface';
 import type { Constructor, SqliteRow } from './types';
 import { SQLiteProviderBase, TABLES } from './base';
@@ -30,7 +31,7 @@ const SCORE_BUCKET_UPPER = 1.0001;
 const RAG_DOCUMENT_COLUMNS_WITHOUT_TEXT = [
   'id', 'tenantId', 'projectId', 'ragModuleKey', 'fileKey', 'fileBucketKey', 'fileProviderKey',
   'chunkConfig', 'sourceTextKey', 'sourceHash', 'fileName', 'contentType', 'size', 'status',
-  'chunkCount', 'errorMessage', 'lastIndexedAt', 'folderId', 'aclMode', 'aclManaged',
+  'chunkCount', 'errorMessage', 'lastIndexedAt', 'folderId', 'aclMode', 'aclManaged', 'tableSchema',
   'metadata', 'createdBy', 'updatedBy', 'createdAt', 'updatedAt',
 ].join(', ');
 
@@ -40,14 +41,85 @@ type RagDocumentCountFilters = Pick<
   'status' | 'search' | 'folderId' | 'ids' | 'access' | 'aclMode' | 'aclManaged' | 'withUnscoped'
 >;
 
+/**
+ * The SET clause and parameters of a partial document update, shared by `updateRagDocument` and
+ * `updateRagDocumentReturningPrevious` so both write exactly the same columns.
+ */
+function ragDocumentUpdate(
+  id: string,
+  data: Partial<Omit<IRagDocument, 'tenantId' | 'ragModuleKey' | 'createdBy'>>,
+  now: string,
+  toJson: (value: unknown) => string,
+): { sets: string[]; params: Record<string, unknown> } {
+  const sets: string[] = ['updatedAt = @updatedAt'];
+  const params: Record<string, unknown> = { id, updatedAt: now };
+
+  if (data.fileKey !== undefined) { sets.push('fileKey = @fileKey'); params.fileKey = data.fileKey; }
+  if (data.fileName !== undefined) { sets.push('fileName = @fileName'); params.fileName = data.fileName; }
+  if (data.contentType !== undefined) { sets.push('contentType = @contentType'); params.contentType = data.contentType; }
+  if (data.size !== undefined) { sets.push('size = @size'); params.size = data.size; }
+  if (data.status !== undefined) { sets.push('status = @status'); params.status = data.status; }
+  if (data.chunkCount !== undefined) { sets.push('chunkCount = @chunkCount'); params.chunkCount = data.chunkCount; }
+  if (data.errorMessage !== undefined) { sets.push('errorMessage = @errorMessage'); params.errorMessage = data.errorMessage; }
+  if (data.lastIndexedAt !== undefined) { sets.push('lastIndexedAt = @lastIndexedAt'); params.lastIndexedAt = data.lastIndexedAt instanceof Date ? data.lastIndexedAt.toISOString() : data.lastIndexedAt; }
+  if (data.fileBucketKey !== undefined) { sets.push('fileBucketKey = @fileBucketKey'); params.fileBucketKey = data.fileBucketKey; }
+  if (data.fileProviderKey !== undefined) { sets.push('fileProviderKey = @fileProviderKey'); params.fileProviderKey = data.fileProviderKey; }
+  // Presence, not value. re-ingest passes an explicit `undefined` to CLEAR
+  // sourceHash when the text it stored is a reconstruction; a
+  // `!== undefined` guard would skip that and leave the stale hash of the
+  // true original sitting next to the join, so the user's corrective
+  // re-upload would be de-duplicated away against a hash of content that is
+  // no longer there.
+  const clearableDoc = [
+    ['chunkConfig', () => (data.chunkConfig ? toJson(data.chunkConfig) : null)],
+    ['extraction', () => (data.extraction ? toJson(data.extraction) : null)],
+    ['sourceText', () => data.sourceText ?? null],
+    ['sourceTextKey', () => data.sourceTextKey ?? null],
+    ['sourceHash', () => data.sourceHash ?? null],
+    // Moving a document back to the top level, or back to "inherit", is an
+    // explicit `undefined` too.
+    ['folderId', () => data.folderId ?? null],
+    ['aclMode', () => data.aclMode ?? null],
+    ['aclManaged', () => data.aclManaged ?? null],
+    ['tableSchema', () => (data.tableSchema ? toJson(data.tableSchema) : null)],
+  ] as const;
+  for (const [column, value] of clearableDoc) {
+    if (!Object.hasOwn(data, column)) continue;
+    sets.push(`${column} = @${column}`);
+    params[column] = value();
+  }
+  if (data.metadata !== undefined) { sets.push('metadata = @metadata'); params.metadata = toJson(data.metadata); }
+  if (data.updatedBy !== undefined) { sets.push('updatedBy = @updatedBy'); params.updatedBy = data.updatedBy; }
+  return { sets, params };
+}
+
 /** The distinct, non-empty strings of `values`. */
 /** A list handed to SQL as one JSON array: no bound variable per element, so no variable limit. */
 function jsonList(values: readonly string[]): string {
   return JSON.stringify(values);
 }
 
+import { clampSkip, sqlLimit } from '../provider/paging';
+import type { RagFailedDocumentsQuery } from '../provider/alertMetrics';
+
 export function RagMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: TBase) {
   return class RagOps extends Base {
+    /** Documents that failed inside the window, by `updatedAt` (alert metrics). */
+    async countFailedRagDocuments(query: RagFailedDocumentsQuery): Promise<number> {
+      const clauses = ['tenantId = @tenantId', "status = 'failed'", 'updatedAt >= @from', 'updatedAt <= @to'];
+      const params: Record<string, unknown> = {
+        tenantId: query.tenantId,
+        from: query.from.toISOString(),
+        to: query.to.toISOString(),
+      };
+      if (query.projectId) { clauses.push('projectId = @projectId'); params.projectId = query.projectId; }
+      if (query.ragModuleKey) { clauses.push('ragModuleKey = @ragModuleKey'); params.ragModuleKey = query.ragModuleKey; }
+      const row = this.getTenantDb()
+        .prepare(`SELECT COUNT(*) AS count FROM ${TABLES.ragDocuments} WHERE ${clauses.join(' AND ')}`)
+        .get(params) as { count: number } | undefined;
+      return row?.count ?? 0;
+    }
+
     // ── RAG Module operations ────────────────────────────────────────
 
     async createRagModule(
@@ -62,16 +134,16 @@ export function RagMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: TB
         (id, tenantId, projectId, key, name, description,
          embeddingModelKey, vectorProviderKey, vectorIndexKey, fileBucketKey, fileProviderKey,
          chunkConfig, status, rerankerKey, rerankerOversample, defaultTopK, defaultMinScore, responseDetail,
-         defaultFilter, filterableFields, hybrid, isolateByModule, access, aclRevision,
-         extraction,
+         defaultFilter, filterableFields, hybrid, isolateByModule, blockChatDownload, access, aclRevision,
+         extraction, safety, fieldGuide,
          reindexRequired, activeReindexRunKey, lastReindexAt,
          totalDocuments, totalChunks, metadata,
          createdBy, updatedBy, createdAt, updatedAt)
         VALUES (@id, @tenantId, @projectId, @key, @name, @description,
          @embeddingModelKey, @vectorProviderKey, @vectorIndexKey, @fileBucketKey, @fileProviderKey,
          @chunkConfig, @status, @rerankerKey, @rerankerOversample, @defaultTopK, @defaultMinScore, @responseDetail,
-         @defaultFilter, @filterableFields, @hybrid, @isolateByModule, @access, @aclRevision,
-         @extraction,
+         @defaultFilter, @filterableFields, @hybrid, @isolateByModule, @blockChatDownload, @access, @aclRevision,
+         @extraction, @safety, @fieldGuide,
          @reindexRequired, @activeReindexRunKey, @lastReindexAt,
          @totalDocuments, @totalChunks, @metadata,
          @createdBy, @updatedBy, @createdAt, @updatedAt)
@@ -98,9 +170,12 @@ export function RagMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: TB
         filterableFields: ragModule.filterableFields ? this.toJson(ragModule.filterableFields) : null,
         hybrid: ragModule.hybrid ? this.toJson(ragModule.hybrid) : null,
         isolateByModule: ragModule.isolateByModule === undefined ? null : this.toBoolInt(ragModule.isolateByModule),
+        blockChatDownload: ragModule.blockChatDownload === undefined ? null : this.toBoolInt(ragModule.blockChatDownload),
         access: ragModule.access ? this.toJson(ragModule.access) : null,
         aclRevision: typeof ragModule.aclRevision === 'number' ? ragModule.aclRevision : null,
         extraction: ragModule.extraction ? this.toJson(ragModule.extraction) : null,
+        safety: ragModule.safety ? this.toJson(ragModule.safety) : null,
+        fieldGuide: ragModule.fieldGuide ? this.toJson(ragModule.fieldGuide) : null,
         reindexRequired: ragModule.reindexRequired === undefined ? null : this.toBoolInt(ragModule.reindexRequired),
         activeReindexRunKey: ragModule.activeReindexRunKey ?? null,
         lastReindexAt: ragModule.lastReindexAt ? ragModule.lastReindexAt.toISOString() : null,
@@ -154,11 +229,14 @@ export function RagMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: TB
         ['filterableFields', () => (data.filterableFields ? this.toJson(data.filterableFields) : null)],
         ['hybrid', () => (data.hybrid ? this.toJson(data.hybrid) : null)],
         ['isolateByModule', () => (data.isolateByModule === undefined ? null : this.toBoolInt(data.isolateByModule))],
+        ['blockChatDownload', () => (data.blockChatDownload == null ? null : this.toBoolInt(data.blockChatDownload))],
         // Document-level access control: clearing it turns the feature off again.
         // (`aclRevision` is deliberately not here: only bumpRagModuleAclRevision
         // moves it, so a write-back of a stale module row cannot lose a bump.)
         ['access', () => (data.access ? this.toJson(data.access) : null)],
         ['extraction', () => (data.extraction ? this.toJson(data.extraction) : null)],
+        ['safety', () => (data.safety ? this.toJson(data.safety) : null)],
+        ['fieldGuide', () => (data.fieldGuide ? this.toJson(data.fieldGuide) : null)],
       ] as const;
       for (const [column, value] of clearable) {
         if (!Object.hasOwn(data, column)) continue;
@@ -274,11 +352,11 @@ export function RagMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: TB
         INSERT INTO ${TABLES.ragDocuments}
         (id, tenantId, projectId, ragModuleKey, fileKey, fileBucketKey, fileProviderKey,
          fileName, contentType, size, status, chunkCount, errorMessage, lastIndexedAt,
-         chunkConfig, extraction, sourceText, sourceTextKey, sourceHash, folderId, aclMode, aclManaged, metadata,
+         chunkConfig, extraction, sourceText, sourceTextKey, sourceHash, folderId, aclMode, aclManaged, tableSchema, metadata,
          createdBy, updatedBy, createdAt, updatedAt)
         VALUES (@id, @tenantId, @projectId, @ragModuleKey, @fileKey, @fileBucketKey, @fileProviderKey,
          @fileName, @contentType, @size, @status, @chunkCount, @errorMessage, @lastIndexedAt,
-         @chunkConfig, @extraction, @sourceText, @sourceTextKey, @sourceHash, @folderId, @aclMode, @aclManaged, @metadata,
+         @chunkConfig, @extraction, @sourceText, @sourceTextKey, @sourceHash, @folderId, @aclMode, @aclManaged, @tableSchema, @metadata,
          @createdBy, @updatedBy, @createdAt, @updatedAt)
       `).run({
         id,
@@ -303,6 +381,7 @@ export function RagMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: TB
         folderId: doc.folderId ?? null,
         aclMode: doc.aclMode ?? null,
         aclManaged: doc.aclManaged ?? null,
+        tableSchema: doc.tableSchema ? this.toJson(doc.tableSchema) : null,
         metadata: this.toJson(doc.metadata ?? {}),
         createdBy: doc.createdBy,
         updatedBy: doc.updatedBy ?? null,
@@ -318,53 +397,39 @@ export function RagMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: TB
       data: Partial<Omit<IRagDocument, 'tenantId' | 'ragModuleKey' | 'createdBy'>>,
     ): Promise<IRagDocument | null> {
       const db = this.getTenantDb();
-      const now = this.now();
-      const sets: string[] = ['updatedAt = @updatedAt'];
-      const params: Record<string, unknown> = { id, updatedAt: now };
-
-      if (data.fileKey !== undefined) { sets.push('fileKey = @fileKey'); params.fileKey = data.fileKey; }
-      if (data.fileName !== undefined) { sets.push('fileName = @fileName'); params.fileName = data.fileName; }
-      if (data.contentType !== undefined) { sets.push('contentType = @contentType'); params.contentType = data.contentType; }
-      if (data.size !== undefined) { sets.push('size = @size'); params.size = data.size; }
-      if (data.status !== undefined) { sets.push('status = @status'); params.status = data.status; }
-      if (data.chunkCount !== undefined) { sets.push('chunkCount = @chunkCount'); params.chunkCount = data.chunkCount; }
-      if (data.errorMessage !== undefined) { sets.push('errorMessage = @errorMessage'); params.errorMessage = data.errorMessage; }
-      if (data.lastIndexedAt !== undefined) { sets.push('lastIndexedAt = @lastIndexedAt'); params.lastIndexedAt = data.lastIndexedAt instanceof Date ? data.lastIndexedAt.toISOString() : data.lastIndexedAt; }
-      if (data.fileBucketKey !== undefined) { sets.push('fileBucketKey = @fileBucketKey'); params.fileBucketKey = data.fileBucketKey; }
-      if (data.fileProviderKey !== undefined) { sets.push('fileProviderKey = @fileProviderKey'); params.fileProviderKey = data.fileProviderKey; }
-      // Presence, not value. re-ingest passes an explicit `undefined` to CLEAR
-      // sourceHash when the text it stored is a reconstruction; a
-      // `!== undefined` guard would skip that and leave the stale hash of the
-      // true original sitting next to the join, so the user's corrective
-      // re-upload would be de-duplicated away against a hash of content that is
-      // no longer there.
-      const clearableDoc = [
-        ['chunkConfig', () => (data.chunkConfig ? this.toJson(data.chunkConfig) : null)],
-        ['extraction', () => (data.extraction ? this.toJson(data.extraction) : null)],
-        ['sourceText', () => data.sourceText ?? null],
-        ['sourceTextKey', () => data.sourceTextKey ?? null],
-        ['sourceHash', () => data.sourceHash ?? null],
-        // Moving a document back to the top level, or back to "inherit", is an
-        // explicit `undefined` too.
-        ['folderId', () => data.folderId ?? null],
-        ['aclMode', () => data.aclMode ?? null],
-        ['aclManaged', () => data.aclManaged ?? null],
-      ] as const;
-      for (const [column, value] of clearableDoc) {
-        if (!Object.hasOwn(data, column)) continue;
-        sets.push(`${column} = @${column}`);
-        params[column] = value();
-      }
-      if (data.metadata !== undefined) { sets.push('metadata = @metadata'); params.metadata = this.toJson(data.metadata); }
-      if (data.updatedBy !== undefined) { sets.push('updatedBy = @updatedBy'); params.updatedBy = data.updatedBy; }
-
+      const { sets, params } = ragDocumentUpdate(id, data, this.now(), (value) => this.toJson(value));
       db.prepare(`UPDATE ${TABLES.ragDocuments} SET ${sets.join(', ')} WHERE id = @id`).run(params);
       return this.findRagDocumentById(id);
     }
 
+    async updateRagDocumentReturningPrevious(
+      id: string,
+      data: Partial<Omit<IRagDocument, 'tenantId' | 'ragModuleKey' | 'createdBy'>>,
+    ): Promise<IRagDocument | null> {
+      const db = this.getTenantDb();
+      const { sets, params } = ragDocumentUpdate(id, data, this.now(), (value) => this.toJson(value));
+      const read = db.prepare(`SELECT * FROM ${TABLES.ragDocuments} WHERE id = @id`);
+      const write = db.prepare(`UPDATE ${TABLES.ragDocuments} SET ${sets.join(', ')} WHERE id = @id`);
+      // Read and write under one write lock (IMMEDIATE), so the row answered is the one this write replaced.
+      const swap = db.transaction(() => {
+        const row = read.get({ id }) as SqliteRow | undefined;
+        if (!row) return undefined;
+        write.run(params);
+        return row;
+      });
+      const before = swap.immediate();
+      return before ? this.mapDocRow(before) : null;
+    }
+
     async deleteRagDocument(id: string): Promise<boolean> {
+      return (await this.deleteRagDocumentReturningPrevious(id)) !== null;
+    }
+
+    async deleteRagDocumentReturningPrevious(id: string): Promise<IRagDocument | null> {
       const db = this.getTenantDb();
       const remove = db.transaction((documentId: string) => {
+        const row = db.prepare(`SELECT * FROM ${TABLES.ragDocuments} WHERE id = @id`).get({ id: documentId }) as SqliteRow | undefined;
+        if (!row) return undefined;
         // The permission entries that sat on this document go with it (the
         // module key narrows the delete to the entries index).
         db.prepare(
@@ -372,9 +437,11 @@ export function RagMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: TB
            WHERE nodeType = 'document' AND nodeId = @id
              AND ragModuleKey IN (SELECT ragModuleKey FROM ${TABLES.ragDocuments} WHERE id = @id)`,
         ).run({ id: documentId });
-        return db.prepare(`DELETE FROM ${TABLES.ragDocuments} WHERE id = @id`).run({ id: documentId }).changes > 0;
+        db.prepare(`DELETE FROM ${TABLES.ragDocuments} WHERE id = @id`).run({ id: documentId });
+        return row;
       });
-      return remove(id);
+      const before = remove.immediate(id);
+      return before ? this.mapDocRow(before) : null;
     }
 
     async findRagDocumentById(id: string): Promise<IRagDocument | null> {
@@ -683,10 +750,40 @@ export function RagMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: TB
       return rows.map((r) => this.mapChunkRow(r));
     }
 
+    async findRagChunksPageByDocumentId(
+      documentId: string,
+      page: { limit: number; offset: number },
+    ): Promise<{ chunks: IRagChunk[]; total: number }> {
+      const db = this.getTenantDb();
+      const rows = db.prepare(
+        `SELECT * FROM ${TABLES.ragChunks} WHERE documentId = @documentId
+         ORDER BY chunkIndex ASC, rowid ASC LIMIT @limit OFFSET @offset`,
+      ).all({ documentId, limit: Math.max(0, page.limit), offset: Math.max(0, page.offset) }) as SqliteRow[];
+      const counted = db.prepare(
+        `SELECT COUNT(*) AS cnt FROM ${TABLES.ragChunks} WHERE documentId = @documentId`,
+      ).get({ documentId }) as { cnt: number } | undefined;
+      return { chunks: rows.map((r) => this.mapChunkRow(r)), total: Number(counted?.cnt ?? 0) };
+    }
+
     async deleteRagChunksByDocumentId(documentId: string): Promise<number> {
       const db = this.getTenantDb();
       return db.prepare(`DELETE FROM ${TABLES.ragChunks} WHERE documentId = @documentId`)
         .run({ documentId }).changes;
+    }
+
+    async deleteRagChunksByVectorIds(documentId: string, vectorIds: string[]): Promise<number> {
+      if (vectorIds.length === 0) return 0;
+      const db = this.getTenantDb();
+      let deleted = 0;
+      // SQLite caps the parameters of one statement.
+      for (let i = 0; i < vectorIds.length; i += 500) {
+        const batch = vectorIds.slice(i, i + 500);
+        const placeholders = batch.map(() => '?').join(',');
+        deleted += db.prepare(
+          `DELETE FROM ${TABLES.ragChunks} WHERE documentId = ? AND vectorId IN (${placeholders})`,
+        ).run(documentId, ...batch).changes;
+      }
+      return deleted;
     }
 
     // ── RAG Query Log operations ─────────────────────────────────────
@@ -734,19 +831,26 @@ export function RagMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: TB
 
     async listRagQueryLogs(
       ragModuleKey: string,
-      options?: { limit?: number; skip?: number; from?: Date; to?: Date; zeroOnly?: boolean; projectId?: string; userId?: string },
+      options?: RagQueryLogListOptions & { limit?: number; skip?: number },
     ): Promise<IRagQueryLog[]> {
       const db = this.getTenantDb();
-      const { clauses, params } = this.buildRagQueryLogFilter(ragModuleKey, options);
-      if (options?.zeroOnly) clauses.push('matchCount = 0');
-      if (options?.userId !== undefined) { clauses.push('userId = @userId'); params.userId = options.userId; }
+      const { clauses, params } = this.buildRagQueryLogListFilter(ragModuleKey, options);
 
-      const limit = options?.limit ?? 50;
-      const skip = options?.skip ?? 0;
+      const limit = sqlLimit(options?.limit, 50);
+      const skip = clampSkip(options?.skip);
       const rows = db.prepare(
-        `SELECT * FROM ${TABLES.ragQueryLogs} WHERE ${clauses.join(' AND ')} ORDER BY createdAt DESC LIMIT ${limit} OFFSET ${skip}`,
+        `SELECT * FROM ${TABLES.ragQueryLogs} WHERE ${clauses.join(' AND ')} ORDER BY createdAt DESC, rowid DESC LIMIT ${limit} OFFSET ${skip}`,
       ).all(params) as SqliteRow[];
       return rows.map((r) => this.mapQueryLogRow(r));
+    }
+
+    async countRagQueryLogEntries(ragModuleKey: string, options?: RagQueryLogListOptions): Promise<number> {
+      const db = this.getTenantDb();
+      const { clauses, params } = this.buildRagQueryLogListFilter(ragModuleKey, options);
+      const row = db.prepare(
+        `SELECT COUNT(*) as total FROM ${TABLES.ragQueryLogs} WHERE ${clauses.join(' AND ')}`,
+      ).get(params) as { total: number | string | null } | undefined;
+      return Number(row?.total ?? 0);
     }
 
     async countRagQueryLogs(
@@ -879,6 +983,18 @@ export function RagMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: TB
       return { clauses, params };
     }
 
+    /** The WHERE of `listRagQueryLogs` / `countRagQueryLogEntries`: the module's rows, then misses only, one person, text. */
+    private buildRagQueryLogListFilter(
+      ragModuleKey: string,
+      options?: RagQueryLogListOptions,
+    ): { clauses: string[]; params: Record<string, unknown> } {
+      const { clauses, params } = this.buildRagQueryLogFilter(ragModuleKey, options);
+      if (options?.zeroOnly) clauses.push('matchCount = 0');
+      if (options?.userId !== undefined) { clauses.push('userId = @userId'); params.userId = options.userId; }
+      if (options?.search) { clauses.push(this.likeAny(['query'], '@search')); params.search = this.likePattern(options.search); }
+      return { clauses, params };
+    }
+
     // ── Row mappers ──────────────────────────────────────────────────
 
     protected mapModuleRow(r: SqliteRow): IRagModule {
@@ -905,9 +1021,12 @@ export function RagMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: TB
         filterableFields: r.filterableFields ? this.parseJson(r.filterableFields, undefined) : undefined,
         hybrid: r.hybrid ? this.parseJson(r.hybrid, undefined) : undefined,
         isolateByModule: r.isolateByModule === null || r.isolateByModule === undefined ? undefined : this.fromBoolInt(r.isolateByModule),
+        blockChatDownload: r.blockChatDownload === null || r.blockChatDownload === undefined ? undefined : this.fromBoolInt(r.blockChatDownload),
         access: r.access ? (this.parseJson<IRagModule['access'] | null>(r.access, null) ?? undefined) : undefined,
         aclRevision: typeof r.aclRevision === 'number' ? r.aclRevision : undefined,
         extraction: r.extraction ? this.parseJson(r.extraction, undefined) : undefined,
+        safety: r.safety ? this.parseJson(r.safety, undefined) : undefined,
+        fieldGuide: r.fieldGuide ? this.parseJson(r.fieldGuide, undefined) : undefined,
         reindexRequired: r.reindexRequired === null || r.reindexRequired === undefined ? undefined : this.fromBoolInt(r.reindexRequired),
         activeReindexRunKey: (r.activeReindexRunKey as string | null | undefined) ?? undefined,
         lastReindexAt: r.lastReindexAt ? this.toDate(r.lastReindexAt) : undefined,
@@ -945,6 +1064,7 @@ export function RagMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: TB
         folderId: r.folderId ? String(r.folderId) : undefined,
         aclMode: r.aclMode === 'own' ? 'own' : undefined,
         aclManaged: r.aclManaged === 'sync' ? 'sync' : undefined,
+        tableSchema: r.tableSchema ? this.parseJson(r.tableSchema, undefined) : undefined,
         metadata: this.parseJson(r.metadata, {}),
         createdBy: r.createdBy as string,
         updatedBy: r.updatedBy as string | undefined,

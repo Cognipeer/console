@@ -1,5 +1,7 @@
-import type { FastifyPluginAsync, FastifyRequest } from 'fastify';
+import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import { createLogger } from '@/lib/core/logger';
+import { listWorkloadGrantKeys, rotateWorkloadGrantKey } from '@/lib/iam/workloadGrantIssuer';
+import { workloadGrantIssuerInfo } from '@/lib/oauth/workloadGrantClient';
 import { getDatabase } from '@/lib/database';
 import type { IApiToken } from '@/lib/database';
 import type { LicenseType } from '@/lib/license/license-manager';
@@ -12,7 +14,24 @@ import { recordPeopleAudit } from '@/lib/services/users/peopleAudit';
 import { createApiTokenSecret, getApiTokenPrefix, hashApiToken } from '@/lib/services/apiTokens/tokenHashing';
 import { MAX_ALLOWED_IP_RANGES } from '@/lib/services/apiTokens/ipAllowlist';
 import { recordTokenRestrictionChange, type TokenRestrictionChange } from '@/lib/services/apiTokens/restrictionAudit';
-import { recordTokenDelegationChange } from '@/lib/services/apiTokens/delegationAudit';
+import { recordTokenDelegationChange, TOKEN_WORKLOAD_TRUST_EVENT } from '@/lib/services/apiTokens/delegationAudit';
+import {
+  deleteWorkloadTrust,
+  dropWorkloadTrust,
+  getWorkloadTrust,
+  parseWorkloadTrustInput,
+  putWorkloadTrust,
+  toWorkloadTrustView,
+  workloadTrustAuditSnapshot,
+  workloadTrustIsPinned,
+  type StoredWorkloadTrust,
+} from '@/lib/iam/workloadTrust';
+import {
+  tenantQualifiedClientApiUrl,
+  workloadAuthorizationServerIssuer,
+  workloadAuthorizationServerMetadataUrl,
+  workloadTokenEndpoint,
+} from '@/lib/iam/workloadAuthorizationServer';
 import { authz } from '@/lib/iam/routeAuthz';
 import {
   deleteTokenDelegation,
@@ -659,6 +678,7 @@ export const tokensApiPlugin: FastifyPluginAsync = async (app) => {
           }
           await invalidateApiTokenAuthCache(target.token.tokenHash);
           await dropTokenDelegation(session.tenantDbName, id);
+          await dropWorkloadTrust(session.tenantDbName, id);
           recordPeopleAudit(session, actor, {
             event: 'token.revoke',
             resourceType: 'token',
@@ -774,6 +794,7 @@ export const tokensApiPlugin: FastifyPluginAsync = async (app) => {
     change: 'created' | 'updated' | 'removed',
     before: Record<string, unknown> | null,
     after: Record<string, unknown> | null,
+    event?: typeof TOKEN_WORKLOAD_TRUST_EVENT,
   ) => {
     const userAgent = request.headers['user-agent'];
     try {
@@ -795,6 +816,7 @@ export const tokensApiPlugin: FastifyPluginAsync = async (app) => {
         change,
         before,
         after,
+        ...(event ? { event } : {}),
       });
     } catch (error) {
       logger.warn('Could not audit a token delegation change', { error: error instanceof Error ? error.message : String(error) });
@@ -856,6 +878,131 @@ export const tokensApiPlugin: FastifyPluginAsync = async (app) => {
     }
   }));
 
+  // ── agents of other platforms (workload identity) ───────────────────────────────────────────────────────────────
+  // Which workload identity providers' agents may exchange their workload authorization grants for access tokens that
+  // act as this token (lib/iam/workloadTrust.ts, lib/iam/workloadAuthorizationServer.ts). The same people as delegation
+  // (owners and admins, never upward), audited with what it was and what it became.
+
+  const tokenScopedOf = (token: IApiToken) => token.servicePermissions !== null && token.servicePermissions !== undefined;
+
+  const workloadTrustResponse = (stored: StoredWorkloadTrust | null, token: IApiToken, tenantId: string) => ({
+    workloadTrust: stored ? toWorkloadTrustView(stored) : null,
+    // A trust lets agents act as the token: as narrow as the token's own scope.
+    tokenScoped: tokenScopedOf(token),
+    // An issuer that signs for many organisations must be pinned (tenant, aud_tenant or subjects).
+    pinned: stored ? workloadTrustIsPinned(stored.config) : null,
+    // What the platform's administrator needs to register this workspace's authorization server.
+    authorizationServer: {
+      issuer: workloadAuthorizationServerIssuer(tenantId),
+      tokenEndpoint: workloadTokenEndpoint(tenantId),
+      metadataUrl: workloadAuthorizationServerMetadataUrl(tenantId),
+      mcpUrlTemplate: tenantQualifiedClientApiUrl(tenantId, 'mcp/{serverKey}/message'),
+      clientApiBaseUrl: tenantQualifiedClientApiUrl(tenantId),
+    },
+  });
+
+  app.get('/tokens/:id/workload-trust', { config: authz.service('tokens', 'admin') }, withApiRequestContext(async (request, reply) => {
+    try {
+      const ctx = await delegationTarget(request, reply);
+      if (!ctx) return reply;
+      const stored = await getWorkloadTrust(ctx.session.tenantDbName, ctx.tokenId);
+      return reply.code(200).send(workloadTrustResponse(stored, ctx.token, ctx.session.tenantId));
+    } catch (error) {
+      return sendProjectContextError(reply, error)
+        ?? reply.code(500).send({ error: 'Internal server error' });
+    }
+  }));
+
+  app.put('/tokens/:id/workload-trust', { config: { ...authz.service('tokens', 'admin'), skipAuditOnSuccess: true } }, withApiRequestContext(async (request, reply) => {
+    try {
+      const ctx = await delegationTarget(request, reply);
+      if (!ctx) return reply;
+      const body = readBodyObject(request);
+      if (!body) {
+        return reply.code(400).send({ error: 'The request body must be a JSON object', code: 'invalid_body' });
+      }
+      // An agent acting as itself is not a person: a token that only acts for people cannot be used by one.
+      if (ctx.token.requireUserToken === true) {
+        return reply.code(400).send({
+          error: 'This token only acts for users; an agent of another platform acts as itself. Use a token that does not require a user token.',
+          code: 'user_token_required',
+        });
+      }
+      const parsed = parseWorkloadTrustInput(body);
+      if (!parsed.ok) {
+        return reply.code(400).send({ error: parsed.problems[0]?.message ?? 'Invalid settings', code: 'invalid_body', problems: parsed.problems });
+      }
+      const before = await getWorkloadTrust(ctx.session.tenantDbName, ctx.tokenId);
+      const stored = await putWorkloadTrust(ctx.session.tenantDbName, ctx.tokenId, parsed.config, ctx.session.userId);
+      auditDelegation(request, ctx, before ? 'updated' : 'created', workloadTrustAuditSnapshot(before?.config ?? null), workloadTrustAuditSnapshot(parsed.config), TOKEN_WORKLOAD_TRUST_EVENT);
+      return reply.code(200).send(workloadTrustResponse(stored, ctx.token, ctx.session.tenantId));
+    } catch (error) {
+      return sendProjectContextError(reply, error)
+        ?? reply.code(500).send({ error: 'Internal server error' });
+    }
+  }));
+
+  app.delete('/tokens/:id/workload-trust', { config: { ...authz.service('tokens', 'admin'), skipAuditOnSuccess: true } }, withApiRequestContext(async (request, reply) => {
+    try {
+      const ctx = await delegationTarget(request, reply);
+      if (!ctx) return reply;
+      const before = await getWorkloadTrust(ctx.session.tenantDbName, ctx.tokenId);
+      const deleted = await deleteWorkloadTrust(ctx.session.tenantDbName, ctx.tokenId);
+      if (deleted) auditDelegation(request, ctx, 'removed', workloadTrustAuditSnapshot(before?.config ?? null), null, TOKEN_WORKLOAD_TRUST_EVENT);
+      return reply.code(200).send({ deleted });
+    } catch (error) {
+      return sendProjectContextError(reply, error)
+        ?? reply.code(500).send({ error: 'Internal server error' });
+    }
+  }));
+
+  // ── this workspace's own workload grant keys (outbound: the grants Console signs for its agents) ────────────────
+  // Workspace-wide, so owners and admins of the workspace only. Rotating keeps the replaced keys published for a
+  // while; `retirePrevious` drops them at once (a key that leaked).
+
+  const workspaceKeyAdmin = (request: FastifyRequest, reply: FastifyReply) => {
+    const session = requireSessionContext(request);
+    const live = request.rbacUser;
+    if (!live || (live.role !== 'owner' && live.role !== 'admin')) {
+      reply.code(403).send({ error: 'Only owners and admins can manage the workspace\'s workload grant keys', code: 'forbidden' });
+      return null;
+    }
+    return session;
+  };
+
+  app.get('/tokens/workload-grant-keys', { config: authz.service('tokens', 'admin') }, withApiRequestContext(async (request, reply) => {
+    try {
+      const session = workspaceKeyAdmin(request, reply);
+      if (!session) return reply;
+      return reply.code(200).send({
+        ...workloadGrantIssuerInfo(session.tenantId),
+        keys: await listWorkloadGrantKeys(session.tenantDbName),
+      });
+    } catch (error) {
+      return sendProjectContextError(reply, error)
+        ?? reply.code(500).send({ error: 'Internal server error' });
+    }
+  }));
+
+  app.post('/tokens/workload-grant-keys/rotate', { config: authz.service('tokens', 'admin') }, withApiRequestContext(async (request, reply) => {
+    try {
+      const session = workspaceKeyAdmin(request, reply);
+      if (!session) return reply;
+      const body = readBodyObject(request) ?? {};
+      if (body.retirePrevious !== undefined && typeof body.retirePrevious !== 'boolean') {
+        return reply.code(400).send({ error: 'retirePrevious must be true or false', code: 'invalid_body' });
+      }
+      const result = await rotateWorkloadGrantKey(session.tenantDbName, { retirePrevious: body.retirePrevious === true });
+      return reply.code(200).send({
+        ...result,
+        keys: await listWorkloadGrantKeys(session.tenantDbName),
+      });
+    } catch (error) {
+      return sendProjectContextError(reply, error)
+        ?? reply.code(500).send({ error: 'Internal server error' });
+    }
+  }));
+
   app.delete('/tokens/:id', withApiRequestContext(async (request, reply) => {
     try {
       const { id } = request.params as { id: string };
@@ -903,6 +1050,7 @@ export const tokensApiPlugin: FastifyPluginAsync = async (app) => {
       await invalidateApiTokenAuthCache(tokenHash);
       // what the token was set up to act for goes with it (nothing reads it any more; this only tidies)
       await dropTokenDelegation(session.tenantDbName, id);
+      await dropWorkloadTrust(session.tenantDbName, id);
 
       return reply.code(200).send({ message: 'API token deleted successfully' });
     } catch (error) {

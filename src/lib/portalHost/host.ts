@@ -4,8 +4,9 @@
  * `PORTAL_HOST` that serves one workspace (`PORTAL_HOST_TENANT`) or, when none is named, the
  * workspace of the person's session (as `/p` does on the Console host).
  *
- * On a portal host the address is short: `/` is the chooser of the person's portals and `/{key}` is
- * a portal; the pages behind them are the Console's `/p` and `/p/{key}`. A portal host serves the
+ * On a portal host the address is short: `/` is the chooser of the person's portals, `/{key}` is
+ * a portal, `/{key}/{section}` a section of its page and `/{key}/canvas/{id}` one of its canvases; the
+ * pages behind them are the Console's `/p`, `/p/{key}`, `/p/{key}/{section}` and `/p/{key}/canvas/{id}`. A portal host serves the
  * portal and nothing else (see `isPortalHostApiPath`), and it has a session of its own
  * (`./token`): the Console's session cookie belongs to the Console host and never reaches it.
  *
@@ -24,10 +25,37 @@ export type PortalHostMatch =
 const DNS_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
 /**
- * The shape of a portal key (`PORTAL_KEY_PATTERN` of `@cognipeer/portal`, which community code cannot
+ * The shape of a portal key (`PORTAL_KEY_PATTERN` of `@portal/core`, which community code cannot
  * import). Keys are lower-case; links are read case-insensitively.
  */
 const PORTAL_KEY = /^[a-z0-9][a-z0-9-]{2,47}$/i;
+
+/** The shape of a canvas id (`cnv_` + 24 hex): a portal's canvas opens at `/{key}/canvas/{id}` on a portal host. */
+const CANVAS_ID = /^cnv_[0-9a-f]{24}$/;
+
+/**
+ * The sections of a portal page the address can name (`/{key}/{section}`): the screens its sidebar opens. The page keeps
+ * the same list for itself (a test holds the two together); a word that is not one is no page.
+ */
+export const PORTAL_PAGE_SECTIONS: readonly string[] = ['agents', 'rooms', 'inbox', 'canvases'];
+
+/** Words of sections that were taken away: their old addresses are still routed to the page, which sends them to Agents. */
+export const PORTAL_LEGACY_SECTIONS: readonly string[] = ['my-agents', 'integrations'];
+
+/** `/{key}`, `/{key}/{section}` or `/{key}/canvas/{id}` on a portal host, and the same under `/p` on the Console host. */
+const PAGE_PATH = {
+  host: /^\/([^/]+)(?:\/canvas\/([^/]+)|\/([^/]+))?\/?$/,
+  console: /^\/p\/([^/]+)(?:\/canvas\/([^/]+)|\/([^/]+))?\/?$/,
+} as const;
+
+function portalPageParts(pathname: string, form: keyof typeof PAGE_PATH): { key: string; rest: string } | null {
+  const match = PAGE_PATH[form].exec(pathname);
+  if (!match || !PORTAL_KEY.test(match[1])) return null;
+  const key = match[1].toLowerCase();
+  if (match[2] !== undefined) return CANVAS_ID.test(match[2]) ? { key, rest: `/canvas/${match[2]}` } : null;
+  if (match[3] !== undefined) return PORTAL_PAGE_SECTIONS.includes(match[3]) || PORTAL_LEGACY_SECTIONS.includes(match[3]) ? { key, rest: `/${match[3]}` } : null;
+  return { key, rest: '' };
+}
 
 /** API routes a portal host answers: the portal runtime and its own sign-in. Everything else is the Console's. */
 const PORTAL_HOST_API_PREFIXES = ['/api/portal/', '/api/portal-host/'];
@@ -114,24 +142,25 @@ export function portalHostUrl(host: string, portalKey?: string, cfg: AppConfig =
 }
 
 /**
- * The page behind a portal-host path: `/` is the chooser (`/p`), `/{key}` a portal (`/p/{key}`).
+ * The page behind a portal-host path: `/` is the chooser (`/p`), `/{key}` a portal (`/p/{key}`),
+ * `/{key}/{section}` a section of it and `/{key}/canvas/{id}` one of its canvases.
  * `null` = not a page of the portal host (it answers 404).
  */
 export function portalHostPagePath(pathname: string): string | null {
   if (pathname === '' || pathname === '/') return '/p';
-  const match = /^\/([^/]+)\/?$/.exec(pathname);
-  if (!match || !PORTAL_KEY.test(match[1])) return null;
-  return `/p/${match[1].toLowerCase()}`;
+  const parts = portalPageParts(pathname, 'host');
+  return parts ? `/p/${parts.key}${parts.rest}` : null;
 }
 
 /**
- * The short form of a Console portal path on a portal host (`/p` -> `/`, `/p/{key}` -> `/{key}`), or
- * null when the path is not one. An old relative link that lands on the portal host is sent here.
+ * The short form of a Console portal path on a portal host (`/p` -> `/`, `/p/{key}` -> `/{key}`,
+ * `/p/{key}/{section}` -> `/{key}/{section}`, `/p/{key}/canvas/{id}` -> `/{key}/canvas/{id}`), or null when the path
+ * is not one. An old relative link that lands on the portal host is sent here.
  */
 export function shortPortalPath(pathname: string): string | null {
   if (pathname === '/p' || pathname === '/p/') return '/';
-  const match = /^\/p\/([^/]+)\/?$/.exec(pathname);
-  return match && PORTAL_KEY.test(match[1]) ? `/${match[1].toLowerCase()}` : null;
+  const parts = portalPageParts(pathname, 'console');
+  return parts ? `/${parts.key}${parts.rest}` : null;
 }
 
 /** Whether a portal host answers this API path (the rest of the API belongs to the Console host). */

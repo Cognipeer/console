@@ -17,9 +17,6 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
 
 const hoisted = vi.hoisted(() => ({
   getDatabase: vi.fn(),
@@ -41,7 +38,8 @@ vi.mock('@/lib/database', async (importOriginal) => {
 });
 
 import { getDatabase } from '@/lib/database';
-import { SQLiteProvider } from '@/lib/database/sqlite.provider';
+import type { SQLiteProvider } from '@/lib/database/sqlite.provider';
+import { openTestDatabase, type TestDatabase } from '@/__tests__/helpers/testDatabase';
 import { reloadConfig } from '@/lib/core/config';
 import { clearServiceAvailabilityMemo } from '@/lib/services/availability/serviceAvailability';
 import {
@@ -51,7 +49,7 @@ import {
 import { AGENT_RUN_DEFERRED_QUEUE, AGENT_RUN_QUEUE } from '@/lib/services/agents/agentRunService';
 
 let db: SQLiteProvider;
-let tmpDir: string;
+let testDb: TestDatabase<SQLiteProvider>;
 let tenantId: string;
 const dbName = 'tenant_reconcile';
 const PROJECT_ID = 'proj-1';
@@ -73,9 +71,8 @@ function baseRecord(conversationId: string, mode: 'sync' | 'background' = 'backg
 
 beforeEach(async () => {
   vi.clearAllMocks();
-  tmpDir = mkdtempSync(path.join(tmpdir(), 'agent-run-reconciler-'));
-  db = new SQLiteProvider(tmpDir, 'test_main');
-  await db.connect();
+  testDb = await openTestDatabase<SQLiteProvider>();
+  db = testDb.db;
   (getDatabase as ReturnType<typeof vi.fn>).mockResolvedValue(db);
   const tenant = await db.createTenant({
     companyName: 'Acme',
@@ -88,6 +85,8 @@ beforeEach(async () => {
   await db.switchToTenant(dbName);
   process.env.AGENT_RUN_HEARTBEAT_STALE_MS = '45000';
   process.env.AGENT_SYNC_TIMEOUT_MS = '5000';
+  // Durable runs are on by default; the sweep's plain behaviour is tested with them off.
+  process.env.AGENT_DURABLE_RUNS = 'false';
   reloadConfig();
   hoisted.publish.mockResolvedValue(undefined);
 });
@@ -95,12 +94,12 @@ beforeEach(async () => {
 afterEach(async () => {
   delete process.env.AGENT_RUN_HEARTBEAT_STALE_MS;
   delete process.env.AGENT_SYNC_TIMEOUT_MS;
+  delete process.env.AGENT_DURABLE_RUNS;
   delete process.env.AGENT_RUN_REQUEUE_AFTER_MS;
   delete process.env.AGENT_DEFERRED_MAX_RUNNING_PER_TENANT;
   vi.useRealTimers();
   reloadConfig();
-  await db.disconnect();
-  rmSync(tmpDir, { recursive: true, force: true });
+  await testDb.close();
 });
 
 describe('agent-run crash-recovery reconciler (§7.1)', () => {
@@ -121,7 +120,7 @@ describe('agent-run crash-recovery reconciler (§7.1)', () => {
   describe('the session event log of a run that is lost', () => {
     const runningSession = async () => {
       const conversation = await db.createAgentConversation({
-        tenantId, projectId: PROJECT_ID, agentKey: AGENT_KEY, title: 'Lost', messages: [], createdBy: 'user-1',
+        tenantId, projectId: PROJECT_ID, agentKey: AGENT_KEY, title: 'Lost', createdBy: 'user-1',
       });
       const conversationId = String(conversation._id);
       // What the turn did when it started, before its worker died.
@@ -167,6 +166,35 @@ describe('agent-run crash-recovery reconciler (§7.1)', () => {
       expect((await db.getAgentRunById(String(run._id), tenantId, PROJECT_ID))?.errorReason).toBe('worker_lost');
       expect(await db.listAgentSessionEvents(conversationId, { runId: String(run._id) })).toEqual([]);
       expect(await db.findAgentConversationById(conversationId)).toMatchObject({ runtimeStatus: 'requires_action' });
+    });
+
+    it('a turn without a run record (its sync reservation) whose server stopped: cleared, its log ends the same way', async () => {
+      const conversationId = await runningSession();
+      const run = await db.createAgentRun(baseRecord(conversationId, 'sync'));
+      // Started long before AGENT_SYNC_TIMEOUT_MS (set to 5s) + the 60s grace: its turn is gone.
+      await db.claimAgentRun(String(run._id), tenantId, 'dead-worker', new Date(Date.now() - 10 * 60_000));
+
+      expect((await triggerAgentRunReconcilerRun()).deletedSyncRuns).toBe(1);
+
+      expect(await db.getAgentRunById(String(run._id), tenantId, PROJECT_ID)).toBeNull();
+      const events = await db.listAgentSessionEvents(conversationId, { runId: String(run._id) });
+      expect(events.map((event) => event.type)).toEqual(['session.error', 'session.status_idle']);
+      expect(events[0].data).toMatchObject({ code: 'agent_run_interrupted' });
+      expect(events[1].data).toMatchObject({ stopReason: 'error' });
+      expect(await db.findAgentConversationById(conversationId)).toMatchObject({
+        runtimeStatus: 'idle', stopReason: 'error', lastEventSeq: events[1].seq,
+      });
+    });
+
+    it('leaves the log and the session of a young sync reservation alone (its turn may still be running)', async () => {
+      const conversationId = await runningSession();
+      const run = await db.createAgentRun(baseRecord(conversationId, 'sync'));
+      await db.claimAgentRun(String(run._id), tenantId, 'sync-caller', new Date(Date.now() - 50_000));
+
+      expect((await triggerAgentRunReconcilerRun()).deletedSyncRuns).toBe(0);
+
+      expect(await db.listAgentSessionEvents(conversationId)).toEqual([]);
+      expect(await db.findAgentConversationById(conversationId)).toMatchObject({ runtimeStatus: 'running' });
     });
   });
 
@@ -336,7 +364,7 @@ describe('agent-run reconciler: scheduled, deferred and expired runs (§4.4–§
         config: { modelKey: 'gpt-4o', reminders: { enabled: true, whenBusy } },
       });
       const conversation = await db.createAgentConversation({
-        tenantId, projectId: PROJECT_ID, agentKey: AGENT_KEY, title: 'S', messages: [], createdBy: 'user-1',
+        tenantId, projectId: PROJECT_ID, agentKey: AGENT_KEY, title: 'S', createdBy: 'user-1',
         ...(runtimeStatus ? { runtimeStatus: runtimeStatus as never } : {}),
       });
       return db.createAgentRun({
@@ -425,5 +453,65 @@ describe('agent-run reconciler: hourly retention (§4.5)', () => {
     // The expired key is free to claim again; the live one still holds.
     expect(await db.claimSchedulerSlot('trigger:r1:2026-01-01T00:00:00.000Z', new Date(Date.now() + 60_000))).toBe(true);
     expect(await db.claimSchedulerSlot('trigger:r1:2099-01-01T00:00:00.000Z', new Date(Date.now() + 60_000))).toBe(false);
+  });
+});
+
+describe('durable runs: an orphaned run continues on another node', () => {
+  beforeEach(() => {
+    process.env.AGENT_DURABLE_RUNS = 'true';
+    process.env.AGENT_BACKGROUND_MAX_DURATION_MS = '600000';
+    reloadConfig();
+  });
+  afterEach(() => {
+    delete process.env.AGENT_RUN_MAX_RECOVERIES;
+    delete process.env.AGENT_BACKGROUND_MAX_DURATION_MS;
+  });
+
+  const staleRun = async (conversationId: string, durable = true) => {
+    const run = await db.createAgentRun(baseRecord(conversationId));
+    const startedAt = new Date(Date.now() - 120_000);
+    await db.claimAgentRun(String(run._id), tenantId, 'dead-worker', startedAt, { durable });
+    return { runId: String(run._id), startedAt };
+  };
+
+  it('queues it again with the ceiling its turn started with, and publishes it', async () => {
+    const { runId, startedAt } = await staleRun('conv-durable-orphan');
+
+    await triggerAgentRunReconcilerRun();
+
+    const after = await db.getAgentRunById(runId, tenantId, PROJECT_ID);
+    expect(after).toMatchObject({ status: 'queued', recoveryCount: 1, lastRecoveryReason: 'orphaned', queueGeneration: 2 });
+    expect(after?.workerId ?? null).toBeNull();
+    expect(new Date(after!.recoveryDeadlineAt!).getTime()).toBe(startedAt.getTime() + 600_000);
+    expect(hoisted.publish).toHaveBeenCalledWith(AGENT_RUN_QUEUE, 'run', expect.objectContaining({ runId }), expect.anything());
+  });
+
+  it('fails it as worker_lost when its execution did not checkpoint (no checkpoint does not mean no side effect)', async () => {
+    // Claimed by an execution without durable runs: an inline turn, a node with them off, the code before them.
+    const { runId } = await staleRun('conv-durable-not-checkpointed', false);
+
+    await triggerAgentRunReconcilerRun();
+
+    const after = await db.getAgentRunById(runId, tenantId, PROJECT_ID);
+    expect(after).toMatchObject({ status: 'failed', errorReason: 'worker_lost' });
+    expect(after?.recoveryCount ?? 0).toBe(0);
+    expect(hoisted.publish).not.toHaveBeenCalledWith(AGENT_RUN_QUEUE, 'run', expect.objectContaining({ runId }), expect.anything());
+  });
+
+  it('fails it as worker_lost once it used up its recoveries, and drops its checkpoint', async () => {
+    process.env.AGENT_RUN_MAX_RECOVERIES = '0';
+    reloadConfig();
+    const { runId } = await staleRun('conv-durable-exhausted');
+    await db.writeAgentRunCheckpoint({
+      runId, tenantId, conversationId: 'conv-durable-exhausted', generation: 1, schema: 1, mode: 'reset', head: 'h',
+      messageChunks: [], toolHistoryChunks: [], messageCount: 0, toolHistoryCount: 0, sizeBytes: 1,
+      expiresAt: new Date(Date.now() + 3_600_000),
+    });
+
+    await triggerAgentRunReconcilerRun();
+
+    const after = await db.getAgentRunById(runId, tenantId, PROJECT_ID);
+    expect(after).toMatchObject({ status: 'failed', errorReason: 'worker_lost' });
+    expect(await db.findAgentRunCheckpoint(runId, tenantId)).toBeNull();
   });
 });

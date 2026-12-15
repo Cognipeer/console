@@ -22,7 +22,7 @@ export const API_LANGUAGES: readonly ApiLanguage[] = ['curl', 'typescript', 'pyt
 export const API_OPERATIONS: readonly ApiOperation[] = ['list', 'listFolder', 'upload', 'uploadToFolder', 'download', 'delete'];
 
 /** Shown until the page knows the host it is served from (and on the server render). */
-export const PLACEHOLDER_ORIGIN = 'https://your-console-host';
+export const PLACEHOLDER_ORIGIN = 'https://cognipeer.example.com';
 export const TOKEN_PLACEHOLDER = 'YOUR_API_TOKEN';
 /** The key the samples download and delete: the shape the server generates inside a folder. */
 export const SAMPLE_FILE_KEY = 'reports/2026/report-1760000000000-a1b2c3d4.pdf';

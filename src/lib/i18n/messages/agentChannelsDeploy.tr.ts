@@ -41,7 +41,7 @@ export const agentChannelsDeployTr: typeof agentChannelsDeployEn = {
       mode: 'Erişim',
       everyone: 'Herkes',
       selected: 'Seçili gruplar ve kişiler',
-      everyoneHint: 'Herkes = doğrulanmış e-postası bir Console kullanıcısıyla eşleşen tüm kişiler.',
+      everyoneHint: 'Herkes = doğrulanmış e-postası bir Cognipeer kullanıcısıyla eşleşen tüm kişiler.',
       groups: 'Gruplar',
       groupsPlaceholder: 'Grup ara',
       users: 'Kişiler',

@@ -53,12 +53,12 @@ import { followSessionEvents } from '@/lib/services/agents/sessionEvents';
 
 import { logAgentRouteError } from '@/lib/services/agents/agentErrorLogging';
 import { publicRunFailureMessage } from '@/lib/services/agents/agentErrors';
-import { toClientErrorBody, toClientOutputFiles, toClientPendingAction, type ClientOutputFile } from '@/lib/services/agents/clientWire';
+import { toClientAnswerOutputs, toClientErrorBody, toClientPendingAction, type ClientOutputFile } from '@/lib/services/agents/clientWire';
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import { createLogger } from '@/lib/core/logger';
 import type { IAgent, IAgentVariable, IAgentRun } from '@/lib/database';
 import type { AgentChatResponse } from '@/lib/services/agents/agentService';
-import { getAgentByKey, getConversationById } from '@/lib/services/agents/agentService';
+import { getAgentByKey, getConversationById, getConversationMessage } from '@/lib/services/agents/agentService';
 import { resolveRunVariables, stringifyVariablesBlock } from '@/lib/services/agents/agentVariables';
 import { AgentAttachmentError } from '@/lib/services/agents/agentErrors';
 import { assertQueuedTurnSpendAllowed } from '@/lib/services/agents/agentSpendLimits';
@@ -82,6 +82,7 @@ import { resolveConversation } from './agent-openai-bridge';
 import { discardRefusedSession, resolveInvocationLimits, resolvePublishedAgentConfig, startRunOnSession } from './agent-invocation';
 import { openSseConnection } from './sse-connection';
 import { authorizeEndingOpenRequests, CANCEL_PENDING_FORBIDDEN_MESSAGE, refuseCancelPending } from './agent-approval-authz';
+import { ALL_SOURCE_TOOLS } from '@/lib/shared/agentToolBindings';
 
 const logger = createLogger('api:client-a2a');
 
@@ -332,13 +333,21 @@ function parseTaskId(id: string): { conversationId: string; messageIndex: number
   return { conversationId: match[1], messageIndex: Number(match[2]) };
 }
 
-/** One A2A `file` part per output file; `uri` is the absolute session file content route (fetch it with the same credentials). */
+/**
+ * One A2A `file` part per output file; `uri` is the absolute session file (or canvas) content route (fetch it with the
+ * same credentials). A canvas says so in its metadata (`type: "canvas"`, its kind, the version the answer wrote and its
+ * link `viewUrl`, which a person opens after signing in).
+ */
 export function a2aFileArtifacts(taskIdValue: string, files: ReadonlyArray<ClientOutputFile>, baseUrl: string) {
   return files.map((file, i) => ({
     artifactId: `${taskIdValue}_file_${i + 1}`,
     name: file.name,
     parts: [{ kind: 'file', file: { name: file.name, mimeType: file.mime_type, uri: `${baseUrl}${file.download_url}` } }],
-    metadata: { fileId: file.id, size: file.size },
+    metadata: {
+      fileId: file.id,
+      size: file.size,
+      ...(file.type === 'canvas' ? { type: 'canvas', kind: file.kind, version: file.version, ...(file.view_url ? { viewUrl: file.view_url } : {}) } : {}),
+    },
   }));
 }
 
@@ -440,7 +449,8 @@ export function buildAgentCard(
   endpoint: string,
   options: { publicAccess?: boolean } = {},
 ): Record<string, unknown> {
-  const toolTags = (agent.config.toolBindings ?? []).flatMap((b) => b.toolNames).slice(0, 20);
+  // `*` ("All tools") is not a tool name to advertise.
+  const toolTags = (agent.config.toolBindings ?? []).flatMap((b) => b.toolNames).filter((name) => name !== ALL_SOURCE_TOOLS).slice(0, 20);
   // Text, and JSON (a `data` part: the agent's variables; a structured answer); files too once the agent takes attachments.
   const attachments = attachmentsAvailability(agent.config);
   const fileTypes = attachments.available ? (attachments.cfg.allowedMimeTypes.length > 0 ? attachments.cfg.allowedMimeTypes : ['*/*']) : [];
@@ -513,6 +523,22 @@ type A2aTurn =
     /** The call created the conversation (a refused start removes it again). */
     createdSession: boolean;
   };
+
+/**
+ * The runtime context of an A2A turn. An anonymous caller does not get to add to the agent's context:
+ * only an authenticated caller's `runtime_context` is read.
+ */
+export function a2aRuntimeContext(
+  ctx: Pick<A2aCallContext, 'publicCaller' | 'userId' | 'tokenId'>,
+  runtimeContext: unknown,
+  headers: Record<string, string | string[] | undefined>,
+) {
+  return buildRuntimeContextFromRequest(ctx.publicCaller ? undefined : runtimeContext, headers, {
+    userId: ctx.userId,
+    tokenId: ctx.tokenId,
+    source: 'a2a',
+  });
+}
 
 /**
  * Everything a `message/send` / `message/stream` needs before its run starts:
@@ -632,15 +658,7 @@ async function prepareA2aTurn(
     }
   }
 
-  const runtimeContext = buildRuntimeContextFromRequest(
-    message.metadata?.runtime_context,
-    request.headers,
-    {
-      userId: ctx.userId,
-      tokenId: ctx.tokenId,
-      source: 'a2a',
-    },
-  );
+  const runtimeContext = a2aRuntimeContext(ctx, message.metadata?.runtime_context, request.headers);
   const limits = ctx.limits ?? await resolveAgentRunLimits();
   return {
     limits,
@@ -1001,7 +1019,7 @@ export async function handleA2aRpc(
       if (!conversationVisibleTo(conversation, agent, ctx)) {
         return reply.code(200).send(jsonRpcError(rpcId, -32001, 'Task not found'));
       }
-      const message = conversation?.messages?.[parsed.messageIndex];
+      const message = await getConversationMessage(ctx.tenantDbName, parsed.conversationId, parsed.messageIndex);
       const waitingOn = message?.role === 'assistant'
         ? (message.pendingActions ?? []).filter((action) => action.status === 'pending').map((action) => action.id)
         : [];
@@ -1086,8 +1104,8 @@ async function findTask(
   const parsed = ref.legacy;
   const conversation = await getConversationById(ctx.tenantDbName, parsed.conversationId);
   const message = conversationVisibleTo(conversation, agent, ctx)
-    ? conversation?.messages?.[parsed.messageIndex]
-    : undefined;
+    ? await getConversationMessage(ctx.tenantDbName, parsed.conversationId, parsed.messageIndex)
+    : null;
   if (!message || message.role !== 'assistant') return null;
   if (message.pendingActions?.some((action) => action.status === 'pending')) {
     return { task: inputRequiredTask(requestedId, parsed.conversationId, message.content, message.pendingActions.map(toClientPendingAction)) };
@@ -1098,7 +1116,7 @@ async function findTask(
       parsed.conversationId,
       message.content,
       message.stopReason ? { reason: message.stopReason, ...(message.stopDetail ? { detail: message.stopDetail } : {}) } : undefined,
-      a2aFileArtifacts(requestedId, toClientOutputFiles(parsed.conversationId, message.attachments), baseUrl),
+      a2aFileArtifacts(requestedId, toClientAnswerOutputs(parsed.conversationId, message), baseUrl),
       { parsed: message.output, error: message.outputError },
     ),
   };

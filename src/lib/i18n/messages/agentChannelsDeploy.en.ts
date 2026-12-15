@@ -46,7 +46,7 @@ export const agentChannelsDeployEn = {
       mode: 'Access',
       everyone: 'Everyone',
       selected: 'Selected groups and people',
-      everyoneHint: 'Everyone = every person whose verified email matches a Console user.',
+      everyoneHint: 'Everyone = every person whose verified email matches a Cognipeer user.',
       groups: 'Groups',
       groupsPlaceholder: 'Search groups',
       users: 'People',

@@ -24,7 +24,16 @@ const hoisted = vi.hoisted(() => ({
   getDatabase: vi.fn(),
   tokens: new Map<string, unknown>(),
   handleChatCompletion: vi.fn(),
+  /** What changes between the first authentication of a call and the refresh the stream probe makes. */
+  beforeRefresh: null as null | (() => Promise<void> | void),
+  /** The plan the portal seat check reads (null: the real resolution, which is off in a test). */
+  plan: null as null | { mode: 'on' | 'off'; limits: unknown },
 }));
+
+vi.mock('@/lib/limits/tenantLimits', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/limits/tenantLimits')>();
+  return { ...actual, resolveTenantPlan: async (tenantId: string) => (hoisted.plan ? { ...hoisted.plan, tenantId } : actual.resolveTenantPlan(tenantId)) };
+});
 
 vi.mock('@/lib/database', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/database')>();
@@ -89,6 +98,7 @@ import { resolveUsageAttribution } from '@/lib/services/usage/usageEvents';
 import {
   authorizeServiceForRequest,
   getApiTokenContextForRequest,
+  refreshRequestPrincipal,
   sendApiTokenError,
   withAnthropicApiRequestContext,
   withClientApiRequestContext,
@@ -310,6 +320,26 @@ beforeAll(async () => {
         return sendApiTokenError(reply, error) ?? reply.code(500).send({ error: String(error) });
       }
     });
+    // an open event stream: what changed since the call was authenticated, then the refresh a long stream makes
+    instance.get('/client/v1/probe/stream-refresh', { config: authz.service('agents') }, withClientApiRequestContext(async (request, reply, auth) => {
+      const firstContext = request.apiTokenContext;
+      await hoisted.beforeRefresh?.();
+      try {
+        await refreshRequestPrincipal(request);
+      } catch (error) {
+        return reply.send({ refreshed: false, code: (error as { code?: string }).code ?? null, message: (error as Error).message });
+      }
+      const now = request.apiTokenContext!;
+      return reply.send({
+        refreshed: true,
+        firstUserId: String(auth.tokenRecord.userId),
+        userId: String(now.user?._id),
+        principalUserId: String(now.tokenRecord.userId),
+        tokenId: String(now.tokenRecord._id),
+        delegation: now.delegation ?? null,
+        replaced: now !== firstContext,
+      });
+    }));
     // the gate without the permission check: delegation still decides who the call is for
     instance.get('/client/v1/probe/norbac', { config: authz.authenticated() }, withClientApiRequestContext(probe, { rbac: false }));
     await instance.register(clientInferenceApiPlugin);
@@ -412,6 +442,8 @@ describe('who the call is for', () => {
     await delegatedGroupWithProject('Partners', defaultProjectId);
     await delegate('app', { mapping: { jit: 'external', groupMap: [{ idpGroup: 'partners', consoleGroupName: 'Partners' }] } });
     const token = await userToken({ sub: 'sub-new-1', email: 'newcomer@host.example', name: 'New Comer', groups: ['partners'] });
+    // (the account is made as it always was - the User role - so an integration that acts for people keeps working after the
+    // release that moved external people to portal seats: the first call is let in, with nothing granted by hand)
     const first = await call('GET', '/api/client/v1/probe/models', { token: 'tok-app', userToken: token });
     expect(first.status, JSON.stringify(first.body)).toBe(200);
     expect(first.body).toMatchObject({
@@ -895,12 +927,15 @@ describe('what is refused, and how it is told', () => {
     expect(new Set(results.map((res) => res.body.decisionId)).size).toBe(results.length);
   });
 
-  it('refuses a seat the licence does not have', async () => {
+  it('refuses a portal seat the licence does not have (the ceiling), and lets in people who already have an account', async () => {
     await delegate('app', { mapping: { jit: 'external' } });
-    const policy = await env.db.runWithTenant!(env.tenantDbName, async () => env.db.createQuotaPolicy({
-      tenantId: env.tenantId, projectId: defaultProjectId, scope: 'tenant', domain: 'global', priority: 0, enabled: true,
-      limits: { quotas: { maxUsers: (await env.db.listUsers({ includeExternal: true })).length } },
-    } as never));
+    // every account of the workspace sits in the portal pool or does not count: a ceiling right at what is taken now
+    const taken = await env.db.runWithTenant!(env.tenantDbName, async () => {
+      const members = await env.db.iamCountUsers({ tenantId: env.tenantId, roles: ['portal_user'], status: 'active', canLogin: true, external: false });
+      const externals = await env.db.iamCountUsers({ tenantId: env.tenantId, status: 'active', external: true });
+      return members + externals;
+    });
+    hoisted.plan = { mode: 'on', limits: { concurrency: {}, monthly: {}, seats: { portal: taken, portalCeiling: taken }, credits: {} } };
     try {
       const res = await call('GET', '/api/client/v1/probe/models', { token: 'tok-app', userToken: await userToken({ sub: 'sub-brand-new' }) });
       expect(res.status).toBe(401);
@@ -908,6 +943,26 @@ describe('what is refused, and how it is told', () => {
       // people who already have an account are not affected
       expect((await call('GET', '/api/client/v1/probe/models', { token: 'tok-app', userToken: await userToken() })).status).toBe(200);
     } finally {
+      hoisted.plan = null;
+    }
+  });
+
+  it('admits a new external person past the portal limit while the licence names no ceiling, and ignores the workspace user limit', async () => {
+    await delegate('app', { mapping: { jit: 'external' } });
+    hoisted.plan = { mode: 'on', limits: { concurrency: {}, monthly: {}, seats: { portal: 0 }, credits: {} } };
+    const policy = await env.db.runWithTenant!(env.tenantDbName, async () => env.db.createQuotaPolicy({
+      tenantId: env.tenantId, projectId: defaultProjectId, scope: 'tenant', domain: 'global', priority: 0, enabled: true,
+      limits: { quotas: { maxUsers: (await env.db.listUsers({ includeExternal: true })).length } },
+    } as never));
+    try {
+      // (no group claim, so no project: the call ends at the project gate - but the person was admitted and has an account)
+      const res = await call('GET', '/api/client/v1/probe/models', { token: 'tok-app', userToken: await userToken({ sub: 'sub-soft-1' }) });
+      expect(res.body).toMatchObject({ code: 'project_not_accessible' });
+      const created = await env.db.runWithTenant!(env.tenantDbName, () => env.db.findUsersByExternalIdentity(ISSUER, 'sub-soft-1'));
+      expect(created).toHaveLength(1);
+      expect(created[0]).toMatchObject({ kind: 'external', role: 'user' });
+    } finally {
+      hoisted.plan = null;
       await env.db.runWithTenant!(env.tenantDbName, () => env.db.deleteQuotaPolicy(String(policy._id), env.tenantId));
     }
   });
@@ -1023,5 +1078,81 @@ describe('a token that requires a user token', () => {
 
   it('leaves a token without the flag exactly as it was', async () => {
     expect((await call('GET', '/api/client/v1/probe/models', { token: 'tok-app' })).status).toBe(200);
+  });
+});
+
+describe('an open stream refreshes the person it acts for', () => {
+  const refresh = async (opts: { token?: string; userToken?: string } = {}) =>
+    call('GET', '/api/client/v1/probe/stream-refresh', { token: opts.token ?? 'tok-app', ...(opts.userToken ? { userToken: opts.userToken } : {}) });
+  const dropProjectOfAlice = async () => { await env.db.runWithTenant!(env.tenantDbName, () => env.db.deleteUserProject(String(users.alice._id), defaultProjectId)); };
+  const restoreProjectOfAlice = () => env.db.runWithTenant!(env.tenantDbName, () => env.db.upsertUserProject({ tenantId: env.tenantId, userId: String(users.alice._id), projectId: defaultProjectId, role: 'member' }));
+
+  afterEach(() => { hoisted.beforeRefresh = null; });
+
+  it('is still the person afterwards, not the owner of the application token', async () => {
+    const res = await refresh({ userToken: await userToken() });
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body).toMatchObject({
+      refreshed: true,
+      firstUserId: String(users.alice._id),
+      userId: String(users.alice._id),
+      principalUserId: String(users.alice._id),
+      tokenId: String(apps.app._id),
+      delegation: { state: 'active', issuer: ISSUER, subject: 'sub-alice', appOwnerId: String(users.svc._id) },
+      replaced: true,
+    });
+  });
+
+  it('is refused when the person lost their access to the project in the meantime', async () => {
+    hoisted.beforeRefresh = dropProjectOfAlice;
+    try {
+      const res = await refresh({ userToken: await userToken() });
+      expect(res.body).toMatchObject({ refreshed: false, code: 'project_not_accessible' });
+    } finally {
+      await restoreProjectOfAlice();
+    }
+  });
+
+  it('is refused when the person was disabled in the meantime', async () => {
+    hoisted.beforeRefresh = () => env.db.runWithTenant!(env.tenantDbName, () => env.db.updateUser(String(users.alice._id), { status: 'disabled' })).then(() => undefined);
+    try {
+      expect((await refresh({ userToken: await userToken() })).body).toMatchObject({ refreshed: false, code: 'disabled' });
+    } finally {
+      await env.db.runWithTenant!(env.tenantDbName, () => env.db.updateUser(String(users.alice._id), { status: 'active' }));
+    }
+  });
+
+  it('is refused when the application token no longer acts for users', async () => {
+    hoisted.beforeRefresh = async () => { await delegate('app', { enabled: false }); resetTokenDelegationCacheForTests(); };
+    expect((await refresh({ userToken: await userToken() })).body).toMatchObject({ refreshed: false, code: 'delegation_not_enabled' });
+  });
+
+  it('is refused when the application token is gone', async () => {
+    const gone = hoisted.tokens.get('tok-app');
+    hoisted.beforeRefresh = () => { hoisted.tokens.delete('tok-app'); };
+    try {
+      const res = await refresh({ userToken: await userToken() });
+      expect(res.body).toMatchObject({ refreshed: false, message: 'Invalid API token' });
+    } finally {
+      hoisted.tokens.set('tok-app', gone);
+    }
+  });
+
+  it('refreshes a plain API token exactly as before: the same owner, no delegation', async () => {
+    const res = await refresh();
+    expect(res.body).toMatchObject({
+      refreshed: true,
+      firstUserId: String(users.svc._id),
+      userId: String(users.svc._id),
+      principalUserId: String(users.svc._id),
+      tokenId: String(apps.app._id),
+      delegation: null,
+    });
+  });
+
+  it('does not touch a request that has no token context (a dashboard session)', async () => {
+    const request = {} as Parameters<typeof refreshRequestPrincipal>[0];
+    await refreshRequestPrincipal(request);
+    expect(request.apiTokenContext).toBeUndefined();
   });
 });

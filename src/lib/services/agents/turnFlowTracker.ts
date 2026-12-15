@@ -113,6 +113,13 @@ export interface TurnFlowTracker {
      * of calls had begun. Returns the agent's passes.
      */
     finalizeCompactedTools(turnLevel: ReadonlyArray<{ toolName: string; toolCallId: string }>): IAgentTurnCompaction[];
+    /** When a call of the agent's own began in this leg (ISO; its first `start` event), or undefined when none was seen. */
+    callStartedAt(toolCallId: string): string | undefined;
+    /**
+     * The place of that first `start` event among the leg's own calls (0, 1, 2…): the order the live stream showed the
+     * calls in. Parallel calls that began at the same instant still have their own places. Undefined when none was seen.
+     */
+    callStartOrder(toolCallId: string): number | undefined;
     snapshot(): TurnFlowSnapshot;
 }
 
@@ -256,6 +263,9 @@ export function createTurnFlowTracker(options: TurnFlowTrackerOptions = {}): Tur
     // matched to the results it replaced (see `finalizeCompactedTools`).
     let round = 0;
     const roundOf = new Map<string, number>();
+    // When each call of the agent's own began: the stored step keeps it beside the SDK's end time. The map keeps
+    // the order of the first starts, which is the order the live stream showed the calls in (`callStartOrder`).
+    const callStarts = new Map<string, { at: string; order: number }>();
     let planCalls = 0;
 
     const plans: IAgentTurnPlanSnapshot[] = [];
@@ -398,6 +408,7 @@ export function createTurnFlowTracker(options: TurnFlowTrackerOptions = {}): Tur
                     if (openCalls.size === 0) round += 1;
                     openCalls.set(id, text(event.name) ?? '');
                     roundOf.set(id, round);
+                    if (!callStarts.has(id)) callStarts.set(id, { at: now(), order: callStarts.size });
                 } else {
                     // A result with no start here (the call began in an earlier leg) joins the round in flight, else opens one.
                     if (!roundOf.has(id)) roundOf.set(id, openCalls.size > 0 ? round : ++round);
@@ -657,6 +668,8 @@ export function createTurnFlowTracker(options: TurnFlowTrackerOptions = {}): Tur
         noteSubagent,
         noteCompaction,
         finalizeCompactedTools,
+        callStartedAt: (toolCallId) => callStarts.get(toolCallId)?.at,
+        callStartOrder: (toolCallId) => callStarts.get(toolCallId)?.order,
         snapshot: () => ({
             plans: [...plans],
             planCalls,

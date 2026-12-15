@@ -46,6 +46,7 @@ import { useConfigCatalog, type ConfigCatalog, type ConfigCatalogGroup } from '@
 import { resolveSandboxMode, type ResolvedSandboxMode } from '@/lib/services/agents/agentSandboxMode';
 import { ConfigBlock } from './ConfigSection';
 import SandboxSeedFiles from './SandboxSeedFiles';
+import { PackageUpgradeNotice } from '@/components/license/PackageUpgradeNotice';
 import { useTranslations } from '@/lib/i18n';
 
 export const SANDBOX_SECRET_MASK = '••••••';
@@ -138,21 +139,22 @@ export default function AgentSandboxPanel({ value, onChange, agentId }: AgentSan
 
     return (
         <Stack gap="md">
-            {unavailable ? (
-                <Alert
-                    variant="light"
-                    color={capabilities.reason === 'license' ? 'orange' : capabilities.reason === 'unreachable' ? 'red' : 'gray'}
-                    icon={<IconLock size={16} />}
-                >
+            {unavailable && capabilities.reason === 'unreachable' ? (
+                <Alert variant="light" color="red" icon={<IconLock size={16} />}>
                     <Text size="sm">
-                        {capabilities.reason === 'license'
-                            ? 'Sandbox access is an Enterprise feature. Activate an Enterprise license to give agents a sandbox.'
-                            : capabilities.reason === 'unreachable'
-                                ? `Could not check sandbox availability (${capabilities.detail ?? 'unknown error'}). Reload to retry.`
-                                : 'This edition has no sandbox module.'}
+                        {`Could not check sandbox availability (${capabilities.detail ?? 'unknown error'}). Reload to retry.`}
                         {enabled ? ' The agent runs without its sandbox tools until then.' : ''}
                     </Text>
                 </Alert>
+            ) : unavailable ? (
+                // Not in the workspace's package (an upgrade), or not in this installation at all.
+                <PackageUpgradeNotice
+                    feature="sandbox"
+                    variant="inline"
+                    reason={capabilities.reason === 'license' ? 'package' : 'installation'}
+                >
+                    {enabled ? 'The agent runs without its sandbox tools meanwhile.' : null}
+                </PackageUpgradeNotice>
             ) : null}
 
             <Switch
@@ -309,7 +311,7 @@ export default function AgentSandboxPanel({ value, onChange, agentId }: AgentSan
                                 <>
                                     <Switch
                                         label="Public links"
-                                        description="Anyone who has the link can open it, without signing in, until it expires. Off: links open only for signed-in console users with sandbox access. Public links need SANDBOX_PREVIEW_SECRET on the server; without it the agent gets a private link and is told why."
+                                        description="Anyone who has the link can open it, without signing in, until it expires. Off: links open only for signed-in Cognipeer users with sandbox access. Public links need SANDBOX_PREVIEW_SECRET on the server; without it the agent gets a private link and is told why."
                                         checked={value.preview.public ?? false}
                                         onChange={(event) => patchPreview({ public: event.currentTarget.checked })}
                                     />

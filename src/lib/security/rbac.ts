@@ -23,14 +23,6 @@ export type PermissionService =
   | 'tools'
   | 'connectors'
   | 'sandbox'
-  /**
-   * @deprecated Folded into `guardrails`. Kept in the union ONLY so a stored
-   * grant survives `normalizeServicePermissions`, which silently drops any key
-   * it does not recognise — dropping the id would destroy the record a future
-   * migration needs to re-issue the grant as `guardrails`. Nothing routes here
-   * any more: both `/api/aegis` prefixes now resolve to `guardrails`.
-   */
-  | 'aegis'
   | 'abacus'
   | 'browser'
   | 'crawler'
@@ -46,8 +38,13 @@ export type PermissionService =
   | 'license'
   | 'audit'
   | 'realtime'
+  // Device Center. The IAM id stays 'gpu-fleet' from before the rename: Cedar actions (`gpu-fleet.write` …), Service
+  // entities, `resource.service`, role permissions and token scopes are stored with it. Only the label changed.
   | 'gpu-fleet'
+  | 'device-models'
   | 'ai-app-gateway'
+  | 'governance'
+  | 'governance-content'
   | 'cluster'
   | 'sso'
   | 'ldap'
@@ -57,7 +54,9 @@ export type PermissionService =
   | 'iam'
   | 'webhooks'
   | 'flows'
-  | 'reports';
+  | 'reports'
+  | 'diagnostics'
+  | 'oauth-apps';
 
 /**
  * Tenant-wide roles.
@@ -126,7 +125,7 @@ export const RBAC_SERVICE_DEFINITIONS: RbacServiceDefinition[] = [
   { id: 'tracing', label: 'Agent Observability', description: 'Tracing sessions, threads and events.', category: 'operate' },
   { id: 'inference-monitoring', label: 'Model Monitoring', description: 'Inference servers and metrics.', category: 'operate' },
   // Covers the whole hook plane, not just the policy list: input/output checks,
-  // streaming gates AND tool-execution policy (the retired 'aegis' surface).
+  // streaming gates AND tool-execution policy.
   { id: 'guardrails', label: 'Guardrail', description: 'Guardrail policies, hook bindings, tool-execution policy and evaluation logs.', category: 'operate' },
   { id: 'evaluations', label: 'Evaluations', description: 'Offline agent/model evaluation: targets, datasets, suites and runs.', category: 'operate' },
   { id: 'redteam', label: 'Red Team', description: 'Adversarial agent/model testing: probes, campaigns and vulnerability scans.', category: 'operate' },
@@ -151,18 +150,21 @@ export const RBAC_SERVICE_DEFINITIONS: RbacServiceDefinition[] = [
   { id: 'config', label: 'Config Management', description: 'Tenant configuration and secrets.', category: 'admin', adminService: true },
   { id: 'license', label: 'License', description: 'Offline license activation and limits.', category: 'admin', adminService: true },
   { id: 'audit', label: 'Audit Log', description: 'Security and administrative audit events.', category: 'admin', adminService: true },
-  { id: 'gpu-fleet', label: 'GPU Fleet', description: 'GPU hosts, MIG slices, model deployments, and terminal access.', category: 'operate', adminService: true },
+  // Device Center: the id is the pre-rename 'gpu-fleet' on purpose (see PermissionService).
+  { id: 'gpu-fleet', label: 'Device Center', description: 'GPU hosts, MIG slices, model deployments, and terminal access.', category: 'operate', adminService: true },
+  { id: 'device-models', label: 'Personal Devices', description: "Models on people's own Macs: device models, devices and their settings.", category: 'operate', adminService: true },
   { id: 'sandbox', label: 'Sandbox', description: 'Isolated runtime sandboxes: runners, templates, instances, volumes, and terminal access.', category: 'operate', adminService: true },
-  // @deprecated Folded into 'guardrails'. Present so a stored `aegis` grant is
-  // still a recognised key (see the union member) and so audit rows written
-  // against it keep resolving to a definition instead of the array's [0]
-  // fallback, which would mislabel them 'Model Hub'.
-  { id: 'aegis', label: 'Aegis (legacy)', description: 'Retired alias for Guardrail. Grant the Guardrail service instead — nothing routes here any more.', category: 'operate', deprecated: true },
   { id: 'abacus', label: 'Abacus', description: 'Cost intelligence: what-if repricing, model-switch recommendations and parity testing.', category: 'operate' },
   { id: 'cluster', label: 'Cluster', description: 'Multi-node cluster: node registry and per-instance assignment/orchestration.', category: 'admin', adminService: true },
   // Deliberately NOT adminService: a team lead must be able to read their own
   // department's gateway feed without holding tenant-admin.
   { id: 'ai-app-gateway', label: 'AI App Gateway', description: 'Coding-agent gateway instances: identity, observation, policy enforcement and session traces.', category: 'operate' },
+  // Not adminService: a security analyst reads findings and pending work without holding tenant-admin.
+  // defaultMemberLevel none: findings name people across the whole company, so members see nothing until granted.
+  { id: 'governance', label: 'Governance', description: 'AI use across the company: findings, pending work, agents, MCP servers and rules from the platform, AI App Gateway and vendor compliance APIs.', category: 'operate', defaultMemberLevel: 'none' },
+  // Apart from `governance` on purpose: reading Governance does not show what people wrote. adminService: only a
+  // tenant admin, or someone granted it, reads the conversation content a connection keeps; every read is audited.
+  { id: 'governance-content', label: 'Governance conversation content', description: 'The prompts, answers and tool input and output that Governance sources keep, where a connection keeps them. Every read is recorded in the audit log.', category: 'operate', adminService: true },
   { id: 'sso', label: 'Single Sign-On', description: 'OIDC single sign-on connection, attribute mapping and JIT provisioning.', category: 'admin', adminService: true },
   // adminService: a webhook is outbound network egress with a signing secret, so who manages
   // them is a tenant-admin decision, delegated like any other administration service (a person's
@@ -189,6 +191,13 @@ export const RBAC_SERVICE_DEFINITIONS: RbacServiceDefinition[] = [
   // adminService: changing how access is decided is a tenant-admin decision, so
   // it defaults to owner/admin only and every mutation needs admin.
   { id: 'iam', label: 'Authorization Engine', description: 'Custom access policies, the access check, denial and change history, token rules and engine health.', category: 'admin', adminService: true },
+  // System diagnostics: how the installation is set up, whether its dependencies work, the support bundle.
+  // adminService: it shows installation details (configuration with secrets masked, nodes, errors), so it defaults to
+  // owner/admin only; a read grant lets a support engineer open it without being an admin.
+  { id: 'diagnostics', label: 'Diagnostics', description: 'Installation health, configuration (secrets masked), module availability, background jobs, recent errors and the support bundle.', category: 'admin', adminService: true },
+  // The workspace's OAuth client registrations and their shared connections. adminService: an app decides where the
+  // workspace's tokens may be sent and holds a client secret.
+  { id: 'oauth-apps', label: 'OAuth Apps', description: 'OAuth client registrations that MCP servers and connectors sign in with, and their shared connections.', category: 'admin', adminService: true },
 ];
 
 const SERVICE_IDS = new Set<PermissionService>(RBAC_SERVICE_DEFINITIONS.map((service) => service.id));
@@ -244,11 +253,6 @@ const ROUTE_PREFIXES: Array<{ prefix: string; service: PermissionService }> = [
   { prefix: '/api/client/v1/mcp', service: 'mcp' },
   { prefix: '/api/client/v1/sandbox', service: 'sandbox' },
   { prefix: '/api/client/v1/webhooks', service: 'webhooks' },
-  // Retired enforcement-plane paths, kept mapped so any client still calling
-  // them is authorized (and audited) as the guardrail service rather than
-  // falling through `getPermissionServiceForPath` to `null`, which means "not a
-  // gated surface" and would let an unprivileged token straight through.
-  { prefix: '/api/client/v1/aegis', service: 'guardrails' },
   { prefix: '/api/client/v1/ai-app-gateway', service: 'ai-app-gateway' },
   { prefix: '/api/client/v1/audit', service: 'audit' },
   { prefix: '/api/client/v1/monitoring', service: 'inference-monitoring' },
@@ -307,6 +311,7 @@ const ROUTE_PREFIXES: Array<{ prefix: string; service: PermissionService }> = [
   // Plan usage (hosted only; the routes answer 404 when plan limits are off).
   { prefix: '/api/usage', service: 'license' },
   { prefix: '/api/providers', service: 'providers' },
+  { prefix: '/api/oauth-apps', service: 'oauth-apps' },
   { prefix: '/api/config', service: 'config' },
   { prefix: '/api/quota', service: 'projects' },
   { prefix: '/api/projects', service: 'projects' },
@@ -363,14 +368,17 @@ const ROUTE_PREFIXES: Array<{ prefix: string; service: PermissionService }> = [
   { prefix: '/api/prescriptions', service: 'cost' },
   // Cost intelligence (EE module; enterprise-402 gated in addition to RBAC).
   { prefix: '/api/abacus', service: 'abacus' },
+  { prefix: '/api/device-center', service: 'gpu-fleet' },
+  { prefix: '/api/device-models', service: 'device-models' },
+  // Pre-rename address of the installer and bundle downloads (install commands already copied to machines).
   { prefix: '/api/gpu-fleet', service: 'gpu-fleet' },
   { prefix: '/api/sandbox', service: 'sandbox' },
-  { prefix: '/api/aegis', service: 'guardrails' },
   // Admin CRUD only. `/api/appgw/*` (the coding-agent data plane) is
   // deliberately NOT mapped: an RBAC mapping is what makes the onResponse hook
   // enqueue an audit row, and one row per inner-loop turn would flood
   // audit_logs. The gateway writes its own request records instead.
   { prefix: '/api/ai-app-gateway', service: 'ai-app-gateway' },
+  { prefix: '/api/governance', service: 'governance' },
   { prefix: '/api/cluster', service: 'cluster' },
   { prefix: '/api/portals', service: 'portals' },
   // Admin API only. '/api/public/channels' (Bot Framework webhook, JWT-verified in the handler) is deliberately not mapped.
@@ -435,20 +443,27 @@ export function resetPathServiceResolversForTests(): void {
  * declares `authz.authenticated()` itself, so any signed-in caller of the tenant reaches it - for what a person does to
  * their own account).
  *
- *   /api/users/me/...              what a person does about themself (asking for access); nothing else may live here
- *                                  without declaring how it is authorized
+ *   /api/users/me/...              what a person does about themself (asking for access, connecting their own MCP
+ *                                  accounts); nothing else may live here without declaring how it is authorized
  *   /api/users/:id/projects        adding a person to projects: the `projects` service, like /api/projects/:id/members;
  *                                  the handler lets only owners, admins and the project admin of EVERY project named through
+ *   /api/governance/sessions/:id/content
+ *                                  the conversation a Governance source kept (prompts, answers, tool input and output):
+ *                                  its own service, `governance-content`, so the Governance read level alone never shows
+ *                                  it; the handler writes every read to the audit log
  */
 const PATH_SERVICE_OVERRIDES: Array<{ pattern: RegExp; service: PermissionService | null }> = [
   { pattern: /^\/api\/users\/me(\/|$)/, service: null },
   { pattern: /^\/api\/users\/[^/]+\/projects$/, service: 'projects' },
+  { pattern: /^\/api\/governance\/sessions\/[^/]+\/content$/, service: 'governance-content' },
 ];
 
 export function getPermissionServiceForPath(pathname: string): PermissionService | null {
   const normalized = pathname.endsWith('/') && pathname !== '/'
     ? pathname.slice(0, -1)
     : pathname;
+  // Agent machine-to-machine traffic (heartbeats, commands, sockets) authenticates itself and is not an RBAC surface.
+  if (normalized.startsWith('/api/device-center/agent/')) return null;
   const override = PATH_SERVICE_OVERRIDES.find(({ pattern }) => pattern.test(normalized));
   if (override) return override.service;
   for (const [prefix, resolver] of pathServiceResolvers) {

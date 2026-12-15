@@ -29,7 +29,7 @@ describe('collectManifestDependencies: sub-agents', () => {
 const base = { modelKey: 'main' } as IAgentConfig;
 const fields = (config: Partial<IAgentConfig>) => validateAgentConfigShape({ ...base, ...config }).errors.map((e) => e.field);
 
-describe('delegation settings are validated (CON-11)', () => {
+describe('delegation settings are validated', () => {
   it('accepts a sane policy and sane child limits', () => {
     expect(fields({
       subagentPolicy: { mode: 'registry_and_adhoc', maxDepth: 5, maxChildCalls: 50, maxParallel: 16, childContextPolicy: 'full', allowAdhocTools: false },

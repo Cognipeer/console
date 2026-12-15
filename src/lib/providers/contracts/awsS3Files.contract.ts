@@ -76,7 +76,7 @@ export const AwsS3FileProviderContract: ProviderContract<
             name: 'prefix',
             label: 'Bucket prefix',
             type: 'text',
-            placeholder: 'cognipeer-console/files',
+            placeholder: 'cognipeer/files',
             description: 'Optional prefix prepended to all stored objects.',
             scope: 'settings',
           },

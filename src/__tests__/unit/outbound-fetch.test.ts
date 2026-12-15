@@ -383,3 +383,61 @@ describe('DNS rebinding: the address fetch connects to must be the one just chec
     expect((fetchMock.mock.calls[0] as unknown as [URL, FetchInit?])[1]?.dispatcher).toBeDefined();
   });
 });
+
+// `onDispatch` tells a caller (the model gateway) whether a cancelled request ever reached the network. Each case uses
+// its own hostname, for the same reason as above.
+describe('safeFetch onDispatch: reported only when the request is handed to fetch', () => {
+  const PUBLIC = [{ address: '93.184.216.34', family: 4 as const }];
+  const lookupCalls = () => (lookup as unknown as { mock: { calls: unknown[] } }).mock.calls.length;
+  const abortingFetch = () => vi.fn(async (_url: URL, init?: RequestInit) => {
+    if (init?.signal?.aborted) throw Object.assign(new Error('The operation was aborted'), { name: 'AbortError' });
+    return new Response('ok', { status: 200 });
+  });
+
+  it('after the target was resolved, validated and pinned, right before fetch', async () => {
+    mockLookupOnce(PUBLIC, PUBLIC);
+    const fetchMock = abortingFetch();
+    vi.stubGlobal('fetch', fetchMock);
+    const before = lookupCalls();
+    const seen: Array<{ lookups: number; fetches: number }> = [];
+    await safeFetch('https://dispatch-live.example.com/api', { signal: new AbortController().signal }, {
+      onDispatch: () => seen.push({ lookups: lookupCalls() - before, fetches: fetchMock.mock.calls.length }),
+    });
+    expect(seen).toEqual([{ lookups: 2, fetches: 0 }]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('not when the request is cancelled while its target is being resolved', async () => {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let entered!: () => void;
+    const lookingUp = new Promise<void>((resolve) => { entered = resolve; });
+    (lookup as unknown as { mockImplementationOnce: (fn: () => Promise<unknown>) => unknown })
+      .mockImplementationOnce(async () => {
+        entered();
+        await held;
+        return PUBLIC;
+      });
+    mockLookupOnce(PUBLIC);
+    vi.stubGlobal('fetch', abortingFetch());
+    const onDispatch = vi.fn();
+    const controller = new AbortController();
+    const call = safeFetch('https://dispatch-cancelled.example.com/api', { signal: controller.signal }, { onDispatch });
+    await lookingUp;
+    controller.abort();
+    release();
+    await expect(call).rejects.toThrow();
+    expect(onDispatch).not.toHaveBeenCalled();
+  });
+
+  it('not for a refused target, nor for a request whose signal was aborted before the call', async () => {
+    const fetchMock = abortingFetch();
+    vi.stubGlobal('fetch', fetchMock);
+    const onDispatch = vi.fn();
+    await expect(safeFetch('http://169.254.169.254/latest/meta-data/', undefined, { onDispatch })).rejects.toThrow(OutboundNetworkError);
+    const aborted = new AbortController();
+    aborted.abort();
+    await expect(safeFetch('https://93.184.216.34/api', { signal: aborted.signal }, { onDispatch })).rejects.toThrow();
+    expect(onDispatch).not.toHaveBeenCalled();
+  });
+});

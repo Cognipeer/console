@@ -29,7 +29,7 @@ import {
   AgentRunConflictError,
   AgentRunIdempotencyKeyTakenError,
 } from '@/lib/database';
-import type { AgentResponseFormat, AgentRunClass, IAgent, IAgentConfig, IAgentRun } from '@/lib/database';
+import type { AgentResponseFormat, AgentRunClass, IAgent, IAgentConfig, IAgentConversation, IAgentRun } from '@/lib/database';
 import { runInTenant } from '@/lib/database/runInTenant';
 import { resolveRemindersConfig, type ResolvedRemindersConfig } from './agentRemindersConfig';
 import { getQueue, type QueuePayload } from '@/lib/core/queue';
@@ -39,11 +39,13 @@ import { assertPublicUrl } from '@/lib/security/outboundFetch';
 import { sendSignedWebhook, signWebhookBody } from '@/lib/services/webhooks/webhookDeliverer';
 import { publishWebhookEvent } from '@/lib/services/webhooks/webhookService';
 import { decryptObject, encryptObject } from '@/lib/utils/crypto';
+import { hasDeviceContent } from '@/lib/services/rag/access/exposure';
 import { resolveEffectiveLimits, type QuotaContext } from '@/lib/quota/quotaGuard';
 import { getUserAuthState } from '@/lib/services/users/userAuthState';
 import { AgentRunInterruptedError, AgentRunTimeoutError, GENERIC_RUN_FAILURE_MESSAGE, publicRunFailureMessage, runFailureReason } from './agentErrors';
 import { enforceAgentRunQuota, settleAgentRun } from './agentQuota';
 import { createRunUsageSink, runWithUsageSink } from './runUsage';
+import { agentRunTurnKey, readRunCheckpoint, transcriptHasTurn, type DurableTurn, type LoadedCheckpoint } from './runCheckpoint';
 import {
   executeAgentChat,
   executeAgentChatLocal,
@@ -59,7 +61,11 @@ import { assertQueuedTurnSpendAllowed } from './agentSpendLimits';
 import { assertAgentsEnabled } from './agentServiceAvailability';
 import { ServiceDisabledError, serviceOffReason } from '@/lib/services/availability/serviceAvailability';
 import { abortLocalTurns, watchTurnCancellation } from './turnWatch';
+import { AGENT_RUN_CALLBACK_MAX_ATTEMPTS } from './agentRunCallbackLimits';
 import { acquireAgentSessionSlot, agentRunOrigin, tryAcquireAgentSessionSlot, type AgentSessionSlot } from './agentSessionLease';
+import { BG_META, backgroundRunMetadata, cancelBackgroundChildren, inlineSubagentOfRun, notifyBackgroundSubagentEnd, reconcileStuckBackgroundDeliveries, type BackgroundParent } from './agentBackgroundSubagents';
+import { carriesEmbeddedRun } from './agentClientTools';
+import { dispatchRoomInboxSoon, isRoomInboxRun, registerRoomInboxRunStarter, releaseRoomInboxForRun, roomInboxRunContext, roomOriginBindingKey, takeRoomInboxForRun, ROOM_INBOX_RUN_KEY, ROOM_INBOX_RUN_VALUE, type QueuedRunContext } from '@/enterprise/agent-rooms';
 
 export { agentDefaultCallback } from './agentCallbackConfig';
 import type { AgentRuntimeContext } from '@/lib/services/runtimeContext';
@@ -161,7 +167,7 @@ export function publicAgentRunId(run: Pick<IAgentRun, '_id'>): string {
 }
 
 /** Text and parsed structured output lifted from a Responses-shaped result. */
-function liftRunOutput(result: Record<string, unknown> | null | undefined): { text: string | null; parsed: unknown; error: string | null } {
+export function liftRunOutput(result: Record<string, unknown> | null | undefined): { text: string | null; parsed: unknown; error: string | null } {
   if (!result) return { text: null, parsed: null, error: null };
   const parsed = result.output_parsed ?? null;
   const error = typeof result.output_error === 'string' ? result.output_error : null;
@@ -453,6 +459,8 @@ export async function reserveConversationForSyncTurn(
           error: error instanceof Error ? error.message : String(error),
         });
       });
+      // Messages written into the room while this turn held it and not taken in by it.
+      dispatchRoomInboxSoon(request.tenantDbName, request.conversationId);
     },
   };
 }
@@ -569,6 +577,8 @@ export interface StartAgentRunInput {
   runClass?: AgentRunClass;
   channel?: IAgentRun['channel'];
   metadata?: Record<string, string> | null;
+  /** Set only by the background sub-agent tool: the parent turn this run reports back to (sealed into the metadata). */
+  backgroundParent?: BackgroundParent;
   triggerId?: string | null;
   trigger?: IAgentRun['trigger'];
   /** A caller-supplied `Idempotency-Key` (every mode). */
@@ -650,6 +660,11 @@ function openSealed<T>(sealed: unknown): T | undefined {
   } catch {
     return undefined;
   }
+}
+
+/** The runtime context a queued run was stored with (sealed on the row), or undefined. */
+export function storedRuntimeContextOf(run: Pick<IAgentRun, 'runtimeContext'>): AgentRuntimeContext | undefined {
+  return openSealed<AgentRuntimeContext>(run.runtimeContext?.sealed);
 }
 
 /**
@@ -779,6 +794,38 @@ export async function agentRunCapacityPrecheck(input: {
  * of parallel requests cannot all pass a read-then-write check; the row that
  * tips a cap over is deleted again and reported as 429.
  */
+/**
+ * The follow-up run of a room whose turn ended with messages still queued
+ * (`dispatchRoomInboxSoon`): queued, on the published config, owned by the person
+ * who wrote first (else the room's owner). Its message is read from the inbox
+ * when it starts (`takeRoomInboxForRun`).
+ */
+registerRoomInboxRunStarter(async ({ tenantDbName, conversation, userId, accountableUserId, agentVersion }) => {
+  const scope = { tenantDbName, tenantId: conversation.tenantId, projectId: conversation.projectId };
+  const started = await startAgentRun({
+    ...scope,
+    agentKey: conversation.agentKey,
+    conversationId: String(conversation._id),
+    userMessage: '(queued messages)',
+    userId,
+    actorType: userId.startsWith('system:') ? 'system' : 'user',
+    accountable: { userId: accountableUserId },
+    // The published config, unless a platform-written message pinned the version of the turn that caused it (a
+    // background group's result: that turn's version, the draft for a playground turn).
+    usePublished: agentVersion !== null,
+    ...(typeof agentVersion === 'number' ? { version: agentVersion } : {}),
+    channel: 'room',
+    metadata: { [ROOM_INBOX_RUN_KEY]: ROOM_INBOX_RUN_VALUE },
+    idempotencyConversationScope: null,
+    callback: null,
+    execution: { kind: 'queued' },
+    limits: await resolveAgentRunLimits({ quotaContext: { ...scope, userId: accountableUserId } }),
+  });
+  if (started.kind === 'accepted') return 'started';
+  if (started.kind === 'conflict') return 'busy';
+  return 'unavailable';
+});
+
 export async function startAgentRun(input: StartAgentRunInput): Promise<StartAgentRunOutcome> {
   const runClass: AgentRunClass = input.runClass ?? 'default';
   if (runClass === 'deferred' && input.execution.kind === 'inline') {
@@ -875,7 +922,8 @@ export async function startAgentRun(input: StartAgentRunInput): Promise<StartAge
       ),
       runClass,
       channel: input.channel ?? null,
-      metadata: input.metadata && Object.keys(input.metadata).length > 0 ? input.metadata : null,
+      // The platform's own `bg_*` keys never come from a caller; only `backgroundParent` (set by the sub-agent tool) stamps them.
+      metadata: backgroundRunMetadata(input.metadata, input.backgroundParent, { tenantId: input.tenantId, projectId: input.projectId, userId: input.userId, runtimeContext: input.runtimeContext }),
       triggerId: input.triggerId ?? null,
       trigger: input.trigger ?? 'request',
       responseFormat: input.responseFormat ?? null,
@@ -1043,6 +1091,8 @@ interface LocalRun {
    */
   abort: () => void;
   settled: Promise<unknown>;
+  /** Durable runs: on shutdown the run is handed to another node instead of failed `interrupted`. */
+  durable?: boolean;
 }
 
 const activeLocalRuns = new Map<string, LocalRun>();
@@ -1142,6 +1192,7 @@ function executeInlineRun(
     ...(input.modelKey ? { modelKey: input.modelKey } : {}),
     ...(input.requestReasoning ? { requestReasoning: input.requestReasoning } : {}),
     ...runFlags(run),
+    ...roomOriginOf(run),
     ...(input.answersClientTools ? { answersClientTools: true } : {}),
     ...(input.responseFormat ? { responseFormat: input.responseFormat } : {}),
     ...(input.variables ? { variables: input.variables } : {}),
@@ -1178,6 +1229,8 @@ function executeInlineRun(
       await fireAgentRunCallback(finalized, status, callbackData).catch((error) => {
         logger.warn('Could not queue the run callback', { runId, error: error instanceof Error ? error.message : String(error) });
       });
+      // Messages written into the room while this turn ran and not taken in by it.
+      if (!paused) dispatchRoomInboxSoon(run.tenantDbName, run.conversationId);
     }
     return finalized;
   };
@@ -1339,6 +1392,25 @@ export async function findPausedOwnerRun(
 }
 
 /**
+ * The run that owned the pause (`ownerRunId`) once another caller has put it
+ * back in the queue, when it carries every answer `input` brings (its
+ * `resumeActionIds`). Null without an owner, when it has not moved on to
+ * queued / running, belongs to another conversation, or continues without some
+ * of the answers (then the caller's answer is refused as before, and re-opened).
+ */
+async function findRunAlreadyContinued(
+  db: DatabaseProvider,
+  input: { tenantId: string; projectId: string; conversationId: string; resumeActionIds: string[]; ownerRunId?: string | null },
+): Promise<IAgentRun | null> {
+  if (!input.ownerRunId || input.resumeActionIds.length === 0) return null;
+  const current = await db.getAgentRunById(normalizeAgentRunId(input.ownerRunId), input.tenantId, input.projectId).catch(() => null);
+  if (!current || current.conversationId !== input.conversationId || current.mode === 'sync') return null;
+  if (current.status !== 'queued' && current.status !== 'running') return null;
+  const carried = new Set(current.resumeActionIds ?? []);
+  return input.resumeActionIds.every((id) => carried.has(id)) ? current : null;
+}
+
+/**
  * Queues a run that continues a paused turn (every action it waited on is
  * answered). The paused run that owns the pause (`ownerRunId`, the run the
  * actions were raised by) is put back in the queue under its own id, keeping
@@ -1440,7 +1512,16 @@ export async function queueAgentRunResume(input: {
       });
     }
   } catch (error) {
-    if (error instanceof AgentRunConflictError) return { kind: 'conflict' };
+    if (error instanceof AgentRunConflictError) {
+      // The run in the way may be the paused run itself, continued a moment ago by
+      // the other half of a double resume (an answer and the timeout sweep, two
+      // replicas). When it carries every answer of this call, the turn is already
+      // continuing with them: nothing to queue, and nothing to refuse (a refusal
+      // would re-open an answer that run is using).
+      const continued = await findRunAlreadyContinued(db, input);
+      if (continued) return { kind: 'queued', run: continued };
+      return { kind: 'conflict' };
+    }
     throw error;
   }
   if (run.runClass === 'deferred') {
@@ -1538,12 +1619,17 @@ async function cancelPausedRun(
 export async function cancelPausedAgentRuns(
   db: DatabaseProvider,
   scope: { tenantId: string; projectId: string; conversationId: string },
+  options?: { dispatchRoomInbox?: boolean },
 ): Promise<number> {
   const paused = await db.listAgentRuns({ ...scope, status: ['requires_action'], mode: ['background', 'inline'], limit: 20 });
   let cancelled = 0;
+  let tenantDbName: string | undefined;
   for (const run of paused) {
     try {
-      if (await cancelPausedRun(db, run)) cancelled += 1;
+      if (await cancelPausedRun(db, run)) {
+        cancelled += 1;
+        tenantDbName = run.tenantDbName;
+      }
     } catch (error) {
       logger.warn('Could not end a paused run whose pause was dropped', {
         runId: String(run._id),
@@ -1551,6 +1637,9 @@ export async function cancelPausedAgentRuns(
       });
     }
   }
+  // Messages a room's people wrote while it waited on the pause: it is free now, so they are answered as after any
+  // turn. (A caller that goes on to start a turn itself passes `dispatchRoomInbox: false`; that turn's end does it.)
+  if (cancelled > 0 && tenantDbName && options?.dispatchRoomInbox !== false) dispatchRoomInboxSoon(tenantDbName, scope.conversationId);
   return cancelled;
 }
 
@@ -1627,7 +1716,7 @@ async function dropPausedConversation(db: DatabaseProvider, run: IAgentRun): Pro
  */
 export async function recordRunEndedInEvents(
   db: DatabaseProvider,
-  run: Pick<IAgentRun, '_id' | 'tenantId' | 'tenantDbName' | 'projectId' | 'agentKey' | 'conversationId'>,
+  run: Pick<IAgentRun, '_id' | 'tenantId' | 'tenantDbName' | 'projectId' | 'agentKey' | 'conversationId'> & Partial<Pick<IAgentRun, 'channel'>>,
   failure: { reason: string; message: string },
 ): Promise<void> {
   const runId = String(run._id);
@@ -1655,7 +1744,11 @@ export async function recordRunEndedInEvents(
       runId,
     });
     writer.emit('session.error', { message: ended.message, code: ended.code });
-    writer.emit('session.status_idle', { stopReason: 'error', detail: ended.message });
+    writer.emit('session.status_idle', {
+      stopReason: 'error',
+      detail: ended.message,
+      ...(run.channel === 'reminder' ? { trigger: 'reminder' } : {}),
+    });
     await writer.close();
     await db.updateAgentConversationRuntime(run.conversationId, { lastEventSeq: writer.lastSeq() });
   } catch (error) {
@@ -1716,6 +1809,8 @@ export async function cancelAgentRun(ref: AgentRunRef): Promise<CancelAgentRunOu
       // and drops the open requests.
       const cancelled = await cancelPausedRun(db, owned, () => dropPausedConversation(db, owned));
       if (!cancelled) return { kind: 'already_terminal', run: owned };
+      // The room is free again: messages written while it waited on this pause are answered now.
+      dispatchRoomInboxSoon(owned.tenantDbName, owned.conversationId);
       return { kind: 'accepted', run: cancelled };
     }
     if (!isAgentRunActive(owned)) return { kind: 'already_terminal', run: owned };
@@ -1792,6 +1887,8 @@ function buildRequestFromRun(run: IAgentRun, cancellationCell: AgentRunCancellat
     ...(run.responseFormat ? { responseFormat: run.responseFormat } : {}),
     ...(run.variables ? { variables: run.variables } : {}),
     ...runFlags(run),
+    ...roomOriginOf(run),
+    ...inlineSubagentRequestOf(run),
     ...(run.channel === 'reminder'
       ? {
         reminder: {
@@ -1805,6 +1902,60 @@ function buildRequestFromRun(run: IAgentRun, cancellationCell: AgentRunCancellat
     cancellationCell,
     runId: String(run._id),
   };
+}
+
+/**
+ * A room inbox run (`isRoomInboxRun`) runs as its owner's own message was queued (`roomInboxRunContext`): a portal's
+ * runtime context, and the tools of the page a portal is embedded in, as the same message would have run had the agent
+ * been idle. On every leg of the run: its first (after the take), and going on from its checkpoint (handed off, or
+ * taken over after its node stopped), after a pause is answered or after its budget was raised. The context is read
+ * back from the messages the run took, never from the run row or a request; the worker passes `request.embedded` to
+ * every leg's call.
+ */
+async function restoreRoomInboxRunContext(
+  db: DatabaseProvider,
+  claimed: Pick<IAgentRun, '_id' | 'metadata' | 'userId' | 'createdAt'>,
+  conversation: IAgentConversation | null,
+  request: AgentChatRequest,
+): Promise<void> {
+  if (!conversation || !claimed.userId || !isRoomInboxRun(claimed)) return;
+  const queued = await roomInboxRunContext(db, conversation, {
+    runId: String(claimed._id),
+    userId: claimed.userId,
+    ...(claimed.createdAt ? { since: new Date(claimed.createdAt) } : {}),
+  });
+  if (queued) applyQueuedRunContext(request, queued);
+}
+
+/** `restoreRoomInboxRunContext`'s merge: a context of the run's own (none today: the starter leaves it out) wins key by key. */
+function applyQueuedRunContext(request: AgentChatRequest, queued: QueuedRunContext): void {
+  if (queued.runtimeContext) {
+    const own = request.runtimeContext;
+    request.runtimeContext = own
+      ? {
+        ...queued.runtimeContext,
+        ...own,
+        headers: { ...queued.runtimeContext.headers, ...own.headers },
+        metadata: { ...queued.runtimeContext.metadata, ...own.metadata },
+      }
+      : queued.runtimeContext;
+  }
+  if (carriesEmbeddedRun(queued.embedded) && !request.embedded) request.embedded = queued.embedded;
+}
+
+/**
+ * The room route (binding key) a run's message came through (`metadata.room_origin`, set by a channel): the
+ * turn's answer goes back there on its own, so the room's delivery leaves that route out.
+ */
+function roomOriginOf(run: Pick<IAgentRun, 'metadata'>): Pick<AgentChatRequest, 'originBindingKey'> {
+  const origin = roomOriginBindingKey(run);
+  return origin ? { originBindingKey: origin } : {};
+}
+
+/** An inline sub-agent's background run (agentInlineSubagentRun.ts): what it executes, read from the run's seal only. */
+function inlineSubagentRequestOf(run: Pick<IAgentRun, 'tenantId' | 'projectId' | 'userId' | 'metadata' | 'agentKey'>): Pick<AgentChatRequest, 'inlineSubagent'> {
+  const inline = inlineSubagentOfRun(run);
+  return inline ? { inlineSubagent: inline } : {};
 }
 
 /** How many reminders in a row led to this one (`reminder_chain`, agentReminders.ts). */
@@ -1846,9 +1997,18 @@ export async function reminderSettingsForRun(
   run: Pick<IAgentRun, 'agentKey' | 'projectId' | 'version' | 'usePublished'>,
   knownAgent?: IAgent,
 ): Promise<ResolvedRemindersConfig | null> {
+  const found = await reminderAgentConfigForRun(db, run, knownAgent);
+  return found ? resolveRemindersConfig(found.config?.reminders, getConfig().agent.reminders) : null;
+}
+
+/** The agent config a reminder's turn will run on (see `reminderSettingsForRun`); null when the agent is gone. */
+export async function reminderAgentConfigForRun(
+  db: DatabaseProvider,
+  run: Pick<IAgentRun, 'agentKey' | 'projectId' | 'version' | 'usePublished'>,
+  knownAgent?: IAgent,
+): Promise<{ config: IAgentConfig | undefined } | null> {
   const agent = knownAgent ?? await db.findAgentByKey(run.agentKey, run.projectId);
   if (!agent) return null;
-  const platform = getConfig().agent.reminders;
   let config: IAgentConfig | undefined = agent.config;
   if (run.version != null) {
     const snapshot = await db.findAgentVersion(String(agent._id), run.version).catch(() => null);
@@ -1860,7 +2020,7 @@ export async function reminderSettingsForRun(
       config = snapshot?.snapshot.config;
     }
   }
-  return resolveRemindersConfig(config?.reminders, platform);
+  return { config };
 }
 
 
@@ -1944,7 +2104,10 @@ async function runAgentJobInTenant(payload: AgentRunJobPayload, settled: Promise
       progress.slot = slot.slot;
     }
 
-    let claimed = await db.claimAgentRun(runId, tenantId, workerId, startedAt);
+    // The hold on the run counts from before the claim was sent (`runLeaseHolds`).
+    const claimSentAt = performance.now();
+    // Only a run claimed by a checkpointing execution is continued elsewhere if this node stops.
+    let claimed = await db.claimAgentRun(runId, tenantId, workerId, startedAt, { durable: cfg.agent.durableRuns });
     if (!claimed) {
       logger.info('Agent run already claimed or not queued; skipping duplicate delivery', { runId });
       return;
@@ -1965,11 +2128,42 @@ async function runAgentJobInTenant(payload: AgentRunJobPayload, settled: Promise
       });
     };
 
+    // Durable runs (runCheckpoint.ts): a background run checkpoints its turn so another node can
+    // continue it. The checkpoint goes when the run ends or pauses; a run that never wrote one
+    // (and was never recovered) has none, and costs no delete.
+    const durable = cfg.agent.durableRuns && claimed.mode !== 'sync';
+    // This execution's generation. A handoff or a recovery queues the run again with the next one, and
+    // from then on the run is not this execution's to end or keep alive (its late tail writes nothing).
+    const executionGuard = { generation: claimed.queueGeneration ?? 1 };
+    const checkpointOf: { cell?: AgentRunCancellationCell } = {};
+    const dropCheckpoint = async () => {
+      // A run moved here may have one from the node before (also on a node with durable runs off).
+      if (!claimed.lastRecoveredAt && (!durable || !checkpointOf.cell?.checkpointer?.wrote)) return;
+      checkpointOf.cell?.checkpointer?.stop();
+      await db.deleteAgentRunCheckpoint(runId, tenantId).catch((error) => {
+        logger.warn('Could not delete the run checkpoint (its TTL removes it)', {
+          runId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+    };
+
+    /**
+     * This execution could not end the run: is the run still going in another one (handed off, or taken over by a node
+     * that thought this one lost)? Unknown counts as going on.
+     */
+    const runGoesOnElsewhere = async (): Promise<boolean> => {
+      const current = await db.getAgentRunById(runId, tenantId, claimed.projectId).catch(() => undefined);
+      return current === undefined || (current !== null && (isAgentRunActive(current) || current.status === 'requires_action'));
+    };
+
     const finalize = async (
       status: 'succeeded' | 'failed' | 'canceled',
       data: Pick<IAgentRun, 'errorReason' | 'errorMessage' | 'result' | 'stopReason'>,
       callbackData: Record<string, unknown> = {},
     ) => {
+      // No checkpoint write lands from here on.
+      checkpointOf.cell?.checkpointer?.stop();
       // A failed / canceled run says so; a succeeded one passes how its turn ended.
       const stopReason = data.stopReason
         ?? (status === 'failed' ? 'error' : status === 'canceled' ? 'cancelled' : undefined);
@@ -1983,7 +2177,10 @@ async function runAgentJobInTenant(payload: AgentRunJobPayload, settled: Promise
         runtimeContext: null,
         resumeActionIds: null,
         expiresAt: agentRunRetainedUntil(completedAt),
-      });
+      }, executionGuard);
+      // Only the execution that ended the run clears its checkpoint: a run handed off or
+      // recovered elsewhere goes on from it.
+      if (finalized) await dropCheckpoint();
       // A continuation that died leaves the conversation marked as waiting;
       // its requests are answered, so there is nothing left to wait for.
       if (finalized && status !== 'succeeded' && claimed.resumeActionIds?.length) {
@@ -1993,10 +2190,22 @@ async function runAgentJobInTenant(payload: AgentRunJobPayload, settled: Promise
           pendingActionIds: [],
         }).catch(() => undefined);
       }
+      // A follow-up run of a room that ended without storing what it took (it failed, was cancelled or timed out): the
+      // messages go back to the room, in order, for the next turn - the room decides when that is. Not when the run went
+      // on in another execution (handed off, or taken over by another node): that one answers them.
+      const returnedToRoom = isRoomInboxRun(claimed) && (finalized || !(await runGoesOnElsewhere()))
+        ? await releaseRoomInboxForRun(db, { tenantDbName, tenantId, conversationId: claimed.conversationId, runId, status }).catch((error) => {
+          logger.warn('Could not give back the room messages of a finished run', { runId, error: error instanceof Error ? error.message : String(error) });
+          return 0;
+        })
+        : 0;
       if (finalized) {
         await fireAgentRunCallback(finalized, status, callbackData).catch((error) => {
           logger.warn('Could not queue the run callback', { runId, error: error instanceof Error ? error.message : String(error) });
         });
+        // Messages written into the room while this turn ran and not taken in by it. Ones given back above wait for
+        // their own later try, so a message that keeps failing is not started again at once.
+        if (returnedToRoom === 0) dispatchRoomInboxSoon(tenantDbName, claimed.conversationId);
       }
       afterDeferred();
     };
@@ -2045,13 +2254,15 @@ async function runAgentJobInTenant(payload: AgentRunJobPayload, settled: Promise
       }
     }
 
-    const maxDurationMs = claimed.maxDurationMs && claimed.maxDurationMs > 0
-      ? Math.min(claimed.maxDurationMs, cfg.agent.backgroundMaxDurationMs)
-      : cfg.agent.backgroundMaxDurationMs;
-    const deadlineAt = Date.now() + maxDurationMs;
+    const maxDurationMs = agentRunCeilingMs(claimed);
+    // A recovered turn keeps the ceiling it started with: a move to another node does not extend it.
+    const deadlineAt = claimed.lastRecoveredAt && claimed.recoveryDeadlineAt
+      ? Math.min(new Date(claimed.recoveryDeadlineAt).getTime(), Date.now() + maxDurationMs)
+      : Date.now() + maxDurationMs;
     // deadlineAt makes the turn itself stop at the ceiling (SDK timeout +
     // no conversation write), not just the run record.
-    const cancellationCell: AgentRunCancellationCell = { cancelled: false, deadlineAt };
+    const cancellationCell: AgentRunCancellationCell = { cancelled: false, deadlineAt, leaseRenewedAt: claimSentAt };
+    checkpointOf.cell = cancellationCell;
 
     let resolveCancelObserved: (() => void) | undefined;
     // Set when the CALLER asked for the cancel (the poll saw `cancelRequestedAt`);
@@ -2061,6 +2272,8 @@ async function runAgentJobInTenant(payload: AgentRunJobPayload, settled: Promise
       resolveCancelObserved = () => resolve(CANCEL_SENTINEL);
     });
     const markSuperseded = () => {
+      // No tool with side effects starts for this execution any more (durable runs).
+      cancellationCell.checkpointer?.stop();
       if (cancellationCell.cancelled) return;
       cancellationCell.cancelled = true;
       resolveCancelObserved?.();
@@ -2074,13 +2287,19 @@ async function runAgentJobInTenant(payload: AgentRunJobPayload, settled: Promise
       cell: cancellationCell,
       abort: markSuperseded,
       settled,
+      durable,
     });
 
     const heartbeatTimer = setInterval(() => {
-      void db.updateAgentRunHeartbeat(runId, workerId, new Date())
+      const sentAt = performance.now();
+      void db.updateAgentRunHeartbeat(runId, workerId, new Date(), executionGuard)
         .then((updated) => {
+          if (updated) {
+            cancellationCell.leaseRenewedAt = Math.max(cancellationCell.leaseRenewedAt ?? 0, sentAt);
+            return;
+          }
           // Null = the row is no longer ours and running (the reconciler
-          // failed it as worker_lost, or it was finalized elsewhere). Stop
+          // failed it as worker_lost or queued it again, or it was finalized elsewhere). Stop
           // the turn instead of letting it write a result nobody will record.
           if (!updated) {
             logger.warn('Agent run is no longer owned by this worker; stopping the turn', { runId });
@@ -2124,6 +2343,46 @@ async function runAgentJobInTenant(payload: AgentRunJobPayload, settled: Promise
 
     try {
       const request = buildRequestFromRun(claimed, cancellationCell);
+      const durableTurn: DurableTurn | undefined = durable
+        ? { generation: executionGuard.generation, turnKey: agentRunTurnKey(runId, claimed.resumeActionIds) }
+        : undefined;
+      if (durableTurn) request.durable = durableTurn;
+
+      // A run taken from a node that stopped: go on from its checkpoint, or finish it if its
+      // turn was already written, or run the turn again when it never reached a side effect.
+      let recovery: LoadedCheckpoint | undefined;
+      if (!durableTurn && claimed.lastRecoveredAt) {
+        // Moved here from a node that stopped, but this node does not continue runs (durable runs
+        // off, for instance before a rollback): running the turn again from the start could
+        // repeat what it already did, so it ends the way such a run ends with durable runs off.
+        stopAllTimers();
+        await finalize(
+          'failed',
+          { errorReason: 'worker_lost', errorMessage: UNRECOVERABLE_RUN_MESSAGE },
+          { errorReason: 'worker_lost', message: UNRECOVERABLE_RUN_MESSAGE },
+        );
+        return;
+      }
+      if (durableTurn && claimed.lastRecoveredAt) {
+        const plan = await planRunRecovery(db, claimed, durableTurn.turnKey);
+        logger.info('Agent run recovered on this node', { runId, plan: plan.kind, reason: claimed.lastRecoveryReason });
+        if (plan.kind === 'written') {
+          stopAllTimers();
+          const result = { ...plan.result, id: `resp_${runId}`, model: `agent:${request.agentKey}` };
+          await finalize('succeeded', { result, stopReason: 'end_turn' }, { result });
+          return;
+        }
+        if (plan.kind === 'unusable') {
+          stopAllTimers();
+          await finalize(
+            'failed',
+            { errorReason: 'worker_lost', errorMessage: UNRECOVERABLE_RUN_MESSAGE },
+            { errorReason: 'worker_lost', message: UNRECOVERABLE_RUN_MESSAGE },
+          );
+          return;
+        }
+        if (plan.kind === 'checkpoint') recovery = plan.checkpoint;
+      }
       // The tokens the turn's model calls spend are tallied as they happen, so a run that
       // fails, times out or is cancelled is still charged for them (runUsage.ts).
       const usage = createRunUsageSink();
@@ -2141,6 +2400,25 @@ async function runAgentJobInTenant(payload: AgentRunJobPayload, settled: Promise
       // value, so the race can finalize it instead of throwing past the timers.
       const resuming = Boolean(claimed.resumeActionIds?.length);
       const continuingBudget = claimed.resumeActionIds?.includes(CONTINUE_RUN_MARKER) === true;
+      // A room inbox run: its message is whatever is queued now (run again after its node stopped:
+      // what it took before). Nothing left (another turn took it in first) = done without a model
+      // call. Going on from a checkpoint, the turn's message is the checkpoint's: nothing is taken.
+      // Every leg (this first one, a checkpoint's, a pause's or a budget's) runs as its owner's own
+      // message was queued (`restoreRoomInboxRunContext`).
+      if (isRoomInboxRun(claimed)) {
+        const conversation = await db.findAgentConversationById(claimed.conversationId);
+        if (!resuming && !recovery) {
+          const taken = conversation ? await takeRoomInboxForRun(db, conversation, runId) : null;
+          if (!taken) {
+            stopAllTimers();
+            await finalize('succeeded', { stopReason: 'end_turn' });
+            return;
+          }
+          request.userMessage = taken.userMessage;
+          request.roomInputs = taken.items;
+        }
+        await restoreRoomInboxRunContext(db, claimed, conversation, request);
+      }
       const invokePromise = runWithUsageSink(usage, () => runWithRequestContext(
         {
           tenantId: claimed.tenantId,
@@ -2153,7 +2431,37 @@ async function runAgentJobInTenant(payload: AgentRunJobPayload, settled: Promise
         // A run queued to continue a paused turn picks that turn up where it
         // stopped; everything around it (heartbeat, ceiling, cancel, finalize,
         // callback) is the same.
-        () => continuingBudget
+        () => recovery
+          ? executeAgentContinueLocal({
+            tenantDbName: request.tenantDbName,
+            tenantId: request.tenantId,
+            projectId: request.projectId,
+            agentKey: request.agentKey,
+            conversationId: request.conversationId,
+            // The person the turn is for: who answered a pause, else the run's owner.
+            userId: claimed.resumeUserId ?? request.userId,
+            ...(request.accountableUserId ? { accountableUserId: request.accountableUserId } : {}),
+            runId,
+            runtimeContext: request.runtimeContext,
+            // An inline sub-agent's background run runs that entry on every leg.
+            ...(request.inlineSubagent ? { inlineSubagent: request.inlineSubagent } : {}),
+            // A portal's page tools (a room inbox run's, `restoreRoomInboxRunContext`): the checkpoint does not carry them.
+            ...(request.embedded ? { embedded: request.embedded } : {}),
+            ...(request.responseFormat ? { responseFormat: request.responseFormat } : {}),
+            ...(request.variables ? { variables: request.variables } : {}),
+            ...(request.variablesInPrompt === false ? { variablesInPrompt: false } : {}),
+            ...(request.literalVariables ? { literalVariables: request.literalVariables } : {}),
+            ...(request.unattended ? { unattended: true } : {}),
+            cancellationCell,
+            ...(durableTurn ? { durable: durableTurn } : {}),
+            continuation: {
+              source: 'agent',
+              ...(request.usePublished !== undefined ? { usePublished: request.usePublished } : {}),
+              ...(request.version !== undefined ? { version: request.version } : {}),
+              recovery,
+            },
+          }).then((continued) => continued.response)
+          : continuingBudget
           ? executeAgentContinueLocal({
             tenantDbName: request.tenantDbName,
             tenantId: request.tenantId,
@@ -2164,12 +2472,17 @@ async function runAgentJobInTenant(payload: AgentRunJobPayload, settled: Promise
             ...(request.accountableUserId ? { accountableUserId: request.accountableUserId } : {}),
             runId,
             runtimeContext: request.runtimeContext,
+            // An inline sub-agent's background run runs that entry on every leg.
+            ...(request.inlineSubagent ? { inlineSubagent: request.inlineSubagent } : {}),
+            // A portal's page tools (a room inbox run's, `restoreRoomInboxRunContext`): the checkpoint does not carry them.
+            ...(request.embedded ? { embedded: request.embedded } : {}),
             ...(request.responseFormat ? { responseFormat: request.responseFormat } : {}),
             ...(request.variables ? { variables: request.variables } : {}),
             ...(request.variablesInPrompt === false ? { variablesInPrompt: false } : {}),
             ...(request.literalVariables ? { literalVariables: request.literalVariables } : {}),
             ...(request.unattended ? { unattended: true } : {}),
             cancellationCell,
+            ...(durableTurn ? { durable: durableTurn } : {}),
             continuation: {
               source: 'agent',
               ...(request.usePublished !== undefined ? { usePublished: request.usePublished } : {}),
@@ -2189,12 +2502,17 @@ async function runAgentJobInTenant(payload: AgentRunJobPayload, settled: Promise
             ...(request.accountableUserId ? { accountableUserId: request.accountableUserId } : {}),
             runId,
             runtimeContext: request.runtimeContext,
+            // An inline sub-agent's background run runs that entry on every leg.
+            ...(request.inlineSubagent ? { inlineSubagent: request.inlineSubagent } : {}),
+            // A portal's page tools (a room inbox run's, `restoreRoomInboxRunContext`): the checkpoint does not carry them.
+            ...(request.embedded ? { embedded: request.embedded } : {}),
             ...(request.responseFormat ? { responseFormat: request.responseFormat } : {}),
             ...(request.variables ? { variables: request.variables } : {}),
             ...(request.variablesInPrompt === false ? { variablesInPrompt: false } : {}),
             ...(request.literalVariables ? { literalVariables: request.literalVariables } : {}),
             ...(request.unattended ? { unattended: true } : {}),
             cancellationCell,
+            ...(durableTurn ? { durable: durableTurn } : {}),
           }).then((resumed) => resumed.response)
           : executeAgentChatLocal(request),
       )).then(
@@ -2262,12 +2580,15 @@ async function runAgentJobInTenant(payload: AgentRunJobPayload, settled: Promise
       if (responseWithRunId.status === 'requires_action') {
         // Paused for a person: not terminal. The run waits as `requires_action`
         // (the conversation's slot is free) until the actions are resolved.
+        // The pause keeps its own state (the conversation's paused snapshot).
+        checkpointOf.cell?.checkpointer?.stop();
         const paused = await db.finalizeAgentRun(runId, tenantId, {
           status: 'requires_action',
           result: responseWithRunId as unknown as Record<string, unknown>,
           stopReason: 'requires_action',
           resumeActionIds: null,
-        });
+        }, executionGuard);
+        if (paused) await dropCheckpoint();
         if (paused) {
           await fireAgentRunCallback(paused, 'requires_action', { result: responseWithRunId }).catch((error) => {
             logger.warn('Could not queue the run callback', { runId, error: error instanceof Error ? error.message : String(error) });
@@ -2296,7 +2617,7 @@ async function runAgentJobInTenant(payload: AgentRunJobPayload, settled: Promise
 
 const CALLBACK_JOB_NAME = 'callback';
 /** Exponential backoff (2s, 4s, 8s, 16s, 32s) via the queue's own `attempts`/`backoff`. */
-const CALLBACK_ATTEMPTS = 5;
+const CALLBACK_ATTEMPTS = AGENT_RUN_CALLBACK_MAX_ATTEMPTS;
 const CALLBACK_BACKOFF_MS = 2_000;
 const CALLBACK_TIMEOUT_MS = 10_000;
 
@@ -2340,6 +2661,14 @@ export async function fireAgentRunCallback(
   event: AgentRunCallbackEvent,
   data: Record<string, unknown>,
 ): Promise<void> {
+  // A background sub-agent's end is written into its parent session; a canceled parent takes its children down.
+  if (run.metadata?.[BG_META.parentConversation]) {
+    // Not awaited: a full inbox is retried for a while and must not hold the run's own callbacks (it never throws).
+    void notifyBackgroundSubagentEnd(run, event, liftRunOutput);
+  }
+  if (event === 'canceled') await cancelBackgroundChildren(run);
+  // A turn of a session whose child result found its inbox full: write what is still missing (never throws).
+  void reconcileStuckBackgroundDeliveries(run, liftRunOutput);
   // Only runs nobody waits on notify (§4.2.6): a turn answered inline emits none.
   if (!isAsyncAgentRun(run)) return;
   // Webhook subscriptions hear about every transition of an async run, whether
@@ -2400,7 +2729,7 @@ async function enqueueAgentRunCallback(
 }
 
 /** Callbacks are sent at most this many times per event before the reconciler stops trying. */
-export const AGENT_RUN_CALLBACK_MAX_ATTEMPTS = CALLBACK_ATTEMPTS;
+export { AGENT_RUN_CALLBACK_MAX_ATTEMPTS };
 
 /**
  * Queues one more delivery of a callback that never settled (the queue lost
@@ -2487,6 +2816,10 @@ export async function deliverAgentRunCallbackJob(
     // The row counts the attempts of the event it is waiting on; an older event's job starts from zero.
     const sameEvent = !current?.callbackEventId || current.callbackEventId === eventId;
     const nextAttempts = (sameEvent ? current?.callbackAttempts ?? 0 : 0) + 1;
+    // Content from the person's own device is theirs alone (rag/access/exposure.ts): the callback of a session that
+    // holds some, or of one that is gone, says what happened to the run, never what it answered. Read at every
+    // delivery, so each path that sends a callback (the first attempt, a retry, a redelivery) goes through it.
+    const data = (await callbackContentWithheld(db, payload.conversationId)) ? withoutCallbackContent(payload.data) : payload.data;
 
     const body = JSON.stringify({
       id: eventId,
@@ -2495,7 +2828,7 @@ export async function deliverAgentRunCallbackJob(
       runId: publicRunId,
       sessionId: payload.conversationId,
       conversationId: payload.conversationId,
-      data: payload.data,
+      data,
     });
     const result = await sendSignedWebhook({
       url: payload.callbackUrl,
@@ -2529,6 +2862,33 @@ export async function deliverAgentRunCallbackJob(
 
     if (deliveryError) throw deliveryError;
   });
+}
+
+/**
+ * Whether a run's callback holds back what the run answered or said: its session holds content from the person's own
+ * device, or nothing shows it does not (no session id, a session that no longer exists or that cannot be read).
+ */
+async function callbackContentWithheld(db: DatabaseProvider, conversationId: string | undefined): Promise<boolean> {
+  if (!conversationId) return true;
+  try {
+    const session = await db.findAgentConversationById(conversationId);
+    return !session || hasDeviceContent(session.kbRestricted);
+  } catch (error) {
+    logger.warn('Could not read the session of a run callback; its content is held back', {
+      conversationId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return true;
+  }
+}
+
+/** A callback's data without what the run answered or said: the event, its reason and the ids stay. */
+function withoutCallbackContent(data: Record<string, unknown>): Record<string, unknown> {
+  const kept: Record<string, unknown> = { ...data };
+  const hadResult = 'result' in kept;
+  delete kept.result;
+  delete kept.message;
+  return { ...kept, ...(hadResult ? { result: null } : {}), restricted: true };
 }
 
 /** The job dedup key of a run's current execution: a republish of the same generation is a no-op. */
@@ -2611,10 +2971,13 @@ const DRAIN_EVENTS_MAX_WAIT_MS = 5_000;
  * next boot's reconciler republishes them). The caller pauses the consumers
  * first so no new run starts meanwhile.
  */
-export async function drainLocalAgentRuns(timeoutMs: number): Promise<{ settled: number; interrupted: number }> {
+export async function drainLocalAgentRuns(timeoutMs: number): Promise<{ settled: number; interrupted: number; handedOff: number }> {
   const initial = [...activeLocalRuns.values()];
-  if (initial.length === 0) return { settled: 0, interrupted: 0 };
-  const timer = delaySentinel(timeoutMs, TIMEOUT_SENTINEL);
+  if (initial.length === 0) return { settled: 0, interrupted: 0, handedOff: 0 };
+  // With durable runs here, the wait for runs to finish ends early enough that handing off the
+  // rest fits in the drain too (a slow database stretches every flush and requeue).
+  const handoffReserveMs = initial.some((run) => run.durable) ? Math.min(HANDOFF_RESERVE_MS, timeoutMs) : 0;
+  const timer = delaySentinel(timeoutMs - handoffReserveMs, TIMEOUT_SENTINEL);
   try {
     await Promise.race([Promise.allSettled(initial.map((run) => run.settled)), timer.promise]);
   } finally {
@@ -2622,8 +2985,43 @@ export async function drainLocalAgentRuns(timeoutMs: number): Promise<{ settled:
   }
   const leftovers = [...activeLocalRuns.values()];
   let interrupted = 0;
+  let handedOff = 0;
   const ended: Array<{ local: LocalRun; run: IAgentRun }> = [];
+  // Durable runs go on elsewhere: the latest step is stored and the run is queued again. All at
+  // once: one after another, a slow database runs the shutdown out of time with runs still here.
+  // A handoff not done within the reserve is left as it is: if its requeue does not land before
+  // the process ends, the run is orphaned and the reconciler continues it (never failed here).
+  const handoff = new Map<string, 'pending' | 'handed' | 'failed'>();
+  const handoffs = leftovers.filter((local) => local.durable).map(async (local) => {
+    handoff.set(local.runId, 'pending');
+    const handed = await handOffLocalRun(local).catch((error: unknown) => {
+      logger.warn('Could not hand an agent run off; it ends interrupted', {
+        runId: local.runId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return null;
+    });
+    handoff.set(local.runId, handed ? 'handed' : 'failed');
+  });
+  if (handoffs.length > 0) {
+    const handoffTimer = delaySentinel(Math.max(handoffReserveMs, HANDOFF_TOOL_SETTLE_MAX_MS + HANDOFF_FLUSH_MAX_MS), TIMEOUT_SENTINEL);
+    try {
+      await Promise.race([Promise.all(handoffs), handoffTimer.promise]);
+    } finally {
+      handoffTimer.clear();
+    }
+  }
+  let stillHandingOff = 0;
   for (const local of leftovers) {
+    const state = handoff.get(local.runId);
+    if (state === 'handed') {
+      handedOff += 1;
+      continue;
+    }
+    if (state === 'pending') {
+      stillHandingOff += 1;
+      continue;
+    }
     try {
       const completedAt = new Date();
       const finalized = await runWithTenantDb(local.tenantDbName, (db) => db.finalizeAgentRun(local.runId, local.tenantId, {
@@ -2637,6 +3035,11 @@ export async function drainLocalAgentRuns(timeoutMs: number): Promise<{ settled:
       }));
       if (finalized) {
         interrupted += 1;
+        // Its checkpoint is of no use any more (the run is final); the TTL is only the fallback.
+        if (local.durable) {
+          local.cell.checkpointer?.stop();
+          await runWithTenantDb(local.tenantDbName, (db) => db.deleteAgentRunCheckpoint(local.runId, local.tenantId)).catch(() => undefined);
+        }
         await fireAgentRunCallback(finalized, 'failed', { errorReason: 'interrupted', message: INTERRUPTED_RUN_MESSAGE }).catch(() => undefined);
         ended.push({ local, run: finalized });
       }
@@ -2671,9 +3074,119 @@ export async function drainLocalAgentRuns(timeoutMs: number): Promise<{ settled:
     local.cell.abandoned = true;
     local.abort();
   }
-  const result = { settled: initial.length - leftovers.length, interrupted };
-  logger.info('Agent runs drained for shutdown', { ...result, timeoutMs });
+  const result = { settled: initial.length - leftovers.length, interrupted, handedOff };
+  logger.info('Agent runs drained for shutdown', { ...result, ...(stillHandingOff ? { stillHandingOff } : {}), timeoutMs });
   return result;
+}
+
+/** How long a shutdown waits for a run's last checkpoint before handing it off with the one before. */
+const HANDOFF_FLUSH_MAX_MS = 2_000;
+
+/** How long a handoff waits for a tool with side effects still running to end (and its step). */
+const HANDOFF_TOOL_SETTLE_MAX_MS = 1_500;
+
+/**
+ * The end of the shutdown drain kept for handing durable runs off: a running tool's end
+ * (`HANDOFF_TOOL_SETTLE_MAX_MS`), the flush (`HANDOFF_FLUSH_MAX_MS`), the requeue and the
+ * publish, for all of them at once.
+ */
+const HANDOFF_RESERVE_MS = 4_000;
+
+/**
+ * Durable runs: stores the turn's latest step, queues the run again for
+ * another node (the generation moves on, so this execution's writes are refused
+ * from now on) and publishes its job. Null when it could not be handed off.
+ *
+ * A flush that does not finish in time is not a problem: every tool with side
+ * effects waited for its own checkpoint before it started, so the last stored
+ * one already lists it. What is lost is at most read-only progress.
+ */
+async function handOffLocalRun(local: LocalRun): Promise<IAgentRun | null> {
+  const checkpointer = local.cell.checkpointer;
+  if (checkpointer?.sealed) return null;
+  if (checkpointer) {
+    // A tool with side effects still running gets a moment to end, so the run goes on with its
+    // result instead of an unknown outcome (a deploy would otherwise leave one in many runs).
+    const settle = delaySentinel(HANDOFF_TOOL_SETTLE_MAX_MS, TIMEOUT_SENTINEL);
+    try {
+      await Promise.race([checkpointer.idle(), settle.promise]);
+    } finally {
+      settle.clear();
+    }
+    const timer = delaySentinel(HANDOFF_FLUSH_MAX_MS, TIMEOUT_SENTINEL);
+    try {
+      await Promise.race([checkpointer.handoff(), timer.promise]);
+    } finally {
+      timer.clear();
+    }
+    // No new tool starts here from now on.
+    checkpointer.stop();
+  }
+  const run = await runWithTenantDb(local.tenantDbName, (db) => db.requeueAgentRunForRecovery(
+    local.runId,
+    local.tenantId,
+    { fromWorkerId: getThisNodeName() },
+    { reason: 'handoff', deadlineAt: new Date(local.cell.deadlineAt ?? Date.now() + getConfig().agent.backgroundMaxDurationMs) },
+  ));
+  if (!run) return null;
+  await publishAgentRunJob(run).catch((error: unknown) => {
+    // Queued all the same: the reconciler republishes it after AGENT_RUN_REQUEUE_AFTER_MS.
+    logger.warn('Could not publish a handed-off agent run', {
+      runId: local.runId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  });
+  logger.info('Agent run handed off for shutdown', { runId: local.runId, generation: run.queueGeneration });
+  return run;
+}
+
+/** How long one turn of a background run may take: its own `maxDurationMs`, capped by `AGENT_BACKGROUND_MAX_DURATION_MS`. */
+export function agentRunCeilingMs(run: Pick<IAgentRun, 'maxDurationMs'>): number {
+  const cap = getConfig().agent.backgroundMaxDurationMs;
+  return run.maxDurationMs && run.maxDurationMs > 0 ? Math.min(run.maxDurationMs, cap) : cap;
+}
+
+/** Why a recovered run ended without going on: its checkpoint could not be used. */
+/** How many of a conversation's latest messages are searched for the answer a taken-over run already wrote. */
+const RECOVERY_TRANSCRIPT_SCAN = 200;
+
+const UNRECOVERABLE_RUN_MESSAGE ='The server running this run stopped and the run could not be continued from where it was. It was not completed; retry it.';
+
+type RunRecoveryPlan =
+  /** The turn ended and wrote its answer before its run was finalized: finish the run. */
+  | { kind: 'written'; result: Record<string, unknown> }
+  /** Go on from the checkpoint. */
+  | { kind: 'checkpoint'; checkpoint: LoadedCheckpoint }
+  /** No checkpoint, so no tool with side effects started: run the turn again. */
+  | { kind: 'rerun' }
+  /** A checkpoint that cannot be used (too large, unknown format, unreadable). */
+  | { kind: 'unusable' };
+
+/** What a node does with a run it took over from a node that stopped (see `RunRecoveryPlan`). */
+export async function planRunRecovery(
+  db: Pick<DatabaseProvider, 'listAgentConversationMessages' | 'findAgentRunCheckpoint'>,
+  run: Pick<IAgentRun, '_id' | 'tenantId' | 'conversationId'>,
+  turnKey: string,
+): Promise<RunRecoveryPlan> {
+  // A turn writes its messages at the end of the transcript; later turns add a few more at most.
+  const latest = await db.listAgentConversationMessages(run.conversationId, { latest: true, limit: RECOVERY_TRANSCRIPT_SCAN });
+  const written = [...latest].reverse()
+    .find((message) => transcriptHasTurn([message], turnKey));
+  if (written) {
+    return {
+      kind: 'written',
+      result: {
+        object: 'response',
+        status: 'completed',
+        conversation_id: run.conversationId,
+        output_text: written.content,
+      },
+    };
+  }
+  const read = await readRunCheckpoint(await db.findAgentRunCheckpoint(String(run._id), run.tenantId));
+  if (read.kind === 'ok') return { kind: 'checkpoint', checkpoint: read.checkpoint };
+  if (read.kind === 'unusable') return { kind: 'unusable' };
+  return { kind: 'rerun' };
 }
 
 /** A sync reservation this old is abandoned, not live — see `SYNC_RESERVATION_GRACE_MS`. */

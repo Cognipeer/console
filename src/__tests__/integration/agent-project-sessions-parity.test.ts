@@ -14,6 +14,7 @@ import { MongoDBProvider } from '@/lib/database/mongodb.provider';
 import { SQLiteProvider } from '@/lib/database/sqlite.provider';
 import { TENANT_DB_INDEXES } from '@/lib/database/mongodb/indexManifest';
 import { describeForEachProvider } from './db-parity.helper';
+import { createConversationWithMessages, readConversation } from '../helpers/conversationMessages';
 
 const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 4));
 
@@ -31,7 +32,7 @@ describeForEachProvider('Project sessions by last activity', (getDb) => {
   });
 
   const conversation = async (agentKey: string, createdBy: string, overrides: Record<string, unknown> = {}) => {
-    const created = await getDb().createAgentConversation({
+    const created = await createConversationWithMessages(getDb(), {
       tenantId, projectId, agentKey, title: `${createdBy} on ${agentKey}`, messages: [{ role: 'user', content: 'hi' }], createdBy, metadata: { source: 'api' }, ...overrides,
     } as never);
     await tick();
@@ -46,7 +47,7 @@ describeForEachProvider('Project sessions by last activity', (getDb) => {
     const a = await conversation('bot-a', 'ann');
     const b = await conversation('bot-b', 'bob');
     const c = await conversation('bot-a', 'ann');
-    await db.createAgentConversation({ tenantId, projectId: 'proj-2', agentKey: 'bot-a', messages: [], createdBy: 'ann' } as never);
+    await db.createAgentConversation({ tenantId, projectId: 'proj-2', agentKey: 'bot-a', createdBy: 'ann' } as never);
 
     const rows = await db.listProjectAgentConversations({ projectId, limit: 10 });
     expect(ids(rows)).toEqual(ids([c, b, a]));
@@ -101,8 +102,8 @@ describeForEachProvider('Project sessions by last activity', (getDb) => {
       expect(shipped).not.toContain(secret);
     }
     // the stored conversation is untouched
-    const stored = await db.findAgentConversationById(String(created._id));
-    expect(stored?.messages[1].content).toBe('secret answer');
+    const stored = await readConversation(db, String(created._id));
+    expect(stored.messages[1].content).toBe('secret answer');
   });
 
   it('keyset paging: `before` is the last row of the previous page', async () => {
@@ -145,7 +146,7 @@ describeForEachProvider('Project sessions by last activity', (getDb) => {
     const a = await conversation('bot-a', 'ann');
     await conversation('bot-a', 'ann');
     const c = await conversation('bot-b', 'bob');
-    const other = await db.createAgentConversation({ tenantId, projectId: 'proj-2', agentKey: 'bot-a', messages: [], createdBy: 'ann' } as never);
+    const other = await db.createAgentConversation({ tenantId, projectId: 'proj-2', agentKey: 'bot-a', createdBy: 'ann' } as never);
 
     expect(ids(await db.listProjectAgentConversations({ projectId, limit: 10, ids: [String(a._id), String(c._id)] }))).toEqual(ids([c, a]));
     // an id of another project is not found through this one

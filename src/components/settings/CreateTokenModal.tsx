@@ -5,6 +5,7 @@ import {
   TextInput,
   Alert,
   Group,
+  Switch,
   Text,
   CopyButton,
   ActionIcon,
@@ -29,7 +30,7 @@ import FormShell, {
 import ExpiryField from '@/components/iam/tokens/ExpiryField';
 import McpServerField from '@/components/iam/tokens/McpServerField';
 import IpAllowlistField from '@/components/iam/tokens/IpAllowlistField';
-import { readJsonObject, tokenErrorMessage } from '@/components/iam/tokens/tokenErrors';
+import { tokenCallError } from '@/components/iam/tokens/tokenErrors';
 import {
   defaultExpiryChoice,
   expiryPayload,
@@ -41,6 +42,7 @@ import {
 import { useTokenPolicy } from '@/components/iam/tokens/useTokenPolicy';
 import { formatDateTime } from '@/components/iam/timeFormat';
 import { useLocale, useTranslations } from '@/lib/i18n';
+import { useCreateToken } from '@/lib/api/queries/tokens';
 
 interface CreateTokenModalProps {
   opened: boolean;
@@ -63,7 +65,12 @@ interface CreatedInfo {
   expiresAt: string | null;
   allowedIpRanges: string[] | null;
   allowedMcpServerIds: string[] | null;
+  /** The scope the server stored (it may be lower than asked for); null = unscoped, as wide as the owner. */
+  servicePermissions: Record<string, string> | null;
 }
+
+/** The service permissions asked for when the token is limited to the MCP service: a call to the server is a POST. */
+const MCP_ONLY_SCOPE = { mcp: 'write' } as const;
 
 export default function CreateTokenModal({
   opened,
@@ -75,7 +82,8 @@ export default function CreateTokenModal({
   extraValid = true,
 }: CreateTokenModalProps) {
   const [created, setCreated] = useState<CreatedInfo | null>(null);
-  const [loading, setLoading] = useState(false);
+  const createToken = useCreateToken(createUrl);
+  const loading = createToken.isPending;
   const t = useTranslations('settings.tokenManagement.createModal');
   const tIam = useTranslations('iamTokens');
   const tValidation = useTranslations('validation');
@@ -99,6 +107,8 @@ export default function CreateTokenModal({
   const [expiry, setExpiry] = useState<ExpiryChoice>({ kind: 'none' });
   const [ipText, setIpText] = useState('');
   const [mcpServerIds, setMcpServerIds] = useState<string[]>([]);
+  // Only ever true while at least one MCP server is picked (the switch is shown, and cleared, with the picker).
+  const [limitToMcp, setLimitToMcp] = useState(false);
   const touched = useRef(false);
 
   useEffect(() => {
@@ -133,33 +143,30 @@ export default function CreateTokenModal({
     const validation = form.validate();
     if (validation.hasErrors || !ready) return;
 
-    setLoading(true);
     try {
-      const response = await fetch(createUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
+      const result = await createToken
+        .mutateAsync({
           ...form.values,
           ...expiryPayload(expiry, 'create'),
           ...(allowlist.ranges.length > 0 ? { allowedIpRanges: allowlist.ranges } : {}),
           ...(mcpServerIds.length > 0 ? { allowedMcpServerIds: mcpServerIds } : {}),
+          ...(limitToMcp ? { servicePermissions: MCP_ONLY_SCOPE } : {}),
           ...extraBody,
-        }),
-      });
-
-      const data = await readJsonObject(response);
-
-      if (!response.ok) {
-        throw new Error(tokenErrorMessage(data, tIam, t('errors.create')));
-      }
+        })
+        .catch((error: unknown) => {
+          throw tokenCallError(error, tIam, t('errors.create'));
+        });
+      const data = result && typeof result === 'object' ? result : {};
 
       setCreated({
         token: String(data.token ?? ''),
         expiresAt: typeof data.expiresAt === 'string' ? data.expiresAt : null,
         allowedIpRanges: Array.isArray(data.allowedIpRanges) ? (data.allowedIpRanges as string[]) : null,
         allowedMcpServerIds: Array.isArray(data.allowedMcpServerIds) ? (data.allowedMcpServerIds as string[]) : null,
+        servicePermissions:
+          data.servicePermissions && typeof data.servicePermissions === 'object' && !Array.isArray(data.servicePermissions)
+            ? (data.servicePermissions as Record<string, string>)
+            : null,
       });
       notifications.show({
         title: tCommon('success'),
@@ -172,8 +179,6 @@ export default function CreateTokenModal({
         message: error instanceof Error ? error.message : t('errors.create'),
         color: 'red',
       });
-    } finally {
-      setLoading(false);
     }
   };
 
@@ -183,6 +188,7 @@ export default function CreateTokenModal({
     setExpiry({ kind: 'none' });
     setIpText('');
     setMcpServerIds([]);
+    setLimitToMcp(false);
     touched.current = false;
     form.reset();
     onClose();
@@ -199,7 +205,17 @@ export default function CreateTokenModal({
   const mcpSummary = (ids: string[] | null) =>
     ids && ids.length > 0 ? `${ids.length} MCP server${ids.length === 1 ? '' : 's'}` : 'All MCP servers';
 
+  // The service scope, in a few words: the MCP service alone (this form's switch), or some other limited scope.
+  const scopeSummary = (scope: Record<string, string> | null) => {
+    if (!scope) return null;
+    const granted = Object.entries(scope).filter(([, level]) => level !== 'none');
+    if (!granted.every(([service]) => service === 'mcp')) return tIam('mcpScope.summaryLimited');
+    const level = scope.mcp === 'read' || scope.mcp === 'write' || scope.mcp === 'admin' ? scope.mcp : 'none';
+    return tIam('mcpScope.summaryMcpOnly', { level: tIam(`levels.${level}`) });
+  };
+
   if (created) {
+    const createdScope = scopeSummary(created.servicePermissions);
     const successSummary = (
       <>
         <SummaryGroup title={t('titles.newToken')}>
@@ -213,6 +229,7 @@ export default function CreateTokenModal({
           />
           <SummaryKV label={tIam('detail.summary.network')} value={networkSummary(created.allowedIpRanges)} />
           <SummaryKV label="MCP servers" value={mcpSummary(created.allowedMcpServerIds)} />
+          {createdScope ? <SummaryKV label={tIam('mcpScope.summaryLabel')} value={createdScope} /> : null}
           <SummaryKV
             label={tIam('detail.summary.status')}
             value={<span className="ds-badge ds-badge-ok">{tIam('create.created')}</span>}
@@ -339,6 +356,7 @@ export default function CreateTokenModal({
         />
         <SummaryKV label={tIam('detail.summary.network')} value={networkSummary(allowlist.ranges)} />
         <SummaryKV label="MCP servers" value={mcpSummary(mcpServerIds)} />
+        {limitToMcp ? <SummaryKV label={tIam('mcpScope.summaryLabel')} value={scopeSummary(MCP_ONLY_SCOPE)} /> : null}
       </SummaryGroup>
       <SummaryGroup title={tIam('detail.summary.preflight')}>
         <Checklist items={checklist} />
@@ -415,7 +433,33 @@ export default function CreateTokenModal({
         description={tIam('mcpServers.description')}
         done
       >
-        <McpServerField value={mcpServerIds} onChange={setMcpServerIds} />
+        <McpServerField
+          value={mcpServerIds}
+          onChange={(ids) => {
+            setMcpServerIds(ids);
+            // The limit belongs to a picked server: with none left there is nothing to limit.
+            if (ids.length === 0) setLimitToMcp(false);
+          }}
+        />
+        {mcpServerIds.length > 0 ? (
+          <Switch
+            mt="sm"
+            checked={limitToMcp}
+            onChange={(event) => setLimitToMcp(event.currentTarget.checked)}
+            label={tIam('mcpScope.label')}
+            description={tIam('mcpScope.hint')}
+            data-testid="token-limit-mcp-scope"
+          />
+        ) : null}
+        <Alert
+          mt="sm"
+          color="blue"
+          variant="light"
+          icon={<IconAlertCircle size={16} />}
+          data-testid="token-owner-account-notice"
+        >
+          {tIam('mcpServers.ownerAccountNotice')}
+        </Alert>
       </FormSection>
     </FormShell>
   );

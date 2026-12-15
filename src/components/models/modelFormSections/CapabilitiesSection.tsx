@@ -1,6 +1,7 @@
 import { FormField, FormRow, FormSection, ToggleList, ToggleRow } from '@/components/common/ui/FormShell';
 import type { ModelInputModality } from '@/lib/services/models/modelCapabilities';
 import ModelInputModalitiesField from '@/components/models/ModelInputModalitiesField';
+import ModelFeaturesField, { type ModelFeaturesFieldProps } from '@/components/models/ModelFeaturesField';
 
 interface Toggle {
   label: string;
@@ -22,6 +23,8 @@ interface CapabilitiesSectionProps {
     inferred: ModelInputModality[];
     onChange: (next: ModelInputModality[] | null) => void;
   };
+  /** Where this model differs from its provider (edit form; shown when its category has such features). */
+  features?: ModelFeaturesFieldProps & { label: string; hint?: string };
 }
 
 /** Section "Capabilities": what the model supports (tools, reasoning, structured output, input types). */
@@ -31,6 +34,7 @@ export default function CapabilitiesSection({
   reasoning,
   structuredOutputs,
   modalities,
+  features,
 }: CapabilitiesSectionProps) {
   return (
     <FormSection
@@ -53,6 +57,18 @@ export default function CapabilitiesSection({
           />
         </FormField>
       </FormRow>
+      {features && features.keys.length > 0 ? (
+        <FormRow cols={1}>
+          <FormField label={features.label} hint={features.hint}>
+            <ModelFeaturesField
+              keys={features.keys}
+              value={features.value}
+              providerFlags={features.providerFlags}
+              onChange={features.onChange}
+            />
+          </FormField>
+        </FormRow>
+      ) : null}
     </FormSection>
   );
 }

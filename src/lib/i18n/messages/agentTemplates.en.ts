@@ -54,15 +54,15 @@ export const agentTemplatesEn = {
     },
     items: {
       no_llm_model: 'This project has no chat model yet. Add one in the Model Hub first.',
-      sandbox_unavailable: 'This template needs the sandbox, an Enterprise feature.',
+      sandbox_unavailable: 'This template needs the sandbox.',
       sandbox_template_missing: 'The sandbox has no templates yet. Create a sandbox template first.',
       web_search_unavailable: 'No web search provider is active in this project. Add one under Providers.',
       knowledge_missing:
         'This project has no knowledge base yet. Create one so the agent can answer from your documents.',
     },
     sandboxReasons: {
-      edition: 'This edition does not include the sandbox module.',
-      license: 'This workspace has no Enterprise license.',
+      edition: 'This installation doesn\'t include the sandbox.',
+      license: 'Your package doesn\'t include the sandbox. Upgrade your package to use it.',
     },
   },
   setup: {

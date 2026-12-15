@@ -10,6 +10,7 @@
 
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { createLogger } from '@/lib/core/logger';
+import { getConfig } from '@/lib/core/config';
 import {
   getAutomation,
   isAutomationKey,
@@ -35,6 +36,17 @@ export interface AutomationHandlers {
   run: Handler;
   pause: Handler;
   resume: Handler;
+}
+
+/**
+ * Run, pause and resume act on schedulers that are shared by every tenant of the process. There is
+ * no installation-level role behind this API, so on a shared (SaaS) deployment a tenant's admin
+ * does not control them; a single-organisation (on-prem) installation keeps the controls.
+ */
+export const GLOBAL_CONTROL_REFUSAL = 'These automations are shared by all workspaces and are managed by the platform operator';
+
+function mayControlGlobalSchedulers(): boolean {
+  return getConfig().deployment.isOnPrem;
 }
 
 function messageOf(error: unknown): string {
@@ -78,6 +90,9 @@ export function automationHandlers(deps: AutomationHandlerDeps): AutomationHandl
     async run(request, reply) {
       try {
         await authenticate(request);
+        if (!mayControlGlobalSchedulers()) {
+          return reply.code(403).send({ error: GLOBAL_CONTROL_REFUSAL });
+        }
         const { key } = request.params as { key: string };
         if (!isAutomationKey(key)) {
           return reply.code(400).send({ error: 'Invalid automation key' });
@@ -94,6 +109,9 @@ export function automationHandlers(deps: AutomationHandlerDeps): AutomationHandl
     async pause(request, reply) {
       try {
         await authenticate(request);
+        if (!mayControlGlobalSchedulers()) {
+          return reply.code(403).send({ error: GLOBAL_CONTROL_REFUSAL });
+        }
         const { key } = request.params as { key: string };
         if (!isAutomationKey(key)) {
           return reply.code(400).send({ error: 'Invalid automation key' });
@@ -110,6 +128,9 @@ export function automationHandlers(deps: AutomationHandlerDeps): AutomationHandl
     async resume(request, reply) {
       try {
         await authenticate(request);
+        if (!mayControlGlobalSchedulers()) {
+          return reply.code(403).send({ error: GLOBAL_CONTROL_REFUSAL });
+        }
         const { key } = request.params as { key: string };
         if (!isAutomationKey(key)) {
           return reply.code(400).send({ error: 'Invalid automation key' });

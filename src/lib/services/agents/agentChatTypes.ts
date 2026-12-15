@@ -9,15 +9,20 @@ import type { RelayCallerOptions, WorkerRelay } from '@/lib/core/cluster';
 import type { SmartAgentEvent as AgentSdkEvent } from '@cognipeer/agent-sdk';
 import type { IAgentConversationMessage, IAgentConversationStep, IAgentMessageVersion } from '@/lib/database/provider/types.domain';
 import type { AgentResponseFormat } from '@/lib/database';
+import type { InlineSubagentTarget } from './agentInlineSubagentRun';
 import type { AgentRuntimeContext } from '@/lib/services/runtimeContext';
+import type { CitationAnnotation, RetrievedSourceWire } from './citations';
 import type { ClientFileAnnotation, ClientOutputFile, ClientPendingAction } from './clientWire';
 import type { AgentRunCaller } from './agentQuota';
 import type { ReminderWake } from './agentReminderTools';
 import type { AgentStopReason } from './agentTurnState';
+import type { DurableTurn, RunCheckpointer } from './runCheckpoint';
 import { isDelegationTool, subagentStampOf } from './subagentEvents';
 import type { AgentCompactionEvent, AgentPlanEvent, AgentSubagentEvent, AgentToolCallSubagentStamp } from '@/lib/shared/agentTurnFlow';
 import type { EmbeddedRunContext } from './agentClientTools';
 import type { NormalizedReasoning } from '@/lib/services/models/reasoning';
+import type { CanvasChange } from '@/enterprise/canvas';
+import type { AgentRunPlace } from './agentRunPlace';
 
 /**
  * Shared mutable reference threaded through `executeAgentChatLocal` so a
@@ -45,6 +50,13 @@ export interface AgentRunCancellationCell {
      * its end is recorded only if no newer turn took the session (`runtimeTurnId`).
      */
     abandoned?: boolean;
+    /** Durable runs: the turn's checkpointer, so a shutdown can write the latest step and hand the run off. */
+    checkpointer?: RunCheckpointer;
+    /**
+     * Background runs: when this execution last renewed its hold on the run (`performance.now()`
+     * when the claim, or a heartbeat the store accepted, was sent). See `runLeaseHolds`.
+     */
+    leaseRenewedAt?: number;
 }
 
 /** True once a deadline has passed or an explicit cancel has been recorded. */
@@ -136,6 +148,27 @@ export interface AgentChatRequest {
     accountableUserId?: string;
     /** The background run executing this turn, when there is one — stamped on its session events. */
     runId?: string;
+    /**
+     * A background sub-agent run of an INLINE sub-agent (agentInlineSubagentRun.ts): the turn runs the config pinned
+     * when its parent delegated, not the agent itself, and reaches the agent as the parent's turn did. Set by the run
+     * service from the run's seal only, never from a client request.
+     */
+    inlineSubagent?: InlineSubagentTarget;
+    /**
+     * A room inbox run (`isRoomInboxRun`): the queued messages it took in, already composed into
+     * `userMessage`. Opaque here; answered where they came from as well (`deliverRoomTurnSoon`).
+     */
+    roomInputs?: ReadonlyArray<unknown>;
+    /**
+     * A room inbox run whose owner's message was queued from a portal embedded in a page: that page's client tools,
+     * as an idle portal turn gets them (`AgentPlaygroundChatRequest.embedded`). Set by the run service from what the
+     * portal stored with the message (`QueuedRunContext`) — never from a client request.
+     */
+    embedded?: EmbeddedRunContext;
+    /** The binding (channel thread) this turn came in through; its surface answers it, delivery skips it. */
+    originBindingKey?: string;
+    /** Durable runs: set for a run that writes checkpoints (see runCheckpoint.ts). */
+    durable?: DurableTurn;
     /**
      * The reminder this turn is the wake-up of (a run of `channel: 'reminder'`): the turn starts
      * with a note framed as the agent's own (`reminderNoteText`), stored with `metadata.origin`.
@@ -280,6 +313,11 @@ export interface AgentToolCallEvent {
      * child's pause was answered (same call id as in the paused turn).
      */
     resumed?: true;
+    /**
+     * The person's device the call runs on (a Cowork call of the agent's own loop): a chat shows
+     * "Running on <name>" while it runs. Set on every phase of such a call.
+     */
+    device?: { id: string; name: string };
 }
 
 /** The notification for an SDK tool_call event, or undefined for any other event. */
@@ -308,6 +346,8 @@ export interface AgentPlaygroundChatRequest {
     projectId: string;
     agentKey: string;
     userMessage: string;
+    /** Names this turn in the room inbox when it takes steered messages in (the reservation's run id). */
+    steerClaimId?: string;
     /** The model the route resolved for this turn - see `AgentChatRequest.modelKey`. */
     modelKey?: string;
     /** See `AgentChatRequest.requestReasoning`. */
@@ -377,6 +417,16 @@ export interface AgentPlaygroundChatRequest {
     onPlan?: (plan: AgentPlanEvent) => void;
     /** Fires as each sub-agent starts, answers, fails or pauses. Same relay caveat as `onToolEvent`. */
     onSubagent?: (event: AgentSubagentEvent) => void;
+    /** Fires with each canvas write of the turn (src/lib/canvas): the canvas and its new version. Same relay caveat as `onToolEvent`. */
+    onCanvas?: (change: CanvasChange) => void;
+    /**
+     * Fires when the agent's model runs on the person's own device, or its fallback took over (a personal-device model
+     * only): a chat says "Running on your device" while it does. Told again only when the place changes. Same
+     * relay caveat as `onToolEvent`.
+     */
+    onRunPlace?: (place: AgentRunPlace) => void;
+    /** The canvas the person has open (a portal says which): its text goes into the turn's canvas state. Only their own counts. */
+    activeCanvasId?: string;
     /**
      * Abort the turn (realtime barge-in). The run RESOLVES with the text
      * produced so far, `stopReason: 'cancelled'` and `stopDetail: 'aborted'`;
@@ -387,8 +437,10 @@ export interface AgentPlaygroundChatRequest {
     /**
      * This run is embedded in a host page that declared client tools: they are
      * offered to the model for this run only, and a call pauses the turn as a
-     * `client_tool` pending action the page answers. Set by a host that KNOWS
-     * the embedding (a portal's embed session) — never from a client request.
+     * `client_tool` pending action the page answers. Its `context` (what the
+     * host signed about the person) is a data block of the system prompt. Set
+     * by a host that KNOWS the embedding (a portal's embed session) — never
+     * from a client request.
      * Needs a Session (`conversationId`) to park the paused turn on.
      */
     embedded?: EmbeddedRunContext;
@@ -418,7 +470,7 @@ export interface ResponseOutputText {
     type: 'output_text';
     text: string;
     /** Files the agent produced this turn (`file_path`, as OpenAI's code interpreter cites its files). Additive. */
-    annotations?: ClientFileAnnotation[];
+    annotations?: Array<ClientFileAnnotation | CitationAnnotation>;
 }
 
 /** OpenAI Responses API–compatible output message */
@@ -485,6 +537,12 @@ export interface AgentChatResponse {
     output_error?: string;
     /** Files the agent produced this turn (its sandbox's `/outputs/`, or `session_files_create`), saved as session files. Additive; absent when none. */
     output_files?: ClientOutputFile[];
+    /**
+     * The sources the turn's tools returned, for an agent whose citation mode is `retrieved` (knowledge base matches
+     * with their scores, web search results with their positions, fetched pages, MCP resource links). Unlike
+     * `annotations` they point at no place in the answer. Additive; absent when none.
+     */
+    retrieved_sources?: RetrievedSourceWire[];
     /** Things the turn could not do as configured (a sub-agent skipped or empty, files not delivered, a tool not offered). Additive; absent when none. */
     warnings?: string[];
     /** Conversation messages for dashboard playgrounds */
@@ -518,9 +576,11 @@ export function agentRelayOptions(request: {
     onCompaction?: (compaction: AgentCompactionEvent) => void;
     onPlan?: (plan: AgentPlanEvent) => void;
     onSubagent?: (event: AgentSubagentEvent) => void;
+    onCanvas?: (change: CanvasChange) => void;
+    onRunPlace?: (place: AgentRunPlace) => void;
     signal?: AbortSignal;
 }): RelayCallerOptions {
-    const { onTextChunk, onReasoningChunk, onToolEvent, onCompaction, onPlan, onSubagent } = request;
+    const { onTextChunk, onReasoningChunk, onToolEvent, onCompaction, onPlan, onSubagent, onCanvas, onRunPlace } = request;
     return {
         handlers: {
             text: onTextChunk ? (data) => { if (typeof data === 'string') onTextChunk(data); } : undefined,
@@ -529,6 +589,8 @@ export function agentRelayOptions(request: {
             compaction: onCompaction ? (data) => onCompaction(data as AgentCompactionEvent) : undefined,
             plan: onPlan ? (data) => onPlan(data as AgentPlanEvent) : undefined,
             subagent: onSubagent ? (data) => onSubagent(data as AgentSubagentEvent) : undefined,
+            canvas: onCanvas ? (data) => onCanvas(data as CanvasChange) : undefined,
+            place: onRunPlace ? (data) => onRunPlace(data as AgentRunPlace) : undefined,
         },
         ...(request.signal ? { signal: request.signal } : {}),
     };
@@ -543,7 +605,7 @@ export function agentRelayOptions(request: {
  */
 export function agentRelayCallbacks(relay: WorkerRelay | null): Pick<
     AgentPlaygroundChatRequest,
-    'onTextChunk' | 'onReasoningChunk' | 'onToolEvent' | 'onCompaction' | 'onPlan' | 'onSubagent' | 'signal'
+    'onTextChunk' | 'onReasoningChunk' | 'onToolEvent' | 'onCompaction' | 'onPlan' | 'onSubagent' | 'onCanvas' | 'onRunPlace' | 'signal'
 > {
     if (!relay) return {};
     return {
@@ -555,6 +617,8 @@ export function agentRelayCallbacks(relay: WorkerRelay | null): Pick<
             : {}),
         ...(relay.events.has('plan') ? { onPlan: (plan: AgentPlanEvent) => relay.emit('plan', plan) } : {}),
         ...(relay.events.has('subagent') ? { onSubagent: (event: AgentSubagentEvent) => relay.emit('subagent', event) } : {}),
+        ...(relay.events.has('canvas') ? { onCanvas: (change: CanvasChange) => relay.emit('canvas', change) } : {}),
+        ...(relay.events.has('place') ? { onRunPlace: (place: AgentRunPlace) => relay.emit('place', place) } : {}),
         ...(relay.signal ? { signal: relay.signal } : {}),
     };
 }

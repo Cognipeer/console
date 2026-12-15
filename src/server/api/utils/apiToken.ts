@@ -4,6 +4,7 @@ import { ApiTokenAuthError, requireApiTokenFromHeader, type ApiTokenContext } fr
 import { assertApiRequestRate } from '@/lib/limits';
 import { DelegationError, resolveDelegatedCaller, USER_TOKEN_HEADER } from '@/lib/iam/delegationGate';
 import { getHeaderValue, getAuthzClientIp, getRequestPathname } from './request';
+import { tenantHintOf } from '../../tenantQualifiedUrl';
 
 const logger = createLogger('api:session-account-state');
 
@@ -11,12 +12,17 @@ export async function requireApiTokenContext(
   request: FastifyRequest,
 ): Promise<ApiTokenContext> {
   try {
+    const tenantHint = tenantHintOf(request.raw);
     return await requireApiTokenFromHeader(getHeaderValue(request, 'authorization'), {
       // The token's IP allowlist is matched against the address the server can
       // vouch for (getAuthzClientIp: the connection peer, or the forwarded address
       // only through the configured trusted proxies), never against a header the
       // caller can set.
       clientIp: getAuthzClientIp(request),
+      // A workload access token is good for the resource it was issued for (the path the router matched).
+      requestPath: getRequestPathname(request),
+      // `/api/t/<tenantId>/client/v1/...`: only a token of that workspace (tenantQualifiedUrl.ts).
+      ...(tenantHint !== undefined ? { tenantHint } : {}),
     });
   } catch (error) {
     if (error instanceof ApiTokenAuthError && error.code === 'ip_not_allowed' && error.denial) {
@@ -93,6 +99,22 @@ export async function applyDelegation(request: FastifyRequest, apiToken: ApiToke
     }
     throw error;
   }
+}
+
+/**
+ * The authentication of a token request, as the first call and every later refresh of an open stream run it: the
+ * application token, then (when the call carries a user token) the person it acts for. The result is also left on the
+ * request. `afterToken` runs between the two steps (the first call checks a header credential there). Counting the
+ * request against the plan is not part of it: that happens once, in the caller of the first authentication.
+ */
+export async function authenticateApiTokenRequest(
+  request: FastifyRequest,
+  options: { afterToken?: (apiToken: ApiTokenContext) => Promise<void> } = {},
+): Promise<ApiTokenContext> {
+  const apiToken = await requireApiTokenContext(request);
+  request.apiTokenContext = apiToken;
+  await options.afterToken?.(apiToken);
+  return applyDelegation(request, apiToken);
 }
 
 /** Requests already counted against the plan's requests per minute (one count per request, however many wrappers it passes). */

@@ -3,8 +3,11 @@ import {
     SearchClient,
     SearchIndexClient,
     type SearchIndex,
+    type SearchIndexClientOptions,
     type SearchField,
 } from '@azure/search-documents';
+import { createStorageAgents } from '@/lib/security/storageTransport';
+import { ProviderEndpointError } from '@/lib/services/providers/providerEndpointGuard';
 import type { ProviderContract } from '../types';
 import {
     VectorFilterError,
@@ -13,6 +16,7 @@ import {
     type VectorFilterNode,
     type VectorFilterOperator,
 } from '../domains/vectorFilter';
+import { assertVectorUrlAllowed, blockingVectorGuard, endpointText, type VectorEndpointOwner } from './vectorEndpoint';
 import { toAzureMetadataKeyValues, toAzureODataFilter } from './vectorFilterTranslators';
 import {
     DEFAULT_RRF_K,
@@ -165,6 +169,42 @@ function normalizeEndpoint(endpoint: string): string {
     return endpoint.trim().replace(/\/$/, '');
 }
 
+const ENDPOINT_FIELD = 'foundryProjectEndpoint';
+
+/**
+ * Where the network policy applies to `owner`, what makes the SDK's clients follow it: agents that check an address when
+ * a connection is opened, and requests that stay on the vetted endpoint. The policy runs for every request the pipeline
+ * sends, a followed redirect included. `undefined` where the policy blocks nothing.
+ */
+function guardedTransport(
+    endpoint: string,
+    owner: VectorEndpointOwner,
+): { clientOptions: Pick<SearchIndexClientOptions, 'additionalPolicies'>; close: () => void } | undefined {
+    const guard = blockingVectorGuard(owner);
+    if (!guard) return undefined;
+    const { origin, hostname } = new URL(endpoint);
+    const agents = createStorageAgents({ guard: guard.options, guardHost: hostname });
+    return {
+        clientOptions: {
+            additionalPolicies: [{
+                position: 'perRetry',
+                policy: {
+                    name: 'cognipeerEndpointPolicy',
+                    async sendRequest(request, next) {
+                        const target = new URL(request.url);
+                        if (target.origin !== origin) {
+                            throw new ProviderEndpointError(ENDPOINT_FIELD, 'the service answered with a redirect to another host');
+                        }
+                        request.agent = target.protocol === 'https:' ? agents.httpsAgent : agents.httpAgent;
+                        return next(request);
+                    },
+                },
+            }],
+        },
+        close: () => agents.destroy(),
+    };
+}
+
 export const AzureAiSearchVectorProviderContract: ProviderContract<
     VectorProviderRuntime,
     AzureAiSearchCredentials,
@@ -250,20 +290,29 @@ export const AzureAiSearchVectorProviderContract: ProviderContract<
         'vector.filterRaw': true,
         'vector.supportsHybrid': true,
     },
-    async createRuntime({ credentials, settings, providerKey, logger }) {
+    async validateSettings({ settings, tenantId }) {
+        const endpoint = normalizeEndpoint(endpointText(settings?.foundryProjectEndpoint));
+        if (endpoint) await assertVectorUrlAllowed(ENDPOINT_FIELD, endpoint, { tenantId });
+    },
+    async createRuntime({ tenantId, operatorConnection, credentials, settings, providerKey, logger }) {
         const endpoint = normalizeEndpoint(settings.foundryProjectEndpoint);
+        const owner = { tenantId, operatorConnection };
+        await assertVectorUrlAllowed(ENDPOINT_FIELD, endpoint, owner);
+        const transport = guardedTransport(endpoint, owner);
         const credential = new AzureKeyCredential(credentials.apiKey);
         // Default to 2023-11-01 — first GA version with vector search, broadest availability.
         // The SDK default (2025-09-01) is unsupported on most existing services.
         const serviceVersion = settings.serviceVersion ?? '2023-11-01';
-        const indexClient = new SearchIndexClient(endpoint, credential, { serviceVersion });
+        const clientOptions = { serviceVersion, ...transport?.clientOptions };
+        const indexClient = new SearchIndexClient(endpoint, credential, clientOptions);
         const defaultMetric: AzureVectorMetric = settings.defaultDistanceMetric ?? 'cosine';
 
         function getSearchClient(indexName: string): SearchClient<AzureSearchDocument> {
-            return new SearchClient<AzureSearchDocument>(endpoint, indexName, credential, { serviceVersion });
+            return new SearchClient<AzureSearchDocument>(endpoint, indexName, credential, clientOptions);
         }
 
         const runtime: VectorProviderRuntime = {
+            ...(transport ? { close: transport.close } : {}),
             async createIndex(input: CreateVectorIndexInput): Promise<VectorIndexHandle> {
                 const algoName = `${input.name}-hnsw`;
                 const profileName = `${input.name}-profile`;

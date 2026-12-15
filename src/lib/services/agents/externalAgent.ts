@@ -37,6 +37,8 @@ import {
   scrubConsoleIdentityValue,
   type ConsoleIdentityCaller,
 } from '@/lib/iam/consoleIdentity';
+import { WORKLOAD_GRANT_AUTH_TYPE } from '@/lib/iam/workloadGrant';
+import { forgetWorkloadAccessToken, parseWorkloadGrantConnectionConfig, workloadAccessToken } from '@/lib/oauth/workloadGrantClient';
 import { assertProviderEnabled, loadProviderRuntimeData, ProviderDisabledError } from '@/lib/services/providers/providerService';
 import type { ExternalAgentProtocol, IExternalAgentConnection } from '@/lib/database';
 import {
@@ -116,8 +118,15 @@ const SUPPORTED_PROTOCOLS: ExternalAgentProtocol[] = ['a2a', 'openai-chat', 'ope
  * Normalize a raw connection payload (from the API/client) into the stored shape:
  * validates the protocol, encrypts an inline `apiKey` into `apiKeyEnc`, and drops
  * empty fields. Throws on invalid input.
+ *
+ * An encrypted key is never taken from the payload: `options.storedApiKeyEnc` is the
+ * key the stored connection holds, kept when the caller sends no new key (the update
+ * route passes it only while the endpoint stays on the same origin).
  */
-export function prepareConnectionForStorage(input: unknown): IExternalAgentConnection {
+export function prepareConnectionForStorage(
+  input: unknown,
+  options: { storedApiKeyEnc?: string } = {},
+): IExternalAgentConnection {
   if (!input || typeof input !== 'object') {
     throw new Error('Connection settings are required for a connected agent');
   }
@@ -144,9 +153,15 @@ export function prepareConnectionForStorage(input: unknown): IExternalAgentConne
   if (typeof raw.responsePath === 'string' && raw.responsePath.trim()) {
     conn.responsePath = raw.responsePath.trim();
   }
-  // Console identity replaces a stored credential: none is kept beside it.
-  const consoleIdentity = raw.authType === CONSOLE_IDENTITY_AUTH_TYPE;
-  if (consoleIdentity) conn.authType = CONSOLE_IDENTITY_AUTH_TYPE;
+  // Console identity and workload grants replace a stored credential: none is kept beside them.
+  const consoleIdentity = raw.authType === CONSOLE_IDENTITY_AUTH_TYPE || raw.authType === WORKLOAD_GRANT_AUTH_TYPE;
+  if (raw.authType === CONSOLE_IDENTITY_AUTH_TYPE) conn.authType = CONSOLE_IDENTITY_AUTH_TYPE;
+  if (raw.authType === WORKLOAD_GRANT_AUTH_TYPE) {
+    const parsed = parseWorkloadGrantConnectionConfig(raw.workloadGrant);
+    if (!parsed.ok) throw new Error(parsed.message);
+    conn.authType = WORKLOAD_GRANT_AUTH_TYPE;
+    if (Object.keys(parsed.config).length > 0) conn.workloadGrant = parsed.config;
+  }
   if (!consoleIdentity && typeof raw.credentialProviderKey === 'string' && raw.credentialProviderKey.trim()) {
     conn.credentialProviderKey = raw.credentialProviderKey.trim();
   }
@@ -162,12 +177,12 @@ export function prepareConnectionForStorage(input: unknown): IExternalAgentConne
 
   const rawKey = typeof raw.apiKey === 'string' ? raw.apiKey.trim() : '';
   if (consoleIdentity) {
-    // No key is stored for a connection that sends Console identity tokens.
+    // No key is stored for a connection that sends Console identity tokens or workload access tokens.
   } else if (rawKey) {
     conn.apiKeyEnc = encryptObject(rawKey);
-  } else if (typeof raw.apiKeyEnc === 'string' && raw.apiKeyEnc) {
-    // Preserve an already-encrypted key on update when the client doesn't resend it.
-    conn.apiKeyEnc = raw.apiKeyEnc;
+  } else if (typeof options.storedApiKeyEnc === 'string' && options.storedApiKeyEnc) {
+    // Keep the stored key on update when the client doesn't resend it.
+    conn.apiKeyEnc = options.storedApiKeyEnc;
   }
 
   return conn;
@@ -191,7 +206,8 @@ async function resolveApiKey(
   connection: IExternalAgentConnection,
   ctx: ExternalAgentContext,
 ): Promise<string | undefined> {
-  if (connection.credentialProviderKey) {
+  // Only a plain string names a provider: any other stored value is ignored, never used as a lookup.
+  if (typeof connection.credentialProviderKey === 'string' && connection.credentialProviderKey.trim()) {
     try {
       const { record, credentials } = await loadProviderRuntimeData<Record<string, unknown>>(
         ctx.tenantDbName,
@@ -244,7 +260,8 @@ async function buildHeaders(
   };
 
   const hasAuthHeader = Object.keys(headers).some((h) => h.toLowerCase() === 'authorization');
-  if (!hasAuthHeader && connection.authType !== CONSOLE_IDENTITY_AUTH_TYPE) {
+  const minted = connection.authType === CONSOLE_IDENTITY_AUTH_TYPE || connection.authType === WORKLOAD_GRANT_AUTH_TYPE;
+  if (!hasAuthHeader && !minted) {
     const apiKey = await resolveApiKey(connection, ctx);
     if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
   }
@@ -266,6 +283,23 @@ async function buildHeaders(
       if (name.toLowerCase() === 'authorization') delete headers[name];
     }
     Object.assign(headers, identityHeaders);
+  } else if (connection.authType === WORKLOAD_GRANT_AUTH_TYPE) {
+    // Workload grant: an access token the agent's authorization server issued for a grant Console signed for the
+    // agent making the call. Like an identity token it goes last and replaces every other Authorization value; it
+    // throws when none can be had, so the request is never sent without one.
+    const projectId = ctx.identity?.projectId ?? ctx.projectId;
+    const token = await workloadAccessToken({
+      tenantId: ctx.tenantId,
+      tenantDbName: ctx.tenantDbName,
+      upstreamUrl: connection.url,
+      ...(ctx.identity?.agentKey ? { agentKey: ctx.identity.agentKey } : {}),
+      ...(projectId ? { projectId } : {}),
+      ...(connection.workloadGrant ? { config: connection.workloadGrant } : {}),
+    });
+    for (const name of Object.keys(headers)) {
+      if (name.toLowerCase() === 'authorization') delete headers[name];
+    }
+    headers.Authorization = `Bearer ${token}`;
   }
 
   return headers;
@@ -678,7 +712,7 @@ export async function invokeExternalAgent(
   if (signal?.aborted) return cancelledResult('', undefined, false);
   const headers = await buildHeaders(connection, ctx, runtimeHeaders);
   // The minted token, masked in whatever the agent echoes back: its answer, its stream, its errors.
-  const identityToken = connection.authType === CONSOLE_IDENTITY_AUTH_TYPE
+  const identityToken = connection.authType === CONSOLE_IDENTITY_AUTH_TYPE || connection.authType === WORKLOAD_GRANT_AUTH_TYPE
     ? headers.Authorization?.replace(/^Bearer /, '')
     : undefined;
 
@@ -710,6 +744,11 @@ export async function invokeExternalAgent(
     if (signal?.aborted) {
       result = cancelledResult('', undefined, false);
     } else {
+      // A workload access token the agent refused is not sent again: the next call exchanges a new grant.
+      if (connection.authType === WORKLOAD_GRANT_AUTH_TYPE && identityToken
+        && error instanceof Error && /^External agent returned 401\b/.test(error.message)) {
+        forgetWorkloadAccessToken(identityToken);
+      }
       throw scrubConsoleIdentityError(error, identityToken);
     }
   }

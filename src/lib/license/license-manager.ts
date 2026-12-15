@@ -5,6 +5,7 @@ import type { ITenant } from '@/lib/database';
 import type { QuotaLimits, QuotaResourceCaps } from '@/lib/quota/types';
 import policies from '@/config/policies.json';
 import { getDefaultEntitlements } from './defaultEntitlements';
+import { canonicalServiceIds } from '@/lib/services/legacyServiceIds';
 import { normalizePlanClaim, readStoredPlanClaim, type LicensePlanClaim } from './planClaim';
 
 export interface FeaturePolicy {
@@ -12,11 +13,10 @@ export interface FeaturePolicy {
   description: string;
   endpoints: string[];
   /**
-   * When true this feature only resolves for an active ENTERPRISE license.
-   * FREE (and any non-ENTERPRISE) license never receives it. PII is NEVER
-   * gated regardless of this flag — see `isAlwaysFreeFeature`.
+   * When true this feature only resolves for a paid license (any type but FREE). The free trial never receives it.
+   * PII is NEVER gated regardless of this flag — see `isAlwaysFreeFeature`.
    */
-  requiresEnterprise?: boolean;
+  requiresPaidLicense?: boolean;
 }
 
 export interface LicensePolicy {
@@ -80,7 +80,8 @@ function serviceIdList(value: unknown, field: string): string[] {
   if (!Array.isArray(value) || value.some((id) => typeof id !== 'string')) {
     throw new Error(`License services.${field} must be a list of service ids`);
   }
-  return [...new Set(value.map((id: string) => id.trim()).filter(Boolean))];
+  // A claim signed before a service was renamed still carries the old id: read it as the current one.
+  return canonicalServiceIds(value.map((id: string) => id.trim()).filter(Boolean));
 }
 
 /**
@@ -152,15 +153,6 @@ function isLicenseType(value: unknown): value is LicenseType {
     || value === 'ENTERPRISE'
     || value === 'ON_PREMISE'
   );
-}
-
-/**
- * Two-tier gating: only an active ENTERPRISE license unlocks enterprise
- * features/modules. Legacy STARTER/PROFESSIONAL/ON_PREMISE values are treated
- * as FREE (see ARCHITECTURE.md §1).
- */
-export function isEnterpriseLicenseType(value: unknown): boolean {
-  return value === 'ENTERPRISE';
 }
 
 /**
@@ -259,15 +251,15 @@ export class LicenseManager {
     if (!this.policyConfig.licenses[licenseType]) {
       return [];
     }
-    const enterprise = isEnterpriseLicenseType(licenseType);
+    const paid = licenseType !== 'FREE';
     return this.getAllFeatureKeys().filter((key) => {
-      if (enterprise || isAlwaysFreeFeature(key)) {
+      if (paid || isAlwaysFreeFeature(key)) {
         return true;
       }
       const feature = this.policyConfig.features[
         key as keyof typeof this.policyConfig.features
       ] as FeaturePolicy | undefined;
-      return !feature?.requiresEnterprise;
+      return !feature?.requiresPaidLicense;
     });
   }
 
@@ -514,32 +506,5 @@ export class LicenseManager {
 
   static getAllFeatures(): Record<string, FeaturePolicy> {
     return this.policyConfig.features as Record<string, FeaturePolicy>;
-  }
-
-  /**
-   * Runtime gate helper. True when the license is an active ENTERPRISE license
-   * that has not passed its expiry + grace window. Used by the API guard.
-   * `expiresAt` of `undefined` = perpetual.
-   */
-  static isEnterpriseActive(
-    licenseType: LicenseType | string | undefined,
-    expiresAt?: Date | string | number | null,
-  ): boolean {
-    if (!isEnterpriseLicenseType(licenseType)) {
-      return false;
-    }
-    if (expiresAt === undefined || expiresAt === null) {
-      return true;
-    }
-    const expiryMs = expiresAt instanceof Date
-      ? expiresAt.getTime()
-      : typeof expiresAt === 'number'
-        ? expiresAt
-        : Date.parse(expiresAt);
-    if (Number.isNaN(expiryMs)) {
-      return true;
-    }
-    const graceMs = Math.max(0, getConfig().license.graceDays) * 86_400_000;
-    return Date.now() <= expiryMs + graceMs;
   }
 }

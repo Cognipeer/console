@@ -6,13 +6,25 @@ import { markGated } from '@/lib/iam/routeAuthz';
 import { ApiTokenAuthError, type ApiTokenContext } from '@/lib/services/apiTokenAuth';
 import { isPlanLimitError, planLimitAnthropicBody, planLimitErrorBody, planLimitHeaders, planLimitOpenAiBody } from '@/lib/limits';
 import { DelegationError } from '@/lib/iam/delegationGate';
+import { noteMcpHeaderRefusal } from '../mcpHeaderCredential';
 import { getAuthzClientIp } from './request';
 import { RbacAuthorizationError, AUTHORIZATION_RETRY_AFTER_SECONDS } from './rbacError';
-import { requireApiTokenContext, applyDelegation, countApiRequestRate } from './apiToken';
+import { authenticateApiTokenRequest, countApiRequestRate } from './apiToken';
 import { enforceServiceAvailability, enforceApiTokenRbac } from './rbac';
 
 /** Error envelope styles for the client (token) API. */
 export type ClientApiErrorStyle = 'json' | 'openai' | 'anthropic';
+
+/**
+ * Decides whether a token that arrived through a custom header (see `mcpHeaderCredential.ts`) may be used on this
+ * route. Runs right after the token is verified and before anything that has an effect. A refusal is thrown as an
+ * `ApiTokenAuthError`.
+ */
+export type HeaderCredentialGate = (
+  request: FastifyRequest,
+  auth: ApiTokenContext,
+  via: { headerName: string },
+) => Promise<void> | void;
 
 export interface ClientApiContextOptions {
   /**
@@ -29,6 +41,30 @@ export interface ClientApiContextOptions {
    * safe and is what closes accidental bypasses.)
    */
   rbac?: boolean;
+  /**
+   * The gate for a call whose token arrived in a custom header instead of `Authorization`. A route that does not pass
+   * one refuses every such call (a route cannot accept the channel by accident).
+   */
+  headerCredentialGate?: HeaderCredentialGate;
+}
+
+/** The gate of the header channel: nothing to do for a request that did not use it. */
+async function gateHeaderCredential(
+  request: FastifyRequest,
+  apiToken: ApiTokenContext,
+  gate: HeaderCredentialGate | undefined,
+): Promise<void> {
+  const via = request.mcpHeaderAuth;
+  if (!via) return;
+  if (!gate) {
+    const serverKey = (request.params as { serverKey?: unknown } | undefined)?.serverKey;
+    noteMcpHeaderRefusal(request, 'route_not_gated', {
+      tenantId: apiToken.tenantId,
+      serverKey: typeof serverKey === 'string' ? serverKey : undefined,
+    });
+    throw new ApiTokenAuthError('Invalid API token', 401);
+  }
+  await gate(request, apiToken, { headerName: via.headerName });
 }
 
 function openAiErrorBody(message: string, type: string) {
@@ -187,11 +223,12 @@ export function withClientApiRequestContext<
 
     let apiToken: ApiTokenContext;
     try {
-      apiToken = await requireApiTokenContext(request);
-      request.apiTokenContext = apiToken;
-      // A call that carries a user token acts for that person: from here on they are the principal (capped by this
-      // token's scope and project), and this token stays the actor.
-      apiToken = await applyDelegation(request, apiToken);
+      // A token that came through a custom header is checked against the server first: before a user token can create
+      // an account and before the call is counted. A call that carries a user token acts for that person: from there on
+      // they are the principal (capped by this token's scope and project), and this token stays the actor.
+      apiToken = await authenticateApiTokenRequest(request, {
+        afterToken: (token) => gateHeaderCredential(request, token, options.headerCredentialGate),
+      });
       await countApiRequestRate(request, reply, apiToken);
       await enforceServiceAvailability(request, apiToken.tenantId);
       if (enforceRbac) {

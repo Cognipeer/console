@@ -2,8 +2,9 @@
  * MongoDB Provider – User operations mixin
  */
 
-import { ObjectId, type Filter } from 'mongodb';
-import type { IUser } from '../provider.interface';
+import { ObjectId, type Document, type Filter } from 'mongodb';
+import type { IUser, UserWriteGuard } from '../provider.interface';
+import { userGuardConditions } from '../provider/userGuard';
 import type { Constructor } from './types';
 import { MongoDBProviderBase, COLLECTIONS, logger } from './base';
 import { normalizeServicePermissions } from '@/lib/security/rbac';
@@ -15,9 +16,26 @@ import {
   externalIdPath,
   isUsableIdentity,
 } from '../provider/externalIds';
+import { idMatch } from './docIds';
+import { USER_ATTRIBUTE_FIELDS, normalizeUserAttribute } from '../provider/userAttributes';
 
 /** More than this many accounts holding one identity is not a race, it is a data problem; the resolver only needs the oldest. */
 const MAX_IDENTITY_MATCHES = 5;
+
+/**
+ * The account's revision is its `updatedAt`, moved strictly forward by every write of the account: to the time of the write, or
+ * one millisecond past the stored one when the clock has not moved past it. Two writes of an account never share a revision, so a
+ * guarded write that names one (`UserWriteGuard.updatedAt`) sees every write made since. An expression of an update pipeline: the
+ * database computes it from the document it writes.
+ */
+function nextRevision(now: Date): Document {
+  return { $cond: [{ $gte: ['$updatedAt', now] }, { $add: ['$updatedAt', 1] }, now] };
+}
+
+/** Field values for an update pipeline's `$set`, taken as they are (`$literal`: never read as expressions; undefined is null). */
+function literally(values: object): Document {
+  return Object.fromEntries(Object.entries(values).map(([key, value]) => [key, { $literal: value === undefined ? null : value }]));
+}
 
 /** A stored user document as the application sees it: string id, decoded `externalIds`. */
 function fromUserDoc(user: IUser): IUser {
@@ -58,7 +76,7 @@ export function UserMixin<TBase extends Constructor<MongoDBProviderBase & WithTe
       const db = this.getTenantDb();
       const user = await db
         .collection<IUser>(COLLECTIONS.users)
-        .findOne({ _id: new ObjectId(id) });
+        .findOne({ _id: idMatch(id) });
       if (!user) return null;
 
       return fromUserDoc(user);
@@ -107,10 +125,15 @@ export function UserMixin<TBase extends Constructor<MongoDBProviderBase & WithTe
       const users = this.getTenantDb().collection<IUser>(COLLECTIONS.users);
       const _id = new ObjectId(userId);
       const path = externalIdPath(issuer);
-      // Atomic: written only while the account holds nothing for this issuer yet.
+      // Atomic: written only while the account holds nothing for this issuer yet. (An update pipeline, for the revision.)
       const written = await users.updateOne(
         { _id, [path]: { $exists: false } } as Filter<IUser>,
-        { $set: { [path]: subject, updatedAt: new Date() } } as never,
+        [{
+          $set: {
+            externalIds: { $mergeObjects: [{ $ifNull: ['$externalIds', {}] }, { $literal: { [encodeIssuerKey(issuer)]: subject } }] },
+            updatedAt: nextRevision(new Date()),
+          },
+        }],
       );
       if (written.modifiedCount === 1) return 'linked';
       const doc = await users.findOne({ _id });
@@ -131,8 +154,15 @@ export function UserMixin<TBase extends Constructor<MongoDBProviderBase & WithTe
       const trimmedEmail = (userData.email ?? '').trim();
       const normalizedEmail = this.normalizeEmail(trimmedEmail);
 
-      const { externalIds: _ignored, ...userFields } = userData;
+      const { externalIds: _ignored, ...rawUserFields } = userData;
       void _ignored;
+      // An unset allocation attribute is absent from the document, never null (Mongo stores `undefined` as null).
+      const userFields: typeof rawUserFields = { ...rawUserFields };
+      for (const field of USER_ATTRIBUTE_FIELDS) {
+        const value = normalizeUserAttribute(userFields[field]);
+        if (value) userFields[field] = value;
+        else delete userFields[field];
+      }
       const storedExternalIds = encodeExternalIds(userData.externalIds);
       const userDocument = {
         ...userFields,
@@ -187,7 +217,7 @@ export function UserMixin<TBase extends Constructor<MongoDBProviderBase & WithTe
       return createdUser;
     }
 
-    async updateUser(id: string, data: Partial<IUser>): Promise<IUser | null> {
+    async updateUser(id: string, data: Partial<IUser>, guard?: UserWriteGuard): Promise<IUser | null> {
       const db = this.getTenantDb();
       const objectId = new ObjectId(id);
       const existingUser = await db
@@ -210,6 +240,16 @@ export function UserMixin<TBase extends Constructor<MongoDBProviderBase & WithTe
           unset.externalIds = '';
         }
       }
+      // A key that is present with no usable value clears the attribute: removed from the document, never stored as null.
+      for (const field of USER_ATTRIBUTE_FIELDS) {
+        if (!(field in data)) continue;
+        const value = normalizeUserAttribute(data[field]);
+        if (value) payload[field] = value;
+        else {
+          delete payload[field];
+          unset[field] = '';
+        }
+      }
 
       if (payload.email) {
         const trimmedEmail = payload.email.trim();
@@ -220,15 +260,20 @@ export function UserMixin<TBase extends Constructor<MongoDBProviderBase & WithTe
         payload.servicePermissions = normalizeServicePermissions(payload.servicePermissions);
       }
 
-      payload.updatedAt = new Date();
+      // (the revision is the database's to move on: see `nextRevision`)
+      delete payload.updatedAt;
 
+      // A guarded write is one conditional update: the guard is part of the filter, so it is checked by the database at the
+      // moment it writes (a read followed by a write could be overtaken by another node).
+      const conditions = guard ? userGuardConditions(guard) : [];
+      const filter: Record<string, unknown> = conditions.length > 0 ? { _id: objectId, $and: conditions } : { _id: objectId };
+      // An update pipeline, so the revision is computed from the stored one as the database writes; the values are taken as
+      // they are (`$literal`), never read as expressions.
+      const pipeline: Document[] = [{ $set: { ...literally(payload), updatedAt: nextRevision(new Date()) } }];
+      if (Object.keys(unset).length > 0) pipeline.push({ $unset: Object.keys(unset) });
       const result = await db
         .collection<IUser>(COLLECTIONS.users)
-        .findOneAndUpdate(
-          { _id: objectId },
-          { $set: payload, ...(Object.keys(unset).length > 0 ? { $unset: unset } : {}) },
-          { returnDocument: 'after' },
-        );
+        .findOneAndUpdate(filter as Filter<IUser>, pipeline, { returnDocument: 'after' });
 
       if (!result) {
         return null;
@@ -299,7 +344,8 @@ export function UserMixin<TBase extends Constructor<MongoDBProviderBase & WithTe
         .collection<IUser>(COLLECTIONS.users)
         // An account without a kind is a member.
         .find(options.includeExternal ? {} : { kind: { $ne: 'external' } })
-        .sort({ createdAt: -1 })
+        // _id breaks createdAt ties (rowid on SQLite), so the order of accounts made in the same millisecond is fixed.
+        .sort({ createdAt: -1, _id: -1 })
         .toArray();
 
       return users.map((user: IUser) => fromUserDoc(user));

@@ -19,6 +19,7 @@ const h = vi.hoisted(() => {
     createTarget: vi.fn(),
     updateTarget: vi.fn(),
     getTarget: vi.fn(),
+    getSuite: vi.fn(),
     updateSuite: vi.fn(),
     runSuite: vi.fn(),
     runRowWritten: vi.fn(),
@@ -59,6 +60,7 @@ vi.mock('@/lib/services/evaluation/service', () => ({
   createTarget: h.createTarget,
   updateTarget: h.updateTarget,
   getTarget: h.getTarget,
+  getSuite: h.getSuite,
   updateSuite: h.updateSuite,
   runSuite: h.runSuite,
   getRun: h.getRun,
@@ -122,6 +124,8 @@ describe('agent revisions on the Evaluation API', () => {
     h.updateTarget.mockImplementation(async (_db, id, _user, data) => ({ id, ...data }));
     h.updateSuite.mockImplementation(async (_db, id, _user, data) => ({ id, ...data }));
     h.getTarget.mockResolvedValue({ id: 't-1', key: 'bot', kind: 'agent', agentKey: 'bot' });
+    // The suite PATCH looks the suite up within the caller's project before changing it.
+    h.getSuite.mockResolvedValue({ id: 's-1', key: 'suite', projectId: 'proj-1' });
     h.authorizeServiceForRequest.mockResolvedValue(ALLOWED);
     h.enqueueSuiteRun.mockImplementation(serviceStartsRun('agent'));
     h.runSuite.mockImplementation(async (params: { authorizeAgentRun?: () => Promise<void> }) => {

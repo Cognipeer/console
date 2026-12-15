@@ -7,7 +7,7 @@
       "name": "OpenAI",
       "tagline": "GPT, Whisper, TTS, embeddings, and VLM-OCR",
       "description": "Official OpenAI platform supporting GPT and embedding models, Whisper transcription, TTS speech, and vision-LLM OCR.",
-      "domains": ["model", "embedding", "stt", "tts", "ocr"],
+      "domains": ["model", "embedding", "stt", "tts", "ocr", "image"],
       "color": "#10a37f",
       "tags": ["popular", "us", "tools", "audio"],
       "aliases": ["gpt", "chatgpt", "gpt-4", "gpt-4o", "openai api", "whisper", "tts"]
@@ -51,7 +51,7 @@
       "name": "Azure OpenAI",
       "tagline": "OpenAI models, Whisper, TTS on Microsoft Azure",
       "description": "Enterprise-managed OpenAI deployments — chat, embeddings, audio (Whisper / TTS), and VLM-OCR.",
-      "domains": ["model", "embedding", "stt", "tts", "ocr"],
+      "domains": ["model", "embedding", "stt", "tts", "ocr", "image"],
       "color": "#0078d4",
       "tags": ["enterprise", "us", "eu", "audio"],
       "aliases": ["microsoft", "openai-azure", "whisper"]
@@ -128,7 +128,7 @@
       "name": "OpenAI-Compatible",
       "tagline": "Any service exposing the OpenAI REST schema",
       "description": "Connect Groq, DeepSeek, Mistral, vLLM, Deepgram-OpenAI, ElevenLabs-OpenAI and other compatible APIs — including /v1/audio/* and VLM-based OCR.",
-      "domains": ["model", "embedding", "stt", "tts", "ocr"],
+      "domains": ["model", "embedding", "stt", "tts", "ocr", "image"],
       "color": "#475569",
       "tags": ["generic", "open-source", "audio"],
       "aliases": ["groq", "deepseek", "vllm", "lmstudio", "mistral", "deepgram", "elevenlabs"]
@@ -356,6 +356,17 @@
       "color": "#0078d4",
       "tags": ["enterprise", "ocr", "tables", "forms"],
       "aliases": ["form recognizer", "document intelligence", "azure-di", "azure-form-recognizer"]
+    },
+    {
+      "id": "azure-speech",
+      "driver": "azure-speech",
+      "name": "Azure Speech (Microsoft Foundry)",
+      "tagline": "Speech to text and text to speech on a Foundry resource",
+      "description": "Fast transcription of recorded audio with word timings and speaker separation, and neural text to speech, on the same Microsoft Foundry resource and key as its model deployments. Billed per audio hour (speech to text) and per character (text to speech) by Azure.",
+      "domains": ["stt", "tts"],
+      "color": "#0078d4",
+      "tags": ["enterprise", "stt", "tts", "transcription", "foundry"],
+      "aliases": ["azure speech", "foundry speech", "speech service", "cognitive services speech", "azure-stt"]
     },
     {
       "id": "aws-textract",

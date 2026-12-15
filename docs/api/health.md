@@ -26,6 +26,11 @@ GET /api/health/ready
 
 Runs all registered health checks and returns an aggregated report.
 
+The endpoint is public, so the report carries the status and the latency of each component only. A component's
+error text and details (hosts, node names, runtime facts) are not part of it: authorized people read them in the
+console's Diagnostics page (`GET /api/diagnostics/report`), and a component that stops being `ok` is written to the
+server log once, when its state changes. The HTTP status code is the signal for probes.
+
 The top-level `status` is one of `ok | degraded | down`. Each component's
 `status` is likewise `ok | degraded | down`; a `degraded` component still returns
 HTTP 200. The response always includes `uptime` (process uptime in seconds) and
@@ -40,23 +45,15 @@ HTTP 200. The response always includes `uptime` (process uptime in seconds) and
   "timestamp": "2026-03-01T10:00:00.000Z",
   "checks": {
     "mongodb": { "status": "ok", "latencyMs": 5 },
-    "cache": { "status": "ok", "latencyMs": 2, "details": { "provider": "memory" } },
-    "authorization-engine": {
-      "status": "ok",
-      "latencyMs": 1,
-      "details": {
-        "cedar": { "loaded": true, "sdk": "4.13.0", "language": "4.5" },
-        "unavailableRecently": false,
-        "skippedStatements": 0
-      }
-    }
+    "cache": { "status": "ok", "latencyMs": 2 },
+    "authorization-engine": { "status": "ok", "latencyMs": 1 }
   }
 }
 ```
 
 ### The `authorization-engine` check
 
-The policy engine decides every request, so it reports here. The check re-runs a few canned decisions on every call and carries no counters (the endpoint is public; counters are in `GET /api/iam/engine/stats`, behind the session):
+The policy engine decides every request, so it reports here. The check re-runs a few canned decisions on every call. The public answer carries its status and latency only; the engine facts are in the authorized diagnostics report and the counters in `GET /api/iam/engine/stats`, behind the session:
 
 | Status | When |
 |--------|------|
@@ -75,7 +72,7 @@ See [Authorization](/guide/authorization#when-authorization-is-unavailable).
   "timestamp": "2026-03-01T10:00:00.000Z",
   "checks": {
     "mongodb": { "status": "ok", "latencyMs": 5 },
-    "cache": { "status": "down", "message": "Redis connection failed", "latencyMs": 3000 }
+    "cache": { "status": "down", "latencyMs": 3000 }
   }
 }
 ```

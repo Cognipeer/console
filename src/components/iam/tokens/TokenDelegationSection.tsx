@@ -268,7 +268,7 @@ export default function TokenDelegationSection({ tokenId }: Props) {
           autosize
           minRows={1}
           maxRows={4}
-          placeholder="cognipeer-console"
+          placeholder="cognipeer"
           error={hint(['audience_required'])}
           spellCheck={false}
           data-testid="delegation-audience"

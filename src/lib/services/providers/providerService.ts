@@ -7,6 +7,9 @@ import {
 } from '@/lib/database';
 import { getManagedCreditsHost, isManagedProviderRecord } from '@/enterprise/managed-credits';
 import { ManagedProviderError, ManagedProviderReadOnlyError, PlatformRecordReadOnlyError } from './managedProviderErrors';
+import { DEVICE_MODEL_DRIVER } from '@/enterprise/device-models';
+import { assertModelHubDeletionAllowed, notifyModelHubDeletion } from '@/enterprise/model-hub-deletions';
+import { assertNotDeviceManaged, type ManagedByOption } from '@/lib/services/models/deviceModelErrors';
 
 export { ManagedProviderError, ManagedProviderReadOnlyError, PlatformRecordReadOnlyError };
 import { decryptObject, encryptObject } from '@/lib/utils/crypto';
@@ -299,12 +302,16 @@ export async function createProviderConfig(
   tenantDbName: string,
   tenantId: string,
   payload: CreateProviderConfigInput,
+  options?: ManagedByOption,
 ): Promise<ProviderConfigView> {
   // A driver the host reports as managed cannot be created by a tenant.
   if (isManagedProviderRecord({ key: payload.key, driver: payload.driver, type: payload.type, settings: payload.settings })) {
     throw new ManagedProviderReadOnlyError();
   }
-  assertDriverIsCreatable(payload.driver);
+  assertNotDeviceManaged(payload, options, 'provider');
+  if (!(payload.driver === DEVICE_MODEL_DRIVER && options?.managedBy === 'device-models')) {
+    assertDriverIsCreatable(payload.driver);
+  }
   assertKeyIsAFolderName(payload.key);
   // The driver's own checks first: a setting it cannot work with is a better answer than what the endpoint guard
   // would say about the same value.
@@ -488,10 +495,11 @@ export async function updateProviderConfig(
     projectId?: string;
     /** Tenant admins only: a platform record may then change its project assignment (and nothing else). */
     allowPlatformAssignment?: boolean;
-  },
+  } & ManagedByOption,
 ): Promise<ProviderConfigView | null> {
   return runWithTenantScope(tenantDbName, async (db) => {
     const before = await db.findProviderById(providerId);
+    assertNotDeviceManaged(before, options, 'provider');
     if (before?.platform) {
       if (!(options?.allowPlatformAssignment === true && isAssignmentOnlyPayload(payload))) {
         throw new PlatformRecordReadOnlyError();
@@ -635,6 +643,7 @@ export async function resolveProviderTestTarget(
   tenantDbName: string,
   provider: { id: string; tenantId: string },
   overrides: ProviderTestOverrides,
+  options?: ManagedByOption,
 ): Promise<ProviderTestTarget> {
   const hasCredentialOverride = Object.values(overrides.credentials ?? {}).some(
     (value) => !isBlankCredentialValue(value),
@@ -646,6 +655,7 @@ export async function resolveProviderTestTarget(
       throw new Error(`Provider configuration "${provider.id}" not found.`);
     }
     assertNotPlatformRecord(record);
+    assertNotDeviceManaged(record, options, 'provider');
     return { record, credentials, settings: overrides.settings ?? record.settings ?? {} };
   }
 
@@ -655,6 +665,7 @@ export async function resolveProviderTestTarget(
       throw new Error(`Provider configuration "${provider.id}" not found.`);
     }
     assertNotPlatformRecord(record);
+    assertNotDeviceManaged(record, options, 'provider');
     if (isManagedProviderRecord(record)) throw new ManagedProviderReadOnlyError();
     const { merged } = mergeCredentials(record, overrides.credentials ?? {});
     return { record, credentials: merged, settings: overrides.settings ?? record.settings ?? {} };
@@ -718,17 +729,32 @@ export async function getProviderConfigByKey(
 export async function deleteProviderConfig(
   tenantDbName: string,
   providerId: string,
+  options?: ManagedByOption,
 ): Promise<boolean> {
   return runWithTenantScope(tenantDbName, async (db) => {
     // One read serves the platform check and the in-use check.
     const record = await assertNotManagedById(db, providerId);
+    assertNotDeviceManaged(record, options, 'provider');
     if (record?.type === 'websearch') {
       // Instances keep their behavior on top of this connection: they must not be left pointing at nothing.
       const instances = await db.listWebSearchInstances(record.tenantId, { providerKey: record.key });
       if (instances.length > 0) throw new ProviderInUseError(record.key, instances.map((i) => i.key).sort());
     }
+    // A provider another module publishes (a GPU pool, …) is removed there: 409 `ModelHubRowInUseError`.
+    if (record) {
+      await assertModelHubDeletionAllowed({ kind: 'provider', tenantDbName, tenantId: String(record.tenantId), record });
+    }
     const deleted = await db.deleteProvider(providerId);
     invalidateProviderRuntimeCache(tenantDbName);
+    // The module that published it revokes the credential it minted for it alone.
+    if (deleted && record) {
+      await notifyModelHubDeletion({ kind: 'provider', tenantDbName, tenantId: String(record.tenantId), record }).catch((error) => {
+        logger.warn('a module could not follow the deletion of its provider', {
+          providerKey: record.key,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+    }
     return deleted;
   });
 }
@@ -855,7 +881,7 @@ export async function loadProviderRuntimeData<TCredentials = Record<string, unkn
     try {
       credentials = decryptObject<TCredentials>(record.credentialsEnc);
     } catch (error) {
-      // Legacy auto-heal: an earlier version of the GPU-fleet auto-register
+      // Legacy auto-heal: an earlier version of the Device Center auto-register
       // path persisted credentialsEnc as PLAINTEXT JSON instead of running it
       // through encryptObject. Those rows fail decrypt with the Node AES-GCM
       // "Unsupported state or unable to authenticate data" error. When the

@@ -37,6 +37,7 @@ import {
   updateBrowserFlowInputSchema,
 } from '@/lib/services/browser/validation';
 import { readJsonBody } from '../fastify-utils';
+import { optionalQueryLimit, querySkip } from '../utils/pagingQuery';
 
 /** Tenant/project scope plus the actor name stamped onto created records. */
 export interface BrowserRouteContext {
@@ -216,8 +217,8 @@ export function browserFlowHandlers({ resolve, sendError }: Deps) {
         const runs = await listBrowserFlowRuns(scope(ctx), {
           flowId: query.flowId,
           status: query.status,
-          limit: query.limit ? Number(query.limit) : undefined,
-          skip: query.skip ? Number(query.skip) : undefined,
+          limit: optionalQueryLimit(query.limit),
+          skip: querySkip(query.skip),
         });
         return reply.code(200).send({ runs });
       } catch (error) {
@@ -317,7 +318,7 @@ export function browserProfileHandlers({ resolve, sendError }: Deps) {
         const query = (request.query ?? {}) as { text?: string; limit?: string };
         if (!query.text) return reply.code(400).send({ error: '`text` is required' });
         const result = await searchPageText(scope(ctx), sessionKey, query.text, {
-          limit: query.limit ? Number(query.limit) : undefined,
+          limit: optionalQueryLimit(query.limit),
         });
         return reply.code(200).send(result);
       } catch (error) {

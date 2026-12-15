@@ -8,7 +8,7 @@
 
 import { describe, it, expect, beforeEach } from 'vitest';
 
-import { describeForEachProvider } from './db-parity.helper';
+import { describeForEachProvider, listTenantIndexNames, parityKindOf } from './db-parity.helper';
 import {
   ENTITY_METRIC_BUCKET_MS,
   type IEntityMetricIncrement,
@@ -330,12 +330,15 @@ describeForEachProvider('Entity metrics rollup', (getDb) => {
   it('creates the unique dimension index and the bucket index on first write', async () => {
     const db = getDb();
     await db.incrementEntityMetrics([inc(seed, { requests: 1, expiresAtMs: T0 + 86_400_000 })]);
-    const names = await readIndexNames(db as unknown as RawAccess, 'entity_metrics');
+    const names = await listTenantIndexNames(db, 'entity_metrics');
     expect(names).toContain('idx_entity_metrics_type_bucket');
-    // Mongo: explicit unique index + TTL; SQLite: the UNIQUE constraint's auto index.
-    const handle = (db as unknown as RawAccess).getTenantDb() as { prepare?: unknown };
-    if (typeof handle.prepare === 'function') {
+    // Mongo: explicit unique index + TTL; SQLite: the UNIQUE constraint's auto index; PostgreSQL: a named unique index
+    // or the constraint's `<table>_<columns>_key` index.
+    const kind = parityKindOf(db);
+    if (kind === 'sqlite') {
       expect(names.some((n) => n.startsWith('sqlite_autoindex_entity_metrics'))).toBe(true);
+    } else if (kind === 'postgres') {
+      expect(names.some((n) => n.startsWith('uniq_entity_metrics') || n.endsWith('_key'))).toBe(true);
     } else {
       expect(names).toContain('uniq_entity_metrics_dims');
       expect(names).toContain('ttl_entity_metrics_expiresAt');
@@ -360,8 +363,9 @@ async function readRawRow(db: RawAccess, seed: Seed): Promise<Record<string, unk
     prepare?: (sql: string) => { get: (p: unknown) => unknown };
     collection?: (name: string) => { findOne: (f: unknown) => Promise<unknown> };
   };
+  // SQLite answers synchronously, the PostgreSQL handle with a promise: await covers both.
   if (typeof handle.prepare === 'function') {
-    return handle.prepare(
+    return await handle.prepare(
       'SELECT * FROM entity_metrics WHERE tenantId = @t AND projectId = @p',
     ).get({ t: seed.tenantId, p: seed.projectId }) as Record<string, unknown>;
   }
@@ -369,15 +373,4 @@ async function readRawRow(db: RawAccess, seed: Seed): Promise<Record<string, unk
     tenantId: seed.tenantId,
     projectId: seed.projectId,
   })) as Record<string, unknown>;
-}
-
-async function readIndexNames(db: RawAccess, table: string): Promise<string[]> {
-  const handle = db.getTenantDb() as {
-    prepare?: (sql: string) => { all: () => unknown[] };
-    collection?: (name: string) => { indexes: () => Promise<Array<{ name: string }>> };
-  };
-  if (typeof handle.prepare === 'function') {
-    return (handle.prepare(`PRAGMA index_list(${table})`).all() as Array<{ name: string }>).map((r) => r.name);
-  }
-  return (await handle.collection!(table).indexes()).map((i) => i.name);
 }

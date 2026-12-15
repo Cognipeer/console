@@ -34,7 +34,7 @@ export const filesCreateEn = {
   },
   bucket: {
     title: 'Bucket',
-    description: 'How the bucket is named in the console, the API and the SDK.',
+    description: 'How the bucket is named in Cognipeer, the API and the SDK.',
     nameLabel: 'Name',
     namePlaceholder: 'Marketing assets',
     keyLabel: 'Key',

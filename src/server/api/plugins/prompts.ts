@@ -445,9 +445,15 @@ export const promptsApiPlugin: FastifyPluginAsync = async (app) => {
 
   app.delete('/prompts/:id/comments/:commentId', withApiRequestContext(async (request, reply) => {
     try {
-      const { session } = await requireProjectContextForRequest(request);
-      const { commentId } = request.params as { commentId: string; id: string };
-      const deleted = await deletePromptComment(session.tenantDbName, commentId);
+      const { projectId, session, user } = await requireProjectContextForRequest(request);
+      const { commentId, id } = request.params as { commentId: string; id: string };
+      // The author removes their own comment; tenant owners and admins moderate any comment of the project.
+      const moderator = user?.role === 'owner' || user?.role === 'admin';
+      const deleted = await deletePromptComment(session.tenantDbName, commentId, {
+        projectId,
+        promptId: id,
+        createdBy: moderator ? undefined : session.userId,
+      });
 
       if (!deleted) {
         return reply.code(404).send({ error: 'Comment not found' });

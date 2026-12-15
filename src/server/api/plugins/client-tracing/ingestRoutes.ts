@@ -5,7 +5,6 @@ import type {
 } from '@/lib/database/provider/types.base';
 import { fireAndForget } from '@/lib/core/asyncTask';
 import { mergeContinuedSessionDoc, readTraceContinuationMarker } from '@/lib/services/tracingContinuation';
-import { shouldRunTracingRetentionSweep } from '@/lib/services/tracingRetentionSweep';
 import { runWithTenantScope } from '@/lib/database';
 import {
   checkPerRequestLimits,
@@ -144,20 +143,10 @@ export const registerIngestRoutes = (app: FastifyInstance): void => {
           });
         }
 
+        // Ingest never deletes: traces age out under the tenant's retention policy
+        // (`trace` class, src/lib/retention), not under a quota setting.
         fireAndForget('client-otlp-traces-ingest', async () => {
           await runWithTenantScope(ctx.tenantDbName, async (backgroundDb) => {
-            const retentionDays = quotaResult.effectiveLimits.quotas?.maxTracingRetentionDays;
-            if (
-              retentionDays !== undefined && retentionDays !== -1 && retentionDays >= 0
-              && shouldRunTracingRetentionSweep(ctx.tenantDbName, ctx.projectId)
-            ) {
-              const cutoff = new Date(Date.now() - retentionDays * 86_400 * 1000);
-              await backgroundDb.cleanupAgentTracingRetention({
-                olderThan: cutoff,
-                projectId: ctx.projectId,
-              });
-            }
-
             const eventsBySession = new Map<string, typeof mapped.events>();
             for (const event of mapped.events) {
               const current = eventsBySession.get(event.sessionId) || [];
@@ -528,20 +517,9 @@ export const registerIngestRoutes = (app: FastifyInstance): void => {
           }
         }
 
+        // Ingest never deletes: traces age out under the tenant's retention policy.
         fireAndForget('client-tracing-ingest', async () => {
           await runWithTenantScope(ctx.tenantDbName, async (backgroundDb) => {
-            const retentionDays = quotaResult.effectiveLimits.quotas?.maxTracingRetentionDays;
-            if (
-              retentionDays !== undefined && retentionDays !== -1 && retentionDays >= 0
-              && shouldRunTracingRetentionSweep(ctx.tenantDbName, ctx.projectId)
-            ) {
-              const cutoff = new Date(Date.now() - retentionDays * 86_400 * 1000);
-              await backgroundDb.cleanupAgentTracingRetention({
-                olderThan: cutoff,
-                projectId: ctx.projectId,
-              });
-            }
-
             const storedEvents = continuation
               ? await backgroundDb.listAgentTracingEvents(sessionId, ctx.projectId, { projection: { sequence: 1 } })
               : [];

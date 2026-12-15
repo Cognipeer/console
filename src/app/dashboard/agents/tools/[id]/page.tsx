@@ -53,6 +53,11 @@ import DataGrid, { type DataGridColumn } from '@/components/common/ui/DataGrid';
 import FormShell, { FormField, FormSection } from '@/components/common/ui/FormShell';
 import RuntimeContextEditor, { parseRuntimeContextJson } from '@/components/common/RuntimeContextEditor';
 import type { ToolView, ToolRequestLogView } from '@/lib/services/tools';
+import { apiDelete, apiGet, apiPost, apiPut, isApiError } from '@/lib/api/client';
+import ToolDefinitionReviewPanel from '@/components/tools/ToolDefinitionReviewPanel';
+import ToolRuntimeHeadersCard from '@/components/tools/ToolRuntimeHeadersCard';
+import { useViewerIsServiceAdmin } from '@/components/mcp/useMcpAdmin';
+import { serverErrorOr } from '@/lib/api/queries/agents';
 import type { IToolAction } from '@/lib/database';
 
 // ── Constants ────────────────────────────────────────────────────────────
@@ -260,6 +265,9 @@ export default function ToolDetailPage() {
   const router = useRouter();
   const tConfirm = useTranslations('common.confirm');
   const tm = useTranslations('managedTools');
+  const tReview = useTranslations('toolReview');
+  // Approving an action definition the scan flagged needs the Tools admin level (the server decides; this only says so up front).
+  const toolsAdmin = useViewerIsServiceAdmin('tools');
   const deleteResource = useDeleteResource();
   const searchParams = useSearchParams()!;
   const tabParam = searchParams.get('tab');
@@ -316,6 +324,7 @@ export default function ToolDetailPage() {
       authHeaderValue: '',
       authUsername: '',
       authPassword: '',
+      trustServerHints: true,
     },
     validate: {
       name: (v) => (!v.trim() ? 'Name is required' : null),
@@ -340,15 +349,16 @@ export default function ToolDetailPage() {
   const loadTool = async () => {
     setLoading(true);
     try {
-      const res = await fetch(`/api/tools/${params.id}?includeAggregate=true`, { cache: 'no-store' });
-      if (!res.ok) {
-        if (res.status === 404) {
+      let data: { tool: ToolView; aggregate?: unknown };
+      try {
+        data = await apiGet<{ tool: ToolView; aggregate?: unknown }>(`/api/tools/${params.id}?includeAggregate=true`);
+      } catch (error) {
+        if (isApiError(error) && error.status === 404) {
           router.push('/dashboard/agents/tools');
           return;
         }
         throw new Error('Failed to load tool');
       }
-      const data = await res.json();
       setTool(data.tool);
       setOverviewAggregate((data.aggregate ?? null) as ToolAggregateView | null);
 
@@ -364,6 +374,7 @@ export default function ToolDetailPage() {
         authHeaderValue: '',
         authUsername: '',
         authPassword: '',
+        trustServerHints: data.tool.metadata?.trustServerHints !== false,
       });
     } catch (err) {
       console.error('Failed to load tool', err);
@@ -387,21 +398,18 @@ export default function ToolDetailPage() {
       const dd = String(now.getDate()).padStart(2, '0');
       const date = `${yyyy}-${mm}-${dd}`;
 
-      const [totalRes, successRes, errorRes] = await Promise.all([
-        fetch(`/api/tools/${params.id}/logs?page=1&limit=1&from=${date}&to=${date}`, { cache: 'no-store' }),
-        fetch(`/api/tools/${params.id}/logs?page=1&limit=1&status=success&from=${date}&to=${date}`, { cache: 'no-store' }),
-        fetch(`/api/tools/${params.id}/logs?page=1&limit=1&status=error&from=${date}&to=${date}`, { cache: 'no-store' }),
-      ]);
-
-      if (!totalRes.ok || !successRes.ok || !errorRes.ok) {
+      let totalBody: { total?: number };
+      let successBody: { total?: number };
+      let errorBody: { total?: number };
+      try {
+        [totalBody, successBody, errorBody] = await Promise.all([
+          apiGet<{ total?: number }>(`/api/tools/${params.id}/logs?page=1&limit=1&from=${date}&to=${date}`),
+          apiGet<{ total?: number }>(`/api/tools/${params.id}/logs?page=1&limit=1&status=success&from=${date}&to=${date}`),
+          apiGet<{ total?: number }>(`/api/tools/${params.id}/logs?page=1&limit=1&status=error&from=${date}&to=${date}`),
+        ]);
+      } catch {
         throw new Error('Failed to load overview metrics');
       }
-
-      const [totalBody, successBody, errorBody] = await Promise.all([
-        totalRes.json(),
-        successRes.json(),
-        errorRes.json(),
-      ]);
 
       setTodaySummary({
         total: totalBody.total ?? 0,
@@ -430,12 +438,12 @@ export default function ToolDetailPage() {
       if (logsFrom) query.set('from', logsFrom);
       if (logsTo) query.set('to', logsTo);
 
-      const res = await fetch(`/api/tools/${params.id}/logs?${query.toString()}`, {
-        cache: 'no-store',
-      });
-      if (!res.ok) throw new Error('Failed to load request logs');
-
-      const data = await res.json();
+      let data: { logs?: typeof logs; total?: number; totalPages?: number };
+      try {
+        data = await apiGet(`/api/tools/${params.id}/logs?${query.toString()}`);
+      } catch {
+        throw new Error('Failed to load request logs');
+      }
       setLogs(data.logs ?? []);
       setLogsTotal(data.total ?? 0);
       setLogsTotalPages(data.totalPages ?? 1);
@@ -481,6 +489,8 @@ export default function ToolDetailPage() {
       } else {
         if (values.mcpEndpoint) body.mcpEndpoint = values.mcpEndpoint;
         if (values.mcpTransport) body.mcpTransport = values.mcpTransport;
+        // Sent only when changed: turning it on needs admin, so an ordinary edit never asks for it.
+        if (values.trustServerHints !== (tool?.metadata?.trustServerHints !== false)) body.trustServerHints = values.trustServerHints;
       }
 
       // Include auth if changed
@@ -498,15 +508,10 @@ export default function ToolDetailPage() {
         body.upstreamAuth = upstreamAuth;
       }
 
-      const res = await fetch(`/api/tools/${params.id}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      });
-
-      if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        throw new Error(data.error || 'Failed to update tool');
+      try {
+        await apiPut(`/api/tools/${params.id}`, body);
+      } catch (error) {
+        throw new Error(serverErrorOr(error, 'Failed to update tool'));
       }
 
       notifications.show({ title: 'Saved', message: 'Tool updated successfully', color: 'teal' });
@@ -526,12 +531,11 @@ export default function ToolDetailPage() {
   const handleSync = async () => {
     setSyncing(true);
     try {
-      const res = await fetch(`/api/tools/${params.id}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sync: true }),
-      });
-      if (!res.ok) throw new Error('Failed to sync');
+      try {
+        await apiPut(`/api/tools/${params.id}`, { sync: true });
+      } catch {
+        throw new Error('Failed to sync');
+      }
       notifications.show({ title: 'Synced', message: 'Actions refreshed from source', color: 'teal' });
       await loadTool();
     } catch (err) {
@@ -553,8 +557,11 @@ export default function ToolDetailPage() {
         type: 'tool',
         id: String(params.id),
         action: async () => {
-          const res = await fetch(`/api/tools/${params.id}`, { method: 'DELETE' });
-          if (!res.ok) throw new Error('Failed to delete');
+          try {
+            await apiDelete(`/api/tools/${params.id}`);
+          } catch {
+            throw new Error('Failed to delete');
+          }
         },
       });
       if (!deleted) return;
@@ -583,23 +590,18 @@ export default function ToolDetailPage() {
         return;
       }
 
-      const res = await fetch(`/api/tools/${tool.id}/actions/${testAction}/execute`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          arguments: args,
-          runtime_context: parseRuntimeContextJson(runtimeContextJson),
-        }),
+      const data = await apiPost(`/api/tools/${tool.id}/actions/${testAction}/execute`, {
+        arguments: args,
+        runtime_context: parseRuntimeContextJson(runtimeContextJson),
       });
-
-      const data = await res.json();
-      if (!res.ok) {
-        setTestResult(`Error: ${data.error || 'Unknown error'}`);
-      } else {
-        setTestResult(JSON.stringify(data, null, 2));
-      }
+      setTestResult(JSON.stringify(data, null, 2));
     } catch (err) {
-      setTestResult(`Error: ${err instanceof Error ? err.message : 'Failed to execute'}`);
+      // A held action was not run and did not fail: it waits for review.
+      if (isApiError(err) && err.status === 409 && err.code === 'tool_action_awaiting_review') {
+        setTestResult(tReview('heldNotice'));
+      } else {
+        setTestResult(`Error: ${isApiError(err) ? serverErrorOr(err, 'Unknown error') : err instanceof Error ? err.message : 'Failed to execute'}`);
+      }
     } finally {
       setTesting(false);
     }
@@ -618,6 +620,7 @@ export default function ToolDetailPage() {
   // A connector's tool: the Tools API refuses to change or delete it (409), so this page only shows it.
   const managedBy = tool.managedBy;
   const readOnly = Boolean(managedBy);
+  const pendingReviewCount = tool.definitionReview?.pending.length ?? 0;
 
   return (
     <>
@@ -717,7 +720,13 @@ export default function ToolDetailPage() {
           <Tabs.Tab value="overview" leftSection={<IconChartBar size={14} />}>
             Overview
           </Tabs.Tab>
-          <Tabs.Tab value="actions" leftSection={<IconTool size={14} />}>
+          <Tabs.Tab
+            value="actions"
+            leftSection={<IconTool size={14} />}
+            rightSection={pendingReviewCount > 0 ? (
+              <Badge size="xs" variant="light" color="orange" data-testid="tool-review-tab-badge">{pendingReviewCount}</Badge>
+            ) : undefined}
+          >
             Actions ({tool.actions?.length ?? 0})
           </Tabs.Tab>
           <Tabs.Tab value="logs" leftSection={<IconList size={14} />}>
@@ -733,6 +742,14 @@ export default function ToolDetailPage() {
 
         {/* ── Overview Tab ── */}
         <Tabs.Panel value="overview">
+          {pendingReviewCount > 0 ? (
+            <Alert color="orange" variant="light" mb="md" data-testid="tool-review-overview-alert">
+              <Group justify="space-between" wrap="nowrap">
+                <Text size="sm">{tReview('badge', { count: pendingReviewCount })}</Text>
+                <Button size="compact-xs" variant="default" onClick={() => setActiveTab('actions')}>{tReview('title')}</Button>
+              </Group>
+            </Alert>
+          ) : null}
           <SimpleGrid cols={{ base: 1, sm: 2, md: 3 }} spacing="md" mb="md">
             <Paper withBorder p="md" radius="md">
               <Text size="xs" c="dimmed" tt="uppercase" fw={600}>Status</Text>
@@ -755,40 +772,12 @@ export default function ToolDetailPage() {
                 {TYPE_LABELS[tool.type] ?? tool.type}
               </Text>
             </Paper>
-            <Paper withBorder p="md" radius="md">
-              <Text size="xs" c="dimmed" tt="uppercase" fw={600}>Runtime Headers</Text>
-              <Switch
-                mt="xs"
-                size="sm"
-                disabled={readOnly}
-                label="Accept caller headers"
-                checked={
-                  (tool.metadata?.runtimeHeaders as { allow?: boolean } | undefined)?.allow === true
-                }
-                onChange={async (event) => {
-                  const allow = event.currentTarget.checked;
-                  try {
-                    const res = await fetch(`/api/tools/${tool.id}`, {
-                      method: 'PUT',
-                      headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({ runtimeHeaders: allow ? { allow: true } : null }),
-                    });
-                    if (!res.ok) throw new Error('update failed');
-                    const data = await res.json();
-                    setTool(data.tool);
-                  } catch {
-                    notifications.show({
-                      title: 'Error',
-                      message: 'Failed to update runtime header policy',
-                      color: 'red',
-                    });
-                  }
-                }}
-              />
-              <Text size="xs" c="dimmed" mt={6}>
-                Allow API/A2A/realtime callers to pass per-request headers to the upstream.
-              </Text>
-            </Paper>
+            <ToolRuntimeHeadersCard
+              toolId={tool.id}
+              metadata={tool.metadata}
+              readOnly={readOnly}
+              onToolUpdated={setTool}
+            />
           </SimpleGrid>
 
           <SimpleGrid cols={{ base: 1, sm: 2, md: 4 }} spacing="md" mb="md">
@@ -901,6 +890,15 @@ export default function ToolDetailPage() {
 
         {/* ── Actions Tab ── */}
         <Tabs.Panel value="actions">
+          <ToolDefinitionReviewPanel
+            toolId={tool.id}
+            actions={tool.actions}
+            review={tool.definitionReview}
+            canApproveFlagged={toolsAdmin}
+            readOnly={readOnly}
+            onToolUpdated={setTool}
+            onReload={loadTool}
+          />
           {tool.actions.length === 0 ? (
             <Paper withBorder radius="md" p="xl">
               <Stack align="center" gap="sm">
@@ -1250,6 +1248,16 @@ export default function ToolDetailPage() {
                   {...form.getInputProps('mcpTransport')}
                 />
               </FormField>
+              <Switch
+                label="Trust the server's read-only hints"
+                description={
+                  tool.metadata?.trustServerHints === undefined
+                    ? 'Trusted because this tool was created before this setting existed. Turn it off if you do not trust this server.'
+                    : 'Off: every call of this tool still asks for approval in agents, whatever the server says about it. Turning it on needs admin permission.'
+                }
+                checked={form.values.trustServerHints}
+                onChange={(event) => form.setFieldValue('trustServerHints', event.currentTarget.checked)}
+              />
             </>
           )}
         </FormSection>

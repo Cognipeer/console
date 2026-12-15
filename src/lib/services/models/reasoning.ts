@@ -17,7 +17,7 @@
  */
 
 import { mapReasoningEffort } from '@cognipeer/agent-sdk/model-rules';
-import { EFFORT_BUDGETS, GEMINI_EFFORT_BUDGETS, effortsOfRule, resolveRuleForDriver } from './modelRules';
+import { EFFORT_BUDGETS, GEMINI_EFFORT_BUDGETS, effortsOfRule, modelReasoningProfile, resolveRuleForDriver } from './modelRules';
 
 export const REASONING_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
@@ -369,6 +369,10 @@ export function reasoningControlForDriver(driver: string | undefined, modelId?: 
   const noControl = (): ReasoningControl => ({ kind: 'none', efforts: [], budget: false, includeThoughts: false });
   const id = modelId?.trim();
   if (driver === 'bedrock' && id && !/^arn:/i.test(id) && !bedrockCarriesThinking(id)) return noControl();
+  // An open-weight release that never thinks (Qwen3-*-Instruct-2507, Qwen3-Coder) or always does (QwQ, DeepSeek-R1,
+  // Qwen3-*-Thinking-2507) has nothing to switch, even where the SDK's family rule offers Off / On.
+  const profile = modelReasoningProfile(driver, id);
+  if (profile && (profile.style === 'none' || profile.style === 'always')) return noControl();
   const rule = resolveRuleForDriver(driver, modelId);
   if (!rule) return noControl();
   const efforts = effortsOfRule(rule);

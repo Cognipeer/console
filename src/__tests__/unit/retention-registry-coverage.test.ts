@@ -1,10 +1,10 @@
 /**
- * Every log-shaped collection the console creates is in the retention
- * registry, as an engine target or as a legacy entry with its default. A new
- * `*_logs` / `*_events` / `*_runs`... collection that is in neither fails here:
- * that is how a table grows without bound.
+ * Every collection the console creates is accounted for: a retention target or a legacy entry with its default
+ * (src/lib/retention/targets.ts), or listed with the reason it is not a record of activity
+ * (../helpers/retentionCollections.ts). A new collection that is neither fails here, whatever its name: that is how a
+ * table grows without bound. Enterprise modules are checked by their own registry test.
  */
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type Database from 'better-sqlite3';
@@ -14,33 +14,22 @@ import { describe, expect, it } from 'vitest';
 import { SQLiteProvider } from '@/lib/database/sqlite.provider';
 import { RETENTION_AGE_INDEXES, TENANT_DB_INDEXES } from '@/lib/database/mongodb/indexManifest';
 import { RETENTION_CLASSES } from '@/lib/retention/classes';
-import { getLegacyRetentionTargets, getRetentionTargets } from '@/lib/retention/targets';
+import { getRetentionTargets } from '@/lib/retention/targets';
+import {
+  CORE_NOT_ACTIVITY,
+  ENTERPRISE_OWNED,
+  mongoCollectionNames,
+  registeredCollections,
+  scanCreatedTables,
+  sourceFiles,
+} from '../helpers/retentionCollections';
 
 const ROOT = path.resolve(__dirname, '../../lib/database');
-const LOG_SHAPED = /(_logs?|_events?|_runs|_results|_metrics|_deliveries|_items|_claims|_daily|_sessions|_reports|_turns|_requests|_commands|^incidents)$/;
 
-/** Collections whose names look like logs but hold user-authored data, not a record of activity. */
-const NOT_LOGS: Record<string, string> = {
-  config_items: 'Tenant configuration values.',
-  evaluation_dataset_items: 'Evaluation dataset rows a user wrote or imported.',
-  memory_items: 'Agent memory a user or agent stored on purpose; deleted with its memory store.',
-  analysis_results: 'Latest decision per conversation and its human review; calibration history must not age out.',
-};
-
-/** Written by enterprise modules, which register their own retention entries (console-ee). */
-const ENTERPRISE_OWNED = new Set(['gpu_fleet_commands', 'gpu_host_metrics', 'realtime_sessions', 'realtime_session_turns', 'sandbox_events', 'sandbox_commands', 'flow_runs', 'flow_run_events']);
-
+/** The SQLite tenant/main schemas and the MongoDB collection list (literal names; `enterprise*` files are not ours). */
 function collectionNames(): Set<string> {
-  const names = new Set<string>();
-  const sqliteDir = path.join(ROOT, 'sqlite');
-  for (const file of readdirSync(sqliteDir).filter((f) => f.endsWith('.ts'))) {
-    for (const match of readFileSync(path.join(sqliteDir, file), 'utf8').matchAll(/CREATE TABLE IF NOT EXISTS ([a-z0-9_]+)/g)) {
-      names.add(match[1]);
-    }
-  }
-  const mongoBase = readFileSync(path.join(ROOT, 'mongodb', 'base.ts'), 'utf8');
-  const block = mongoBase.slice(mongoBase.indexOf('COLLECTIONS'));
-  for (const match of block.matchAll(/^\s+[A-Za-z0-9]+: '([a-z0-9_]+)',/gm)) names.add(match[1]);
+  const { names } = scanCreatedTables(sourceFiles(path.join(ROOT, 'sqlite'), { skip: /^enterprise/ }), { resolve: false });
+  for (const name of mongoCollectionNames(path.join(ROOT, 'mongodb', 'base.ts'))) names.add(name);
   return names;
 }
 
@@ -49,22 +38,24 @@ describe('retention registry coverage', () => {
     const names = collectionNames();
     expect(names.has('model_usage_logs')).toBe(true);
     expect(names.has('agent_tracing_events')).toBe(true);
+    expect(names.has('users')).toBe(true);
   });
 
-  it('every log-shaped collection has a retention entry with a default', () => {
-    const covered = new Set<string>();
-    for (const target of getRetentionTargets()) {
-      covered.add(target.collection);
-      for (const extra of target.covers ?? []) covered.add(extra);
-    }
-    for (const legacy of getLegacyRetentionTargets()) {
-      covered.add(legacy.collection);
-      for (const extra of legacy.covers ?? []) covered.add(extra);
-    }
+  it('every collection is registered or listed with the reason it is not a record of activity', () => {
+    const covered = registeredCollections();
     const missing = [...collectionNames()]
-      .filter((name) => LOG_SHAPED.test(name))
-      .filter((name) => !covered.has(name) && !(name in NOT_LOGS) && !ENTERPRISE_OWNED.has(name));
-    expect(missing, `add these to src/lib/retention/targets.ts: ${missing.join(', ')}`).toEqual([]);
+      .filter((name) => !covered.has(name) && !(name in CORE_NOT_ACTIVITY) && !ENTERPRISE_OWNED.has(name))
+      .sort();
+    expect(
+      missing,
+      'register these in src/lib/retention/targets.ts, or list them with a reason in src/__tests__/helpers/retentionCollections.ts: '
+        + missing.join(', '),
+    ).toEqual([]);
+  });
+
+  it('a collection listed as not a record of activity is not also registered', () => {
+    const covered = registeredCollections();
+    expect(Object.keys(CORE_NOT_ACTIVITY).filter((name) => covered.has(name))).toEqual([]);
   });
 
   it('every engine target has a MongoDB index leading on its age field', () => {
@@ -94,7 +85,9 @@ describe('retention registry coverage', () => {
           target.projectField,
           target.cascade?.parentField,
           ...(target.guard ?? []).map((g) => g.field),
-          ...target.phases.flatMap((p) => (p.fields ?? []).map((f) => f.field)),
+          ...target.phases.flatMap((p) => (p.fields ?? []).flatMap((f) => [f.field, f.keepAs?.field])),
+          target.files?.field,
+          ...(target.files?.rowFields ?? []),
         ].filter((f): f is string => Boolean(f));
         for (const field of fields) if (!columns.has(field)) problems.push(`${target.collection}.${field}`);
         for (const child of target.cascade?.children ?? []) {
@@ -115,7 +108,13 @@ describe('retention registry coverage', () => {
       expect(target.phases.length, target.id).toBeGreaterThan(0);
       for (const phase of target.phases) {
         expect(RETENTION_CLASSES[phase.class], `${target.id}: ${phase.class}`).toBeDefined();
-        if (phase.action === 'redact') expect(phase.fields?.length, target.id).toBeGreaterThan(0);
+        // A redact phase clears content fields, or (only) removes the target's files.
+        if (phase.action === 'redact' && target.files?.clearWith !== phase.class) {
+          expect(phase.fields?.length, target.id).toBeGreaterThan(0);
+        }
+        if (target.files?.clearWith) {
+          expect(target.phases.some((p) => p.action === 'redact' && p.class === target.files?.clearWith), target.id).toBe(true);
+        }
       }
     }
   });

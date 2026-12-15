@@ -79,13 +79,27 @@ const RELAY_ID_PATTERN = /^[A-Za-z0-9-]{8,64}$/;
 
 /** Minimal pub/sub surface; the Redis implementation is below, tests inject a fake. */
 export interface RelayTransport {
-  publish(channel: string, message: string): Promise<void>;
+  /** Resolves with the number of subscribers that received the message, when the transport knows it (Redis does). */
+  publish(channel: string, message: string): Promise<number | void>;
   /** Resolves once the subscription is live. Returns the unsubscribe function. */
   subscribe(channel: string, onMessage: (message: string) => void): Promise<() => Promise<void>>;
   /** Optional short-lived key/value (same Redis, same prefix). Used by the MCP SSE session registry. */
   setKey?(key: string, value: string, ttlSeconds: number): Promise<void>;
   getKey?(key: string): Promise<string | null>;
   delKey?(key: string): Promise<void>;
+  /**
+   * Optional: false while a connection that was up is lost (reconnecting): a command sent now would wait in the
+   * client's offline queue until Redis is back, and a subscription misses what is published meanwhile. Before the
+   * first connection is up a command waits for it, as any first command does: true. A caller that must not queue
+   * (a terminal's frames and key reads) refuses when false; absent = always ready.
+   */
+  isReady?(): boolean;
+  /**
+   * Optional: calls `listener` each time one of the transport's connections that was up goes down. What is published
+   * to this node's subscriptions until it is back is lost (Redis keeps nothing for an absent subscriber). Returns the
+   * function that stops the calls.
+   */
+  onConnectionLost?(listener: () => void): () => void;
 }
 
 /** What the worker needs to find the caller. Plain data — serializes over the queue. */
@@ -162,8 +176,11 @@ async function subscribeWithin(
  */
 class RedisRelayTransport implements RelayTransport {
   private readonly listeners = new Map<string, Set<(message: string) => void>>();
+  private readonly lostListeners = new Set<() => void>();
   private publisher: import('ioredis').Redis | null = null;
   private subscriber: import('ioredis').Redis | null = null;
+  /** The connections that have been up at least once (see isReady). */
+  private readonly wasUp = new WeakSet<import('ioredis').Redis>();
   private ready: Promise<void> | null = null;
 
   constructor(
@@ -186,15 +203,47 @@ class RedisRelayTransport implements RelayTransport {
         });
         for (const client of [this.publisher, this.subscriber]) {
           client.on('error', (error: Error) => log.warn('Stream relay Redis error', { error: error.message }));
+          // ioredis: `ready` when the connection is usable (with no ready check, right after connecting); `close`
+          // when it went away, once per loss and again for each failed reconnect.
+          let up = false;
+          client.on('ready', () => {
+            up = true;
+            this.wasUp.add(client);
+          });
+          client.on('close', () => {
+            if (!up) return;
+            up = false;
+            for (const listener of [...this.lostListeners]) {
+              try {
+                listener();
+              } catch (error) {
+                log.warn('Stream relay connection-lost listener failed', { error: (error as Error).message });
+              }
+            }
+          });
         }
       })();
     }
     await this.ready;
   }
 
-  async publish(channel: string, message: string): Promise<void> {
+  async publish(channel: string, message: string): Promise<number> {
     await this.connect();
-    await this.publisher!.publish(`${this.prefix}${channel}`, message);
+    return this.publisher!.publish(`${this.prefix}${channel}`, message);
+  }
+
+  /** Neither connection is lost: each is up (ioredis `status`), or still making its first connection. */
+  isReady(): boolean {
+    return [this.publisher, this.subscriber].every(
+      (client) => !client || !this.wasUp.has(client) || client.status === 'ready',
+    );
+  }
+
+  onConnectionLost(listener: () => void): () => void {
+    this.lostListeners.add(listener);
+    return () => {
+      this.lostListeners.delete(listener);
+    };
   }
 
   async setKey(key: string, value: string, ttlSeconds: number): Promise<void> {
@@ -233,6 +282,8 @@ class RedisRelayTransport implements RelayTransport {
   }
 
   async destroy(): Promise<void> {
+    // A shutdown is not a lost connection: nobody is told (a listener would reach for a transport that is gone).
+    this.lostListeners.clear();
     this.listeners.clear();
     this.publisher?.disconnect();
     this.subscriber?.disconnect();
@@ -462,7 +513,9 @@ export async function openWorkerRelay(
   const send = (frame: RelayFrame) => {
     const message = JSON.stringify(frame);
     chain = chain
-      .then(() => transport.publish(upChannel(id), message))
+      .then(async () => {
+        await transport.publish(upChannel(id), message);
+      })
       .catch((error) => {
         log.warn('Stream relay publish failed', { relayId: id, frame: frame.k, error: String(error) });
       });

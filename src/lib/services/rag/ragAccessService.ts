@@ -1193,7 +1193,7 @@ export async function createRagIdentityLinkFor(
   if (input.externalKind !== 'user' && input.externalKind !== 'group') throw new RagAccessError('link_invalid', 'externalKind must be "user" or "group"');
   if (input.consoleKind !== 'user' && input.consoleKind !== 'group') throw new RagAccessError('link_invalid', 'consoleKind must be "user" or "group"');
   if (input.consoleKind === 'group' && input.externalKind === 'user') {
-    throw new RagAccessError('link_invalid', 'A console group can be linked to an external group only');
+    throw new RagAccessError('link_invalid', 'A Cognipeer group can be linked to an external group only');
   }
   const externalId = typeof input.externalId === 'string' ? input.externalId.trim() : '';
   if (!externalId || externalId.length > MAX_DIRECTORY_VALUE_LENGTH || CONTROL_RE.test(externalId)) {
@@ -1204,10 +1204,10 @@ export async function createRagIdentityLinkFor(
     if (!domain) throw new RagAccessError('domain_not_found', 'Directory not found');
     if (input.consoleKind === 'user') {
       const user = typeof input.consoleId === 'string' && input.consoleId ? await findById(() => db.findUserById(input.consoleId)) : null;
-      if (!user || (user.tenantId && String(user.tenantId) !== ctx.tenantId)) throw new RagAccessError('link_invalid', 'Console user not found');
+      if (!user || (user.tenantId && String(user.tenantId) !== ctx.tenantId)) throw new RagAccessError('link_invalid', 'Cognipeer user not found');
     } else {
       const [group] = await fetchGroupsByIds(db, ctx.tenantId, [input.consoleId]);
-      if (!group) throw new RagAccessError('link_invalid', 'Console group not found');
+      if (!group) throw new RagAccessError('link_invalid', 'Cognipeer group not found');
     }
     const existing = (await db.listRagIdentityLinks({ domain: domain.key, consoleKind: input.consoleKind, consoleIds: [input.consoleId] }))
       .find((l) => l.externalKind === input.externalKind && l.externalId === externalId);

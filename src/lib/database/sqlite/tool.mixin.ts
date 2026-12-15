@@ -12,6 +12,7 @@ import type {
   ToolStatus,
 } from '../provider.interface';
 import type { Constructor, SqliteRow } from './types';
+import { clampSkip, sqlLimit } from '../provider/paging';
 import { SQLiteProviderBase, TABLES } from './base';
 
 export function ToolMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: TBase) {
@@ -221,11 +222,13 @@ export function ToolMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: T
         status?: string;
         actionKey?: string;
         keyword?: string;
+        projectId?: string;
       },
     ): Promise<IToolRequestLog[]> {
       const db = this.getTenantDb();
       const clauses: string[] = ['toolKey = @toolKey'];
       const params: Record<string, unknown> = { toolKey };
+      if (options?.projectId) { clauses.push('projectId = @projectId'); params.projectId = options.projectId; }
       if (options?.status) { clauses.push('status = @status'); params.status = options.status; }
       if (options?.actionKey) { clauses.push('actionKey = @actionKey'); params.actionKey = options.actionKey; }
       if (options?.from) { clauses.push('createdAt >= @from'); params.from = options.from.toISOString(); }
@@ -236,8 +239,8 @@ export function ToolMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: T
       }
 
       const where = `WHERE ${clauses.join(' AND ')}`;
-      const limit = options?.limit ?? 50;
-      const skip = options?.skip ?? 0;
+      const limit = sqlLimit(options?.limit, 50);
+      const skip = clampSkip(options?.skip);
       const rows = db.prepare(
         `SELECT * FROM ${TABLES.toolRequestLogs} ${where} ORDER BY createdAt DESC LIMIT ${limit} OFFSET ${skip}`,
       ).all(params) as SqliteRow[];
@@ -246,11 +249,12 @@ export function ToolMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: T
 
     async countToolRequestLogs(
       toolKey: string,
-      options?: { from?: Date; to?: Date; status?: string; actionKey?: string; keyword?: string },
+      options?: { from?: Date; to?: Date; status?: string; actionKey?: string; keyword?: string; projectId?: string },
     ): Promise<number> {
       const db = this.getTenantDb();
       const clauses: string[] = ['toolKey = @toolKey'];
       const params: Record<string, unknown> = { toolKey };
+      if (options?.projectId) { clauses.push('projectId = @projectId'); params.projectId = options.projectId; }
       if (options?.status) { clauses.push('status = @status'); params.status = options.status; }
       if (options?.actionKey) { clauses.push('actionKey = @actionKey'); params.actionKey = options.actionKey; }
       if (options?.from) { clauses.push('createdAt >= @from'); params.from = options.from.toISOString(); }
@@ -270,11 +274,12 @@ export function ToolMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: T
 
     async aggregateToolRequestLogs(
       toolKey: string,
-      options?: { from?: Date; to?: Date; groupBy?: 'hour' | 'day' | 'month' },
+      options?: { from?: Date; to?: Date; groupBy?: 'hour' | 'day' | 'month'; projectId?: string },
     ): Promise<IToolRequestAggregate> {
       const db = this.getTenantDb();
       const clauses: string[] = ['toolKey = @toolKey'];
       const params: Record<string, unknown> = { toolKey };
+      if (options?.projectId) { clauses.push('projectId = @projectId'); params.projectId = options.projectId; }
       if (options?.from) { clauses.push('createdAt >= @from'); params.from = options.from.toISOString(); }
       if (options?.to) { clauses.push('createdAt <= @to'); params.to = options.to.toISOString(); }
       const where = `WHERE ${clauses.join(' AND ')}`;
@@ -343,8 +348,9 @@ export function ToolMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: T
         actionKey: r.actionKey as string,
         actionName: r.actionName as string,
         status: r.status as IToolRequestLog['status'],
-        requestPayload: this.parseJson(r.requestPayload, {}),
-        responsePayload: this.parseJson(r.responsePayload, {}),
+        // Retention redaction clears a payload to NULL: it reads back absent, as on MongoDB, not as `{}`.
+        requestPayload: r.requestPayload == null ? undefined : this.parseJson(r.requestPayload, {}),
+        responsePayload: r.responsePayload == null ? undefined : this.parseJson(r.responsePayload, {}),
         errorMessage: r.errorMessage as string | undefined,
         latencyMs: r.latencyMs as number | undefined,
         callerType: r.callerType as IToolRequestLog['callerType'],

@@ -53,12 +53,14 @@ const EVENT_TYPE: Record<string, string> = {
     tool_approval: 'tool_approval',
     user_question: 'user_question',
     client_tool: 'tool_call',
+    mcp_oauth: 'tool_call',
 };
 
 function stepLabel(action: IAgentPendingAction, outcome: PausedTraceClosure['outcome']): string {
     const verb = outcome === 'expired' ? 'Expired' : 'Cancelled';
     if (action.kind === 'user_question') return `Question ${verb.toLowerCase()}`;
     if (action.kind === 'client_tool') return `Tool Execution - ${action.toolName ?? 'tool'} (client) ${verb.toLowerCase()}`;
+    if (action.kind === 'mcp_oauth') return `Tool Execution - ${action.toolName ?? 'tool'} (account sign-in) ${verb.toLowerCase()}`;
     return `${verb} · ${action.toolName ?? 'tool'}`;
 }
 
@@ -105,7 +107,7 @@ export async function closePausedTrace(
                         decidedAt: now.toISOString(),
                     },
                 }],
-                toolName: action.kind === 'client_tool' ? action.toolName : undefined,
+                toolName: action.kind === 'client_tool' || action.kind === 'mcp_oauth' ? action.toolName : undefined,
                 durationMs: requestedAt ? Math.max(0, now.getTime() - requestedAt.getTime()) : undefined,
             });
             eventCounts[type] = (eventCounts[type] ?? 0) + 1;

@@ -733,7 +733,8 @@ describe('Test connection (checkConnection)', () => {
     const html = await fakeStore({ htmlRoot: true });
     const fromHtml = await (await runtimeFor(html)).checkConnection();
     expect(fromHtml.ok).toBe(false);
-    expect(fromHtml.message).toMatch(/answered HTTP 200 but not with an S3 response/);
+    // (older SDKs throw while parsing the page; newer ones read it as an empty answer that the listing check refuses)
+    expect(fromHtml.message).toMatch(/answered HTTP 200 but not with an S3 (response|bucket listing)/);
     expect(fromHtml.steps).toEqual([{ step: 'list', ok: false, message: fromHtml.message }]);
 
     // an empty 200 deserialises without error: the listing shape is what gives it away
@@ -742,6 +743,16 @@ describe('Test connection (checkConnection)', () => {
     expect(fromEmpty.ok).toBe(false);
     expect(fromEmpty.message).toMatch(/answered HTTP 200 but not with an S3 bucket listing/);
     expect(empty.requests).toHaveLength(1);
+  });
+
+  it('does not read a web console\'s page as an empty bucket when listing files', async () => {
+    for (const store of [await fakeStore({ htmlRoot: true }), await fakeStore({ emptyOk: true })]) {
+      const runtime = await runtimeFor(store);
+      await expect(runtime.listFiles()).rejects.toMatchObject({
+        code: 'not_s3',
+        message: expect.stringMatching(/answered HTTP 200 but not with an S3 (response|bucket listing)/),
+      });
+    }
   });
 
   it('says where to look when nothing listens on the port', async () => {

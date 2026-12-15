@@ -34,7 +34,13 @@ export interface AgentToolConfig {
     knowledgeToolMode?: 'combined' | 'separate';
     subagents?: unknown[];
     skills?: unknown[];
-    memory?: { enabled?: boolean; memoryStoreKey?: string; mounts?: { storeKey: string; access?: string }[]; tools?: 'off' | 'read' | 'readwrite' };
+    memory?: {
+        enabled?: boolean;
+        memoryStoreKey?: string;
+        mounts?: { storeKey: string; access?: string }[];
+        tools?: 'off' | 'read' | 'readwrite';
+        history?: { enabled?: boolean };
+    };
     sandbox?: {
         enabled?: boolean;
         templateKey?: string;
@@ -45,6 +51,7 @@ export interface AgentToolConfig {
 
 /** Bound whenever a knowledge engine is attached — see `agentService.ts`. */
 import { knowledgeKeySlug, normalizeKnowledgeBindings } from '@/lib/services/agents/agentKnowledgeBindings';
+import { ALL_SOURCE_TOOLS } from '@/lib/shared/agentToolBindings';
 
 const KNOWLEDGE_TOOLS = [
     'knowledge_search',
@@ -58,10 +65,14 @@ export function collectConfiguredTools(config: AgentToolConfig | undefined): Con
 
     for (const binding of config.toolBindings ?? []) {
         const origin: ToolOrigin = binding.source === 'mcp' || binding.source === 'system' ? binding.source : 'tool';
-        // An empty `toolNames` binds nothing: both resolution loops in
-        // `agentService.ts` iterate the list literally, so an empty one
-        // contributes no tool at all rather than "everything".
+        // An empty `toolNames` binds nothing: the runtime (`buildBoundTools`)
+        // iterates the list literally, so an empty one contributes no tool at
+        // all rather than "everything". `*` ("All tools") does mean every tool
+        // of the source, whose names are not in the config: a caller that has
+        // the source records expands it first (`expandAllToolBindings`); here
+        // its tools show up as they are called.
         for (const name of binding.toolNames ?? []) {
+            if (name === ALL_SOURCE_TOOLS) continue;
             tools.push({ name, origin, sourceKey: binding.sourceKey });
         }
     }
@@ -89,6 +100,11 @@ export function collectConfiguredTools(config: AgentToolConfig | undefined): Con
         for (const name of names) {
             tools.push({ name, origin: 'memory', sourceKey: config.memory.mounts?.[0]?.storeKey ?? config.memory.memoryStoreKey });
         }
+    }
+
+    // Searching earlier conversations — see `agentConversationHistory.ts`. Bound to a run with a conversation.
+    if (config.memory?.history?.enabled) {
+        tools.push({ name: 'conversation_search', origin: 'memory', sourceKey: 'conversation history' });
     }
 
     // Sandbox tools — see `agentSandboxTools.ts`. Bound when sandbox access is

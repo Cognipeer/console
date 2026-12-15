@@ -21,6 +21,11 @@ const hoisted = vi.hoisted(() => ({
   gate: null as null | ((...args: unknown[]) => unknown),
 }));
 
+// The tenant's live license keeps every package module: these tests are not about licensing.
+vi.mock('@/lib/license/tenantLicense', async (importActual) => ({
+  ...(await importActual<typeof import('@/lib/license/tenantLicense')>()),
+  resolveLiveLicenseForTenant: async () => ({ licenseType: 'ENTERPRISE' }),
+}));
 vi.mock('@/lib/database', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/database')>();
   return {

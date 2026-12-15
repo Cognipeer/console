@@ -17,7 +17,7 @@ The turn is paused, not lost. When the request is answered, the **same turn** ca
 | Allow free-text answers | on | Besides the offered options, the person can type their own answer. Off: every question must offer options. |
 | Ask before tools run | on | A call to a tool that is not read-only waits for approval. Off: no tool asks. |
 | Tools not listed below | Always ask | What happens to a tool that is not read-only and has no setting of its own. |
-| Per-tool settings | none | One row per tool with its source and type (*reads*, *writes*, *destructive*, *no hints*). A tool that is not read-only offers **Ask (default)** or **Never ask**; choosing *Never ask* asks you to confirm, with a stronger warning for a destructive tool. A read-only tool does not ask. The name is the one the model sees. |
+| Per-tool settings | none | One row per tool with its source and type (*reads*, *writes*, *destructive*, *no hints*). A tool that is not read-only offers **Ask (default)** or **Never ask**; choosing *Never ask* asks you to confirm, with a stronger warning for a destructive tool. A read-only tool does not ask. MCP tools are saved per server, under `<server key>/<tool>`. A setting saved under a bare tool name keeps working while only one source has a tool of that name (see [Tools that share a name](#tools-that-share-a-name)). |
 | Wait for an answer (minutes) | 1440 | How long a request stays open. `0` = never expires. |
 | When time runs out | Deny and continue | **Deny and continue**: the tool is refused (or the question skipped) and the agent carries on in the background. **Cancel the request**: the request is dropped and the session goes back to idle. |
 | Who can answer | The session owner and project admins | Only the person who started the session; the owner and project admins; or anyone with access to the agent. This is the input of the **Approve** permission below. |
@@ -72,6 +72,20 @@ A tool asks unless it is marked read-only. The marking comes from where the tool
 A tool with no marking is treated as one that changes data: it asks. A per-tool setting always wins, so a read-only tool set to *Always ask* asks, and a tool set to *Never ask* runs without asking. MCP hints are reported by the server; for a server you do not fully trust, check its tools in the server's settings or keep them on *Ask*.
 
 The agent-sdk's own tools (plan, context, delegation, skills) are never gated.
+
+### Tools that share a name
+
+Two MCP servers, an MCP server and a Tools-service action, or a source and a tool Console builds itself (memory, files, sandbox, knowledge, reminders and the like) can offer tools with the same name.
+
+- **Settings are per source for MCP tools.** The screen saves them under `<server key>/<tool>`. A **Never ask** saved earlier under the bare name is no longer applied to tools that share that name with a tool of another source: they follow the default for tools not listed until the setting is saved per server. The screen shows such an entry as **Shared name**. **Always ask** entries and rules that block a call still apply to every tool of that name.
+- **The model sees a source-qualified name.** When two sources have a tool of the same name, or a Tools-service action or MCP tool carries a name that Console's own tools use, the model sees it as `<source key>__<name>`, with the source's name in front of its description. Approval settings and guardrail policies keep matching the real name.
+- **Operator wording reaches agents.** The description and name overrides set on a server's **Tools** tab apply to agents that use the server, as they do to clients that list its tools. The operator's own text is not scanned.
+
+### Memory written after outside content
+
+After a tool of an outside source ran in a turn (a remote or stdio MCP server, an OpenAPI or Tools-service tool, web search or fetch, a browser), `memory_write` asks for approval in user, workspace and tenant scope, because other people read what is written there; session scope is not held back. **Never ask**, an allow rule or *don't ask again in this session* do not switch this off. On a run nobody can answer the write is refused ([unattended runs](#unattended-runs)). The hold is part of tool approval: it does not apply where approval is off or on a run set to *unattended: allow*, and it does not follow a run across an approval pause (a turn that continues after approval starts a new record). Facts an agent writes record the tools the turn used (`tool:<name>`, `outside_source`).
+
+Saving an agent that has private data, content from outside and a way to send data out also warns when tool approval is off, or when every tool that sends data out is set to run without approval (`lethal_trifecta_unguarded`).
 
 ### Sub-agents
 

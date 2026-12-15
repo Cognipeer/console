@@ -14,7 +14,8 @@
  */
 
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
-import type { AgentSessionRuntimeStatus, IAgentConversation, IAgentConversationListItem, IAgentSessionBudget } from '@/lib/database';
+import { runWithTenantScope, type AgentSessionRuntimeStatus, type IAgentConversation, type IAgentConversationListItem, type IAgentSessionBudget } from '@/lib/database';
+import { describeAgentRoom, type RoomSummary } from '@/enterprise/agent-rooms';
 import { createLogger } from '@/lib/core/logger';
 import { createConversation, deleteConversation, getAgentByKey, getConversationById } from '@/lib/services/agents';
 import { sessionModelChoice } from '@/lib/services/agents/agentModelSelection';
@@ -34,7 +35,6 @@ import {
 import { logAgentRouteError } from '@/lib/services/agents/agentErrorLogging';
 import { FeedbackError, recordMessageFeedback } from '@/lib/services/agents/agentFeedback';
 import { normalizeClientResolveBody, toClientErrorBody, toClientPendingAction, toClientTranscriptMessage } from '@/lib/services/agents/clientWire';
-import { messageIdOf } from '@/lib/services/agents/messageIds';
 import { cancelReminder, listReminders, serializeReminder } from '@/lib/services/agents/agentReminders';
 import { activeSessionBudget, clientBudgetViolation, parseSessionBudget, roundUsd, sessionSpentUsd } from '@/lib/services/agents/sessionBudget';
 import {
@@ -151,10 +151,31 @@ function clientMetadataOf(conversation: Pick<IAgentConversation, 'metadata'>): R
   return stored && typeof stored === 'object' && !Array.isArray(stored) ? stored as Record<string, string> : {};
 }
 
-const isoOrNull = (value: Date | string | undefined) => (value ? new Date(value).toISOString() : null);
+const isoOrNull = (value: Date | string | undefined | null) => (value ? new Date(value).toISOString() : null);
+
+/**
+ * The room a session is (`room`; null for one that is not): when it was closed and, on the session resource, how many
+ * people take part in it by name. Its kind is the session's `scope`.
+ */
+async function roomOf(ctx: ApiTokenContext, conversation: IAgentConversation): Promise<RoomSummary | null> {
+  if (!conversation.scopeKind) return null;
+  try {
+    const agent = await getAgentByKey(ctx.tenantDbName, conversation.agentKey, ctx.projectId);
+    return await runWithTenantScope(ctx.tenantDbName, (db) => describeAgentRoom(db, { conversation, config: agent?.config }));
+  } catch (error) {
+    // (the session itself is still answered; only its people are not counted)
+    logger.warn('Could not count the people of a room', { conversationId: String(conversation._id), error: error instanceof Error ? error.message : String(error) });
+    return null;
+  }
+}
+
+function serializeRoomField(conversation: Pick<IAgentConversation, 'scopeKind'>, room?: RoomSummary | null) {
+  if (!conversation.scopeKind) return null;
+  return room !== undefined ? { participants: room?.participants ?? null } : {};
+}
 
 /** The session resource: its runtime state, budget and what it has spent. */
-function serializeSession(conversation: IAgentConversation, runtime: Awaited<ReturnType<typeof describeSessionRuntime>>) {
+function serializeSession(conversation: IAgentConversation, runtime: Awaited<ReturnType<typeof describeSessionRuntime>>, room: RoomSummary | null = null) {
   return {
     id: String(conversation._id),
     object: 'agent.session',
@@ -163,6 +184,8 @@ function serializeSession(conversation: IAgentConversation, runtime: Awaited<Ret
     created_at: isoOrNull(conversation.createdAt),
     updated_at: isoOrNull(conversation.updatedAt),
     metadata: clientMetadataOf(conversation),
+    scope: conversation.scopeKind ?? 'conversation',
+    room: serializeRoomField(conversation, room),
     runtime_status: runtime.runtimeStatus,
     stop_reason: runtime.stopReason,
     pending_actions: runtime.pendingActions.map(toClientPendingAction),
@@ -186,8 +209,9 @@ export function listedSpentUsd(conversation: Pick<IAgentConversationListItem, 's
 }
 
 /**
- * A session in a list: the same fields without `pending_actions` (open one
- * session to see them) and with `message_count` in place of the transcript.
+ * A session in a list: the same fields without `pending_actions` and a room's
+ * `participants` (open one session to see them) and with `message_count` in
+ * place of the transcript.
  * `contentHidden`: it drew on knowledge base documents the caller may not read,
  * so it is listed as `restricted`, without its title.
  */
@@ -202,6 +226,8 @@ function serializeSessionSummary(conversation: IAgentConversationListItem, conte
     created_at: isoOrNull(conversation.createdAt),
     updated_at: isoOrNull(conversation.updatedAt),
     metadata: clientMetadataOf(conversation),
+    scope: conversation.scopeKind ?? 'conversation',
+    room: serializeRoomField(conversation),
     message_count: conversation.messageCount,
     runtime_status: conversation.runtimeStatus ?? 'idle',
     stop_reason: conversation.stopReason ?? null,
@@ -424,8 +450,8 @@ export const clientAgentSessionsApiPlugin: FastifyPluginAsync = async (app) => {
     try {
       const conversation = await requireSession(request, reply, ctx, 'view');
       if (!conversation) return reply;
-      const runtime = await describeSessionRuntime(ctx.tenantDbName, conversation);
-      return reply.code(200).send(serializeSession(conversation, runtime));
+      const [runtime, room] = await Promise.all([describeSessionRuntime(ctx.tenantDbName, conversation), roomOf(ctx, conversation)]);
+      return reply.code(200).send(serializeSession(conversation, runtime, room));
     } catch (error) {
       logger.error('Client agent session get error', { error });
       return reply.code(500).send(INTERNAL_ERROR_BODY);
@@ -445,13 +471,10 @@ export const clientAgentSessionsApiPlugin: FastifyPluginAsync = async (app) => {
       const limit = Math.min(Math.max(Math.floor(Number(query.limit)) || 100, 1), 200);
       const after = Number.isInteger(Number(query.after)) ? Number(query.after) : -1;
       const conversationId = String(conversation._id);
-      const all = conversation.messages ?? [];
-      const page = all
-        .map((message, index) => ({ message, index }))
-        .filter(({ index }) => index > after)
-        .slice(0, limit + 1);
-      const data = page.slice(0, limit).map(({ message, index }) =>
-        toClientTranscriptMessage(conversationId, index, message, messageIdOf(conversationId, index, message)));
+      const page = await runWithTenantScope(ctx.tenantDbName, (db) =>
+        db.listAgentConversationMessages(conversationId, { fromSeq: Math.max(after + 1, 0), limit: limit + 1 }));
+      const data = page.slice(0, limit).map(({ id, seq, ...message }) =>
+        toClientTranscriptMessage(conversationId, seq, message, id));
       return reply.code(200).send({ object: 'list', data, has_more: page.length > limit });
     } catch (error) {
       logger.error('Client agent session messages error', { error });
@@ -545,8 +568,8 @@ export const clientAgentSessionsApiPlugin: FastifyPluginAsync = async (app) => {
         return reply.code(202).send(serializeAgentRun(queued.run));
       }
 
-      const runtime = await describeSessionRuntime(ctx.tenantDbName, outcome.conversation);
-      return reply.code(200).send(serializeSession(outcome.conversation, runtime));
+      const [runtime, room] = await Promise.all([describeSessionRuntime(ctx.tenantDbName, outcome.conversation), roomOf(ctx, outcome.conversation)]);
+      return reply.code(200).send(serializeSession(outcome.conversation, runtime, room));
     } catch (error) {
       const classified = logAgentRouteError(logger, 'Client agent session update error', error);
       return reply.code(classified.status).send({ error: toClientErrorBody(classified.error) });

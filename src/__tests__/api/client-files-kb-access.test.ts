@@ -60,6 +60,7 @@ vi.mock('@/lib/quota/quotaGuard', () => ({
 }));
 vi.mock('@/lib/services/files', () => ({
   composeUploadKeyHint: vi.fn(() => ({})),
+  chooseRelativeFileKey: vi.fn((hint: string) => hint),
   createFileProvider: vi.fn(),
   deleteFile: vi.fn(),
   downloadFile: vi.fn(),
@@ -72,7 +73,7 @@ vi.mock('@/lib/services/files', () => ({
 }));
 
 import { getDatabase } from '@/lib/database';
-import { downloadFile, getFileRecord, listFiles } from '@/lib/services/files';
+import { composeUploadKeyHint, deleteFile, downloadFile, getFileBucket, getFileRecord, listFiles, uploadFile } from '@/lib/services/files';
 import { FileServiceError } from '@/lib/services/files/errors';
 import { clientFilesApiPlugin } from '@/server/api/plugins/client-files';
 import { createMockDb } from '../helpers/db.mock';
@@ -94,6 +95,7 @@ const plain = (name: string) => ({ id: `plain-${name}`, key: `reports/${name}.pd
 const hr = (name: string) => ({ id: `hr-${name}`, key: `knowledge-engine/hr/${name}.pdf`, name: `${name}.pdf`, size: 5, metadata: { ragModuleKey: 'hr' } });
 
 let app: Awaited<ReturnType<typeof createFastifyApiTestApp>>;
+let db: ReturnType<typeof createMockDb>;
 
 beforeEach(async () => {
   vi.clearAllMocks();
@@ -104,7 +106,8 @@ beforeEach(async () => {
     caller: { kind: 'token', tokenId: 'tok-1' },
     scope: scopes.get(input.ragModuleKey),
   }));
-  mockFn(getDatabase).mockResolvedValue(createMockDb({ switchToTenant: vi.fn() } as never));
+  db = createMockDb({ switchToTenant: vi.fn() } as never);
+  mockFn(getDatabase).mockResolvedValue(db);
   mockFn(getFileRecord).mockResolvedValue(hrRecord);
   mockFn(downloadFile).mockResolvedValue({ fileName: 'handbook.pdf', data: Buffer.from('%PDF-'), contentType: 'application/pdf', size: 5 });
   app = await createFastifyApiTestApp(clientFilesApiPlugin);
@@ -215,5 +218,77 @@ describe('a listing', () => {
     expect(json<{ files: unknown[] }>(res).files).toHaveLength(2);
     expect(listFiles).toHaveBeenCalledTimes(1);
     expect(hoisted.ragAccessForRequest).not.toHaveBeenCalled();
+  });
+});
+
+describe('deleting an object', () => {
+  const remove = (key: string) => app.inject({ method: 'DELETE', url: `${BASE}/${urlOf(key)}` });
+
+  it('is refused like a read: the object is not there for a client, and nothing is deleted', async () => {
+    const hidden = await remove(HR_KEY);
+    mockFn(getFileRecord).mockRejectedValue(new FileServiceError('file_not_found', 404, 'File record not found.'));
+    const missing = await remove(HR_KEY);
+
+    expect(hidden.statusCode).toBe(404);
+    expect(hidden.body).toBe(missing.body);
+    expect(deleteFile).not.toHaveBeenCalled();
+  });
+
+  it('judges by the stored record: the key alone names the module', async () => {
+    mockFn(getFileRecord).mockResolvedValue({ ...hrRecord, metadata: undefined });
+
+    expect((await remove(HR_KEY)).statusCode).toBe(404);
+    expect(deleteFile).not.toHaveBeenCalled();
+  });
+
+  it('deletes an object of a knowledge base without access control, and a file of no knowledge base', async () => {
+    mockFn(deleteFile).mockResolvedValue(true);
+    scopes.set('hr', NO_ACCESS_CONTROL);
+    expect((await remove(HR_KEY)).statusCode).toBe(200);
+
+    mockFn(getFileRecord).mockResolvedValue(plainRecord);
+    expect((await remove('reports/a.pdf')).statusCode).toBe(200);
+  });
+});
+
+describe('an upload to the key of an object', () => {
+  const upload = (keyHint: string) => {
+    mockFn(composeUploadKeyHint).mockReturnValue({ keyHint });
+    return app.inject({
+      method: 'POST',
+      url: BASE,
+      payload: { fileName: 'x.pdf', data: 'JVBERi0=', keyHint, metadata: { ragModuleKey: 'other' } },
+    });
+  };
+
+  beforeEach(() => {
+    mockFn(getFileBucket).mockResolvedValue({ status: 'active', providerKey: 'prov', key: 'docs' });
+    mockFn(uploadFile).mockResolvedValue({ record: plainRecord });
+    mockFn(db.listFileRecordsByKeys).mockResolvedValue([]);
+  });
+
+  it('is refused like a read when the stored object of that key belongs to a knowledge base with access control', async () => {
+    mockFn(db.listFileRecordsByKeys).mockResolvedValue([{ ...hrRecord, key: 'docs/handbook.pdf' }]);
+
+    const res = await upload('docs/handbook.pdf');
+
+    expect(res.statusCode).toBe(404);
+    expect(json(res)).toEqual({ error: 'File not found', code: 'file_not_found' });
+    expect(uploadFile).not.toHaveBeenCalled();
+  });
+
+  it('is refused when the key itself names the module', async () => {
+    expect((await upload(HR_KEY)).statusCode).toBe(404);
+    expect(uploadFile).not.toHaveBeenCalled();
+  });
+
+  it('goes through for a key of no knowledge base, whatever metadata the request carries', async () => {
+    expect((await upload('reports/a.pdf')).statusCode).toBe(201);
+    expect(hoisted.ragAccessForRequest).not.toHaveBeenCalled();
+  });
+
+  it('goes through for a module without access control', async () => {
+    scopes.set('hr', NO_ACCESS_CONTROL);
+    expect((await upload(HR_KEY)).statusCode).toBe(201);
   });
 });

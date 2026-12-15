@@ -8,6 +8,7 @@
  */
 
 import YAML from 'yaml';
+import { getConfig } from '@/lib/core/config';
 
 export interface ParsedAgentDocument {
     data: Record<string, unknown>;
@@ -23,8 +24,18 @@ export class AgentDocumentParseError extends Error {
     }
 }
 
-/** Largest document accepted — an agent definition is a few KB; this is a paste-bomb guard. */
-export const MAX_AGENT_DOCUMENT_BYTES = 512 * 1024;
+/**
+ * Largest document accepted (`AGENT_IMPORT_MAX_DOCUMENT_BYTES`, 2 MiB by default): a guard
+ * against a pasted or uploaded file too large to parse, not a measure of a real definition.
+ */
+export function maxAgentDocumentBytes(): number {
+    return getConfig().agent.import.maxDocumentBytes;
+}
+
+function formatLimit(bytes: number): string {
+    const mib = bytes / (1024 * 1024);
+    return Number.isInteger(mib) ? `${mib} MB` : `${Math.floor(bytes / 1024)} KB`;
+}
 
 const FRONT_MATTER = /^﻿?---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n([\s\S]*))?$/;
 
@@ -43,18 +54,40 @@ function parseOr(parse: (text: string) => unknown, text: string, failure: string
     }
 }
 
+/**
+ * YAML, tolerating one thing: a plain value that starts with `@` or a backtick (`displayName: @odata.count`), which
+ * Copilot Studio writes unquoted into its agent snapshots. Any other problem is still an error.
+ */
+/**
+ * `key: **bold** text` or `- **bold** text`: Copilot Studio writes Markdown unquoted, and a leading `*` starts an alias
+ * in YAML. `**…` (Markdown bold) or a `*` value with a space (an alias name has none) can only be text.
+ */
+const STAR_TEXT = /^([ \t]*(?:-[ \t]+[\w.@-]+:[ \t]+|-[ \t]+|[\w.@-]+:[ \t]+))(\*\*[^\r\n]*|\*[^\r\n]*?[ \t][^\r\n]*)$/gm;
+
+function parseYaml(text: string): unknown {
+    try {
+        return YAML.parse(text);
+    } catch (error) {
+        const fixed = text.replace(STAR_TEXT, (_, lead: string, value: string) => `${lead}'${value.replace(/'/g, "''")}'`);
+        const doc = YAML.parseDocument(fixed, { strict: false });
+        if ((fixed === text && doc.errors.length === 0) || doc.errors.some((e) => e.code !== 'BAD_SCALAR_START')) throw error;
+        return doc.toJS();
+    }
+}
+
 export function parseAgentDocument(text: string): ParsedAgentDocument {
     if (typeof text !== 'string' || !text.trim()) {
         throw new AgentDocumentParseError('The document is empty.');
     }
-    if (Buffer.byteLength(text, 'utf8') > MAX_AGENT_DOCUMENT_BYTES) {
-        throw new AgentDocumentParseError(`The document is larger than ${MAX_AGENT_DOCUMENT_BYTES / 1024} KB.`);
+    const maxBytes = maxAgentDocumentBytes();
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+        throw new AgentDocumentParseError(`The document is larger than ${formatLimit(maxBytes)}.`);
     }
     const trimmed = text.trim();
 
     const frontMatter = FRONT_MATTER.exec(trimmed);
     if (frontMatter) {
-        const data = parseOr((t) => YAML.parse(t), frontMatter[1], 'Front-matter is not valid YAML');
+        const data = parseOr(parseYaml, frontMatter[1], 'Front-matter is not valid YAML');
         const body = frontMatter[2]?.trim();
         return { data: asObject(data, 'front-matter'), ...(body ? { body } : {}), envelope: 'markdown' };
     }
@@ -63,5 +96,5 @@ export function parseAgentDocument(text: string): ParsedAgentDocument {
         return { data: asObject(parseOr(JSON.parse, trimmed, 'Not valid JSON'), 'JSON'), envelope: 'json' };
     }
 
-    return { data: asObject(parseOr((t) => YAML.parse(t), trimmed, 'Not valid YAML or JSON'), 'YAML'), envelope: 'yaml' };
+    return { data: asObject(parseOr(parseYaml, trimmed, 'Not valid YAML or JSON'), 'YAML'), envelope: 'yaml' };
 }

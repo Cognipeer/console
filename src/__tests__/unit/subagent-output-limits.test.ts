@@ -76,4 +76,22 @@ describe('buildAgentSubagents', () => {
     expect('overrides' in lastBuild()).toBe(false);
     expect('maxTotalOutputTokens' in lastBuild()).toBe(false);
   });
+
+  // Background sub-agents: the turn's dispatcher decides, per entry, whether its tasks start in the background.
+  it('gives each child the dispatch the turn has for it, and none where it has none', async () => {
+    const dispatchOfWriter = vi.fn(async () => ({ status: 'started' as const }));
+    const factory = vi.fn((sub: { name: string }) => (sub.name === 'writer' ? dispatchOfWriter : undefined));
+    const built = await buildAgentSubagents({
+      tenantId: 'tenant-1', tenantDbName: 'tenant_acme', projectId: 'p',
+      subagents: [entry('writer'), entry('checker')],
+      prompt: { parent: { config: {}, variables: {} } },
+      dispatch: factory,
+    } as never);
+    expect(factory).toHaveBeenCalledTimes(2);
+    expect(built.subagents.find((s) => s.name === 'writer')?.dispatch).toBe(dispatchOfWriter);
+    expect('dispatch' in built.subagents.find((s) => s.name === 'checker')!).toBe(false);
+    // without a dispatcher (the setting off) no child has one
+    const plain = await run([entry('writer')]);
+    expect('dispatch' in plain.subagents[0]).toBe(false);
+  });
 });

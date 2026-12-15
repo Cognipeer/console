@@ -14,6 +14,32 @@ import type { PiiSeverity } from './categories';
 
 export type { PiiAction, PiiEngine, PiiLanguage, IPiiCustomPattern };
 
+/**
+ * The engine a NEW policy or an ad-hoc API scan uses when the caller names none:
+ * the bundled `@cognipeer/pii` package. The routes pass it explicitly. A STORED
+ * policy with no `engine` is a different case and stays 'regex'
+ * (`STORED_PII_ENGINE_FALLBACK`): it was created before the field existed, by
+ * the regex engine, and its categories were picked from that engine's catalog.
+ */
+export const DEFAULT_PII_ENGINE: PiiEngine = 'cognipeer';
+
+/** What a stored policy without an `engine` field runs: see `DEFAULT_PII_ENGINE`. */
+export const STORED_PII_ENGINE_FALLBACK: PiiEngine = 'regex';
+
+/**
+ * What a stateless scan runs when its caller names no engine and has no policy:
+ * internal callers such as log redaction and the Flows PII node. They keep the
+ * regex engine, so their behaviour does not change with the default above.
+ */
+export const UNSPECIFIED_PII_ENGINE: PiiEngine = 'regex';
+
+/** Every engine an API body may name, the default first. */
+export const PII_ENGINES: readonly PiiEngine[] = ['cognipeer', 'regex'];
+
+export function isPiiEngine(value: unknown): value is PiiEngine {
+  return typeof value === 'string' && (PII_ENGINES as readonly string[]).includes(value);
+}
+
 /** A single occurrence of PII in scanned text. */
 export interface PiiFinding {
   /** Category id (built-in id or custom pattern's `categoryId`). */
@@ -107,6 +133,12 @@ export interface CategoryCatalogEntry {
   languages: PiiLanguage[];
   severity: 'low' | 'medium' | 'high';
   defaultEnabled: boolean;
+  /**
+   * False for categories only the dictionary / NER passes raise (person,
+   * organization, location): a pattern-only pass, such as dataset
+   * anonymization, cannot find them. Absent on the cognipeer engine's catalog.
+   */
+  patternBased?: boolean;
 }
 
 export interface CreatePiiPolicyInput {
@@ -114,7 +146,7 @@ export interface CreatePiiPolicyInput {
   description?: string;
   projectId?: string;
   defaultAction: PiiAction;
-  /** Absent = 'regex'. See `PiiEngine`'s own doc comment. */
+  /** Absent = `DEFAULT_PII_ENGINE` ('cognipeer'). See `PiiEngine`'s own doc comment. */
   engine?: PiiEngine;
   categories: Record<string, boolean>;
   customPatterns?: IPiiCustomPattern[];
@@ -139,9 +171,9 @@ export interface DetectInput {
   languages?: PiiLanguage[];
   /** Locale for finding labels/messages. Default: 'en'. */
   locale?: PiiLanguage;
-  /** Which detector runs this ad-hoc scan. Absent = 'regex' — the ad-hoc
-   *  routes have no stored policy to read it from, so a caller testing a
-   *  cognipeer-engine draft (not yet saved) must pass it explicitly. */
+  /** Which detector runs this ad-hoc scan. Absent = `UNSPECIFIED_PII_ENGINE`
+   *  ('regex', for internal callers); the ad-hoc API routes always pass one,
+   *  `DEFAULT_PII_ENGINE` when the request names none. */
   engine?: PiiEngine;
   /** Same shape as a stored policy's `detection`: lets the test panel try an
    *  unsaved threshold. */

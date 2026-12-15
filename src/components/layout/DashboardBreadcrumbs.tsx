@@ -47,6 +47,7 @@ const SEGMENT_KEYS: Record<string, string> = {
   mcp: 'mcp',
   servers: 'servers',
   providers: 'providers',
+  'oauth-apps': 'oauthApps',
   tokens: 'tokens',
   webhooks: 'webhooks',
   incidents: 'incidents',
@@ -63,6 +64,7 @@ const SEGMENT_KEYS: Record<string, string> = {
   tools: 'tools',
   browser: 'browser',
   license: 'license',
+  diagnostics: 'diagnostics',
   usage: 'usage',
   sso: 'sso',
   ldap: 'ldap',
@@ -106,22 +108,34 @@ function isMongoObjectId(value: string) {
  * `SEGMENT_KEYS` is keyed by bare segment string with no path context, so a
  * leaf folder that happens to share its name with an unrelated top-level
  * route silently gets that route's label instead. Currently only one such
- * collision exists: `/dashboard/gpu-fleet/models` (the GPU Fleet model
- * marketplace) vs `/dashboard/models` (Model Hub) both end in "models", so
- * without this override the marketplace page's breadcrumb (and tab title)
+ * collision exists: `/dashboard/device-center/models` (the Device Center's Models
+ * view) vs `/dashboard/models` (Model Hub) both end in "models", so
+ * without this override the fleet page's breadcrumb (and tab title)
  * incorrectly showed "Model Hub". Keyed by the full path relative to
  * `dashboard`, checked before the generic segment-name lookup.
  */
 const PATH_LABEL_OVERRIDES: Record<string, string> = {
-  'gpu-fleet/models': 'Model Marketplace',
+  'device-center/models': 'Models',
+  'device-center/hosts': 'Machines',
+  'device-models': 'Personal Devices',
+  'device-models/models': 'Device models',
+  'device-models/devices': 'Devices',
+  'device-models/settings': 'Settings',
   // Product names whose nav label differs from Title-Cased folder name.
-  'gpu-fleet': 'GPU Fleet',
+  'device-center': 'Device Center',
   'ai-app-gateway': 'AI App Gateway',
   'ocr-jobs': 'OCR Jobs',
   redteam: 'Red Team',
+  'redteam/probes/builtin': 'Built-in',
   websearch: 'Web Search',
-  'connectors/oauth-apps': 'OAuth Apps',
   'connectors/catalog': 'Catalog',
+  'governance/queue': 'Work queue',
+  'governance/inbox': 'Work queue',
+  'governance/findings': 'Work queue',
+  'governance/policies': 'Policies',
+  'governance/mcp': 'MCP',
+  'governance/people/matches': 'Possibly the same person',
+  'governance/activity/sessions': 'Sessions',
 };
 
 function pathOverrideLabel(
@@ -238,6 +252,17 @@ export default function DashboardBreadcrumbs() {
         if (resolved) return resolved;
         const override = pathOverrideLabel(segments, index);
         if (override) return override;
+        // One personal device's page: the id says nothing, the page's own title is the device name.
+        if (index === 3 && segments[1] === 'device-models' && segments[2] === 'devices') {
+          return 'Device';
+        }
+        // One agent in Governance: its id is an encoded source key; the page's own title is the agent name.
+        if (index === 3 && segments[1] === 'governance' && segments[2] === 'agents') return 'Agent';
+        // One person (an encoded key) and one session in Governance: the page's own title names them.
+        if (index === 3 && segments[1] === 'governance' && segments[2] === 'people') return 'Person';
+        // One MCP server in Governance: its name is in the page title.
+        if (index === 3 && segments[1] === 'governance' && segments[2] === 'mcp') return 'Server';
+        if (index === 4 && segments[1] === 'governance' && segments[2] === 'activity' && segments[3] === 'sessions') return 'Session';
         // A report (/dashboard/analytics/<key>) by its title, as on the page; a missing key resolves to its own path.
         if (index === 2 && segments[1] === 'analytics') {
           const key = `dashboards.${decodeURIComponent(segment)}.title`;
@@ -278,14 +303,14 @@ export default function DashboardBreadcrumbs() {
   // + MutationObserver is used (instead of a plain useEffect) because Next's
   // App Router can reset document.title on navigation without changing our
   // deps, so a dep-based effect wouldn't reliably re-fire to correct it.
-  const titleRef = useRef('Cognipeer Console');
+  const titleRef = useRef('Cognipeer');
 
   useLayoutEffect(() => {
     if (!segments.length || segments[0] !== 'dashboard') return;
     const pageLabels = crumbs.slice(1).map((crumb) => crumb.label);
     titleRef.current = pageLabels.length
-      ? `${[...pageLabels].reverse().join(' · ')} - Cognipeer Console`
-      : 'Cognipeer Console';
+      ? `${[...pageLabels].reverse().join(' · ')} - Cognipeer`
+      : 'Cognipeer';
     document.title = titleRef.current;
   }, [segments, crumbs]);
 

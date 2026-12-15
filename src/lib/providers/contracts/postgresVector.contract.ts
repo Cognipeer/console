@@ -19,7 +19,12 @@ import {
   resolveHybridOptions,
   type VectorHybridChannelHit,
 } from '../domains/vectorHybrid';
+import { assertVectorUrlAllowed, blockingVectorGuard, endpointText, type VectorEndpointOwner } from './vectorEndpoint';
 import { toPostgresCondition } from './vectorFilterTranslators';
+import { createGuardedSocket } from '@/lib/security/guardedSocket';
+import { assertConnectionStringAllowed, ProviderEndpointError } from '@/lib/services/providers/providerEndpointGuard';
+// Chunk text and metadata without NUL or a lone surrogate: `text` cannot store them and `::jsonb` refuses their escapes.
+import { postgresText, stringifyPostgresJson } from '@/lib/utils/postgresText';
 
 interface PostgresVectorCredentials {
   connectionString?: string;
@@ -86,10 +91,34 @@ function buildPoolConfig(credentials: PostgresVectorCredentials): Record<string,
   return config;
 }
 
+/**
+ * Vets the server the pool would connect to, when an organization typed it in. The pool's sockets check the address
+ * again when they connect (`acquirePool`), whatever the driver read it from.
+ */
+async function assertServerAllowed(credentials: PostgresVectorCredentials, owner: VectorEndpointOwner): Promise<void> {
+  if (!blockingVectorGuard(owner)) return;
+  const connectionString = endpointText(credentials?.connectionString);
+  if (connectionString) {
+    await assertConnectionStringAllowed('connectionString', connectionString, { tenantId: owner.tenantId });
+    return;
+  }
+  const host = endpointText(credentials?.host);
+  if (!host) return; // refused by createRuntime: a server is required
+  if (!PLAIN_HOST.test(host)) {
+    throw new ProviderEndpointError('host', 'must be a plain host name or address');
+  }
+  await assertVectorUrlAllowed('host', `https://${host.includes(':') ? `[${host}]` : host}`, owner);
+}
+
+/** What the driver connects to as it is: a host name or an address, not a directory (a local socket). */
+const PLAIN_HOST = /^[a-z0-9._:-]+$/i;
+
 const DEFAULT_MAX_CONNECTIONS = 10;
 const MAX_CONNECTIONS_LIMIT = 100;
 const CONNECTION_TIMEOUT_MS = 10_000;
 const SCHEMA_PATTERN = /^[a-z_][a-z0-9_]{0,62}$/;
+// The shared table is written into SQL as an identifier: a plain name, optionally schema-qualified.
+const SHARED_TABLE_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,62}(\.[A-Za-z_][A-Za-z0-9_]{0,62})?$/;
 const MAX_VECTOR_DIMENSION = 16000;
 const ID_CHUNK = 1000;
 const UPSERT_BATCH = 100;
@@ -168,17 +197,24 @@ export function resetPostgresVectorPoolsForTests(): void {
 /**
  * One pool per distinct connection config, shared by every runtime built from it and ended when the last of them
  * closes. The managed runtime pool keys runtimes per tenant, so without sharing N tenants would hold N pools.
+ *
+ * Where the network policy applies to `owner`, the pool's sockets check the address they connect to. Such a pool is
+ * also per organization: its sockets carry the private networks opened for that organization.
  */
 async function acquirePool(
   config: Record<string, unknown>,
   perIndex: boolean,
+  owner: VectorEndpointOwner,
   logger?: { warn?: (...args: any[]) => void },
 ): Promise<{ pool: PgPool; release: () => Promise<void> }> {
   const { Pool } = await import(/* webpackIgnore: true */ 'pg') as unknown as PgModule;
-  const key = createHash('sha256').update(stableStringify({ config, perIndex })).digest('hex');
+  const guard = blockingVectorGuard(owner);
+  const key = createHash('sha256')
+    .update(stableStringify({ config, perIndex, ...(guard ? { guardedFor: owner.tenantId ?? null } : {}) }))
+    .digest('hex');
   let entry = poolRegistry.get(key);
   if (!entry) {
-    const pool: PgPool = new Pool(config);
+    const pool: PgPool = new Pool(guard ? { ...config, stream: () => createGuardedSocket(guard.options) } : config);
     pool.on?.('error', (error: unknown) => {
       logger?.warn?.('PostgreSQL pool error (idle client)', { error: error instanceof Error ? error.message : error });
     });
@@ -449,8 +485,8 @@ function createTablePerIndexRuntime(opts: TablePerIndexOptions): VectorProviderR
             params.push(
               item.id,
               `[${item.values.join(',')}]`,
-              JSON.stringify(item.metadata ?? {}),
-              extractVectorText(item.metadata) ?? '',
+              stringifyPostgresJson(item.metadata ?? {}),
+              postgresText(extractVectorText(item.metadata) ?? ''),
             );
             return `($${base + 1}, $${base + 2}::${column.type}, $${base + 3}::jsonb, $${base + 4})`;
           });
@@ -728,7 +764,10 @@ export const PostgresVectorProviderContract: ProviderContract<
     'vector.filterOperators': FULL_FILTER_OPERATORS,
     'vector.supportsHybrid': true,
   },
-  async createRuntime({ credentials, settings, providerKey, logger }) {
+  async validateSettings({ credentials, tenantId }) {
+    await assertServerAllowed(credentials, { tenantId });
+  },
+  async createRuntime({ tenantId, operatorConnection, credentials, settings, providerKey, logger }) {
     const layout = settings?.indexLayout ?? 'shared-table';
     if (layout !== 'shared-table' && layout !== 'table-per-index') {
       throw new Error('PostgreSQL index layout must be "shared-table" or "table-per-index".');
@@ -736,6 +775,9 @@ export const PostgresVectorProviderContract: ProviderContract<
     const perIndex = layout === 'table-per-index';
     if (!perIndex && !settings?.tableName?.trim()) {
       throw new Error('PostgreSQL table name is required.');
+    }
+    if (!perIndex && !SHARED_TABLE_PATTERN.test(settings.tableName!.trim())) {
+      throw new Error('PostgreSQL table name must be a plain identifier, optionally schema-qualified.');
     }
     const schema = settings?.schema?.trim() || 'public';
     if (perIndex && !SCHEMA_PATTERN.test(schema)) {
@@ -760,7 +802,9 @@ export const PostgresVectorProviderContract: ProviderContract<
       max,
       ...(perIndex ? { connectionTimeoutMillis: CONNECTION_TIMEOUT_MS } : {}),
     };
-    const { pool, release } = await acquirePool(poolConfig, perIndex, logger);
+    const owner = { tenantId, operatorConnection };
+    await assertServerAllowed(credentials, owner);
+    const { pool, release } = await acquirePool(poolConfig, perIndex, owner, logger);
     const dimensions = Number(settings?.dimensions) > 0 ? Number(settings?.dimensions) : DEFAULT_DIMENSIONS;
 
     if (perIndex) {
@@ -873,7 +917,7 @@ export const PostgresVectorProviderContract: ProviderContract<
       },
 
       async upsertVectors(handle: VectorIndexHandle, items: VectorUpsertItem[]): Promise<void> {
-        const tbl = (handle.metadata?.tableName as string) || tableName;
+        const tbl = tableName;
         const hasContent = await ensureContentColumn(tbl);
 
         const sql = hasContent
@@ -888,8 +932,8 @@ export const PostgresVectorProviderContract: ProviderContract<
         await withClient(async (client) => {
           for (const item of items) {
             const vectorStr = `[${item.values.join(',')}]`;
-            const params: unknown[] = [item.id, vectorStr, JSON.stringify(item.metadata ?? {})];
-            if (hasContent) params.push(extractVectorText(item.metadata) ?? '');
+            const params: unknown[] = [item.id, vectorStr, stringifyPostgresJson(item.metadata ?? {})];
+            if (hasContent) params.push(postgresText(extractVectorText(item.metadata) ?? ''));
             await client.query(sql, params);
           }
         });
@@ -898,7 +942,7 @@ export const PostgresVectorProviderContract: ProviderContract<
       },
 
       async queryVectors(handle: VectorIndexHandle, query: VectorQueryInput): Promise<VectorQueryResult> {
-        const tbl = (handle.metadata?.tableName as string) || tableName;
+        const tbl = tableName;
         const op = pgMetricOp(handle.metric);
         const vectorStr = `[${query.vector.join(',')}]`;
 
@@ -975,7 +1019,7 @@ export const PostgresVectorProviderContract: ProviderContract<
 
       async deleteVectors(handle: VectorIndexHandle, ids: string[]): Promise<void> {
         if (ids.length === 0) return;
-        const tbl = (handle.metadata?.tableName as string) || tableName;
+        const tbl = tableName;
         const placeholders = ids.map((_, i) => `$${i + 1}`).join(', ');
 
         await withClient(async (client) => {
@@ -986,7 +1030,7 @@ export const PostgresVectorProviderContract: ProviderContract<
       },
 
       async existingVectorIds(handle: VectorIndexHandle, ids: string[]): Promise<string[]> {
-        const tbl = (handle.metadata?.tableName as string) || tableName;
+        const tbl = tableName;
         const found: string[] = [];
         await withClient(async (client) => {
           for (const part of chunk(ids, ID_CHUNK)) {
@@ -998,7 +1042,7 @@ export const PostgresVectorProviderContract: ProviderContract<
       },
 
       async existingVectors(handle: VectorIndexHandle, ids: string[]): Promise<Array<{ id: string; metadata?: Record<string, unknown> }>> {
-        const tbl = (handle.metadata?.tableName as string) || tableName;
+        const tbl = tableName;
         const found: Array<{ id: string; metadata?: Record<string, unknown> }> = [];
         await withClient(async (client) => {
           for (const part of chunk(ids, ID_CHUNK)) {
@@ -1012,7 +1056,7 @@ export const PostgresVectorProviderContract: ProviderContract<
       },
 
       async listVectors(handle: VectorIndexHandle, input?: VectorListInput): Promise<VectorListResult> {
-        const tbl = (handle.metadata?.tableName as string) || tableName;
+        const tbl = tableName;
         const limit = input?.limit ?? 100;
         const offset = input?.cursor ? parseInt(input.cursor, 10) : 0;
 

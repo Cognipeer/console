@@ -102,6 +102,7 @@ describe('GET /api/license', () => {
     expect(byId.get('rag')).toEqual({ service: 'rag', label: 'Knowledge Engine', enabled: false, source: 'license', via: 'vector' });
     expect(byId.get('models')).toEqual({ service: 'models', label: 'Model Hub', enabled: true });
     expect(byId.get('mcp-hub')).toMatchObject({ label: 'MCP Hub catalogs', enabled: true });
+    expect(byId.get('agent-rooms')).toMatchObject({ label: 'Session Rooms' });
     // The administration services cannot be switched off, so they are not listed.
     expect(byId.has('license')).toBe(false);
   });

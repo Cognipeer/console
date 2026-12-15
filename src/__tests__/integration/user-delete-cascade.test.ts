@@ -1,6 +1,6 @@
 /**
- * Deleting a person takes their API tokens, group memberships and project
- * memberships with it - through the real data layer of BOTH providers, so no
+ * Deleting a person takes their API tokens, group memberships, project memberships and own OAuth connections
+ * with it - through the real data layer of every provider, so no
  * orphan row is left behind to be counted as a member of a group or project.
  */
 import { beforeEach, expect, it, vi } from 'vitest';
@@ -58,6 +58,26 @@ describeForEachProvider('Deleting a person', (getDb) => {
       await db.upsertUserProject({ tenantId, userId: ids.leaver, projectId: ids['project-one'], role: 'member' });
       await db.upsertUserProject({ tenantId, userId: ids.leaver, projectId: ids['project-two'], role: 'project_admin' });
       await db.upsertUserProject({ tenantId, userId: ids.stayer, projectId: ids['project-one'], role: 'member' });
+      // Own OAuth connections: the leaver with two apps, the stayer with one, and the shared one of an app. The apps
+      // have no revocation endpoint, so nothing is revoked at an authorization server.
+      for (const name of ['a', 'b']) {
+        ids[`app-${name}`] = String((await db.createOAuthApp({
+          tenantId, key: `app-${name}`, name: `App ${name}`, provider: 'generic', registration: 'manual', status: 'active',
+          endpoints: { issuer: 'https://auth.example.test', authorization: 'https://auth.example.test/authorize', token: 'https://auth.example.test/token' },
+          grants: ['authorization_code'], clientId: `client-${name}`, clientAuth: 'none', pkce: true, allowedScopes: null,
+          allowedHosts: ['api.example.test'], usage: { consumers: ['mcp'], projects: 'all' },
+          clientFingerprint: `fp-${name}`, clientRevision: 'r1', revision: `v-${name}`, createdBy: 'admin',
+        }))!._id);
+      }
+      const connect = (app: string, ownerType: 'tenant' | 'user', ownerId: string) => db.putOAuthConnectionIfUnchanged({
+        tenantId, appId: ids[`app-${app}`], ownerType, ownerId, accountKey: 'default', clientRevision: 'r1',
+        status: 'active', grant: 'authorization_code', credential: `sealed-fake-${app}-${ownerId}`,
+        connectedAt: new Date(), connectedBy: ownerId, revision: `${app}-${ownerId}`,
+      }, null);
+      await connect('a', 'user', ids.leaver);
+      await connect('b', 'user', ids.leaver);
+      await connect('a', 'user', ids.stayer);
+      await connect('a', 'tenant', tenantId);
     });
     for (const [owner, label] of [['leaver', 'ci'], ['leaver', 'notebook'], ['stayer', 'batch']] as const) {
       await db.createApiToken({
@@ -87,6 +107,11 @@ describeForEachProvider('Deleting a person', (getDb) => {
     expect((await db.listApiTokens(ids.stayer)).map((token) => token.label)).toEqual(['batch']);
     expect((await inTenant(() => db.listGroupMembersByUser(ids.stayer))).map((m) => m.groupId)).toEqual([ids['group-alpha']]);
     expect((await inTenant(() => db.listUserProjectsByUser(ids.stayer))).map((m) => m.projectId)).toEqual([ids['project-one']]);
+
+    // Their own OAuth connections are gone; the stayer's and the shared one stay.
+    expect(await inTenant(() => db.listOAuthConnections({ ownerType: 'user', ownerId: ids.leaver }))).toEqual([]);
+    expect((await inTenant(() => db.listOAuthConnections({ ownerType: 'user', ownerId: ids.stayer }))).map((c) => c.appId)).toEqual([ids['app-a']]);
+    expect(await inTenant(() => db.findOAuthConnection(ids['app-a'], 'tenant', tenantId, 'default'))).not.toBeNull();
   });
 
   it('is harmless for a person with nothing attached, and when run twice', async () => {

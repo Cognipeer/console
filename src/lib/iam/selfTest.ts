@@ -248,8 +248,10 @@ export interface EngineHealth {
 
 /**
  * The engine's entry in the readiness report (`GET /api/health/ready` ->
- * `checks.authorization-engine`). That endpoint is public, so it carries the
- * status and a few facts about the process - no counters, no tenant data.
+ * `checks.authorization-engine`). The public answer of that endpoint keeps the
+ * status and latency only; the message and these facts reach the authorized
+ * diagnostics report. They hold a few facts about the process - no counters,
+ * no tenant data.
  */
 export function engineHealth(): EngineHealth {
   const probe = engineProbe();

@@ -8,7 +8,8 @@
  * already-safe ids pass through untouched.
  */
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, afterAll, beforeAll, beforeEach } from 'vitest';
+import { ONPREM, restoreDeployment, useDeployment } from '../helpers/providerNetworks';
 
 const mergeOrUploadDocuments = vi.fn().mockResolvedValue({ results: [] });
 const deleteDocuments = vi.fn().mockResolvedValue({ results: [] });
@@ -31,6 +32,10 @@ vi.mock('@azure/search-documents', () => ({
 
 import { AzureAiSearchVectorProviderContract } from '@/lib/providers/contracts/azureAiSearchVector.contract';
 import type { VectorProviderRuntime, VectorIndexHandle } from '@/lib/providers/domains/vector';
+
+// The service here is made up: no network policy, so it is not looked up (see vector-endpoint-policy.test.ts for it).
+beforeAll(() => useDeployment(ONPREM));
+afterAll(restoreDeployment);
 
 /**
  * Azure's ACTUAL rule, which is the charset PLUS "may not start with an

@@ -54,6 +54,7 @@ import { getDatabase } from '@/lib/database';
 import type { IAgentConversation } from '@/lib/database';
 import type { IAgentConversationMessage } from '@/lib/database/provider/types.domain';
 import { SQLiteProvider } from '@/lib/database/sqlite.provider';
+import { createConversationWithMessages, readConversation } from '../helpers/conversationMessages';
 import { executePlaygroundChatLocal } from '@/lib/services/agents/agentService';
 import {
   FeedbackError,
@@ -121,7 +122,7 @@ async function createAgent() {
 }
 
 async function conversationWith(messages: IAgentConversationMessage[], extra: Partial<IAgentConversation> = {}): Promise<string> {
-  const conversation = await db.createAgentConversation({
+  const conversation = await createConversationWithMessages(db, {
     tenantId, projectId: PROJECT_ID, agentKey: AGENT_KEY, title: 'New conversation', messages, createdBy: OWNER, ...extra,
   });
   return String(conversation._id);
@@ -183,7 +184,7 @@ describe('truncateSessionAfterMessage', () => {
 
     expect(result.kept.map((m) => m.content)).toEqual(['first question', 'first answer']);
     expect(result.removed.map((m) => m.content)).toEqual(['second question', 'second answer', 'third question', 'third answer']);
-    const stored = (await db.findAgentConversationById(id))!;
+    const stored = (await readConversation(db, id));
     expect(stored.messages.map((m) => m.content)).toEqual(['first question', 'first answer']);
     expect(await db.findAgentConversationState(id)).toBeNull(); // the next turn rebuilds from the transcript
     // The file the cut message carried was sent already: it must not ride along on the next message.
@@ -218,14 +219,14 @@ describe('truncateSessionAfterMessage', () => {
     const result = await truncateSessionAfterMessage({ ...scope(id), keepThrough: 5, actor });
     expect(result.removed).toEqual([]);
     expect((await db.listAgentSessionEvents(id)).filter((e) => e.type === 'session.truncated')).toEqual([]);
-    expect((await db.findAgentConversationById(id))!.messages).toHaveLength(6);
+    expect((await readConversation(db, id)).messages).toHaveLength(6);
   });
 
   it('-1 clears the transcript', async () => {
     await createAgent();
     const id = await conversationWith(THREE_TURNS());
     await truncateSessionAfterMessage({ ...scope(id), keepThrough: -1, actor });
-    expect((await db.findAgentConversationById(id))!.messages).toEqual([]);
+    expect((await readConversation(db, id)).messages).toEqual([]);
   });
 
   it('refuses a session that is another project\'s, another agent\'s, running, or an index it does not have', async () => {
@@ -247,7 +248,7 @@ describe('truncateSessionAfterMessage', () => {
 
     await db.updateAgentConversationRuntime(id, { runtimeStatus: 'running', runtimeTurnId: 'turn-1' });
     expect(await refused({ ...scope(id), keepThrough: 1, actor })).toMatchObject({ status: 409, code: 'conversation_busy' });
-    expect((await db.findAgentConversationById(id))!.messages).toHaveLength(6);
+    expect((await readConversation(db, id)).messages).toHaveLength(6);
   });
 
   it('cancels a request that was open on the messages it cut and shows it cancelled on the one it kept', async () => {
@@ -268,7 +269,7 @@ describe('truncateSessionAfterMessage', () => {
 
     expect(result.cancelledActions).toBe(1);
     expect((await db.findAgentPendingActionById(String(action._id)))?.status).toBe('cancelled');
-    const stored = (await db.findAgentConversationById(id))!;
+    const stored = (await readConversation(db, id));
     expect(stored.runtimeStatus).toBe('idle');
     expect(stored.pendingActionIds ?? []).toEqual([]);
     expect(stored.messages).toHaveLength(2);
@@ -344,7 +345,7 @@ describe('rerunSessionTurn', () => {
     const result = await run(id, { mode: 'regenerate', messageIndex: 1 });
 
     expect(result.content).toBe('a better answer');
-    const stored = (await db.findAgentConversationById(id))!;
+    const stored = (await readConversation(db, id));
     expect(stored.messages.map((m) => [m.role, m.content])).toEqual([['user', 'what is 2+2?'], ['assistant', 'a better answer']]);
     expect(stored.messages[1].previousVersions?.map((v) => v.content)).toEqual(['five']);
     // The model was shown the question once, not twice.
@@ -368,7 +369,7 @@ describe('rerunSessionTurn', () => {
     // The message carried a file; the edit drops it (this agent takes no files).
     await run(id, { mode: 'edit', messageIndex: 2, content: 'second question, reworded', fileIds: [] });
 
-    const stored = (await db.findAgentConversationById(id))!;
+    const stored = (await readConversation(db, id));
     expect(stored.messages.map((m) => m.content)).toEqual([
       'first question', 'first answer', 'second question, reworded', 'reply to the edit',
     ]);
@@ -385,7 +386,7 @@ describe('rerunSessionTurn', () => {
 
     await expect(run(id, { mode: 'regenerate', messageIndex: 5 })).rejects.toThrow('provider is down');
 
-    const stored = (await db.findAgentConversationById(id))!;
+    const stored = (await readConversation(db, id));
     expect(stored.messages.map((m) => m.content)).toEqual(THREE_TURNS().map((m) => m.content));
     expect((await db.listAgentMessageFeedbackByConversation(id))[0].removedAt ?? null).toBeNull();
   });
@@ -394,7 +395,7 @@ describe('rerunSessionTurn', () => {
     await createAgent();
     const id = await conversationWith(THREE_TURNS());
     await expect(run(id, { mode: 'regenerate', messageIndex: 3 })).rejects.toMatchObject({ code: 'not_latest_answer' });
-    expect((await db.findAgentConversationById(id))!.messages).toHaveLength(6);
+    expect((await readConversation(db, id)).messages).toHaveLength(6);
     expect((await db.listAgentSessionEvents(id)).some((e) => e.type === 'session.truncated')).toBe(false);
   });
 
@@ -413,7 +414,7 @@ describe('rerunSessionTurn', () => {
       },
     });
     expect(seen).toEqual([[]]);
-    const stored = (await db.findAgentConversationById(id))!;
+    const stored = (await readConversation(db, id));
     expect(stored.metadata?.sentFileIds).toEqual(['file-2']);
   });
 });
@@ -448,7 +449,7 @@ describe('recordMessageFeedback', () => {
     expect(result.feedback).toMatchObject({
       rating: 'down', reasons: ['inaccurate', 'too_long'], comment: 'the date is wrong', agentVersion: 4, portalId: 'portal-1', channel: 'portal',
     });
-    expect(result.messageId).toBe(messageIdOf(id, 1, (await db.findAgentConversationById(id))!.messages[1]));
+    expect(result.messageId).toBe(messageIdOf(id, 1, (await readConversation(db, id)).messages[1]));
 
     await vi.waitFor(() => expect(hoisted.publishWebhook).toHaveBeenCalled());
     const published = hoisted.publishWebhook.mock.calls[0][0];
@@ -644,7 +645,7 @@ describe('titles', () => {
       const id = await conversationWith([message('user', 'how do refunds work', 1), message('assistant', 'within 14 days', 2)], { title: 'how do refunds work' });
 
       expect(await name(id)).toBe('Refund policy');
-      const stored = (await db.findAgentConversationById(id))!;
+      const stored = (await readConversation(db, id));
       expect(stored.title).toBe('Refund policy');
       expect(stored.metadata?.titleSource).toBe('generated');
       // Once: a second call does nothing.
@@ -677,7 +678,7 @@ describe('titles', () => {
       });
       await new Promise((resolve) => setTimeout(resolve, 0));
       const result = await name(id);
-      const stored = (await db.findAgentConversationById(id))!;
+      const stored = (await readConversation(db, id));
       expect(stored.title === 'Renamed' ? result === null : stored.title === 'Generated').toBe(true);
     });
   });

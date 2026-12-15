@@ -64,8 +64,9 @@ const providers: Array<[string, () => Provider]> = [
 ];
 
 describe.each(providers)('tenant scope (%s)', (_label, make) => {
-  it('with DB_TENANT_SCOPE_MISMATCH=error refuses a switch to another tenant inside a scope', async () => {
-    use({ DB_TENANT_SCOPE_MISMATCH: 'error' });
+  it.each(['error', 'eror'])('with DB_TENANT_SCOPE_MISMATCH=%s refuses a switch to another tenant inside a scope', async (value) => {
+    // `eror` is not a value start-up accepts; code that reads the config without that check reads it as `error`.
+    use({ DB_TENANT_SCOPE_MISMATCH: value });
     const db = make();
     await expect(
       db.runWithTenant('tenant_scope_a', () => switchViaHelper(db, 'tenant_scope_b')),
@@ -116,7 +117,11 @@ describe('DB_TENANT_SCOPE_MISMATCH config', () => {
     expect(getConfig().database.tenantScopeMismatch).toBe('warn');
     use({ DB_TENANT_SCOPE_MISMATCH: 'error' });
     expect(getConfig().database.tenantScopeMismatch).toBe('error');
+  });
+
+  it('reads an unrecognised value as error, and reports it for start-up to refuse', () => {
     use({ DB_TENANT_SCOPE_MISMATCH: 'something-else' });
-    expect(getConfig().database.tenantScopeMismatch).toBe('warn');
+    expect(getConfig().database.tenantScopeMismatch).toBe('error');
+    expect(getConfig().settings.errors.map((e) => e.key)).toContain('DB_TENANT_SCOPE_MISMATCH');
   });
 });

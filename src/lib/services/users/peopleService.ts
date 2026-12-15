@@ -12,7 +12,11 @@ import { randomUUID } from 'node:crypto';
 import { createLogger } from '@/lib/core/logger';
 import { isPlanLimitError } from '@/lib/limits/errors';
 import { assertSeats, seatKindOfRole, type SeatKind } from '@/lib/limits/seats';
-import { runWithTenantScope, type IGroup, type IUser } from '@/lib/database';
+import { withPortalAdmission } from '@/lib/limits/admission';
+import { restoreAdmittedAccount, unchangedSinceRead } from '@/lib/limits/admittedAccounts';
+import type { PlanLimitSource } from '@/lib/limits/types';
+import { runWithTenantScope, type IGroup, type IUser, type UserWriteGuard } from '@/lib/database';
+import { normalizeServicePermissions } from '@/lib/security/rbac';
 import type { DatabaseProvider } from '@/lib/database';
 import { recordPeopleAudit, type PeopleAuditActor } from './peopleAudit';
 import {
@@ -59,6 +63,9 @@ export interface PersonPatch {
   name?: string;
   email?: string;
   role?: 'admin' | 'project_admin' | 'user' | 'portal_user';
+  /** A trimmed value sets the attribute; null clears it. */
+  department?: string | null;
+  costCenter?: string | null;
 }
 
 export interface PersonUpdateContext {
@@ -77,22 +84,19 @@ export async function updatePerson(
   context: PersonUpdateContext,
   before: IUser,
   patch: PersonPatch,
+  /** Write only while the account still is this (e.g. the role the change was decided from); null when it is not. */
+  guard?: UserWriteGuard,
 ): Promise<IUser | null> {
   const userId = String(before._id);
-  const data: Partial<IUser> = {};
-  if (patch.name !== undefined) data.name = patch.name;
-  if (patch.email !== undefined) data.email = patch.email;
-  if (patch.role !== undefined) data.role = patch.role;
-  // A portal user holds no service permission: whatever overrides the account carried as another role go.
-  if (patch.role === 'portal_user') data.servicePermissions = {};
+  const data = personWriteOf(patch);
   if (Object.keys(data).length === 0) return before;
 
-  const updated = await runWithTenantScope(context.tenantDbName, (db) => db.updateUser(userId, data));
+  const updated = await runWithTenantScope(context.tenantDbName, (db) => (guard ? db.updateUser(userId, data, guard) : db.updateUser(userId, data)));
   if (!updated) return null;
 
   if (patch.role !== undefined) await invalidateUserAuthState(context.tenantDbName, userId);
 
-  const changedFields = (['name', 'email'] as const).filter((field) => patch[field] !== undefined);
+  const changedFields = (['name', 'email', 'department', 'costCenter'] as const).filter((field) => patch[field] !== undefined);
   if (changedFields.length > 0) {
     recordPeopleAudit(context, context.actor, {
       event: 'user.profile.update',
@@ -110,6 +114,57 @@ export async function updatePerson(
     });
   }
   return updated;
+}
+
+/** What a write of `patch` sets on an account. */
+function personWriteOf(patch: PersonPatch): Partial<IUser> {
+  const data: Partial<IUser> = {};
+  if (patch.name !== undefined) data.name = patch.name;
+  if (patch.email !== undefined) data.email = patch.email;
+  if (patch.role !== undefined) data.role = patch.role;
+  // A present key with no value clears the attribute (the providers read it so; Mongo removes the field, never stores null).
+  if (patch.department !== undefined) data.department = patch.department ?? undefined;
+  if (patch.costCenter !== undefined) data.costCenter = patch.costCenter ?? undefined;
+  // A portal user holds no service permission: whatever overrides the account carried as another role go.
+  if (patch.role === 'portal_user') data.servicePermissions = {};
+  return data;
+}
+
+/** What a write of `patch` replaces on the account as it was read (`before`): every field it sets, as it was. */
+export function personStateBefore(before: IUser, patch: PersonPatch): Partial<IUser> & Pick<IUser, 'role'> {
+  const data = personWriteOf(patch);
+  const replaced: Partial<IUser> & Pick<IUser, 'role'> = { role: before.role };
+  if (data.name !== undefined) replaced.name = before.name;
+  if (data.email !== undefined) replaced.email = before.email;
+  if ('department' in data) replaced.department = before.department;
+  if ('costCenter' in data) replaced.costCenter = before.costCenter;
+  if (data.servicePermissions !== undefined) replaced.servicePermissions = normalizeServicePermissions(before.servicePermissions);
+  return replaced;
+}
+
+/**
+ * A role change that moves the account into the portal pool (hosted deployments): the seat check and the write are ONE admission
+ * (`withPortalAdmission`: the ceiling holds when two people are admitted at once). The write is made only while the account is
+ * still exactly as it was read (`before`), so a decision made after the read - a demotion, a change of its permissions - is never
+ * overwritten; null when it was not written (the account changed, or is gone). Over the ceiling once written (another admission
+ * got in while this one ran), everything the write replaced - the role, the service permissions it cleared, a name or an email
+ * changed with it - is written back, unless the account was written again since; the caller is told to try again.
+ */
+export async function updatePersonIntoPortalPool(
+  context: PersonUpdateContext,
+  before: IUser,
+  patch: PersonPatch,
+  source: PlanLimitSource,
+): Promise<IUser | null> {
+  const replaced = personStateBefore(before, patch);
+  return withPortalAdmission(context.tenantId, async (scope) => {
+    await assertSeats({ tenantId: context.tenantId, kind: 'portal', source });
+    const changed = await updatePerson(context, before, patch, unchangedSinceRead(before));
+    if (changed) {
+      scope.written(() => runWithTenantScope(context.tenantDbName, (db) => restoreAdmittedAccount(db, context.tenantDbName, changed, replaced)));
+    }
+    return changed;
+  });
 }
 
 // ── bulk ─────────────────────────────────────────────────────────────────

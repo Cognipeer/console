@@ -155,3 +155,29 @@ export const GUARDRAIL_MODES = ['enforce', 'monitor', 'disabled'] as const satis
 
 export const MODE_VOCABULARY: ReadonlyArray<{ value: GuardrailMode } & ModeCopy> =
   GUARDRAIL_MODES.map((value) => ({ value, ...MODE_COPY[value] }));
+
+// ── One decision per policy ─────────────────────────────────────────────────
+
+/** Words for the policy drawer's single "when it finds something" control. */
+export const DECISION_COPY = {
+  block: { label: 'Block', description: 'Stop the request and return the block message.' },
+  redact: { label: 'Rewrite the match', description: 'Replace what it found and let the rest through.' },
+  mask: { label: 'Mask', description: 'Hide the characters, keep the shape.' },
+  label: {
+    label: 'Replace with a label',
+    description: 'Replace each match with its category, such as [EMAIL].',
+  },
+  log: {
+    label: 'Log only',
+    description: 'Record it and let the request continue. The request waits for the check.',
+  },
+  log_no_wait: {
+    label: "Log, don't wait",
+    description: 'Runs beside the request and records what it finds. The request never waits.',
+  },
+  // warn / allow keep the descriptions of SAFETY_ACTION_OPTIONS (see policyDecision).
+} as const;
+
+export function decisionConflictNote(savedLabel: string, currentLabel: string): string {
+  return `Saved as ${savedLabel}, but it only logged. Saving will store ${currentLabel}.`;
+}

@@ -39,6 +39,7 @@ import { disconnectDatabase, getDatabase } from '@/lib/database';
 import type { IMcpServer } from '@/lib/database';
 import { consoleIdentityIssuer, getConsoleIdentityJwks, isConsoleIdentityRefusal, resetConsoleIdentityCachesForTests } from '@/lib/iam/consoleIdentity';
 import { createMcpServer, executeMcpTool, refreshMcpServerTools, updateMcpServer } from '@/lib/services/mcp';
+import { ALL_MCP_OPTIONS } from '../helpers/mcp-capabilities';
 import { executeMcpToolLocal } from '@/lib/services/mcp/mcpService';
 
 const TENANT_DB_NAME = 'mcp_console_identity_tenant';
@@ -228,7 +229,7 @@ describe('composite server', () => {
       sourceType: 'composite',
       upstreamAuth: { type: 'none' },
       compositeConfig: { members: [{ serverId: String(member._id) }] },
-    });
+    }, undefined, ALL_MCP_OPTIONS);
     fetchMock.mockClear();
     const toolName = composite.tools[0]!.name;
     await executeMcpToolLocal(composite, toolName, {}, undefined, { userId: PERSON_ID, source: 'mcp' });
@@ -245,7 +246,7 @@ describe('configuration', () => {
       sourceType: 'composite',
       upstreamAuth: { type: 'console_identity' },
       compositeConfig: { members: [{ serverId: 'x' }] },
-    })).rejects.toThrow('Console identity is available for remote MCP and OpenAPI servers only');
+    }, undefined, ALL_MCP_OPTIONS)).rejects.toThrow('Cognipeer identity is available for remote MCP and OpenAPI servers only');
 
     const plain = await createMcpServer(TENANT_DB_NAME, TENANT_ID, ADMIN_ID, PROJECT_ID, {
       name: 'Plain',

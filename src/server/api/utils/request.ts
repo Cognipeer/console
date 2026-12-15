@@ -67,8 +67,8 @@ export function readOptionalJsonObjectBody<T extends object = Record<string, unk
 }
 
 /**
- * Same as readJsonBody but never throws — returns `{}` on missing or malformed
- * payload. Use when the handler validates field-by-field and prefers to reply
+ * Same as readJsonBody but never throws — returns `{}` on a missing or malformed
+ * payload and on a literal `null`. Use when the handler validates field-by-field and prefers to reply
  * with a domain-specific 400 rather than letting JSON parse errors leak out.
  *
  * IMPORTANT: every Fastify plugin route in this app MUST use this (or
@@ -80,7 +80,7 @@ export function readOptionalJsonObjectBody<T extends object = Record<string, unk
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function safeReadJsonBody<T = Record<string, any>>(request: FastifyRequest): T {
   try {
-    return readJsonBody<T>(request);
+    return readJsonBody<T | null>(request) ?? ({} as T);
   } catch {
     return {} as T;
   }

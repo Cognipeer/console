@@ -28,6 +28,7 @@ import { createBrowserSession, getBrowserSessionByKey } from '@/lib/services/bro
 import { McpToolInputError } from '@/lib/services/mcp/errors';
 import { createMcpServer, executeMcpTool } from '@/lib/services/mcp/mcpService';
 import { chromiumAvailable } from '../helpers/browserAvailability';
+import { ALL_MCP_OPTIONS } from '../helpers/mcp-capabilities';
 
 const TENANT_DB_NAME = 'browser_mcp_tenant';
 const PROJECT_ID = 'proj-1';
@@ -74,7 +75,7 @@ beforeAll(async () => {
     sourceType: 'internal',
     upstreamAuth: { type: 'none' },
     internalConfig: { provider: 'browser', instanceKey: browser.key, config: {} },
-  });
+  }, undefined, ALL_MCP_OPTIONS); // serving a browser needs MCP admin: the setup creates it as an admin would
 }, 120_000);
 
 afterAll(async () => {

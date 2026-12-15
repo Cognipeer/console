@@ -12,6 +12,7 @@ import type {
   ConfigValueType,
 } from '../provider.interface';
 import type { Constructor, SqliteRow } from './types';
+import { clampSkip, sqlLimit, sqlLimitOffset } from '../provider/paging';
 import { SQLiteProviderBase, TABLES } from './base';
 
 export function ConfigMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: TBase) {
@@ -348,11 +349,16 @@ export function ConfigMixin<TBase extends Constructor<SQLiteProviderBase>>(Base:
 
     async listConfigAuditLogs(
       configKey: string,
-      options?: { limit?: number; skip?: number; from?: Date; to?: Date },
+      options?: { limit?: number; skip?: number; from?: Date; to?: Date; projectId?: string },
     ): Promise<IConfigAuditLog[]> {
       const db = this.getTenantDb();
       const conditions: string[] = ['configKey = @configKey'];
       const params: Record<string, unknown> = { configKey };
+
+      if (options?.projectId) {
+        conditions.push('projectId = @projectId');
+        params.projectId = options.projectId;
+      }
 
       if (options?.from) {
         conditions.push('createdAt >= @from');
@@ -363,9 +369,8 @@ export function ConfigMixin<TBase extends Constructor<SQLiteProviderBase>>(Base:
         params.to = options.to.toISOString();
       }
 
-      let sql = `SELECT * FROM ${TABLES.configAuditLogs} WHERE ${conditions.join(' AND ')} ORDER BY createdAt DESC`;
-      if (options?.limit) sql += ` LIMIT ${options.limit}`;
-      if (options?.skip) sql += ` OFFSET ${options.skip}`;
+      const sql = `SELECT * FROM ${TABLES.configAuditLogs} WHERE ${conditions.join(' AND ')} ORDER BY createdAt DESC`
+        + sqlLimitOffset(sqlLimit(options?.limit, 0), clampSkip(options?.skip));
 
       const rows = db.prepare(sql).all(params) as SqliteRow[];
       return rows.map((r) => this.mapConfigAuditLogRow(r));

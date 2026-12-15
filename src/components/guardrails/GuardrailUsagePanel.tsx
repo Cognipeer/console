@@ -27,7 +27,7 @@
  *
  * ── WHAT THIS COMPONENT MAY NOT IMPORT ────────────────────────────────────
  * `hooks/contract` only — the leaf of the hook plane (types plus pure
- * constants). `hooks/legacy`, `hooks/engine` and `sdkAdapter` all reach the
+ * constants). `hooks/engine` and `sdkAdapter` both reach the
  * `@/lib/database` barrel, which constructs providers and registers shutdown
  * handlers the moment it loads. So every wire fact below is either IMPORTED
  * from the contract (hook ids, subject kinds, header names, status codes,
@@ -105,15 +105,6 @@ const HOOK_LABEL: Readonly<Record<HookId, string>> = {
   'tool.post': 'After a tool',
 };
 
-/**
- * What a guardrail written before the hook plane covers. Mirrors
- * `liftLegacyHooks()`: a legacy row was bindable to the two direction slots and
- * nothing else, so those are the hooks it declares once lifted. Rendering such
- * a guardrail as covering NOTHING would show an empty screen for the guardrails
- * most consumers are actually bound to.
- */
-const LEGACY_DECLARED_HOOKS: readonly HookId[] = ['input.pre', 'output.pre'];
-
 /** The consumers a guardrail can be bound to from the dashboard. */
 export type UsageSurface = 'model' | 'agent' | 'mcp';
 
@@ -178,22 +169,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * A record whose `hooks` were DERIVED from the legacy columns rather than
- * authored. Same fail-safe as `ensureHooks`: a config with no usable `policies`
- * array is treated as absent rather than trusted.
- */
-export function isLegacyConfig(hooks: GuardrailHooksConfig | undefined): boolean {
-  return !hooks || !Array.isArray(hooks.policies);
-}
-
-/**
  * Hooks this guardrail will ACTUALLY do something on: the hook needs an enabled
  * binding AND an enabled policy naming it. Either half missing is the
  * "configured and never runs" state, and listing it here would tell an operator
  * they are protected on a hook nothing fires on.
  */
 export function declaredHooks(hooks: GuardrailHooksConfig | undefined): HookId[] {
-  if (isLegacyConfig(hooks) || !hooks) return [...LEGACY_DECLARED_HOOKS];
+  if (!hooks || !Array.isArray(hooks.policies)) return [];
   const policies = hooks.policies;
   return HOOK_IDS.filter(
     (hook) =>
@@ -445,7 +427,7 @@ export function parseSdkCapabilities(payload: unknown): SdkCapabilitiesView | nu
  */
 export function sdkSnippet(input: { guardrailKey: string; plane: SdkPlaneView }): string {
   const preamble =
-    '// Runs where the console runs: a self-hosted deployment, an in-process job,\n'
+    '// Runs where Cognipeer runs: a self-hosted deployment, an in-process job,\n'
     + '// a route in this repo. The compile step needs the authenticated scope.\n'
     + "import { createSmartAgent } from '@cognipeer/agent-sdk';";
   const scope =
@@ -568,9 +550,7 @@ export interface GuardrailUsagePanelProps {
   guardrailName: string;
   /**
    * The guardrail's hook config as stored. `undefined` — or any config without
-   * a usable `policies` array — is a LEGACY row: the panel then reports the two
-   * hooks a legacy record lifts onto, and says so, rather than rendering a
-   * guardrail that covers nothing.
+   * a usable `policies` array — declares no hooks.
    */
   hooks: GuardrailHooksConfig | undefined;
   /**
@@ -660,7 +640,6 @@ export default function GuardrailUsagePanel({
   }, [guardrailKey]);
 
   const declared = useMemo(() => declaredHooks(hooks), [hooks]);
-  const legacy = isLegacyConfig(hooks);
   const visibility = useMemo(() => resolveVisibility(hooks), [hooks]);
   const streaming = streamingEnforced(hooks);
   const declaresToolHook = declared.some((hook) => hook === 'tool.pre' || hook === 'tool.post');
@@ -738,24 +717,6 @@ export default function GuardrailUsagePanel({
           the token is what selects the tenant, so no request body ever names one.
         </Text>
       </Paper>
-
-      {legacy ? (
-        <Alert
-          color="yellow"
-          variant="light"
-          icon={<IconInfoCircle size={16} />}
-          title="This guardrail predates the hook plane"
-        >
-          <Text size="xs">
-            It has no authored hook config, so it is lifted on every read onto{' '}
-            <Code fz="xs">input.pre</Code> and <Code fz="xs">output.pre</Code>, and its policies
-            carry <Code fz="xs">legacy:</Code> ids. Everything on this screen works against it —
-            the endpoints, the gateway binding and the compiled policy all lift it the same way —
-            but the hook list above is derived, not authored, and a later fix to that derivation
-            reaches this guardrail without an edit.
-          </Text>
-        </Alert>
-      ) : null}
 
       <Tabs defaultValue="gateway" variant="pills" radius="md" keepMounted={false}>
         <Tabs.List mb="md">
@@ -1028,7 +989,7 @@ export default function GuardrailUsagePanel({
 
             <Snippet
               title="stream_delta — output.stream.delta"
-              description="Send the full accumulated buffer, not just the new delta: spans come back absolute into it. Holding bytes back is the caller's job here — the console only adjudicates the window."
+              description="Send the full accumulated buffer, not just the new delta: spans come back absolute into it. Holding bytes back is the caller's job here — Cognipeer only adjudicates the window."
               code={hookCurl({ baseUrl: origin, hook: 'output.stream.delta', guardrailKey })}
             />
 
@@ -1271,7 +1232,7 @@ export default function GuardrailUsagePanel({
           <Stack gap="md">
             <SectionCard
               title="Compile the policy into an agent-SDK plugin"
-              description="One console guardrail becomes one PLUGIN the agent runs itself, instead of your code calling an endpoint at each turn. The plugin plane is the target: it reaches tool calls, it can rewrite what a redact verdict found, and it rides into sub-agents."
+              description="One Cognipeer guardrail becomes one PLUGIN the agent runs itself, instead of your code calling an endpoint at each turn. The plugin plane is the target: it reaches tool calls, it can rewrite what a redact verdict found, and it rides into sub-agents."
             >
               <Group gap="xs" wrap="wrap" mb="sm">
                 <Badge
@@ -1337,7 +1298,7 @@ export default function GuardrailUsagePanel({
                     <>
                       One <Code fz="xs">ConversationGuardrail</Code> with rules on the conversation
                       phases this build declares. There is no tool-level phase on that plane, so
-                      tool policy is enforced where the console constructs the tool instead.
+                      tool policy is enforced where Cognipeer constructs the tool instead.
                     </>
                   )}
                 </List.Item>
@@ -1361,8 +1322,8 @@ export default function GuardrailUsagePanel({
                   webhook credentials.
                 </List.Item>
                 <List.Item>
-                  Both compile to a <b>console module</b>, not a published client. An agent running{' '}
-                  <b>outside</b> the console evaluates nothing locally: it calls the Hook endpoint
+                  Both compile to a <b>Cognipeer module</b>, not a published client. An agent running{' '}
+                  <b>outside</b> Cognipeer evaluates nothing locally: it calls the Hook endpoint
                   for every hook, which is what that endpoint is for.
                 </List.Item>
               </List>
@@ -1441,7 +1402,7 @@ export default function GuardrailUsagePanel({
               {sdk && !sdk.probed ? (
                 <Alert color="gray" variant="light" mt="sm" icon={<IconInfoCircle size={16} />}>
                   <Text size="xs">
-                    The console has not finished asking the installed SDK which plane it is on, so
+                    Cognipeer has not finished asking the installed SDK which plane it is on, so
                     the rows above report only what BOTH planes can serve. Nothing here is a claim
                     that a hook is impossible — reload in a moment for the probed table.
                   </Text>
@@ -1451,7 +1412,7 @@ export default function GuardrailUsagePanel({
               {sdk?.unmappedPhases?.length ? (
                 <Alert color="blue" variant="light" mt="sm" icon={<IconInfoCircle size={16} />}>
                   <Text size="xs">
-                    The installed SDK declares phases the console does not map yet:{' '}
+                    The installed SDK declares phases Cognipeer does not map yet:{' '}
                     {sdk.unmappedPhases.join(', ')}. A new SDK surface shows up here as a
                     diagnostic rather than silently doing nothing.
                   </Text>
@@ -1463,7 +1424,7 @@ export default function GuardrailUsagePanel({
                   <Text size="xs">
                     The installed build reports these plugin slots and features as not implemented:{' '}
                     <Code fz="xs">{sdk.unimplemented.join(', ')}</Code>. Nothing on this screen
-                    depends on them — they are listed so a capability the console might reach for
+                    depends on them — they are listed so a capability Cognipeer might reach for
                     next shows up before someone builds against it.
                   </Text>
                 </Alert>
@@ -1509,7 +1470,7 @@ export default function GuardrailUsagePanel({
               </Text>
               {!sdk ? (
                 <Text size="xs" c="dimmed" mt={6}>
-                  Static note: this screen normally reads the console adapter&apos;s table from the
+                  Static note: this screen normally reads the Cognipeer adapter&apos;s table from the
                   compiled policy — and that read did not succeed here.
                 </Text>
               ) : null}
@@ -1577,7 +1538,7 @@ export default function GuardrailUsagePanel({
                 </List.Item>
               </List>
               <Text size="xs" c="dimmed" mt="sm">
-                It is a console setting with no client-API route: the binding lives on the server
+                It is a Cognipeer setting with no client-API route: the binding lives on the server
                 record, so a server is never guarded by something its own config does not name.
               </Text>
             </SectionCard>
@@ -1638,7 +1599,7 @@ export default function GuardrailUsagePanel({
             moment it changes; editing this guardrail changes it.
           </List.Item>
           <List.Item>
-            The console re-resolves the record on its own short cache, so an edit here reaches live
+            Cognipeer re-resolves the record on its own short cache, so an edit here reaches live
             traffic within about a minute — including a change made while a run is in flight.
           </List.Item>
           <List.Item>

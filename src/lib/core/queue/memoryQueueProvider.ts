@@ -15,10 +15,14 @@ import type {
   JobHandler,
   JobOptions,
   JobWorker,
+  QueueDiagnostics,
   QueueProvider,
   QueuePayload,
 } from './queueProvider.interface';
 import { isNonRetryableJobError } from './queueProvider.interface';
+
+/** How many permanent failures per queue `describe()` keeps (name, time, attempts, reason; never the payload). */
+const FAILURE_SAMPLE = 20;
 
 const log = createLogger('queue.memory');
 
@@ -52,6 +56,11 @@ export class MemoryQueueProvider implements QueueProvider {
   private readonly defaults: { attempts: number; backoffMs: number };
   private sweepTimer: NodeJS.Timeout | null = null;
   private readonly schedules = new Map<string, NodeJS.Timeout>();
+  /** Permanent failures per queue since start: a count and the newest few, for `describe()`. */
+  private readonly failures = new Map<string, {
+    total: number;
+    recent: Array<{ jobName: string; failedAt: string; attemptsMade: number; reason: string }>;
+  }>();
   private shuttingDown = false;
 
   constructor(defaults: { attempts: number; backoffMs: number }) {
@@ -61,6 +70,10 @@ export class MemoryQueueProvider implements QueueProvider {
   async init(): Promise<void> {
     this.sweepTimer = setInterval(() => this.drain(), 25);
     this.sweepTimer.unref();
+  }
+
+  async pauseConsumers(): Promise<void> {
+    for (const slot of this.consumers.values()) slot.paused = true;
   }
 
   async destroy(): Promise<void> {
@@ -79,6 +92,7 @@ export class MemoryQueueProvider implements QueueProvider {
     this.queues.clear();
     this.consumers.clear();
     this.dedup.clear();
+    this.failures.clear();
   }
 
   async publish<T extends QueuePayload>(
@@ -138,6 +152,30 @@ export class MemoryQueueProvider implements QueueProvider {
 
   hasLocalConsumer(queueName: string): boolean {
     return this.consumers.has(queueName);
+  }
+
+  async describe(options: { failedSample?: number } = {}): Promise<QueueDiagnostics> {
+    const sample = Math.max(0, Math.min(options.failedSample ?? 5, 20));
+    const names = new Set([...this.queues.keys(), ...this.consumers.keys(), ...this.failures.keys()]);
+    return {
+      provider: 'memory',
+      queues: [...names].sort().map((name) => {
+        const list = this.queues.get(name) ?? [];
+        const now = Date.now();
+        const failures = this.failures.get(name);
+        return {
+          name,
+          localConsumer: this.consumers.has(name),
+          counts: {
+            waiting: list.filter((job) => job.availableAt <= now).length,
+            delayed: list.filter((job) => job.availableAt > now).length,
+            active: this.consumers.get(name)?.active ?? 0,
+            failed: failures?.total ?? 0,
+          },
+          recentFailures: (failures?.recent ?? []).slice(0, sample),
+        };
+      }),
+    };
   }
 
   async schedule<T extends QueuePayload>(
@@ -208,13 +246,28 @@ export class MemoryQueueProvider implements QueueProvider {
     }
   }
 
+  private recordFailure(job: Job, error: Error): void {
+    const entry = this.failures.get(job.queueName) ?? { total: 0, recent: [] };
+    entry.total += 1;
+    entry.recent.unshift({
+      jobName: job.jobName,
+      failedAt: new Date().toISOString(),
+      attemptsMade: job.attemptsMade,
+      reason: error.message.slice(0, 500),
+    });
+    if (entry.recent.length > FAILURE_SAMPLE) entry.recent.length = FAILURE_SAMPLE;
+    this.failures.set(job.queueName, entry);
+  }
+
   private async runJob(slot: ConsumerSlot, job: Job): Promise<void> {
     job.attemptsMade += 1;
     const ctx: JobContext = {
       id: job.id,
       name: job.jobName,
       data: job.payload,
-      attemptsMade: job.attemptsMade,
+      // The counter above already includes this run; handlers get the BullMQ meaning (finished attempts).
+      attemptsMade: job.attemptsMade - 1,
+      attempts: job.attempts,
     };
 
     try {
@@ -234,6 +287,7 @@ export class MemoryQueueProvider implements QueueProvider {
           attempts: job.attemptsMade,
           error: err.message,
         });
+        this.recordFailure(job, err);
         job.reject?.(err);
         if (job.dedupKey) this.dedup.delete(job.dedupKey);
       }

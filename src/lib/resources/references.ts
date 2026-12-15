@@ -222,6 +222,12 @@ kind('rag.vectorIndex', 'rag-module', 'vector-index', 'strict-project', 'error',
 // is a strict project lookup (no tenant-wide fallback), in the CALLER's project.
 kind('rag.reranker', 'rag-module', 'reranker', 'strict-project', 'warning', { inactiveBreaks: true, callerScoped: true });
 kind('rag.fileBucket', 'rag-module', 'file-bucket', 'strict-project', 'warning', { callerScoped: true });
+// PII / guardrail screening (`safety.<stage>.piiPolicyKey|guardrailKey`, services/rag/ragSafety.ts), looked up in the
+// module's project (a tenant-wide module: the caller's). A missing policy fails the ingest or query; a disabled one is
+// skipped and the text passes unscreened, i.e. the safety control is silently lost. The PII policy is a strict project
+// lookup (scanWithPolicy), the guardrail falls back to the tenant-wide row (resolveGuardrail).
+kind('rag.piiPolicy', 'rag-module', 'pii-policy', 'strict-project', 'error', { inactiveBreaks: true, callerScoped: true });
+kind('rag.guardrail', 'rag-module', 'guardrail', 'project-then-tenant', 'error', { inactiveBreaks: true, callerScoped: true });
 kind('memory.embeddingModel', 'memory-store', 'model', 'strict-project', 'error');
 kind('memory.vectorIndex', 'memory-store', 'vector-index', 'strict-project', 'error');
 kind('reranker.model', 'reranker', 'model', 'strict-project', 'warning', { callerScoped: true });

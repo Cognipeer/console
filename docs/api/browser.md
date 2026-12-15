@@ -28,6 +28,8 @@ POST /api/client/v1/browser/browsers
 }
 ```
 
+Passwords in a session configuration (`proxy.password`, `httpCredentials.password`) and every value of `extraHTTPHeaders` are stored encrypted. Reads return the placeholder `••••••` in their place (header names stay visible). When you update a profile or flow, send the placeholder back to keep the stored value, or an empty value to clear it. When `proxy.server` changes, the proxy password has to be sent again (`400` otherwise). This applies to a profile's `defaultSessionConfig`, a flow's `sessionConfig` and the `config` of a session.
+
 ### List / Get / Update / Delete Browser
 
 - `GET /api/client/v1/browser/browsers`

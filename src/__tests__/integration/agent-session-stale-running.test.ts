@@ -35,7 +35,7 @@ let tenantId: string;
 
 async function newConversation(runtime?: Partial<Pick<IAgentConversation, 'runtimeStatus' | 'stopReason'>>) {
   const conversation = await db.createAgentConversation({
-    tenantId, projectId: PROJECT_ID, agentKey: AGENT_KEY, title: 'chat', messages: [], createdBy: 'user-1',
+    tenantId, projectId: PROJECT_ID, agentKey: AGENT_KEY, title: 'chat', createdBy: 'user-1',
   });
   if (runtime) await db.updateAgentConversationRuntime(String(conversation._id), runtime);
   return String(conversation._id);

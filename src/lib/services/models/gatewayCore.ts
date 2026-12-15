@@ -26,7 +26,7 @@ import crypto from 'crypto';
 import { mergeRoutingCaller } from './routingCallerContext';
 import type { ChatCompletionChunk, ChatCompletionResponse, ProviderResponseFields, UnifiedMessage } from '@cognipeer/agent-sdk';
 import { AGENT_REASONING_OVERRIDE, shouldReturnReasoning, withReasoningVisibility } from '@/lib/services/models/reasoning';
-import { resolveUpstreamApi, supportsUpstreamApiChoice } from '@/lib/services/models/upstreamApi';
+import { explicitUpstreamApi, supportsUpstreamApiChoice, type UpstreamApi } from '@/lib/services/models/upstreamApi';
 import { createLogger } from '@/lib/core/logger';
 import { withResilience } from '@/lib/core/resilience';
 import { isContentFilterError } from './contentFilter';
@@ -35,7 +35,7 @@ import type { IModel } from '@/lib/database';
 import { sourceForActor, type UsageAttribution } from '@/lib/services/usage/usageEvents';
 import { createInlineReasoningSplitter, splitInlineReasoning } from '@/lib/shared/inlineReasoning';
 import { repairJsonContent } from '@/lib/shared/jsonExtraction';
-import { InvalidRequestError, UpstreamRequestError } from '@/lib/providers/contracts/upstreamError';
+import { InvalidRequestError, ModelNotFoundError, UpstreamRequestError } from '@/lib/providers/contracts/upstreamError';
 import { isPlanLimitError } from '@/lib/limits/errors';
 import { OPENAI_SCHEMA_DRIVERS, hasUnreplayableToolTurn, normalizeNativeReasoning } from '@/lib/providers/contracts/nativeClients';
 import type { NativeChatClient, NativeChatRequest } from '@/lib/providers/domains/model';
@@ -45,6 +45,8 @@ import type { StreamGateEmission } from '@/lib/services/guardrail/hooks/streamGa
 import { evaluateGuardrail } from '@/lib/services/guardrail';
 import { resolveBindings } from '@/lib/services/guardrail/hooks/binding';
 import { getModelByKey } from './modelService';
+import { DEVICE_MODEL_DRIVER, deviceCallResilience, getDeviceModelRouter } from '@/enterprise/device-models';
+import { DeviceModelUnavailableError } from './deviceModelErrors';
 import { buildModelRuntime } from './runtimeService';
 import {
   getManagedCreditsHost,
@@ -105,8 +107,16 @@ import {
   toGateFrame,
   wireFinishReason,
 } from './gatewayStream';
-import { estimateInputTokens, estimateTokensFromText, floorOutputAtEstimate, toGatewayUsage, toWireUsage } from './gatewayUsage';
+import {
+  estimateInputTokens,
+  estimateTokensFromText,
+  floorOutputAtEstimate,
+  toGatewayUsage,
+  toWireUsage,
+  withEstimatedCounts,
+} from './gatewayUsage';
 import type {
+  GatewayCallContext,
   GatewayChatRequest,
   ContentPart,
   GuardrailAnnotation,
@@ -490,6 +500,8 @@ interface CallState {
   hardCap?: boolean;
   /** The call runs on a managed provider (set before the credit reservation): upstream error text is the operator's, not the tenant's. */
   managedCall?: boolean;
+  /** The call's usage row and credit settlement are written already (`bookCancelledPrompt`): its failure writes no second row. */
+  usageBooked?: boolean;
 }
 
 /** The caller's tags ride along on every usage row's request. */
@@ -512,6 +524,7 @@ function usageRow(state: CallState, label: string, payload: Parameters<typeof lo
       providerRequest: loggedRequest(state, payload.providerRequest),
       ...state.routedByLog,
       ...(state.attribution ? { attribution: state.attribution } : {}),
+      ...(state.context.served ? { served: state.context.served } : {}),
       ...(callerAgentKey(state) ? { agentKey: callerAgentKey(state) } : {}),
       ...(state.context.callerContext?.channel ? { channel: state.context.callerContext.channel } : {}),
       // A snapshot: the run fills its attribution in as it goes, and the row says what was known when the call settled.
@@ -550,8 +563,33 @@ function managedUsageOf(usage: TokenUsage, estimated?: boolean): ManagedUsage {
     inputTokens: usage.inputTokens ?? 0,
     outputTokens: usage.outputTokens ?? 0,
     ...(usage.cachedInputTokens ? { cachedInputTokens: usage.cachedInputTokens } : {}),
+    ...(usage.cachedWriteTokens ? { cachedWriteTokens: usage.cachedWriteTokens } : {}),
+    ...(usage.reasoningTokens ? { reasoningTokens: usage.reasoningTokens } : {}),
     ...(estimated ? { estimated: true } : {}),
   };
+}
+
+/**
+ * The messages with every prompt-cache mark kept at the provider's default lifetime (5 minutes), when a managed call's
+ * lease asks for it (`promptCacheTtl: '5m'`). The marks stay where the client put them; only their `ttl` goes. Returns
+ * the same array when no mark has one.
+ */
+function withDefaultCacheTtl(messages: UnifiedMessage[]): UnifiedMessage[] {
+  let changed = false;
+  const out = messages.map((message) => {
+    if (typeof message.content === 'string') return message;
+    let touched = false;
+    const content = message.content.map((part) => {
+      const mark = part.type === 'text' ? (part as { cacheControl?: { type: 'ephemeral'; ttl?: string } }).cacheControl : undefined;
+      if (!mark || mark.ttl === undefined) return part;
+      touched = true;
+      return { ...part, cacheControl: { type: mark.type } } as ContentPart;
+    });
+    if (!touched) return message;
+    changed = true;
+    return { ...message, content };
+  });
+  return changed ? out : messages;
 }
 
 /** The lease's price for `usage`; null when it has none (no rate known, or no quote). Never throws. */
@@ -574,12 +612,33 @@ function settleLease(state: CallState, booked: ManagedUsage): void {
 }
 
 /** Returns a managed provider's credit hold (the attempt failed, or the call produced nothing billable). Idempotent. */
-function releaseLease(state: CallState, reason: 'error' | 'cancelled' | 'no_usage'): void {
+function releaseLease(state: CallState, reason: 'error' | 'cancelled'): void {
   const lease = state.creditLease;
   if (!lease) return;
   state.creditLease = undefined;
   state.hardCap = undefined;
   fireAndForget('managed-credit-release', () => lease.release(reason));
+}
+
+/**
+ * A managed stream its caller left before the first token, once the request had reached the upstream: the upstream has
+ * read the prompt and bills it, so the hold is settled at the gateway's estimate of the prompt (no output, flagged
+ * estimated; the host charges at least the call minimum), never released as free. Writes the call's cancelled row.
+ * False (nothing booked) when the attempt holds no credits.
+ */
+function bookCancelledPrompt(state: CallState): boolean {
+  if (!state.creditLease) return false;
+  const inputTokens = estimateInputTokens(state.wire.messages, state.wire.tools);
+  state.usageBooked = true;
+  settleUsage(state, 'log-stream-cancelled', { inputTokens, outputTokens: 0, totalTokens: inputTokens }, {
+    requestId: state.requestId,
+    route: state.route,
+    status: 'cancelled',
+    providerRequest: sanitizeForLogging({ model: state.modelKey, messages: state.loggedMessages, stream: true }),
+    providerResponse: sanitizeForLogging({ cancelled: 'client_disconnected', usage_estimated: true }),
+    latencyMs: Date.now() - state.start,
+  }, true);
+  return true;
 }
 
 /** Upstream answers about the operator's own setup (credentials, access, deployment name): never the tenant's to fix. */
@@ -641,6 +700,25 @@ const MANAGED_LIMIT_KEYS = [
   'best_of',
 ];
 
+/** The caller's OpenAI prompt-cache lifetime fields (`prompt_cache_retention`, `prompt_cache_options`) removed. */
+function withoutCacheLifetime(body: AnyRecord): AnyRecord {
+  if (body.prompt_cache_retention === undefined && body.prompt_cache_options === undefined) return body;
+  const { prompt_cache_retention: _retention, prompt_cache_options: _options, ...rest } = body;
+  void _retention;
+  void _options;
+  return rest;
+}
+
+/** The Upstream API a provider runtime will call for a model (the spec the client is built from says so), if it says. */
+function nativeUpstreamApi(
+  runtime: { createNativeProviderSpec?: (config: never) => { provider: object } },
+  model: Pick<IModel, 'modelId' | 'category' | 'settings'>,
+): UpstreamApi | undefined {
+  const spec = runtime.createNativeProviderSpec?.({ modelId: model.modelId, category: model.category, modelSettings: model.settings } as never);
+  const api = (spec?.provider as { api?: unknown } | undefined)?.api;
+  return api === 'chat' || api === 'responses' ? api : undefined;
+}
+
 function withoutLimitKeys(extraBody: unknown): unknown {
   if (!extraBody || typeof extraBody !== 'object' || Array.isArray(extraBody)) return extraBody;
   const out: AnyRecord = { ...(extraBody as AnyRecord) };
@@ -655,8 +733,11 @@ function withoutLimitKeys(extraBody: unknown): unknown {
   return out;
 }
 
-/** Everything needed to place ONE call, resolved for the replica that will serve it. */
-async function prepareCall(state: CallState, activeModel: IModel, replica?: ResolvedReplica) {
+/**
+ * Everything needed to place ONE call, resolved for the replica that will serve it. `onDispatch` is called each time
+ * the client hands a request to the network (see `NativeTransport.onDispatch`).
+ */
+async function prepareCall(state: CallState, activeModel: IModel, replica?: ResolvedReplica, onDispatch?: () => void) {
   const { runtime, record } = await buildModelRuntime(
     state.tenantDbName,
     activeModel.tenantId,
@@ -669,6 +750,11 @@ async function prepareCall(state: CallState, activeModel: IModel, replica?: Reso
 
   if (!runtime.createNativeChatClient) {
     throw new InvalidRequestError('Model provider does not support chat completions');
+  }
+  // A managed model takes function tools only: provider-hosted tools (web search, code interpreter, file search, ...)
+  // are not offered on it.
+  if (managed && hasNonFunctionTools(state.wire.tools)) {
+    throw new InvalidRequestError('This model accepts function tools only: provider-hosted tools are not available on it.');
   }
 
   // Per replica rather than per request: the parameter registry is keyed on
@@ -687,7 +773,19 @@ async function prepareCall(state: CallState, activeModel: IModel, replica?: Reso
         metadata: activeModel.metadata,
       }
     : activeModel;
-  const call = resolveModelInvocationConfig(invocationModel, state.invocationBody);
+  // The prompt-cache lifetime fields would reach an OpenAI or Azure upstream even without passthrough: a managed call
+  // keeps the provider's default lifetime (as its cache marks do, see `withDefaultCacheTtl`). The routing key stays.
+  // The Upstream API the provider will call: the model's saved choice, else the default of where THIS provider serves
+  // it (its base URL, its Azure api-version), which only the provider's own runtime knows. Asked of the same spec the
+  // client is built from, so the parameter rules below and the request that goes out cannot disagree.
+  const upstreamApi = supportsUpstreamApiChoice(activeModel.providerDriver)
+    ? nativeUpstreamApi(runtime, activeModel)
+    : undefined;
+  const call = resolveModelInvocationConfig(
+    invocationModel,
+    managed ? withoutCacheLifetime(state.invocationBody) : state.invocationBody,
+    upstreamApi,
+  );
   const { overrides } = call;
   // `extraBody` is the sanitized merge of the operator's request defaults and the
   // caller's passthrough (reserved keys removed). The raw `requestDefaults` stays
@@ -700,13 +798,14 @@ async function prepareCall(state: CallState, activeModel: IModel, replica?: Reso
     normalizeNativeReasoning(modelSettings.reasoning),
     state.includeReasoning,
     activeModel.providerDriver,
-    supportsUpstreamApiChoice(activeModel.providerDriver) ? resolveUpstreamApi(activeModel.settings) : undefined,
+    upstreamApi,
     activeModel.modelId,
   );
   if (visibleReasoning) modelSettings.reasoning = visibleReasoning;
-  // The resolved invocation settings are a fresh object (sampling, limits, reasoning):
-  // the model's Upstream API choice has to be carried over for the provider spec.
-  if (supportsUpstreamApiChoice(activeModel.providerDriver)) modelSettings.upstreamApi = resolveUpstreamApi(activeModel.settings);
+  // The resolved invocation settings are a fresh object (sampling, limits, reasoning): the model's saved Upstream API
+  // choice has to be carried over for the provider spec. Without one the provider applies its own default.
+  const savedUpstreamApi = explicitUpstreamApi(activeModel.settings);
+  if (supportsUpstreamApiChoice(activeModel.providerDriver) && savedUpstreamApi) modelSettings.upstreamApi = savedUpstreamApi;
   // A streamed call of a model that cannot stream tool calls is served by one non-streamed request.
   const disableProviderStreaming = Boolean(
     state.input.stream
@@ -717,10 +816,14 @@ async function prepareCall(state: CallState, activeModel: IModel, replica?: Reso
     modelId: activeModel.modelId,
     category: activeModel.category,
     modelSettings,
-    // `withResilience` owns retry and circuit-breaking on this path, so the
-    // provider must not retry underneath it.
-    options: { maxRetries: 0 },
-  });
+    options: {
+      // `withResilience` owns retry and circuit-breaking on this path, so the
+      // provider must not retry underneath it.
+      maxRetries: 0,
+      // A managed route declares how its upstream counts the prompt against the cache; the SDK reads the usage that way.
+      ...(replica?.usageCounting ? { usageCounting: replica.usageCounting } : {}),
+    },
+  }, onDispatch ? { onDispatch } : undefined);
   const request = buildNativeCall(client, state.request, state.wire);
 
   // A tool loop whose signed thinking blocks were lost runs without thinking (the native client's
@@ -766,10 +869,12 @@ async function prepareCall(state: CallState, activeModel: IModel, replica?: Reso
           ...(state.context.callerContext?.run?.runId ? { runId: state.context.callerContext.run.runId } : {}),
           route: state.route,
           ...(sourceForActor(state.attribution?.actorType) ? { source: sourceForActor(state.attribution?.actorType) } : {}),
+          ...(state.attribution?.userId ? { userId: state.attribution.userId } : {}),
         },
       });
       state.creditLease = lease;
       state.hardCap = undefined;
+      if (lease.promptCacheTtl === '5m') request.messages = withDefaultCacheTtl(request.messages);
       const cap = lease.maxOutputTokens;
       if (cap !== undefined && cap > 0 && (outputTokenLimit === undefined || outputTokenLimit > cap)) {
         // Sent exactly as the client reads it: the call-level `maxTokens` beats every setting and is a hard cap (no
@@ -870,6 +975,20 @@ export async function executeModelCall(input: ModelCallInput): Promise<ModelCall
   return restoreCallOutcome(roundTrip, input, outcome);
 }
 
+/** Tells the caller which concrete model answers (`onModelCall`); the caller's hook never breaks the call. */
+function reportModelCall(context: GatewayCallContext, model: Pick<IModel, 'key' | 'providerKey'>): void {
+  if (!context.onModelCall) return;
+  try {
+    context.onModelCall({
+      modelKey: model.key,
+      ...(model.providerKey ? { providerKey: model.providerKey } : {}),
+      ...(context.served ? { served: context.served } : {}),
+    });
+  } catch (error) {
+    logger.warn('A model call report hook threw', { modelKey: model.key, error: error instanceof Error ? error.message : String(error) });
+  }
+}
+
 async function executeCoreCall(input: ModelCallInput): Promise<ModelCallOutcome> {
   const { tenantDbName, tenantId, modelKey, projectId, stream } = input;
   // The caller context is the explicit one merged over the ambient scope an agent run opens, so the usage row of a
@@ -895,7 +1014,17 @@ async function executeCoreCall(input: ModelCallInput): Promise<ModelCallOutcome>
 
   const model = await getModelByKey(tenantDbName, modelKey, projectId);
   if (!model) {
-    throw new Error(`Model with key ${modelKey} not found`);
+    throw new ModelNotFoundError(modelKey);
+  }
+
+  // Personal-device model: the device router answers (device try, retry, fallback model). A call that carries `served`
+  // is already one of the router's own tries and goes on to the provider below.
+  const deviceRouter = getDeviceModelRouter();
+  if (deviceRouter?.handlesModel(model) && !context.served) {
+    return deviceRouter.completeChat({ input, model, depth: context.routingDepth ?? 0, execute: executeModelCall });
+  }
+  if (model.providerDriver === DEVICE_MODEL_DRIVER && !deviceRouter) {
+    throw new DeviceModelUnavailableError(model.key);
   }
 
   // Dynamic LLM: this model owns no provider - it routes to a concrete child
@@ -919,6 +1048,7 @@ async function executeCoreCall(input: ModelCallInput): Promise<ModelCallOutcome>
   }
 
   ensureLlmModel(model);
+  reportModelCall(context, model);
 
   const route = context.route ?? 'chat.completions';
 
@@ -1098,6 +1228,8 @@ async function executeCoreCall(input: ModelCallInput): Promise<ModelCallOutcome>
 function logFailedCall(state: CallState, error: unknown): void {
   // Whatever hold is still open (an error after the provider answered, before usage was booked) goes back.
   if (state.creditLease) releaseLease(state, failureReason(state));
+  // A stream cancelled while its upstream was answering: its row and charge are written (`bookCancelledPrompt`).
+  if (state.usageBooked) return;
   if (error instanceof GuardrailBlockError) return;
   // Booked already, with the tokens the provider billed for it (an output-limit hit,
   // a call the provider ended in an error finish): a second, empty row would double
@@ -1133,6 +1265,7 @@ async function completeOnce(state: CallState): Promise<ModelCallOutcome> {
         {
           key: replicaBreakerKey('chat', tenantDbName, replica),
           countFailure: notContentFilter,
+          ...deviceCallResilience(candidate),
           ...(context.signal ? { signal: context.signal } : {}),
         },
       );
@@ -1186,17 +1319,23 @@ async function completeOnce(state: CallState): Promise<ModelCallOutcome> {
     }
   }
 
+  // The ONE place this call's usage is read: the response, the usage row, the agent's cost estimate and the credit
+  // settlement all take it from here.
   let usage = toGatewayUsage(client.driver, native.usage);
-  // A managed upstream that sent no usage (or all zeros) still billed the operator: the call is booked at the
-  // gateway's own estimate, flagged as such, never as free.
+  // A managed upstream that sent no usage, or no prompt or completion count, still billed the operator: each missing
+  // count is filled (see `withEstimatedCounts`), flagged as such, never booked as free. Measured counts stay as they are.
   let usageEstimated: boolean | undefined;
-  if (state.creditLease && !(usage.inputTokens ?? 0) && !(usage.outputTokens ?? 0)) {
-    const inputTokens = estimateInputTokens(wire.messages, wire.tools);
-    const outputTokens = estimateTokensFromText(
-      (native.content ?? '') + (native.reasoning ? String(native.reasoning) : '') + native.toolCalls.map((call) => call.arguments).join(''),
-    );
-    usage = { ...usage, inputTokens, outputTokens, totalTokens: inputTokens + outputTokens };
-    usageEstimated = true;
+  if (state.creditLease) {
+    const filled = withEstimatedCounts(usage, {
+      inputTokens: () => estimateInputTokens(wire.messages, wire.tools),
+      outputTokens: () => estimateTokensFromText(
+        (native.content ?? '') + (native.reasoning ? String(native.reasoning) : '') + native.toolCalls.map((call) => call.arguments).join(''),
+      ),
+    }, { input: native.usage?.inputTokensReported, output: native.usage?.outputTokensReported });
+    if (filled.estimated) {
+      usage = filled.usage;
+      usageEstimated = true;
+    }
   }
 
   // The provider ended the call in its OWN error finish (Gemini MALFORMED_FUNCTION_CALL, Bedrock
@@ -1393,25 +1532,39 @@ async function openStream(state: CallState): Promise<ModelCallOutcome> {
   // failures (the first provider event is awaited inside the attempt), and a
   // mid-stream fault stays a mid-stream fault.
   if (isManagedModel(model)) state.managedCall = true;
+  // Whether the current attempt's request has reached the network. Set by the client's transport right before the
+  // real fetch, with a live signal (`NativeTransport.onDispatch`); reset before every attempt, so local preparation,
+  // the outbound guard's checks and an abort before the fetch leave it false.
+  let dispatched = false;
+  const markDispatched = () => { dispatched = true; };
   const opened = await runAcrossReplicas(model, 'chat-stream', tenantDbName, async (activeModel, replica) => {
+    dispatched = false;
     try {
       return await openAttempt(activeModel, replica);
     } catch (error) {
-      // This attempt's hold goes back before the next replica reserves its own.
-      releaseLease(state, failureReason(state));
+      // The caller left while the upstream was reading the prompt: booked at its estimate, not returned. Otherwise
+      // (the request never left, or the attempt failed) this attempt's hold goes back before the next replica
+      // reserves its own.
+      if (!(dispatched && failureReason(state) === 'cancelled' && bookCancelledPrompt(state))) {
+        releaseLease(state, failureReason(state));
+      }
       throw error;
     }
   }).catch((error) => { throw managedSafeError(state, error); });
 
   async function openAttempt(activeModel: IModel, replica: ResolvedReplica) {
-    const prepared = await prepareCall(state, activeModel, replica);
+    const prepared = await prepareCall(state, activeModel, replica, markDispatched);
 
     if (prepared.disableProviderStreaming) {
       const response = await withResilience(
-        (signal) => prepared.client.complete({ ...prepared.request, signal }),
+        (signal) => {
+          dispatched = false;
+          return prepared.client.complete({ ...prepared.request, signal });
+        },
         {
           key: replicaBreakerKey('chat', state.tenantDbName, replica),
           countFailure: notContentFilter,
+          ...deviceCallResilience(activeModel),
           ...(context.signal ? { signal: context.signal } : {}),
         },
       );
@@ -1424,12 +1577,14 @@ async function openStream(state: CallState): Promise<ModelCallOutcome> {
         // The resilience timeout, the caller's cancellation and the core's own
         // abort all end the upstream request; a retry gets a fresh attempt signal.
         const signals = [signal, blockCtl.signal, ...(context.signal ? [context.signal] : [])];
+        dispatched = false;
         const generator = prepared.client.stream({ ...prepared.request, signal: AbortSignal.any(signals) });
         return { gen: generator, first: await generator.next() };
       },
       {
         key: replicaBreakerKey('chat-stream', state.tenantDbName, replica),
         countFailure: notContentFilter,
+        ...deviceCallResilience(activeModel),
         ...(context.signal ? { signal: context.signal } : {}),
       },
     );
@@ -1505,7 +1660,8 @@ async function openStream(state: CallState): Promise<ModelCallOutcome> {
     if (started) return;
     started = true;
     blockCtl.abort();
-    releaseLease(state, failureReason(state));
+    // The upstream answered (the stream is open): a managed hold is booked at the prompt estimate, not returned.
+    bookCancelledPrompt(state);
   };
   const guarded: AsyncGenerator<ModelStreamEvent, void, void> = {
     next: (...a: [] | [void]) => { started = true; return generator.next(...a); },
@@ -1555,7 +1711,16 @@ async function* streamEvents(args: {
   const driver = client.driver;
   const servingReplica = opened.replica;
   const external = context.signal;
-  const startedAt = Date.now();
+  // The request's own clock, as for a non-streamed call. The stream was opened by awaiting its first chunk, so a clock
+  // started here would leave the wait for the first token out of every streamed row's latency.
+  const startedAt = state.start;
+  /** A credit-charged call: a prompt or completion count its upstream left out is filled in (see `withEstimatedCounts`). */
+  const creditCharged = state.creditLease !== undefined;
+  /**
+   * The ONE reading of this stream's usage (as for a non-streamed call): the done event, the usage row, the agent's
+   * cost estimate and the credit settlement all take it from here.
+   */
+  const gatewayUsage = (native: StreamAssembler['usage']): TokenUsage => toGatewayUsage(driver, native);
 
   const assembler = new StreamAssembler();
   // Upstreams that leak a reasoning model's chain-of-thought into `content`
@@ -1610,8 +1775,19 @@ async function* streamEvents(args: {
    */
   const outputLimitSpent = (): boolean => {
     if (!assembler.usage || outputTokenLimit === undefined) return false;
-    const spent = toGatewayUsage(driver, assembler.usage).outputTokens ?? 0;
+    const spent = gatewayUsage(assembler.usage).outputTokens ?? 0;
     return spent > 0 && spent >= outputTokenLimit;
+  };
+  // A credit-charged upstream that reported usage without a prompt or completion count still billed it:
+  // each missing count is filled and flagged (as for a non-streamed call). Measured counts and an
+  // unmanaged call's usage stay as they are.
+  const withCreditEstimate = (booking: { usage: TokenUsage; estimated: boolean }): { usage: TokenUsage; estimated: boolean } => {
+    if (!creditCharged) return booking;
+    const filled = withEstimatedCounts(booking.usage, {
+      inputTokens: () => estimateInputTokens(wire.messages, wire.tools),
+      outputTokens: estimatedOutputTokens,
+    }, { input: assembler.usage?.inputTokensReported, output: assembler.usage?.outputTokensReported });
+    return filled.estimated ? { usage: filled.usage, estimated: true } : booking;
   };
   // What a stream that stopped short is booked at (a hang-up, a failure, a guardrail block). The
   // provider's usage chunks are cumulative, and an early one (Anthropic's `message_start`) holds the
@@ -1620,16 +1796,16 @@ async function* streamEvents(args: {
   // log is flagged only when the estimate won. A stream that finished keeps the provider's own usage.
   const partialBooking = (): { usage: TokenUsage; estimated: boolean } => {
     if (!assembler.usage) return { usage: estimatedUsage(), estimated: true };
-    const provider = { ...toGatewayUsage(driver, assembler.usage), toolCalls: toolCallCount() };
-    if (finishArrived()) return { usage: provider, estimated: false };
-    return floorOutputAtEstimate(provider, estimatedOutputTokens());
+    const provider = { ...gatewayUsage(assembler.usage), toolCalls: toolCallCount() };
+    if (finishArrived()) return withCreditEstimate({ usage: provider, estimated: false });
+    return withCreditEstimate(floorOutputAtEstimate(provider, estimatedOutputTokens()));
   };
   // A stream that completed carries the provider's usage; an upstream that never
   // sent it (it ignored or rejected `stream_options.include_usage`) still billed
   // the call, so that is estimated rather than booked as free.
   const finalUsage = (): { usage: TokenUsage; estimated: boolean } => (
     assembler.usage
-      ? { usage: { ...toGatewayUsage(driver, assembler.usage), toolCalls: toolCallCount() }, estimated: false }
+      ? withCreditEstimate({ usage: { ...gatewayUsage(assembler.usage), toolCalls: toolCallCount() }, estimated: false })
       : { usage: estimatedUsage(), estimated: true }
   );
 
@@ -1750,11 +1926,9 @@ async function* streamEvents(args: {
   const settleCancelled = () => {
     settled = true;
     const latencyMs = Date.now() - startedAt;
+    // The stream is open, so the upstream has read the prompt and bills it: a stream left before its first token is
+    // booked at the estimated prompt too (a managed call at least at the call minimum), never as free.
     const booking = partialBooking();
-    // Nothing was generated and the provider reported nothing: no estimate of an input it may never have billed.
-    if (state.creditLease && !assembler.usage && !assembler.content && !assembler.reasoningSummary && assembler.toolCallCount === 0) {
-      releaseLease(state, 'no_usage');
-    }
     settleUsage(state, 'log-stream-cancelled', booking.usage, {
       requestId,
       route: state.route,

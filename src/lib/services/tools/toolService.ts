@@ -8,27 +8,44 @@
 import { assertServiceEnabled } from '@/lib/services/availability/serviceAvailability';
 import { currentTurnSignal } from '@/lib/core/turnSignal';
 import slugify from 'slugify';
-import { safeFetch } from '@/lib/security/outboundFetch';
+import { readResponseText, ResponseTooLargeError, safeFetch } from '@/lib/security/outboundFetch';
 import { normalizeApiSpec, type SpecFormatHint } from '@/lib/services/specImport';
 import { buildOpenApiRequest } from '@/lib/services/mcp/openApiRequest';
 import { specDeclaredParameters } from '@/lib/services/mcp/openApiSpecParameters';
 import { createLogger } from '@/lib/core/logger';
+import { getConfig } from '@/lib/core/config';
+import { criticalFireAndForget } from '@/lib/core/asyncTask';
 import {
   authConfigSecretValues,
+  maskSecretValues,
   redactLogPayload,
   redactLogString,
 } from '@/lib/services/logRedaction';
+import { recordAuditLog } from '@/lib/services/audit';
 import { runWithTenantScope } from '@/lib/database';
 import { recordUsageEvent } from '@/lib/services/usage/usageEvents';
 import { recordEntityMetric } from '@/lib/services/entityMetrics/entityMetricsRollup';
-import type { RuntimeAuthLogInfo } from '@/lib/services/runtimeContext';
+import { mcpRuntimeHeaderPolicyError, type RuntimeAuthLogInfo } from '@/lib/services/runtimeContext';
 import type { IMcpAuthConfig, ITool, IToolAction, IToolAuthConfig } from '@/lib/database';
+import type { ConsoleIdentityCaller } from '@/lib/iam/consoleIdentity';
 import { contentHasMedia, mcpResultToToolOutput } from '@/lib/services/tools/toolOutput';
 import { remoteListTools, remoteRpc } from '@/lib/services/mcp/remoteMcpClient';
 import { getToolCredentialResolver } from '@/enterprise/tool-credentials';
 import { getToolActionExecutor } from '@/enterprise/tool-actions';
 import { effectiveActionAnnotations, openApiActionAnnotations, sanitizeAnnotations } from './actionAnnotations';
-import { mergeAuthConfigUpdate, openAuthConfig, sealAuthConfig } from './secretVault';
+import { mergeAuthConfigUpdate, openAuthConfig, openAuthConfigFor, sealAuthConfig } from './secretVault';
+import {
+  applyToolReview,
+  buildToolDefinitionReviewView,
+  isReviewedTool,
+  metadataForView,
+  reconcileToolActions,
+  toolActionHold,
+  ToolActionHeldError,
+  type ToolDefinitionReviewView,
+  type ToolReviewOutcome,
+  type ToolReviewRequest,
+} from './toolDefinitionTrust';
 import type {
   CreateToolInput,
   UpdateToolInput,
@@ -282,6 +299,18 @@ export async function createTool(
     );
   }
 
+  // The person creating the tool approves the definitions they are shown; a definition the scan rates high still
+  // waits for review (see `toolDefinitionTrust.ts`).
+  const trust = input.type === 'mcp'
+    ? reconcileToolActions({
+      // The hints of an MCP server are not trusted until an admin trusts them (never `undefined`: Mongo stores it as null).
+      metadata: { trustServerHints: false },
+      previousActions: [],
+      nextActions: actions,
+      operatorChange: true,
+    })
+    : undefined;
+
   return runWithTenantScope(tenantDbName, async (db) => {
     const tool = await db.createTool({
       tenantId,
@@ -295,15 +324,30 @@ export async function createTool(
       openApiSpec: normalizedSpec,
       upstreamBaseUrl,
       upstreamAuth: input.upstreamAuth
-        ? sealAuthConfig(input.upstreamAuth as IToolAuthConfig)
+        ? sealAuthConfig(
+          input.upstreamAuth as IToolAuthConfig,
+          toolDestination(input.type, { upstreamBaseUrl, mcpEndpoint: input.mcpEndpoint }),
+        )
         : undefined,
       mcpEndpoint: input.mcpEndpoint,
       mcpTransport: input.mcpTransport,
+      ...(trust ? { metadata: trust.metadata } : {}),
       createdBy: userId,
     });
 
     logger.info('Tool created', { key, type: input.type, tenantId, actionCount: actions.length });
+    if (trust?.newlyPending.length) warnDefinitionsWaiting(tenantId, key, trust.newlyPending);
     return tool;
+  });
+}
+
+/** One log line when definitions started waiting for review: counts and bounded names, never a definition's text. */
+function warnDefinitionsWaiting(tenantId: string, toolKey: string, names: readonly string[]): void {
+  logger.warn('Tool definitions wait for review', {
+    tenantId,
+    toolKey,
+    count: names.length,
+    names: names.slice(0, 10).map((name) => name.slice(0, 80)),
   });
 }
 
@@ -334,28 +378,44 @@ export async function updateTool(
     if (input.description !== undefined) updateData.description = input.description.trim();
     if (input.status !== undefined) updateData.status = input.status;
     if (input.upstreamBaseUrl !== undefined) updateData.upstreamBaseUrl = input.upstreamBaseUrl;
-    if (input.upstreamAuth !== undefined) {
-      const existing = await loadExisting();
-      updateData.upstreamAuth = mergeAuthConfigUpdate(existing?.upstreamAuth, input.upstreamAuth);
-    }
     if (input.mcpEndpoint !== undefined) updateData.mcpEndpoint = input.mcpEndpoint;
     if (input.mcpTransport !== undefined) updateData.mcpTransport = input.mcpTransport;
 
     // Runtime-header passthrough policy lives in the metadata blob (no schema
     // migration needed in either DB tree).
+    // A tool that accepts caller headers lists the header names it forwards, as an MCP server does: with no list nothing is
+    // passed on, so a policy without one is refused when it is saved.
     if (input.runtimeHeaders !== undefined) {
+      const headerError = mcpRuntimeHeaderPolicyError(input.runtimeHeaders);
+      if (headerError) throw new Error(headerError);
       const existing = await loadExisting();
-      updateData.metadata = {
-        ...(existing?.metadata ?? {}),
-        runtimeHeaders: input.runtimeHeaders === null
-          ? undefined
-          : {
-            allow: input.runtimeHeaders.allow === true,
-            ...(input.runtimeHeaders.allowedNames?.length
-              ? { allowedNames: input.runtimeHeaders.allowedNames.filter((n) => typeof n === 'string' && n.trim()) }
-              : {}),
-          },
+      const names = [...new Set((input.runtimeHeaders?.allowedNames ?? []).map((name) => name.trim()).filter(Boolean))];
+      const nextMetadata: Record<string, unknown> = { ...(existing?.metadata ?? {}) };
+      // Never an `undefined` value: MongoDB would store it as null.
+      if (input.runtimeHeaders === null) delete nextMetadata.runtimeHeaders;
+      else nextMetadata.runtimeHeaders = {
+        allow: input.runtimeHeaders.allow === true,
+        ...(names.length ? { allowedNames: names } : {}),
       };
+      updateData.metadata = nextMetadata;
+    }
+
+    // Trust in the MCP server's own hints (custom tools of type mcp). A new endpoint starts untrusted again, unless
+    // the same request sets the value (an admin's call).
+    if (input.trustServerHints !== undefined || input.mcpEndpoint !== undefined) {
+      const existing = await loadExisting();
+      if (existing?.type === 'mcp') {
+        const newEndpoint = input.mcpEndpoint !== undefined && !sameDestination(input.mcpEndpoint, existing.mcpEndpoint);
+        const nextTrust = input.trustServerHints ?? (newEndpoint ? false : undefined);
+        if (nextTrust !== undefined) {
+          updateData.metadata = {
+            ...((updateData.metadata as Record<string, unknown> | undefined) ?? existing.metadata ?? {}),
+            trustServerHints: nextTrust,
+          };
+        }
+      } else if (input.trustServerHints !== undefined) {
+        throw new Error('trustServerHints applies to MCP tools');
+      }
     }
 
     // Re-parse spec or re-discover MCP tools if source config changed
@@ -371,11 +431,58 @@ export async function updateTool(
       }
     }
 
+    // A stored credential was entered for the server the tool calls: it never follows the
+    // upstream address or MCP endpoint to another origin. On such a move only secrets typed
+    // in this request are kept; masked (kept) or omitted ones are dropped and must be entered again.
+    // Secrets are sealed with the origin of the address as this request sees it (the stored tool
+    // it read them from, plus its own changes), and execution refuses a secret stored for another
+    // origin, whatever order updates are written in.
+    const stored = await loadExisting();
+    const destination = toolDestination(stored?.type, {
+      upstreamBaseUrl: (updateData.upstreamBaseUrl as string | undefined) ?? stored?.upstreamBaseUrl,
+      mcpEndpoint: (updateData.mcpEndpoint as string | undefined) ?? stored?.mcpEndpoint,
+    });
+    if (input.upstreamAuth !== undefined) {
+      updateData.upstreamAuth = mergeAuthConfigUpdate(stored?.upstreamAuth, input.upstreamAuth, destination);
+    }
+    const moves = (field: 'upstreamBaseUrl' | 'mcpEndpoint') => updateData[field] !== undefined
+      && !sameDestination(updateData[field] as string | undefined, stored?.[field]);
+    if (hasStoredSecret(stored?.upstreamAuth) && (moves('upstreamBaseUrl') || moves('mcpEndpoint'))) {
+      updateData.upstreamAuth = input.upstreamAuth !== undefined
+        ? mergeAuthConfigUpdate(undefined, input.upstreamAuth, destination)
+        : sealAuthConfig({ ...stored!.upstreamAuth!, token: undefined, headerValue: undefined, password: undefined });
+    }
+
     return db.updateTool(toolId, updateData as Partial<ITool>);
   });
 }
 
 // ── Managed tools ─────────────────────────────────────────────────────────
+
+/** The address a tool's credential is used with: the MCP endpoint of an MCP tool, the upstream address otherwise. */
+function toolDestination(
+  type: ITool['type'] | undefined,
+  addresses: Pick<ITool, 'upstreamBaseUrl' | 'mcpEndpoint'>,
+): string | undefined {
+  return type === 'mcp' ? addresses.mcpEndpoint : addresses.upstreamBaseUrl;
+}
+
+/** The same server: the same address, or two addresses that parse to one origin (scheme, host, port). */
+function sameDestination(next: string | undefined, previous: string | undefined): boolean {
+  const a = (next ?? '').trim();
+  const b = (previous ?? '').trim();
+  if (a === b) return true;
+  try {
+    return new URL(a).origin === new URL(b).origin;
+  } catch {
+    return false;
+  }
+}
+
+/** The stored auth holds a secret (sealed, or a plaintext one from before sealing). */
+function hasStoredSecret(auth: IToolAuthConfig | undefined): boolean {
+  return Boolean(auth && (auth.sealed || auth.token || auth.headerValue || auth.password));
+}
 
 const MANAGED_AUTH_ERROR = 'A connector credential can only be set by the Connectors module';
 const MANAGED_TOOL_ERROR = 'This tool is managed by a connector. Change it from the connector.';
@@ -501,6 +608,10 @@ export async function countTools(
 
 /**
  * Re-sync actions from source (re-parse OpenAPI or re-discover MCP tools).
+ *
+ * What an MCP server now lists is compared with what was approved: a definition that is new, changed or flagged by the
+ * scan is stored but waits for review, and its action is neither bound to an agent nor executable until a reviewer approves
+ * it (`reviewToolDefinitions`).
  */
 export async function syncToolActions(
   tenantDbName: string,
@@ -520,7 +631,7 @@ export async function syncToolActions(
       const parsed = parseOpenApiToActions(tool.openApiSpec);
       actions = parsed.actions;
     } else if (tool.type === 'mcp' && tool.mcpEndpoint) {
-      const upstream = await resolveUpstreamAuth(tool);
+      const upstream = await resolveUpstreamAuth(tool, tool.mcpEndpoint);
       actions = await discoverMcpTools(
         tool.mcpEndpoint,
         tool.mcpTransport || 'streamable-http',
@@ -529,8 +640,105 @@ export async function syncToolActions(
       );
     }
 
+    if (isReviewedTool(tool)) {
+      // The discovery waited on the network: what is stored now (a review, a header setting saved meanwhile) is read again,
+      // so the comparison and the write start from it.
+      const current = (await db.findToolById(toolId)) ?? tool;
+      const trust = reconcileToolActions({
+        metadata: current.metadata,
+        previousActions: current.actions,
+        nextActions: actions,
+        operatorChange: false,
+      });
+      if (trust.newlyPending.length) warnDefinitionsWaiting(tool.tenantId, tool.key, trust.newlyPending);
+      return db.updateTool(toolId, { actions, metadata: trust.metadata, updatedBy: userId });
+    }
+
     return db.updateTool(toolId, { actions, updatedBy: userId });
   });
+}
+
+/**
+ * Apply a reviewer's decision on the definitions of an MCP tool and store the result. Returns null when the tool does not
+ * exist. Throws `ToolReviewStaleError` (nothing stored) when a decision names a definition other than the one waiting, and
+ * a plain error for a tool whose definitions are not reviewed.
+ */
+export async function reviewToolDefinitions(
+  tenantDbName: string,
+  toolId: string,
+  userId: string,
+  request: ToolReviewRequest,
+): Promise<{ tool: ITool; outcome: ToolReviewOutcome } | null> {
+  return runWithTenantScope(tenantDbName, async (db) => {
+    const tool = await db.findToolById(toolId);
+    if (!tool) return null;
+    if (!isReviewedTool(tool)) throw new Error('Only the actions of an MCP tool are reviewed');
+    const outcome = applyToolReview(tool, request);
+    const updated = await db.updateTool(toolId, { metadata: outcome.metadata, updatedBy: userId });
+    return updated ? { tool: updated, outcome } : null;
+  });
+}
+
+export interface ToolReviewAuditInput {
+  tenantId: string;
+  tenantDbName: string;
+  actorUserId: string;
+  actorEmail?: string;
+  actorRole?: string;
+  projectId?: string;
+  requestId?: string;
+  ipAddress?: string;
+  userAgent?: string;
+  method: string;
+  /** Path only; never the query string. */
+  path: string;
+  tool: Pick<ITool, 'key'> & { _id?: ITool['_id'] };
+  request: ToolReviewRequest;
+  outcome: ToolReviewOutcome;
+}
+
+const MAX_AUDITED_NAMES = 50;
+
+/**
+ * One audit row for a review decision, linked to the request by `requestId`. The response-time audit hook records THAT
+ * someone called the review route; this row says which definitions were approved, rejected or switched on, by name and
+ * hash. Fire-and-forget: the decision has already been stored.
+ */
+export function recordToolReviewAudit(input: ToolReviewAuditInput): void {
+  const hashOf = (list: ToolReviewRequest['approve'], names: readonly string[]) => (list ?? [])
+    .filter((item) => names.includes(item.name))
+    .slice(0, MAX_AUDITED_NAMES)
+    .map((item) => ({ name: item.name.slice(0, 200), hash: item.hash }));
+  const { outcome } = input;
+  if (!outcome.approved.length && !outcome.rejected.length && !outcome.enabled.length) return;
+  criticalFireAndForget('tool-review-audit', () => recordAuditLog(
+    { tenantDbName: input.tenantDbName, tenantId: input.tenantId },
+    {
+      actorType: 'user',
+      actorUserId: input.actorUserId,
+      actorEmail: input.actorEmail,
+      actorRole: input.actorRole,
+      projectId: input.projectId,
+      requestId: input.requestId,
+      service: 'tools',
+      action: 'security',
+      event: 'tool.definitions.reviewed',
+      method: input.method,
+      path: input.path,
+      statusCode: 200,
+      outcome: 'success',
+      ipAddress: input.ipAddress,
+      userAgent: input.userAgent,
+      resourceType: 'tool',
+      resourceId: input.tool._id ? String(input.tool._id) : undefined,
+      metadata: {
+        toolKey: input.tool.key,
+        approved: hashOf(input.request.approve, outcome.approved),
+        rejected: hashOf(input.request.reject, outcome.rejected),
+        enabled: hashOf(input.request.enable, outcome.enabled),
+      },
+    },
+  ));
 }
 
 // ── Execution ─────────────────────────────────────────────────────────────
@@ -559,17 +767,17 @@ interface UpstreamAuth {
 }
 
 /**
- * The credential for one upstream call. A connector-managed tool gets it from
+ * The credential for one upstream call to `destination`. A connector-managed tool gets it from
  * the Connectors module (and fails closed without it); any other tool opens
- * its own sealed config.
+ * its own sealed config, which is refused when it was stored for another origin.
  */
-async function resolveUpstreamAuth(tool: ITool): Promise<UpstreamAuth> {
-  if (!isManagedTool(tool)) return { auth: openAuthConfig(tool.upstreamAuth), headers: {} };
+async function resolveUpstreamAuth(tool: ITool, destination: string | undefined, caller?: ConsoleIdentityCaller): Promise<UpstreamAuth> {
+  if (!isManagedTool(tool)) return { auth: openAuthConfigFor(tool.upstreamAuth, destination), headers: {} };
   const resolver = getToolCredentialResolver();
   if (!resolver) {
     throw new Error('This tool is managed by a connector, and the Connectors module is not available');
   }
-  const { auth, headers } = await resolver(tool);
+  const { auth, headers } = await resolver(tool, caller ? { caller } : undefined);
   if (auth.type === 'connector') throw new Error('The connector did not supply a credential');
   return { auth, headers: headers ?? {} };
 }
@@ -589,6 +797,10 @@ export async function executeToolAction(
   if (!action) {
     throw new Error(`Action "${actionKey}" not found on tool "${tool.name}"`);
   }
+  // An action whose definition waits for review (or was rejected) does not run, whoever asks: a binding that is
+  // stale, the dashboard and the API all end here.
+  const hold = toolActionHold(tool, action);
+  if (hold) throw new ToolActionHeldError(tool.key, action.key, hold);
 
   const start = Date.now();
 
@@ -599,11 +811,21 @@ export async function executeToolAction(
     if (!executor) {
       throw new Error('This tool is managed by a connector, and the Connectors module is not available');
     }
-    const { result, isError } = await executor({ tool, action, args });
+    const { result, isError } = await executor({
+      tool,
+      action,
+      args,
+      ...(options?.caller ? { caller: options.caller } : {}),
+      ...(options?.conversationFiles ? { conversationFiles: options.conversationFiles } : {}),
+    });
     return { result, latencyMs: Date.now() - start, ...(isError ? { isError } : {}) };
   }
 
-  const upstream = await resolveUpstreamAuth(tool);
+  const upstream = await resolveUpstreamAuth(
+    tool,
+    action.executionType === 'mcp_call' ? tool.mcpEndpoint : tool.upstreamBaseUrl,
+    options?.caller,
+  );
   if (isManagedTool(tool)) options?.onSecrets?.(authConfigSecretValues(upstream.auth));
 
   if (action.executionType === 'openapi_http') {
@@ -677,19 +899,62 @@ async function executeOpenApiAction(
   const latencyMs = Date.now() - start;
 
   if (!response.ok) {
-    const errorText = await response.text().catch(() => 'Unknown error');
+    // The text of a failed answer goes on to the caller (the model reads it), so it is short and holds none of the
+    // credentials this call sent.
+    const errorText = await readUpstreamErrorText(response, upstreamSecretValues(upstream, runtimeHeaders), turnSignal);
     throw new Error(`Upstream API error (${response.status}): ${errorText}`);
   }
 
   const contentType = response.headers.get('content-type') || '';
-  let result: unknown;
-  if (contentType.includes('application/json')) {
-    result = await response.json();
-  } else {
-    result = await response.text();
-  }
+  const text = await readUpstreamBodyText(response, turnSignal);
+  return { result: contentType.includes('application/json') ? JSON.parse(text) : text, latencyMs };
+}
 
-  return { result, latencyMs };
+/** The error text of a failed upstream answer: read up to this many bytes, kept up to this many characters. */
+const UPSTREAM_ERROR_READ_MAX_BYTES = 64 * 1024;
+const UPSTREAM_ERROR_TEXT_MAX_CHARS = 500;
+
+/** Every credential value this call sent upstream: the tool's own, the owner's extra headers, the caller's runtime headers. */
+function upstreamSecretValues(upstream: UpstreamAuth, runtimeHeaders?: Record<string, string>): string[] {
+  return [
+    ...authConfigSecretValues(upstream.auth),
+    ...Object.values(upstream.headers),
+    ...Object.values(runtimeHeaders ?? {}),
+  ];
+}
+
+/**
+ * The body of a successful upstream answer. It is read up to the same figure the MCP client holds an upstream to
+ * (`mcp.upstream.maxResponseBytes`): a larger body is refused as soon as it crosses the limit, never fully buffered.
+ */
+async function readUpstreamBodyText(response: Response, signal?: AbortSignal): Promise<string> {
+  const maxBytes = getConfig().mcp.upstream.maxResponseBytes;
+  try {
+    return await readResponseText(response, { maxBytes, ...(signal ? { signal } : {}) });
+  } catch (error) {
+    if (error instanceof ResponseTooLargeError) {
+      throw new Error(`The upstream answer is larger than the limit of ${maxBytes} bytes and was not read`);
+    }
+    throw error;
+  }
+}
+
+/** The text of a failed upstream answer: credentials masked first, then cut, so no part of one survives the cut. */
+async function readUpstreamErrorText(
+  response: Response,
+  secretValues: readonly string[],
+  signal?: AbortSignal,
+): Promise<string> {
+  let text: string;
+  try {
+    text = await readResponseText(response, {
+      maxBytes: Math.min(getConfig().mcp.upstream.maxResponseBytes, UPSTREAM_ERROR_READ_MAX_BYTES),
+      ...(signal ? { signal } : {}),
+    });
+  } catch (error) {
+    return error instanceof ResponseTooLargeError ? 'The error answer was too large to show' : 'Unknown error';
+  }
+  return maskSecretValues(text, secretValues, { maxChars: UPSTREAM_ERROR_TEXT_MAX_CHARS });
 }
 
 async function executeMcpAction(
@@ -743,7 +1008,11 @@ async function executeMcpAction(
 
 // ── Serialization ─────────────────────────────────────────────────────────
 
-export function serializeTool(tool: ITool): ToolView {
+/** A tool as the API shows it. A tool whose MCP definitions are reviewed also carries the review state (`definitionReview`). */
+export type ToolViewWithReview = ToolView & { definitionReview?: ToolDefinitionReviewView };
+
+export function serializeTool(tool: ITool): ToolViewWithReview {
+  const definitionReview = buildToolDefinitionReviewView(tool);
   return {
     id: String(tool._id),
     tenantId: tool.tenantId,
@@ -755,13 +1024,16 @@ export function serializeTool(tool: ITool): ToolView {
     status: tool.status,
     // Read through `effectiveActionAnnotations`, so a record saved before the field existed shows its markings too.
     actions: tool.actions.map((action) => {
-      const annotations = effectiveActionAnnotations(action);
+      // What the view shows is what the server sent; the approval screens apply the trust (`toolHintsTrusted`) themselves.
+      const annotations = effectiveActionAnnotations(action, { trustServerHints: true });
       return Object.keys(annotations).length > 0 ? { ...action, annotations } : action;
     }),
     upstreamBaseUrl: tool.upstreamBaseUrl,
     mcpEndpoint: tool.mcpEndpoint,
     mcpTransport: tool.mcpTransport,
-    metadata: tool.metadata,
+    metadata: metadataForView(tool),
+    ...(definitionReview ? { definitionReview } : {}),
+    ...(tool.upstreamAuth && tool.upstreamAuth.type !== 'none' ? { upstreamAuthType: tool.upstreamAuth.type } : {}),
     ...(tool.upstreamAuth?.type === 'connector' && tool.upstreamAuth.connectorId
       ? { managedBy: { kind: 'connector' as const, id: tool.upstreamAuth.connectorId } }
       : {}),
@@ -878,7 +1150,7 @@ export async function logToolRequest(
 export async function listToolRequestLogs(
   tenantDbName: string,
   toolKey: string,
-  options?: {
+  options: {
     limit?: number;
     skip?: number;
     from?: Date;
@@ -886,6 +1158,8 @@ export async function listToolRequestLogs(
     status?: string;
     actionKey?: string;
     keyword?: string;
+    /** Required: tool keys are unique per project, so logs are always read for one project. */
+    projectId: string;
   },
 ) {
   return runWithTenantScope(tenantDbName, async (db) => {
@@ -896,7 +1170,7 @@ export async function listToolRequestLogs(
 export async function countToolRequestLogs(
   tenantDbName: string,
   toolKey: string,
-  options?: { from?: Date; to?: Date; status?: string; actionKey?: string; keyword?: string },
+  options: { from?: Date; to?: Date; status?: string; actionKey?: string; keyword?: string; projectId: string },
 ) {
   return runWithTenantScope(tenantDbName, async (db) => {
     return db.countToolRequestLogs(toolKey, options);
@@ -906,7 +1180,7 @@ export async function countToolRequestLogs(
 export async function aggregateToolRequestLogs(
   tenantDbName: string,
   toolKey: string,
-  options?: { from?: Date; to?: Date; groupBy?: 'hour' | 'day' | 'month' },
+  options: { from?: Date; to?: Date; groupBy?: 'hour' | 'day' | 'month'; projectId: string },
 ) {
   return runWithTenantScope(tenantDbName, async (db) => {
     return db.aggregateToolRequestLogs(toolKey, options);

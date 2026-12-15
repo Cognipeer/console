@@ -11,18 +11,37 @@
 
 import { readResponseText, ResponseTooLargeError, safeFetch } from '@/lib/security/outboundFetch';
 import { getConfig } from '@/lib/core/config';
+import { createLogger } from '@/lib/core/logger';
 import { McpUpstreamError } from './errors';
+import { sanitizeExecutionError } from './executionError';
+import { upstreamErrorMessage } from './upstreamError';
 import {
+  createDiscoveryBudget,
   MAX_TOOL_LIST_PAGES,
   readInitializeInstructions,
   readToolListPage,
   type McpDiscovery,
+  type McpDiscoveryTruncation,
 } from './discovery';
 import { contentHasMedia, mcpResultToToolOutput } from '@/lib/services/tools/toolOutput';
 import type { IMcpAuthConfig, IMcpTool } from '@/lib/database';
 
+const logger = createLogger('mcp-remote-client');
+
 const JSONRPC_VERSION = '2.0';
 const MCP_PROTOCOL_VERSION = '2025-03-26';
+
+/**
+ * Credentials that change over time (an OAuth access token): asked for before each call, and renewed once when the
+ * upstream answers 401 (the token may have ended early, been revoked, or — Salesforce W-18029118 — be refused right
+ * after a renewal). See lib/services/mcp/oauth/resolver.ts.
+ */
+export interface RemoteAuthProvider {
+  /** The headers for the next call (`Authorization: Bearer ...`). May throw `McpOAuthRequiredError`. */
+  headers(): Promise<Record<string, string>>;
+  /** The upstream refused `rejected` with 401: headers to retry with once, or null to give up with the 401. */
+  renewAfterUnauthorized(rejected: Record<string, string>): Promise<Record<string, string> | null>;
+}
 
 export interface RemoteMcpTarget {
   url: string;
@@ -32,6 +51,21 @@ export interface RemoteMcpTarget {
   extraHeaders?: Record<string, string>;
   /** Aborts the HTTP requests of a call (an agent turn's signal). */
   signal?: AbortSignal;
+  /** Renewable credentials (OAuth). Their headers win over `extraHeaders`. */
+  authProvider?: RemoteAuthProvider;
+  /** Set by `rpcCall` from `authProvider` for one attempt. */
+  authHeaders?: Record<string, string>;
+  /**
+   * Refuse private-network targets whatever the deployment's egress switches say (`OutboundGuardOptions.forceBlock`):
+   * a server a person added in a portal names an address nobody in the workspace vetted. Such a server is also not
+   * followed through a redirect: it answers at the address that was checked against the administrator's host list.
+   */
+  forceBlock?: boolean;
+}
+
+/** The outbound options of one call to `target` (see `forceBlock`). */
+function guardOptionsOf(target: { forceBlock?: boolean }): { forceBlock?: true; followRedirects?: false } {
+  return target.forceBlock ? { forceBlock: true, followRedirects: false } : {};
 }
 
 export function buildUpstreamAuthHeaders(auth: IMcpAuthConfig | undefined): Record<string, string> {
@@ -167,9 +201,17 @@ function requestHeaders(target: RemoteMcpTarget, sessionId?: string): Record<str
     // Streamable HTTP servers may respond with JSON or an SSE stream.
     Accept: 'application/json, text/event-stream',
     ...buildUpstreamAuthHeaders(target.auth),
-    ...(target.extraHeaders ?? {}),
+    ...withoutNames(target.extraHeaders, target.authHeaders),
+    ...(target.authHeaders ?? {}),
     ...(sessionId ? { [SESSION_HEADER]: sessionId } : {}),
   };
+}
+
+/** `headers` without any name (in any case) that `over` sets: an OAuth `Authorization` is not doubled by a runtime one. */
+function withoutNames(headers: Record<string, string> | undefined, over: Record<string, string> | undefined): Record<string, string> {
+  if (!headers || !over) return headers ?? {};
+  const replaced = new Set(Object.keys(over).map((name) => name.toLowerCase()));
+  return Object.fromEntries(Object.entries(headers).filter(([name]) => !replaced.has(name.toLowerCase())));
 }
 
 /** Headers that must not follow a redirect to another origin: everything but the two content headers. */
@@ -209,6 +251,7 @@ async function exchange(
     // Credentials injected for this upstream do not follow a redirect to
     // another origin.
     sensitiveHeaders: sensitiveHeaderNames(headers),
+    ...guardOptionsOf(target),
   });
 
   if (!response.ok) {
@@ -216,6 +259,7 @@ async function exchange(
       maxBytes: Math.min(limits.maxBytes, 64 * 1024),
       signal: limits.signal,
     }).catch(() => 'Unknown error');
+    // The upstream's text follows a start of Console's own (the status), so it cannot pass for a Console outcome.
     throw new McpUpstreamError(`MCP server responded with ${response.status}: ${errText.slice(0, 500)}`, response.status);
   }
 
@@ -225,7 +269,10 @@ async function exchange(
     : JSON.parse(await readResponseText(response, limits)) as JsonRpcMessage;
 
   if (payload.error) {
-    throw new Error(`MCP error ${payload.error.code ?? ''}: ${payload.error.message ?? 'unknown'}`);
+    // The JSON-RPC error is the upstream's own text: `Upstream error: <message> (code <n>)`.
+    const { code, message } = payload.error;
+    const text = typeof message === 'string' && message.trim() !== '' ? message : 'unknown error';
+    throw new Error(upstreamErrorMessage(typeof code === 'number' ? `${text} (code ${code})` : text));
   }
   return { result: payload.result, sessionId: response.headers.get(SESSION_HEADER) ?? undefined };
 }
@@ -247,14 +294,59 @@ async function openSession(target: RemoteMcpTarget, upstreamLimits: UpstreamLimi
     headers,
     body: JSON.stringify({ jsonrpc: JSONRPC_VERSION, method: 'notifications/initialized' }),
     signal: limits.signal,
-  }, { keepAbortLinked: true, sensitiveHeaders: sensitiveHeaderNames(headers) });
+  }, { keepAbortLinked: true, sensitiveHeaders: sensitiveHeaderNames(headers), ...guardOptionsOf(target) });
   // 202 with no body; nothing in it matters.
   await readResponseText(response, { maxBytes: Math.min(limits.maxBytes, 64 * 1024), signal: limits.signal }).catch(() => '');
   return sessionId;
 }
 
+/** How many upstream addresses are remembered as ones that need a session, and for how long. */
+export const SESSION_UPSTREAMS_MAX = 1_000;
+export const SESSION_UPSTREAMS_TTL_MS = 60 * 60 * 1000;
+
+/**
+ * A set of addresses that forgets: an address is kept for `ttlMs`, and when more than `maxEntries` are held the
+ * oldest go first. Forgetting one costs a single extra request (the call is refused without a session, then
+ * retried inside one), so the set never needs to be complete, only bounded.
+ */
+export class ExpiringAddressSet {
+  /** Address -> time it expires. Insertion order is expiry order: the lifetime is the same for every address. */
+  private readonly expiresAt = new Map<string, number>();
+
+  constructor(
+    private readonly maxEntries: number,
+    private readonly ttlMs: number,
+    private readonly now: () => number = () => Date.now(),
+  ) {}
+
+  has(address: string): boolean {
+    const expires = this.expiresAt.get(address);
+    if (expires === undefined) return false;
+    if (expires <= this.now()) {
+      this.expiresAt.delete(address);
+      return false;
+    }
+    return true;
+  }
+
+  add(address: string): void {
+    // Re-adding an address renews it: it goes to the back of the line.
+    this.expiresAt.delete(address);
+    this.expiresAt.set(address, this.now() + this.ttlMs);
+    const now = this.now();
+    for (const [held, expires] of this.expiresAt) {
+      if (expires > now && this.expiresAt.size <= this.maxEntries) break;
+      this.expiresAt.delete(held);
+    }
+  }
+
+  get size(): number {
+    return this.expiresAt.size;
+  }
+}
+
 /** Upstreams that refused a call without a session and handed one out on `initialize`. */
-const sessionUpstreams = new Set<string>();
+const sessionUpstreams = new ExpiringAddressSet(SESSION_UPSTREAMS_MAX, SESSION_UPSTREAMS_TTL_MS);
 
 /**
  * One JSON-RPC call, under one time and size budget (a session it opens
@@ -263,12 +355,38 @@ const sessionUpstreams = new Set<string>();
  * more inside it, and later calls to that upstream open the session first. A
  * session is not reused across calls.
  */
-function rpcCall(
+async function rpcCall(
   target: RemoteMcpTarget,
   method: string,
   params?: Record<string, unknown>,
 ): Promise<unknown> {
-  return withUpstreamLimits((limits) => rpcCallBounded(target, method, params, limits));
+  const provider = target.authProvider;
+  if (!provider) return withUpstreamLimits((limits) => rpcCallBounded(target, method, params, limits));
+  const attempt = (authHeaders: Record<string, string>) =>
+    withUpstreamLimits((limits) => rpcCallBounded({ ...target, authHeaders }, method, params, limits));
+  const first = await provider.headers();
+  try {
+    return await attempt(first);
+  } catch (error) {
+    if (!(error instanceof McpUpstreamError && error.status === 401)) throw scrubbed(error, first);
+    // Renewed once and sent once more; a second 401 is the answer.
+    const renewed = await provider.renewAfterUnauthorized(first);
+    if (!renewed) throw scrubbed(error, first);
+    try {
+      return await attempt(renewed);
+    } catch (retryError) {
+      throw scrubbed(retryError, { ...first, ...renewed });
+    }
+  }
+}
+
+/** The error of a call made with `authHeaders`, the credential values cut out of its text (an upstream may echo them). */
+function scrubbed(error: unknown, authHeaders: Record<string, string>): Error {
+  const values = Object.values(authHeaders).flatMap((value) => {
+    const bearer = /^Bearer\s+(.+)$/i.exec(value)?.[1];
+    return bearer ? [value, bearer] : [value];
+  });
+  return sanitizeExecutionError(error, values);
 }
 
 async function rpcCallBounded(
@@ -301,20 +419,31 @@ export function remoteRpc(
   return rpcCall(target, method, params);
 }
 
-/** List tools on a remote MCP server, following `nextCursor` across pages. */
-export async function remoteListTools(target: RemoteMcpTarget): Promise<IMcpTool[]> {
-  const tools: IMcpTool[] = [];
+/**
+ * Every page of a remote server's tool list, held to the limits on tools and bytes (discovery.ts): paging stops at
+ * the first limit reached, and `truncation` says which one.
+ */
+async function listRemoteTools(target: RemoteMcpTarget): Promise<{ tools: IMcpTool[]; truncation?: McpDiscoveryTruncation }> {
+  const budget = createDiscoveryBudget();
   const seenCursors = new Set<string>();
   let cursor: string | undefined;
   for (let page = 0; page < MAX_TOOL_LIST_PAGES; page += 1) {
     const result = await rpcCall(target, 'tools/list', cursor === undefined ? {} : { cursor });
     const read = readToolListPage(result);
-    tools.push(...read.tools);
-    if (read.nextCursor === undefined || seenCursors.has(read.nextCursor)) break;
+    budget.add(read.tools);
+    if (budget.truncation || read.nextCursor === undefined || seenCursors.has(read.nextCursor)) break;
     seenCursors.add(read.nextCursor);
     cursor = read.nextCursor;
   }
-  return tools;
+  const { truncation } = budget;
+  // The address is not logged: it may carry a credential.
+  if (truncation) logger.warn('Remote MCP tool list cut short', { ...truncation });
+  return { tools: budget.tools, ...(truncation ? { truncation } : {}) };
+}
+
+/** List tools on a remote MCP server, following `nextCursor` across pages. */
+export async function remoteListTools(target: RemoteMcpTarget): Promise<IMcpTool[]> {
+  return (await listRemoteTools(target)).tools;
 }
 
 /**
@@ -334,7 +463,8 @@ export async function remoteDiscover(target: RemoteMcpTarget): Promise<McpDiscov
   } catch {
     instructions = undefined;
   }
-  return { tools: await remoteListTools(target), instructions };
+  const { tools, truncation } = await listRemoteTools(target);
+  return { tools, instructions, ...(truncation ? { discoveryTruncated: truncation } : {}) };
 }
 
 /** Call a tool on a remote MCP server and unwrap the content payload. */
@@ -357,7 +487,8 @@ export async function remoteCallTool(
       .filter((c) => c.type === 'text')
       .map((c) => c.text)
       .join('\n');
-    throw new Error(text || 'MCP tool call failed');
+    // The text of a failed result is the upstream's own: it never starts the message (`upstreamError.ts`).
+    throw new Error(text ? upstreamErrorMessage(text) : 'MCP tool call failed');
   }
 
   // Images/audio/resources survive as a ToolOutput; text-only results keep the legacy unwrap.

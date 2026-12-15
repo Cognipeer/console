@@ -408,11 +408,24 @@ function explainProviderLookupFailure(error: unknown, providerKey: string): unkn
     return error;
 }
 
+/**
+ * A file provider's runtime and record for removing objects only (tenant offboarding): no service-switch check, and
+ * the bucket's project may be absent.
+ */
+export function fileRuntimeForCleanup(
+    tenantDbName: string,
+    tenantId: string,
+    providerKey: string,
+    projectId: string | undefined,
+): Promise<{ runtime: FileProviderRuntime; record: IProviderRecord }> {
+    return buildRuntimeContext(tenantDbName, tenantId, providerKey, projectId, { cleanup: true });
+}
+
 async function buildRuntimeContext(
     tenantDbName: string,
     tenantId: string,
     providerKey: string,
-    projectId: string,
+    projectId: string | undefined,
     options: { cleanup?: boolean } = {},
 ): Promise<{ runtime: FileProviderRuntime; record: IProviderRecord }> {
     // Deleting stays possible while the service is off, so expired session

@@ -217,6 +217,8 @@ export function MemoryMixin<TBase extends Constructor<MongoDBProviderBase>>(Base
       const col = db.collection<IMemoryItem>(COLLECTIONS.memoryItems);
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const total = await col.countDocuments(query as any);
+      // `limit(0)` means "no limit" to MongoDB and "nothing" to SQLite: make both nothing (the total still counts).
+      if (filters?.limit !== undefined && !(filters.limit > 0)) return { items: [], total };
       const cursor = col
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         .find(query as any)

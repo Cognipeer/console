@@ -13,7 +13,10 @@ const e2eBuild = process.env.E2E_BUILD === '1';
 
 /** @type {import('next').NextConfig} */
 const nextConfig = {
-  typescript: { ignoreBuildErrors: e2eBuild },
+  // The build type-checks tsconfig.build.json: tsconfig.json without tests and test support,
+  // whatever their names. Tests may import code whose dependencies the image's build stage
+  // does not install; editors, tsc and vitest keep using tsconfig.json.
+  typescript: { ignoreBuildErrors: e2eBuild, tsconfigPath: 'tsconfig.build.json' },
   eslint: { ignoreDuringBuilds: e2eBuild },
   serverExternalPackages: [
     'ioredis',
@@ -88,7 +91,15 @@ const nextConfig = {
   turbopack: {
     root: path.resolve(process.cwd(), '..'),
   },
+  webpack: (config, { dev }) => {
+    // Production builds keep no webpack cache: it took about 3 GB in the server compile worker.
+    if (!dev) config.cache = false;
+    return config;
+  },
   experimental: {
+    // A custom `webpack` above turns the build worker off by default; each compile gets its own process again.
+    webpackBuildWorker: true,
+    webpackMemoryOptimizations: true,
     // Next 15 defaults this to true: on start the production server evaluates
     // every module of every page (123 routes here) before the first request,
     // which is most of the boot-time heap. Pages load on their first request

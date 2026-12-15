@@ -811,7 +811,7 @@ The hourly rates are indicative public on-demand prices, **not a quote**.
 Reserved capacity, spot and owned hardware all land below them, so the
 estimate is conservative. Override them with `gpu_hourly_usd`. A `reference`
 estimate answers "is this worth exploring", not "this is your bill". See
-[GPU Fleet](/guide/gpu-fleet/overview).
+[Device Center](/guide/device-center/overview).
 
 ### Parity tests
 

@@ -55,7 +55,9 @@ async function main(): Promise<number> {
   const args = parseArgs(process.argv.slice(2));
   const { getDatabase, disconnectDatabase, runWithTenantScope } = await import('../src/lib/database');
   const { loadPolicy } = await import('../src/lib/retention/policy');
+  const { tenantPlanCaps } = await import('../src/lib/retention/planCaps');
   const { countWork, planWork } = await import('../src/lib/retention/engine');
+  const { activeHolds } = await import('../src/lib/retention/holds');
   const { getConfig } = await import('../src/lib/core/config');
 
   const db = await getDatabase();
@@ -75,7 +77,9 @@ async function main(): Promise<number> {
     for (const tenant of tenants) {
       await runWithTenantScope(tenant.dbName, async (tenantDb) => {
         const policy = await loadPolicy(tenantDb, now, false);
-        const items = planWork(policy, { mode: { kind: 'policy' }, now });
+        // As the sweep plans it: the plan caps in force (brought up to date read-only here), held rows left out.
+        const caps = await tenantPlanCaps(tenantDb, String(tenant._id), { now, persist: false });
+        const items = planWork(policy, { mode: { kind: 'policy' }, holds: await activeHolds(tenantDb), now, planCaps: caps.inForce });
         const counts = await countWork(tenantDb, items);
         const totals = new Map<string, number>();
         for (const item of items) {

@@ -42,6 +42,17 @@ describe('manifest import errors map to their HTTP status', () => {
     expect(manifestErrorStatus(error)).toBe(404);
   });
 
+  it("a person's own agent is not there to update, and its key is taken to create under; nothing is written", async () => {
+    // (the fake has no write methods: reaching one would fail with a TypeError, not a manifest error)
+    db.findAgentByKey.mockResolvedValue({ _id: 'own', key: 'support', owner: { kind: 'person', userId: 'p1', portalId: 'P1' }, config: { systemPrompt: 'Private' } });
+    for (const [mode, status] of [['update', 404], ['upsert', 409], ['create', 409]] as const) {
+      const error = await applyAgentManifest('t', 't1', 'p1', 'u1', manifest, { ...(opts as object), mode } as never).catch((e) => e);
+      expect(error).toBeInstanceOf(AgentManifestError);
+      expect(manifestErrorStatus(error)).toBe(status);
+      expect(error.message).not.toContain('Private');
+    }
+  });
+
   it('other manifest errors stay 400', () => {
     expect(manifestErrorStatus(new AgentManifestError('bad'))).toBe(400);
   });

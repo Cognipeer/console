@@ -10,6 +10,8 @@ import type {
   VectorListResult,
 } from '../domains/vector';
 import { FULL_FILTER_OPERATORS, VectorFilterError } from '../domains/vectorFilter';
+import { assertMilvusAddressAllowed, milvusTransportOptions } from './milvusEndpoint';
+import { endpointText } from './vectorEndpoint';
 import { toMilvusExpression } from './vectorFilterTranslators';
 
 // eslint-disable-next-line @typescript-eslint/no-empty-object-type
@@ -26,6 +28,11 @@ interface MilvusLocalSettings {
 const DEFAULT_DIMENSIONS = 1536;
 const DEFAULT_VECTOR_FIELD = 'vector';
 const DEFAULT_PORT = 19530;
+
+/** The address the client is given, defaults included. */
+function localAddress(settings: MilvusLocalSettings | undefined): string {
+  return `${endpointText(settings?.host) || 'localhost'}:${settings?.port ?? DEFAULT_PORT}`;
+}
 
 // Milvus can only filter inside a metadata column typed as JSON. Collections
 // created before that switch store `metadata_json` as VarChar, where filter
@@ -152,17 +159,20 @@ export const MilvusLocalVectorProviderContract: ProviderContract<
     // driver's collections carry the dense field only.
     'vector.supportsHybrid': false,
   },
-  async createRuntime({ settings, providerKey, logger }) {
+  async validateSettings({ settings, tenantId }) {
+    await assertMilvusAddressAllowed('host', localAddress(settings), { tenantId });
+  },
+  async createRuntime({ tenantId, operatorConnection, settings, providerKey, logger }) {
+    const address = localAddress(settings);
+    const owner = { tenantId, operatorConnection };
+    await assertMilvusAddressAllowed('host', address, owner);
+
     // eslint-disable-next-line @typescript-eslint/ban-ts-comment
     // @ts-ignore – @zilliz/milvus2-sdk-node is an optional peer dependency
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const { MilvusClient, DataType } = await import(/* webpackIgnore: true */ '@zilliz/milvus2-sdk-node') as any;
 
-    const resolvedHost = settings.host?.trim() || 'localhost';
-    const resolvedPort = settings.port ?? DEFAULT_PORT;
-    const address = `${resolvedHost}:${resolvedPort}`;
-
-    const milvusClient = new MilvusClient({ address });
+    const milvusClient = new MilvusClient({ address, ...await milvusTransportOptions(address, owner) });
     const dim = Number(settings.dimensions) > 0 ? Number(settings.dimensions) : DEFAULT_DIMENSIONS;
     const vf = settings.vectorFieldName?.trim() || DEFAULT_VECTOR_FIELD;
 

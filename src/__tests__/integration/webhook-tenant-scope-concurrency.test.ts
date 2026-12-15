@@ -5,9 +5,6 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
 
 const hoisted = vi.hoisted(() => ({ getDatabase: vi.fn() }));
 
@@ -24,23 +21,22 @@ vi.mock('@/lib/database', async (importOriginal) => {
   };
 });
 
-import { SQLiteProvider } from '@/lib/database/sqlite.provider';
+import type { SQLiteProvider } from '@/lib/database/sqlite.provider';
+import { openTestDatabase, type TestDatabase } from '@/__tests__/helpers/testDatabase';
 import { encryptObject } from '@/lib/utils/crypto';
 import { listWebhookEndpoints, type WebhookScope } from '@/lib/services/webhooks/webhookEndpointService';
 
 let db: SQLiteProvider;
-let tmpDir: string;
+let testDb: TestDatabase<SQLiteProvider>;
 
 beforeEach(async () => {
-  tmpDir = mkdtempSync(path.join(tmpdir(), 'webhooks-scope-'));
-  db = new SQLiteProvider(tmpDir, 'test_main');
-  await db.connect();
+  testDb = await openTestDatabase<SQLiteProvider>();
+  db = testDb.db;
   hoisted.getDatabase.mockResolvedValue(db);
 });
 
 afterEach(async () => {
-  await db.disconnect();
-  rmSync(tmpDir, { recursive: true, force: true });
+  await testDb.close();
 });
 
 async function seedTenant(slug: string, urls: string[]): Promise<WebhookScope> {

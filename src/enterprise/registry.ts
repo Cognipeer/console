@@ -6,9 +6,9 @@
  * below is EMPTY, so all `apply*` / loops are no-ops and the FREE product runs
  * unchanged.
  *
- * The enterprise overlay repository (cognipeer-console-ee) ships a file that
+ * The enterprise overlay ships a file that
  * REPLACES this one (same path) and populates the collections by importing the
- * real implementations from `@/enterprise/impl/*`. See the cognipeer-console-ee repo (docs/licensing/SEAM-DESIGN.md).
+ * real implementations from `@/enterprise/impl/*`.
  *
  * IMPORTANT: keep this file dependency-free of any enterprise module. It must
  * compile and run with zero enterprise code present.
@@ -19,7 +19,7 @@ import type { FastifyInstance } from 'fastify';
 /**
  * THE SEAM CONTRACT VERSION, declared in code so CI can check it.
  *
- * It used to live only in `console-ee/COMPAT.json`, which meant nothing could
+ * It used to live only in the overlay's compatibility file, which meant nothing could
  * verify that the community tree an overlay is applied to actually speaks the
  * shape that overlay expects. The build workflows resolve the community source
  * from `compatibleCommunity` alone and take the HIGHEST matching tag
@@ -174,7 +174,7 @@ export type DbMixin = <T extends GenericConstructor>(Base: T) => T;
 /**
  * Marker interface for the DB methods the enterprise mixins add. EMPTY in the
  * community edition. The overlay augments it (declaration merging) with the
- * gpu-fleet / sandbox method signatures. `DatabaseProvider` extends this, so the
+ * device-center / sandbox method signatures. `DatabaseProvider` extends this, so the
  * community contract gains nothing and the enterprise contract gains the methods
  * — both from this single seam.
  */
@@ -208,7 +208,7 @@ export async function registerEnterpriseApiPlugins(app: FastifyInstance): Promis
 }
 
 // ── Bootstrap reconcilers ─────────────────────────────────────────────────
-// Run once during server bootstrap (e.g. sandbox/gpu-fleet runtime reconcile).
+// Run once during server bootstrap (e.g. sandbox/device-center runtime reconcile).
 // Each hook is isolated: a throw is logged by the caller and does not abort
 // startup.
 export type BootstrapHook = () => Promise<void> | void;
@@ -217,7 +217,7 @@ export const enterpriseReconcilers: BootstrapHook[] = [];
 
 // ── Public-path contributions ─────────────────────────────────────────────
 // Extra unauthenticated path prefixes the enterprise edition needs (e.g. the
-// gpu-fleet installer.sh / agent bundle download). Merged into PUBLIC_API_*.
+// device-center installer.sh / agent bundle download). Merged into PUBLIC_API_*.
 export const enterprisePublicApiPaths: string[] = [];
 export const enterprisePublicApiPrefixes: string[] = [];
 

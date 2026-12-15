@@ -158,6 +158,105 @@ export function groupUsageDailyRows(
   return { totals, entries };
 }
 
+/** Who stands in a bucket's `topUsers`, and how many of them. */
+export const MAX_BUCKET_TOP_USERS = 5;
+
+/**
+ * What a bucket of {@link foldEntriesByUserAttribute} stands for: `value` = the people who have this department / cost centre,
+ * `unassigned` = people who have none (a deleted person included), `no_user` = spend not attributed to a person.
+ */
+export type AttributeBucketKind = 'value' | 'unassigned' | 'no_user';
+
+export interface AttributeBreakdownBucket {
+  /** The attribute value; null for the two special buckets. */
+  id: string | null;
+  bucket: AttributeBucketKind;
+  /** Distinct people with spend in the bucket (0 for `no_user`). */
+  people: number;
+  requests: number;
+  errors: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  costUsd: number;
+  /** The people who spent most in the bucket, by cost (at most {@link MAX_BUCKET_TOP_USERS}). */
+  topUsers: Array<{ userId: string; name?: string; costUsd: number }>;
+}
+
+/**
+ * Folds per-user breakdown entries (`groupBy: 'user'`, `''` = spend of no person) into buckets of one user attribute
+ * (department or cost centre), sorted by cost descending.
+ *
+ * The rollup stores only the userId, so a person is placed by the value they have NOW: moving someone to another department
+ * moves their whole past spend with them. Values are matched case-insensitively (the first spelling met, i.e. the one of the
+ * costliest person, names the bucket), so "Sales" and "sales" are one bucket.
+ *
+ * Pure: `attributeOf` is the only lookup and answers undefined for a person who has no value (or no longer exists).
+ */
+export function foldEntriesByUserAttribute(
+  entries: ReadonlyArray<UsageBreakdownEntry>,
+  attributeOf: (userId: string) => string | undefined,
+): { totals: UsageBreakdownTotals; buckets: AttributeBreakdownBucket[] } {
+  const buckets = new Map<string, AttributeBreakdownBucket>();
+  const totals: UsageBreakdownTotals = { requests: 0, errors: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0 };
+
+  for (const entry of entries) {
+    let key: string;
+    let bucket: AttributeBucketKind;
+    let value: string | null = null;
+    if (entry.id === '') {
+      key = '\u0000no_user';
+      bucket = 'no_user';
+    } else {
+      const attribute = attributeOf(entry.id)?.trim();
+      if (attribute) {
+        value = attribute;
+        key = `value:${attribute.toLowerCase()}`;
+        bucket = 'value';
+      } else {
+        key = '\u0000unassigned';
+        bucket = 'unassigned';
+      }
+    }
+    const into = buckets.get(key) ?? {
+      id: value,
+      bucket,
+      people: 0,
+      requests: 0,
+      errors: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+      costUsd: 0,
+      topUsers: [],
+    };
+    into.requests += entry.requests ?? 0;
+    into.errors += entry.errors ?? 0;
+    into.inputTokens += entry.inputTokens ?? 0;
+    into.outputTokens += entry.outputTokens ?? 0;
+    into.totalTokens += entry.totalTokens ?? 0;
+    into.costUsd += entry.costUsd ?? 0;
+    if (bucket !== 'no_user') {
+      into.people += 1;
+      into.topUsers.push({ userId: entry.id, ...(entry.name ? { name: entry.name } : {}), costUsd: entry.costUsd ?? 0 });
+    }
+    buckets.set(key, into);
+
+    totals.requests += entry.requests ?? 0;
+    totals.errors += entry.errors ?? 0;
+    totals.inputTokens += entry.inputTokens ?? 0;
+    totals.outputTokens += entry.outputTokens ?? 0;
+    totals.totalTokens += entry.totalTokens ?? 0;
+    totals.costUsd += entry.costUsd ?? 0;
+  }
+
+  const folded = [...buckets.values()];
+  for (const bucket of folded) {
+    bucket.topUsers = bucket.topUsers.sort((a, b) => b.costUsd - a.costUsd).slice(0, MAX_BUCKET_TOP_USERS);
+  }
+  return { totals, buckets: folded.sort((a, b) => b.costUsd - a.costUsd) };
+}
+
 /**
  * Decorate breakdown entries with display names, read-side only. Users
  * resolve one-by-one via findUserById (unique ids, batched with
@@ -227,15 +326,16 @@ async function attributeOwnedAgentsToFlows(entries: UsageBreakdownEntry[]): Prom
     if (!key.startsWith('flow-')) continue;
     try {
       const agent = await db.findAgentByKey(key);
-      if (!agent?.owner) continue;
-      let flow = flows.get(agent.owner.flowId);
+      const owner = agent?.owner;
+      if (!agent || owner?.kind !== 'flow') continue;
+      let flow = flows.get(owner.flowId);
       if (flow === undefined) {
         const row = await getFlowsHost()?.describeFlow(
           { tenantDbName: db.getCurrentTenantDbName() ?? '', tenantId: agent.tenantId, projectId: agent.projectId },
-          { id: agent.owner.flowId },
+          { id: owner.flowId },
         );
         flow = row ? { id: row.id, key: row.key, name: row.name } : null;
-        flows.set(agent.owner.flowId, flow);
+        flows.set(owner.flowId, flow);
       }
       // A flow that no longer exists keeps the agent's own row.
       if (flow) flowOfAgentKey.set(key, flow);
@@ -278,6 +378,8 @@ export interface GetUsageBreakdownOptions {
   groupBy: UsageBreakdownGroupBy;
   from?: Date;
   to?: Date;
+  /** false: leave `name` / `label` unset (the caller resolves them itself). Default true. */
+  resolveNames?: boolean;
 }
 
 /** Rollup rows are daily aggregates; this bounds pathological reads only. */
@@ -305,7 +407,7 @@ export async function getUsageBreakdown(
     });
 
     const { totals, entries } = groupUsageDailyRows(rows, options.groupBy);
-    await resolveUsageEntityNames(entries, options.groupBy, options.tenantId);
+    if (options.resolveNames !== false) await resolveUsageEntityNames(entries, options.groupBy, options.tenantId);
 
     return {
       groupBy: options.groupBy,

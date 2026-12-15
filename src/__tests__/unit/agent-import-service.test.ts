@@ -31,6 +31,8 @@ vi.mock('@/lib/services/agents/agentManifest', async (importOriginal) => {
 });
 
 import { createMcpServer, deleteMcpServer, listMcpServers } from '@/lib/services/mcp/mcpService';
+import { maskArgs, maskLocatorUrl } from '@/lib/services/mcp/locatorSecrets';
+import { ALL_MCP_CAPABILITIES } from '../helpers/mcp-capabilities';
 import { createSkill, listSkills } from '@/lib/services/agents/skillService';
 import { createPrompt, deletePrompt } from '@/lib/services/prompts/promptService';
 import { createTool, deleteTool } from '@/lib/services/tools/toolService';
@@ -40,12 +42,13 @@ import { resolveSandboxAvailability } from '@/lib/services/agents/agentSandboxTo
 import { applyAgentManifest, previewAgentImport } from '@/lib/services/agents/agentManifest';
 import {
     AgentImportError,
+    McpWriteRequiredForImportError,
     applyAgentDocumentImport,
     previewAgentDocumentImport,
 } from '@/lib/services/agents/import/importService';
 
 const fn = (f: unknown) => f as ReturnType<typeof vi.fn>;
-const CTX = { tenantDbName: 't_db', tenantId: 't1', projectId: 'p1', userId: 'u1', canNameBucket: async () => ({ allowed: true }) };
+const CTX = { tenantDbName: 't_db', tenantId: 't1', projectId: 'p1', userId: 'u1', canNameBucket: async () => ({ allowed: true }), canWriteMcp: async () => true, mcpCapabilities: ALL_MCP_CAPABILITIES };
 
 const DOC = `---
 name: Support Bot
@@ -209,6 +212,18 @@ describe('applyAgentDocumentImport', () => {
         await expect(applyAgentDocumentImport(CTX, { content: DOC, modelKey: 'opus', key: 'gone', overwrite: true })).rejects.toMatchObject({ status: 404 });
     });
 
+    it("never overwrites a person's own agent (it does not exist for the dashboard; its key is taken), before creating anything", async () => {
+        fn(db.findAgentByKey).mockResolvedValue({ _id: 'own-1', key: 'mine', owner: { kind: 'person', userId: 'p1', portalId: 'P1' }, config: { systemPrompt: 'Private' } });
+        await expect(applyAgentDocumentImport(CTX, { content: DOC, modelKey: 'opus', key: 'mine', overwrite: true })).rejects.toMatchObject({ status: 404 });
+        await expect(applyAgentDocumentImport(CTX, { content: DOC, modelKey: 'opus', key: 'mine' })).rejects.toMatchObject({ status: 409 });
+        expect(createMcpServer).not.toHaveBeenCalled();
+        expect(applyAgentManifest).not.toHaveBeenCalled();
+        expect(db.updateAgent).not.toHaveBeenCalled();
+        // Nor reported in the preview.
+        const preview = await previewAgentDocumentImport(CTX, DOC.replace('name: Support Bot', 'name: Mine'));
+        expect(preview.agent?.exists).toBe(false);
+    });
+
     it('turns on the sandbox when it is available', async () => {
         fn(resolveSandboxAvailability).mockResolvedValue({ available: true });
         await applyAgentDocumentImport(CTX, { content: DOC, modelKey: 'opus', mcp: { github: { action: 'skip' }, jira: { action: 'skip' } } });
@@ -321,5 +336,173 @@ describe('cognipeer manifest with embedded definitions', () => {
         await expect(applyAgentDocumentImport(CTX, { content: MANIFEST_TEXT })).rejects.toMatchObject({ status: 409 });
         expect(createSkill).not.toHaveBeenCalled();
         expect(createMcpServer).not.toHaveBeenCalled();
+    });
+
+    it("refuses to overwrite a person's own agent before creating anything (its key is taken)", async () => {
+        fn(db.findAgentByKey).mockResolvedValue({ _id: 'own-1', key: 'support', owner: { kind: 'person', userId: 'p1', portalId: 'P1' }, config: { systemPrompt: 'Private' } });
+        await expect(applyAgentDocumentImport(CTX, { content: MANIFEST_TEXT, overwrite: true })).rejects.toMatchObject({ status: 409 });
+        expect(createSkill).not.toHaveBeenCalled();
+        expect(createMcpServer).not.toHaveBeenCalled();
+        expect(applyAgentManifest).not.toHaveBeenCalled();
+        // An ordinary agent under the key is overwritten as before.
+        fn(db.findAgentByKey).mockResolvedValue({ _id: 'x', key: 'support', config: {} });
+        fn(createSkill).mockResolvedValue({ _id: 's1', key: 'refunds', title: 'Refunds' });
+        fn(createTool).mockResolvedValue({ _id: 't1', key: 'crm', name: 'CRM' });
+        fn(applyAgentManifest).mockResolvedValue({ agent: { _id: 'x' }, action: 'updated', missing: [] });
+        await applyAgentDocumentImport(CTX, { content: MANIFEST_TEXT, overwrite: true, resources: { 'mcpServers:github': { action: 'skip' } } });
+        expect(fn(applyAgentManifest).mock.calls.at(-1)?.[5]).toMatchObject({ mode: 'upsert' });
+    });
+});
+
+describe('an embedded definition whose address or launch arguments were masked when the manifest was exported', () => {
+    // What an export writes: the credential parts of the address and of the arguments replaced by a placeholder.
+    const MASKED_URL = maskLocatorUrl('https://api.githubcopilot.com/mcp/?api_key=a-secret-value');
+    const MASKED_ARGS = maskArgs(['--read-only', '--api-key=a-secret-value']);
+    const withResources = (resources: Record<string, unknown>) => JSON.stringify({ ...MANIFEST, resources: { ...MANIFEST.resources, ...resources } });
+    const MASKED_REMOTE = { ...MANIFEST.resources.mcpServers[0], remoteConfig: { url: MASKED_URL, transport: 'streamable-http' } };
+    const MASKED_STDIO = {
+        key: 'files', name: 'Files', sourceType: 'stdio', auth: { type: 'none' },
+        stdioConfig: { runtime: 'npx', packageName: '@acme/mcp@1.0.0', args: MASKED_ARGS, executionMode: 'subprocess' },
+    };
+    const MASKED_TOOL = { key: 'crm', name: 'CRM', type: 'mcp', mcpEndpoint: maskLocatorUrl('https://crm.example.com/mcp?token=a-secret-value'), mcpTransport: 'sse', auth: { type: 'none' } };
+
+    beforeEach(() => {
+        fn(previewAgentImport).mockResolvedValue({ exists: false, dependencies: [], missing: [] });
+        fn(createSkill).mockResolvedValue({ _id: 's1', key: 'refunds', title: 'Refunds' });
+        fn(createMcpServer).mockResolvedValue({ _id: 'm1', key: 'github', name: 'GitHub', tools: [] });
+        fn(createTool).mockResolvedValue({ _id: 't1', key: 'crm', name: 'CRM' });
+    });
+
+    it('the placeholder is what the export writes (the fixtures below are not plain text)', () => {
+        expect(MASKED_URL).toContain('••••••');
+        expect(MASKED_URL).not.toContain('a-secret-value');
+        expect(MASKED_ARGS.join(' ')).toContain('••••••');
+        expect(MASKED_ARGS.join(' ')).not.toContain('a-secret-value');
+    });
+
+    it('is not created with the placeholder as its address or arguments: the import is refused before anything is created', async () => {
+        for (const [what, resources, resource] of [
+            ['a remote address', { mcpServers: [MASKED_REMOTE] }, 'mcpServers:github'],
+            ['stdio launch arguments', { mcpServers: [MASKED_STDIO] }, 'mcpServers:files'],
+            ['a tool address', { tools: [MASKED_TOOL] }, 'tools:crm'],
+        ] as const) {
+            await expect(applyAgentDocumentImport(CTX, { content: withResources(resources) }), what).rejects.toMatchObject({
+                status: 422,
+                message: expect.stringContaining('was masked when the manifest was exported'),
+                details: { resource },
+            });
+        }
+        expect(createSkill).not.toHaveBeenCalled();
+        expect(createMcpServer).not.toHaveBeenCalled();
+        expect(createTool).not.toHaveBeenCalled();
+        expect(applyAgentManifest).not.toHaveBeenCalled();
+    });
+
+    it('can be reused or skipped, and nothing masked is written', async () => {
+        const content = withResources({ mcpServers: [MASKED_REMOTE, MASKED_STDIO], tools: [MASKED_TOOL] });
+        await applyAgentDocumentImport(CTX, {
+            content,
+            resources: {
+                'mcpServers:github': { action: 'skip' },
+                'mcpServers:files': { action: 'reuse', key: 'jira' },
+                'tools:crm': { action: 'skip' },
+            },
+        });
+        expect(createMcpServer).not.toHaveBeenCalled();
+        expect(createTool).not.toHaveBeenCalled();
+        expect(applyAgentManifest).toHaveBeenCalledTimes(1);
+    });
+
+    it('is refused as a MCP-capable caller too: no capability makes a placeholder a value', async () => {
+        await expect(applyAgentDocumentImport(CTX, { content: withResources({ mcpServers: [MASKED_STDIO] }) })).rejects.toBeInstanceOf(AgentImportError);
+        expect(createMcpServer).not.toHaveBeenCalled();
+    });
+
+    it('is listed in the preview with a warning, and one that is not masked is not', async () => {
+        const masked = await previewAgentDocumentImport(CTX, withResources({ mcpServers: [MASKED_REMOTE, MASKED_STDIO], tools: [MASKED_TOOL] }));
+        const byRef = Object.fromEntries(masked.resources.map((row) => [`${row.type}:${row.key}`, row]));
+        expect(byRef['mcpServers:github']).toMatchObject({ maskedLocator: true });
+        expect(byRef['mcpServers:files']).toMatchObject({ maskedLocator: true });
+        expect(byRef['tools:crm']).toMatchObject({ maskedLocator: true });
+        expect(masked.warnings.filter((warning) => warning.code === 'locator_masked')).toHaveLength(3);
+
+        const plain = await previewAgentDocumentImport(CTX, MANIFEST_TEXT);
+        expect(plain.resources.some((row) => row.maskedLocator)).toBe(false);
+        expect(plain.warnings.some((warning) => warning.code === 'locator_masked')).toBe(false);
+    });
+
+    it('a server the project already has is reused by default, masked or not (its stored address is not touched)', async () => {
+        fn(listMcpServers).mockResolvedValue([{ _id: 'm-gh', key: 'github', name: 'GitHub', remoteConfig: { url: 'https://api.githubcopilot.com/mcp/?api_key=stored' }, status: 'active', tools: [] }]);
+        await applyAgentDocumentImport(CTX, { content: withResources({ mcpServers: [MASKED_REMOTE] }) });
+        expect(createMcpServer).not.toHaveBeenCalled();
+        expect(applyAgentManifest).toHaveBeenCalledTimes(1);
+        const preview = await previewAgentDocumentImport(CTX, withResources({ mcpServers: [MASKED_REMOTE] }));
+        expect(preview.warnings.some((warning) => warning.code === 'locator_masked')).toBe(false);
+    });
+
+    it('a manifest with nothing masked is imported as before', async () => {
+        const result = await applyAgentDocumentImport(CTX, {
+            content: MANIFEST_TEXT,
+            resources: {
+                'mcpServers:github': { action: 'create', auth: { token: 'ghp_x' } },
+                'tools:crm': { action: 'create', auth: { headerValue: 'k' } },
+            },
+        });
+        expect(createMcpServer).toHaveBeenCalledTimes(1);
+        expect(fn(createMcpServer).mock.calls[0][4]).toMatchObject({ remoteConfig: { url: 'https://api.githubcopilot.com/mcp/' } });
+        expect(createTool).toHaveBeenCalledTimes(1);
+        expect(result.warnings.some((warning) => warning.code === 'locator_masked')).toBe(false);
+    });
+});
+
+describe('a Claude document that creates MCP servers takes write access to MCP, as a manifest does', () => {
+    const NO_MCP = { ...CTX, canWriteMcp: async () => false };
+    const NO_QUESTION = { tenantDbName: 't_db', tenantId: 't1', projectId: 'p1', userId: 'u1', canNameBucket: async () => ({ allowed: true as const }) };
+
+    beforeEach(() => {
+        fn(createMcpServer).mockResolvedValue({ _id: 'm-gh', key: 'github', name: 'github', tools: [{ name: 'get_issue' }] });
+        fn(createSkill).mockResolvedValue({ _id: 's1', key: 'refund-policy', title: 'Refund policy' });
+    });
+
+    it('refuses before anything is created when the caller may not write MCP (or the question is not asked)', async () => {
+        for (const ctx of [NO_MCP, NO_QUESTION]) {
+            await expect(applyAgentDocumentImport(ctx, {
+                content: DOC,
+                modelKey: 'opus',
+                skills: { 'custom:skill_refunds': { action: 'create', title: 'Refund policy', header: 'Refund rules', body: '...' } },
+            })).rejects.toBeInstanceOf(McpWriteRequiredForImportError);
+        }
+        // the default for a server the document names is to create it
+        await expect(applyAgentDocumentImport(NO_MCP, { content: DOC, modelKey: 'opus', mcp: { github: { action: 'create' }, jira: { action: 'skip' } } }))
+            .rejects.toMatchObject({ field: 'resources' });
+        expect(createMcpServer).not.toHaveBeenCalled();
+        expect(createSkill).not.toHaveBeenCalled();
+        expect(applyAgentManifest).not.toHaveBeenCalled();
+    });
+
+    it('reusing or skipping every server asks nothing of MCP', async () => {
+        const result = await applyAgentDocumentImport(NO_MCP, {
+            content: DOC,
+            modelKey: 'opus',
+            mcp: { github: { action: 'skip' }, jira: { action: 'reuse', key: 'jira' } },
+        });
+        expect(result.action).toBe('created');
+        expect(createMcpServer).not.toHaveBeenCalled();
+        expect(applyAgentManifest).toHaveBeenCalledTimes(1);
+    });
+
+    it('a caller with write access to MCP creates them as before', async () => {
+        await applyAgentDocumentImport(CTX, { content: DOC, modelKey: 'opus', mcp: { github: { action: 'create' }, jira: { action: 'reuse', key: 'jira' } } });
+        expect(createMcpServer).toHaveBeenCalledTimes(1);
+        expect(applyAgentManifest).toHaveBeenCalledTimes(1);
+    });
+
+    it('the preview warns about each server the caller could not create, and about none the project already has', async () => {
+        const without = await previewAgentDocumentImport(NO_MCP, DOC);
+        const codes = without.warnings.filter((w) => w.code === 'mcp_write_required');
+        expect(codes).toHaveLength(1);
+        expect(codes[0].message).toContain('"github"');
+        const withAccess = await previewAgentDocumentImport(CTX, DOC);
+        expect(withAccess.warnings.some((w) => w.code === 'mcp_write_required')).toBe(false);
     });
 });

@@ -83,9 +83,18 @@ describe('assertProviderEndpointsAllowed', () => {
 
   it('ignores domains that hold no guarded endpoints', async () => {
     use(saas);
-    await expect(assertProviderEndpointsAllowed('vector', scope, { baseUrl: 'http://127.0.0.1' })).resolves.toBeUndefined();
-    await expect(assertProviderEndpointsAllowed('vector', scope, undefined, { endpoint: '10.0.0.5:9200', authorityHost: 'https://10.0.0.9' }))
+    // Telephony carriers and an unset domain have no tenant-supplied server here.
+    await expect(assertProviderEndpointsAllowed('telephony', scope, { baseUrl: 'http://127.0.0.1' })).resolves.toBeUndefined();
+    await expect(assertProviderEndpointsAllowed(undefined, scope, undefined, { endpoint: '10.0.0.5:9200', authorityHost: 'https://10.0.0.9' }))
       .resolves.toBeUndefined();
+  });
+
+  it('guards vector databases and data sources like model endpoints (the rules are in provider-vector-endpoint-guard.test.ts)', async () => {
+    use(saas);
+    for (const type of ['vector', 'datasource']) {
+      await expect(assertProviderEndpointsAllowed(type, scope, { baseUrl: 'http://127.0.0.1' }), type).rejects.toMatchObject({ code: 'provider_endpoint_not_allowed' });
+      await expect(assertProviderEndpointsAllowed(type, scope, { baseUrl: 'https://93.184.216.34' }), type).resolves.toBeUndefined();
+    }
   });
 
   it('guards OCR and web search endpoints like model endpoints', async () => {

@@ -58,17 +58,6 @@ vi.mock('@/lib/services/guardrail/hooks/engine', () => ({
   assertContractVersion: vi.fn(),
 }));
 
-vi.mock('@/lib/services/guardrail/hooks/legacy', () => ({
-  ensureHooks: () => ({
-    hooksVersion: 1,
-    hooks: {
-      contractVersion: 2,
-      policies: [],
-      bindings: {},
-    },
-  }),
-}));
-
 /** The SDK at the boundary — a minimal stand-in, no plugin execution needed here. */
 vi.mock('@cognipeer/agent-sdk', () => {
   const hookNames = [
@@ -139,14 +128,13 @@ function nativeAgent(): IAgent {
   } as IAgent;
 }
 
-function conversation(messages: IAgentConversation['messages'] = []): IAgentConversation {
+function conversation(): IAgentConversation {
   return {
     _id: CONVERSATION_ID,
     tenantId: TENANT_ID,
     projectId: PROJECT_ID,
     agentKey: AGENT_KEY,
     title: 'New conversation',
-    messages,
     createdBy: 'user-1',
   };
 }
@@ -191,13 +179,13 @@ describe('AgentRunCancellationCell gates the conversation write (§12.12)', () =
   it('with no cancellationCell, the turn persists normally (control case)', async () => {
     await executeAgentChatLocal(request());
 
-    expect(db.updateAgentConversation).toHaveBeenCalledTimes(1);
+    expect(db.appendAgentConversationMessages).toHaveBeenCalledTimes(1);
   });
 
   it('with a cancellationCell whose deadline has NOT passed, the turn persists normally', async () => {
     await executeAgentChatLocal(request({ deadlineAt: Date.now() + 60_000, cancelled: false }));
 
-    expect(db.updateAgentConversation).toHaveBeenCalledTimes(1);
+    expect(db.appendAgentConversationMessages).toHaveBeenCalledTimes(1);
   });
 
   it('a deadline that has already passed by the time invoke() resolves skips the write entirely', async () => {
@@ -205,7 +193,7 @@ describe('AgentRunCancellationCell gates the conversation write (§12.12)', () =
     // call and returned 504 before invoke() settled — deadlineAt is in the past.
     await executeAgentChatLocal(request({ deadlineAt: Date.now() - 1, cancelled: false }));
 
-    expect(db.updateAgentConversation).not.toHaveBeenCalled();
+    expect(db.appendAgentConversationMessages).not.toHaveBeenCalled();
   });
 
   it('an explicit cancel flag (background mode, §7 step 6) skips the write entirely', async () => {
@@ -214,7 +202,7 @@ describe('AgentRunCancellationCell gates the conversation write (§12.12)', () =
     // settled — the late-arriving "success" must not be persisted.
     await executeAgentChatLocal(request({ cancelled: true }));
 
-    expect(db.updateAgentConversation).not.toHaveBeenCalled();
+    expect(db.appendAgentConversationMessages).not.toHaveBeenCalled();
   });
 
   it('passes a derived timeoutMs and a cancellationToken into the SDK invoke config', async () => {

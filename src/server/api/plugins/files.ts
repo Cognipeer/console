@@ -21,6 +21,7 @@ import {
   updateFileBucket,
   uploadFile,
   composeUploadKeyHint,
+  chooseRelativeFileKey,
 } from '@/lib/services/files';
 import { ARCHIVE_MAX_FILES, createFilesArchive } from '@/lib/services/files/archive';
 import { parseBucketPatch } from '@/lib/services/files/bucketRules';
@@ -708,6 +709,14 @@ export const filesApiPlugin: FastifyPluginAsync = async (app) => {
         fileName: body.fileName,
       });
       if (sessionRefusal) return sendSessionRefusal(reply, request, sessionRefusal);
+      // Bytes written under the key of a knowledge base's object change that object: the rule of reading it holds.
+      if (destination.keyHint && !destination.keyHint.endsWith('/')) {
+        await kbFilesOf(request, session, projectId).assertUploadKey({
+          providerKey: bucket.providerKey,
+          bucketKey: bucket.key,
+          key: chooseRelativeFileKey(destination.keyHint, body.fileName),
+        });
+      }
 
       // What the service will decode from `data`, not what the text claims: the quotas below are asked about it.
       const estimatedFileBytes = decodedByteLength(body.data);
@@ -837,8 +846,11 @@ export const filesApiPlugin: FastifyPluginAsync = async (app) => {
       const { found, missing, duplicates } = await findFileRecordsByKeys(session.tenantDbName, session.tenantId, projectId, bucketKey, keys);
       // Every record of a key counts: the one that stands for it may not be the one that says it is a session's.
       const denials = await sessionDenials(request, [...found, ...duplicates], 'manage');
+      // A file of a knowledge base the caller may not read fails like a key that has no record.
+      const hidden = await kbFilesOf(request, session, projectId).hiddenKeys([...found, ...duplicates]);
       const refused = new Map<string, string>([
         ...missing.map((key): [string, string] => [key, 'File not found']),
+        ...[...hidden].map((key): [string, string] => [key, 'File not found']),
         ...found.flatMap((record): Array<[string, string]> => {
           const denial = denials.get(record.key);
           return denial ? [[record.key, denialMessage(denial)]] : [];
@@ -1018,6 +1030,8 @@ export const filesApiPlugin: FastifyPluginAsync = async (app) => {
       // Deleting a file a session holds is acting on the session: its owner always may, anybody else needs
       // `agent.session_manage_others`.
       const existing = await getFileRecord(session.tenantDbName, session.tenantId, projectId, bucketKey, key);
+      // A file of a knowledge base the caller may not read is not there for them: deleting it is not theirs either.
+      await kbFilesOf(request, session, projectId).assertVisible(existing);
       const refusal = await refuseSessionLinked(request, sessionOfFile(existing), 'manage');
       if (refusal) return sendSessionRefusal(reply, request, refusal);
       const deleted = await deleteFile(

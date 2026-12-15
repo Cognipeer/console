@@ -49,6 +49,7 @@ import {
     validateAgentConfigShape,
 } from '@/lib/services/agents/agentConfigValidation';
 import type { IAgentConfig } from '@/lib/database';
+import { reloadConfig } from '@/lib/core/config';
 
 const PRICED = { key: 'gpt-main', category: 'llm', pricing: { inputTokenPer1M: 1, outputTokenPer1M: 4 } };
 
@@ -93,6 +94,49 @@ describe('channel system tool binding', () => {
         expect(fields(validateAgentConfigShape(bind([]) as IAgentConfig).errors)).toContain('toolBindings[0].toolNames');
         const errors = validateAgentConfigShape(bind(['send_direct_message', 'delete_everything']) as IAgentConfig).errors;
         expect(errors.some((e) => e.field === 'toolBindings[0].toolNames' && e.message.includes('delete_everything'))).toBe(true);
+    });
+});
+
+describe('memory.history (searching past conversations)', () => {
+    it('needs no memory store, and takes the two scopes only', () => {
+        const shape = (history: Record<string, unknown>) => validateAgentConfigShape({ modelKey: 'gpt-main', memory: { history } } as IAgentConfig);
+        expect(shape({ enabled: true }).errors).toEqual([]);
+        expect(shape({ enabled: true, scope: 'conversation', recentConversations: true }).errors).toEqual([]);
+        expect(shape({ enabled: true, scope: 'user' }).errors).toEqual([]);
+        expect(fields(shape({ enabled: true, scope: 'everyone' }).errors)).toEqual(['memory.history.scope']);
+    });
+});
+
+describe('attachments.retentionDays (session files are `jobs` data)', () => {
+    const withDays = (retentionDays: number) => validateAgentConfig({
+        tenantDbName: 't', tenantId: 'tn', projectId: 'p', agentKey: 'me',
+        config: { modelKey: 'gpt-main', attachments: { retentionDays } } as IAgentConfig,
+    });
+    const daysErrors = async (days: number) => (await withDays(days)).errors.filter((e) => e.field === 'attachments.retentionDays');
+
+    it('is kept no longer than the jobs class cap, and the deployment can lower it', async () => {
+        expect(await daysErrors(365)).toEqual([]);
+        expect(await daysErrors(400)).toEqual([{ field: 'attachments.retentionDays', message: 'jobs data is kept at most 365 days' }]);
+        vi.stubEnv('RETENTION_JOBS_MAX_DAYS', '60');
+        reloadConfig();
+        try {
+            expect(await daysErrors(90)).toEqual([{ field: 'attachments.retentionDays', message: 'this deployment keeps jobs data up to 60 days' }]);
+        } finally {
+            vi.unstubAllEnvs();
+            reloadConfig();
+        }
+    });
+
+    it('does not refuse a save over a stored agent that keeps files longer, unless it raises the days', async () => {
+        const over = async (days: number, stored: number) => (await validateAgentConfig({
+            tenantDbName: 't', tenantId: 'tn', projectId: 'p', agentKey: 'me',
+            config: { modelKey: 'gpt-main', attachments: { retentionDays: days } } as IAgentConfig,
+            previous: { modelKey: 'gpt-main', attachments: { retentionDays: stored } } as IAgentConfig,
+        })).errors.filter((e) => e.field === 'attachments.retentionDays');
+        // Saved with 400 before the cap: the sweep cuts what it keeps; editing the agent stays possible.
+        expect(await over(400, 400)).toEqual([]);
+        expect(await over(380, 400)).toEqual([]);
+        expect(await over(500, 400)).toEqual([{ field: 'attachments.retentionDays', message: 'jobs data is kept at most 365 days' }]);
     });
 });
 
@@ -161,6 +205,30 @@ describe('validateAgentConfig', () => {
         ]));
         // A tool disabled on its server is skipped at run time: a warning, not a block.
         expect(result.warnings.some((w) => w.message.includes('"admin" is disabled'))).toBe(true);
+    });
+
+    it('accepts "All tools" (`*`) on an MCP server and on a tool: it names no tool to check, the source decides', async () => {
+        const result = await validate({
+            modelKey: 'gpt-main',
+            toolBindings: [
+                { source: 'tool', sourceKey: 'logs', toolNames: ['*'] },
+                { source: 'mcp', sourceKey: 'grafana', toolNames: ['*'] },
+            ],
+        });
+        expect(result.errors).toEqual([]);
+        // The server's switched-off tool is left out at run time without a word: "All tools" never named it.
+        expect(result.warnings.filter((w) => w.field.startsWith('toolBindings'))).toEqual([]);
+    });
+
+    it('still rejects "All tools" of a source that does not exist', async () => {
+        const result = await validate({
+            modelKey: 'gpt-main',
+            toolBindings: [
+                { source: 'tool', sourceKey: 'missing-tool', toolNames: ['*'] },
+                { source: 'mcp', sourceKey: 'missing-server', toolNames: ['*'] },
+            ],
+        });
+        expect(fields(result.errors)).toEqual(expect.arrayContaining(['toolBindings[0]', 'toolBindings[1]']));
     });
 
     it('rejects a cost limit on a model with no prices (#5 would otherwise be a silent no-op)', async () => {
@@ -373,7 +441,7 @@ describe('validateAgentConfig', () => {
             tenantDbName: 't', tenantId: 'tenant-1', projectId: 'p', agentKey: 'me',
             config: { modelKey: 'gpt-main', sandbox: { enabled: true } },
         });
-        expect(result.errors).toContainEqual({ field: 'sandbox.enabled', message: 'Sandbox access requires an Enterprise license' });
+        expect(result.errors).toContainEqual({ field: 'sandbox.enabled', message: 'Your package doesn\'t include sandbox access. Upgrade your package to use it.' });
         sandboxAvailability.value = { available: true };
     });
 

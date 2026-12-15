@@ -50,6 +50,7 @@ import {
   IconUpload,
   IconDots,
   IconFileExport,
+  IconQuote,
 } from '@tabler/icons-react';
 import { useLocale, useTranslations } from '@/lib/i18n';
 import { fetchResourceUsage, useConfirm, type ResourceUsageResponse } from '@/components/common/confirm';
@@ -76,9 +77,16 @@ import {
   useFlowDetailTexts,
   useFlowsAccess,
 } from '@/components/enterprise/EnterpriseFlowAgentUi';
+import { useAgentRoomsBuildSection } from '@/components/enterprise/EnterpriseAgentRoomsUi';
 import { withoutOwnedAgents } from '@/lib/utils/ownedAgents';
 import AgentAdvancedSettings from './studio/AgentAdvancedSettings';
 import AgentRemindersSettings from './studio/AgentRemindersSettings';
+import AgentBackgroundSubagentsSettings from './studio/AgentBackgroundSubagentsSettings';
+import AgentCanvasPanel, { AgentCanvasBadge } from './studio/AgentCanvasPanel';
+import { useCanvasStatus } from './studio/useCanvasStatus';
+import AgentCoworkPanel, { AgentCoworkBadge, coworkConfigForSave } from './studio/AgentCoworkPanel';
+import { resetCoworkStatusCache, useCoworkStatus } from './studio/useCoworkStatus';
+import { coworkExternalConnections } from '@/enterprise/cowork';
 import AgentRemindersTable from './studio/AgentRemindersTable';
 import { showRemindersView, type AgentRemindersResponse } from './studio/reminderUi';
 import AgentStructuredOutputEditor from './studio/AgentStructuredOutputEditor';
@@ -101,7 +109,11 @@ import { SESSION_FILES_DEFAULTS } from '@/lib/services/agents/sessionFilesConfig
 import AgentClientToolsPanel from './studio/AgentClientToolsPanel';
 import { normalizeClientTools } from './studio/clientToolsSettings';
 import AgentHumanInTheLoopPanel from './studio/AgentHumanInTheLoopPanel';
-import { boundToolKinds, type KindSourceRecord } from './studio/hitlSettings';
+import { boundToolKinds, hitlToolRows, type KindSourceRecord } from './studio/hitlSettings';
+import LethalTrifectaAlert from './studio/LethalTrifectaAlert';
+import { classifyLethalTrifecta } from '@/lib/services/agents/agentLethalTrifecta';
+import { trifectaToolFacts, type TrifectaMcpRecord, type TrifectaToolRecord } from '@/lib/services/agents/agentLethalTrifectaFacts';
+import { boundToolSummary, expandAllToolBindings } from './toolBindingModel';
 import ClientToolsSurfaces from './studio/ClientToolsSurfaces';
 import AgentFeedbackPanel from './studio/AgentFeedbackPanel';
 import {
@@ -118,6 +130,12 @@ import AgentSkillsPanel from './studio/AgentSkillsPanel';
 import AgentToolsList from './studio/AgentToolsList';
 import AgentMemoryPanel, { type MemoryStoreOption } from './studio/AgentMemoryPanel';
 import AgentSandboxPanel from './studio/AgentSandboxPanel';
+import AgentCapabilityPanel, { capabilityServiceLabel, useCapabilityServices } from './studio/AgentCapabilityPanel';
+import AgentMediaPanel, { mediaBadgeCounts, useMediaModels } from './studio/AgentMediaPanel';
+import { everyModelSeesImages, mediaBindingOf, mediaUsesBucket, withMediaBinding } from '@/lib/services/agents/mediaCapabilities';
+import AgentCitationSettings from './studio/AgentCitationSettings';
+import { AGENT_CAPABILITIES, capabilityBindingOf, withCapabilityBinding, type AgentCapabilityId } from '@/lib/services/agents/agentCapabilities';
+import { citationSettingsOf, citationSettingsToStore, type CitationSettings } from '@/lib/services/agents/citationSettings';
 import { resolveSandboxMode, type ResolvedSandboxMode } from '@/lib/services/agents/agentSandboxMode';
 import EnterpriseAgentShipSections from './EnterpriseAgentShipSections';
 import ConfigSection, { ConfigBlock } from './studio/ConfigSection';
@@ -127,6 +145,8 @@ import AgentAdditionalModels from './studio/AgentAdditionalModels';
 import AgentReasoningPicker, { type ReasoningPickerValue } from './studio/AgentReasoningPicker';
 import { subagentPolicyToStore } from './studio/subagentSettings';
 import { migrateAgentReasoning } from '@/lib/services/agents/agentReasoning';
+import { agentHasKnowledge } from '@/lib/services/agents/agentKnowledgeBindings';
+import { sessionWithBusy } from '@/lib/services/agents/agentBusyConfig';
 import type { SkillView } from '@/components/skills/types';
 import type {
   IAgentConfig,
@@ -136,6 +156,11 @@ import type {
   IAgentClientToolSurfaces,
   IAgentHumanInTheLoopConfig,
   IAgentRemindersConfig,
+  IAgentBackgroundSubagentsConfig,
+  IAgentCanvasConfig,
+  IAgentCoworkConfig,
+  IAgentSessionConfig,
+  IAgentBusyConfig,
   IAgentAdditionalModel,
   IAgentClientToolConfig,
   IAgentRuntimeConfig,
@@ -262,6 +287,8 @@ const TAB_ALIASES: Record<string, { top: string; sub?: string }> = {
   budget: { top: 'configure', sub: 'callback' },
   files: { top: 'configure', sub: 'files' },
   attachments: { top: 'configure', sub: 'files' },
+  canvas: { top: 'configure', sub: 'canvas' },
+  cowork: { top: 'configure', sub: 'cowork' },
   hitl: { top: 'configure', sub: 'hitl' },
   approvals: { top: 'configure', sub: 'hitl' },
   clienttools: { top: 'configure', sub: 'clienttools' },
@@ -293,7 +320,7 @@ const TAB_ALIASES: Record<string, { top: string; sub?: string }> = {
 };
 
 /** Build sections that make no sense for a flow-owned agent: it is never called by URL, callback or a chat client. */
-const OWNED_HIDDEN_SECTIONS: ReadonlySet<string> = new Set(['callback', 'clienttools']);
+const OWNED_HIDDEN_SECTIONS: ReadonlySet<string> = new Set(['callback', 'clienttools', 'session']);
 
 /** Versions per page in Ship's version history. */
 const VERSIONS_PAGE_SIZE = 5;
@@ -306,6 +333,18 @@ function resolveTabFromQuery(raw: string | null): string {
 function resolveSubTabFromQuery(raw: string | null, group: string, fallback: string): string {
   const alias = TAB_ALIASES[raw ?? ''];
   return alias?.top === group && alias.sub ? alias.sub : fallback;
+}
+
+/**
+ * The agents a config calls as sub-agents by reference (enabled `ref` entries, with their pinned versions), as one
+ * string: whether the draft still calls the agents the saved config does.
+ */
+function calledAgentsOf(subagents: ReadonlyArray<Pick<IAgentSubagent, 'kind' | 'enabled' | 'agentKey' | 'agentVersion'>> | undefined): string {
+  return (subagents ?? [])
+    .filter((sub) => sub.kind === 'ref' && sub.enabled !== false && typeof sub.agentKey === 'string' && sub.agentKey.trim())
+    .map((sub) => `${sub.agentKey!.trim()}@${sub.agentVersion ?? ''}`)
+    .sort()
+    .join('|');
 }
 
 export interface AgentDetailPageProps {
@@ -332,6 +371,7 @@ export default function AgentDetailPage({ agentId: agentIdProp, ownedByFlow = fa
   const tPii = useTranslations('piiProtection');
   const locale = useLocale();
   const tIdentity = useTranslations('consoleIdentity');
+  const tWorkload = useTranslations('workloadGrant');
   const flowTexts = useFlowDetailTexts();
   const flowsPermission = useFlowsAccess();
 
@@ -341,6 +381,8 @@ export default function AgentDetailPage({ agentId: agentIdProp, ownedByFlow = fa
   // The main model's own reasoning pick, side by side with the model ("Model default" = unset).
   const [mainReasoning, setMainReasoning] = useState<ReasoningPickerValue>({});
   const [showReasoning, setShowReasoning] = useState(true);
+  // Absent on a stored agent means off.
+  const [citations, setCitations] = useState<CitationSettings>(() => citationSettingsOf(false));
   const [prompts, setPrompts] = useState<PromptOption[]>([]);
   const [ragModules, setRagModules] = useState<RagModule[]>([]);
   const [guardrails, setGuardrails] = useState<GuardrailBindingOption[]>([]);
@@ -391,10 +433,15 @@ export default function AgentDetailPage({ agentId: agentIdProp, ownedByFlow = fa
   const [budgetConfig, setBudgetConfig] = useState<IAgentConfig['budget']>(undefined);
   const [hitlConfig, setHitlConfig] = useState<IAgentHumanInTheLoopConfig | undefined>(undefined);
   // The records behind the bound tools: the approvals table reads what each tool does (reads / writes…) from them.
-  const [toolRecords, setToolRecords] = useState<{ tools: KindSourceRecord[]; mcp: KindSourceRecord[] }>({ tools: [], mcp: [] });
+  const [toolRecords, setToolRecords] = useState<{ tools: Array<KindSourceRecord & TrifectaToolRecord>; mcp: Array<KindSourceRecord & TrifectaMcpRecord> }>({ tools: [], mcp: [] });
   // Bumped when one of the agent's own MCP servers was created, changed or deleted: the tool records are read again.
   const [ownedMcpVersion, setOwnedMcpVersion] = useState(0);
   const [remindersConfig, setRemindersConfig] = useState<IAgentRemindersConfig | undefined>(undefined);
+  const [backgroundSubagentsConfig, setBackgroundSubagentsConfig] = useState<IAgentBackgroundSubagentsConfig | undefined>(undefined);
+  const [canvasConfig, setCanvasConfig] = useState<IAgentCanvasConfig | undefined>(undefined);
+  const [coworkConfig, setCoworkConfig] = useState<IAgentCoworkConfig | undefined>(undefined);
+  const [sessionConfig, setSessionConfig] = useState<IAgentSessionConfig | undefined>(undefined);
+  const [busyConfig, setBusyConfig] = useState<IAgentBusyConfig | undefined>(undefined);
   const [clientToolsConfig, setClientToolsConfig] = useState<IAgentClientToolConfig[] | undefined>(undefined);
   const [clientToolSurfaces, setClientToolSurfaces] = useState<IAgentClientToolSurfaces | undefined>(undefined);
   const [attachmentsConfig, setAttachmentsConfig] = useState<AttachmentsSettings | undefined>(undefined);
@@ -490,6 +537,39 @@ export default function AgentDetailPage({ agentId: agentIdProp, ownedByFlow = fa
       knowledgeToolMode: 'combined' as 'combined' | 'separate',
     },
   });
+  // Whether the agent answers from a knowledge base, in the draft and as saved: the Session section and the trigger
+  // form keep its sessions personal (Session Rooms).
+  const draftHasKnowledge = agentHasKnowledge({ knowledgeBindings: configForm.values.knowledgeBindings, subagents });
+  const savedHasKnowledge = agentHasKnowledge(agent?.config);
+  // An agent it calls as a sub-agent may answer from one too; only the server reads those, for the saved config.
+  const savedCalledAgents = calledAgentsOf(agent?.config?.subagents);
+  // The Session section belongs to the Session Rooms module (Enterprise): Build leaves it out where it is not available.
+  // The services Web search, Web page fetch and Browser can run on (one load for the three sections).
+  const capabilityServices = useCapabilityServices();
+  // The Model Hub models the Media rows pick from (every category, with their provider's flags).
+  const mediaModels = useMediaModels();
+  const roomsSection = useAgentRoomsBuildSection({
+    agentId,
+    projectId: agent?.projectId ? String(agent.projectId) : undefined,
+    value: sessionConfig,
+    onChange: setSessionConfig,
+    busy: busyConfig,
+    onBusyChange: setBusyConfig,
+    savedScope: (agent?.config?.session as IAgentSessionConfig | undefined)?.scope ?? 'conversation',
+    hasKnowledge: draftHasKnowledge,
+    savedHasKnowledge,
+    referencesUnchanged: calledAgentsOf(subagents) === savedCalledAgents,
+    savedRevision: savedCalledAgents,
+    readOnly,
+  });
+  // Whether this workspace has canvases (the enterprise `canvas` module): the Canvas section's switch, or why it is
+  // locked. Left out where the module does not exist (the community edition).
+  const canvasStatus = useCanvasStatus();
+  // Whether this workspace's agents may use Cowork (the enterprise `cowork` module) and this agent's state in its
+  // portals: the Cowork section's switches and portals, or why they are locked. Left out where the module does not
+  // exist (the community edition).
+  const coworkStatus = useCoworkStatus(agentId);
+  const tCowork = useTranslations('cowork');
 
   // ── Data Loading ──────────────────────────────────────────────
 
@@ -521,6 +601,7 @@ export default function AgentDetailPage({ agentId: agentIdProp, ownedByFlow = fa
           ...(migrated.reasoningBudgetTokens ? { reasoningBudgetTokens: migrated.reasoningBudgetTokens } : {}),
         });
         setShowReasoning(migrated.showReasoning !== false);
+        setCitations(citationSettingsOf(migrated.citations));
         setRuntimeConfig(migrated.runtime ?? {});
         setMaxTokens(typeof cfg.maxTokens === 'number' && cfg.maxTokens > 0 ? cfg.maxTokens : undefined);
         setStructuredOutput(cfg.structuredOutput);
@@ -535,6 +616,11 @@ export default function AgentDetailPage({ agentId: agentIdProp, ownedByFlow = fa
         setBudgetConfig(cfg.budget);
         setHitlConfig(cfg.humanInTheLoop);
         setRemindersConfig(cfg.reminders);
+        setBackgroundSubagentsConfig(cfg.backgroundSubagents);
+        setCanvasConfig(cfg.canvas);
+        setCoworkConfig(cfg.cowork);
+        setSessionConfig(cfg.session);
+        setBusyConfig(cfg.busy);
         setClientToolsConfig(cfg.clientTools);
         setClientToolSurfaces(cfg.clientToolSurfaces);
         setAttachmentsConfig(cfg.attachments);
@@ -650,6 +736,8 @@ export default function AgentDetailPage({ agentId: agentIdProp, ownedByFlow = fa
         });
         setPublishModalOpen(false);
         setPublishChangelog('');
+        // The Cowork section lists the agent's state in its portals for the published version: ask again.
+        resetCoworkStatusCache();
         // Reload agent to update publishedVersion, and refresh versions list
         await loadAgent();
         if (activeTab === 'deploy') {
@@ -805,9 +893,18 @@ export default function AgentDetailPage({ agentId: agentIdProp, ownedByFlow = fa
     })();
     return () => { cancelled = true; };
   }, [boundSourceKeys, agentId, ownedMcpVersion]);
-  const toolKinds = useMemo(
-    () => boundToolKinds(toolBindings, toolRecords.tools, toolRecords.mcp),
+  // "All tools" (`*`) bindings with the names their sources have now: the screens below list tools one by one.
+  const listedToolBindings = useMemo(
+    () => expandAllToolBindings(toolBindings, toolRecords.tools, toolRecords.mcp),
     [toolBindings, toolRecords],
+  );
+  const toolKinds = useMemo(
+    () => boundToolKinds(listedToolBindings, toolRecords.tools, toolRecords.mcp),
+    [listedToolBindings, toolRecords],
+  );
+  const trifectaFacts = useMemo(
+    () => trifectaToolFacts(listedToolBindings, toolRecords.tools, toolRecords.mcp),
+    [listedToolBindings, toolRecords],
   );
 
   const publishedVersionNumber = agent?.publishedVersion ?? null;
@@ -877,6 +974,7 @@ export default function AgentDetailPage({ agentId: agentIdProp, ownedByFlow = fa
         ? mainReasoning.reasoningBudgetTokens
         : undefined,
       showReasoning: showReasoning ? undefined : false,
+      citations: citationSettingsToStore(citations),
       // No temperature. The form used to send 0.7 and 4096 on every save, so
       // every agent was silently capped at 4096 output tokens and pinned to a
       // temperature — settings nobody chose and, once the fields were removed,
@@ -912,7 +1010,9 @@ export default function AgentDetailPage({ agentId: agentIdProp, ownedByFlow = fa
     nextConfig.subagentPolicy = subagentPolicyToStore(subagents, subagentPolicy);
     nextConfig.skills = skills.length > 0 ? skills : undefined;
     nextConfig.skillPolicy = skills.length > 0 ? skillPolicy : undefined;
-    nextConfig.memory = memoryConfig?.enabled || memoryConfig?.memoryStoreKey || memoryConfig?.mounts?.length ? memoryConfig : undefined;
+    nextConfig.memory = memoryConfig?.enabled || memoryConfig?.memoryStoreKey || memoryConfig?.mounts?.length || memoryConfig?.history?.enabled
+      ? memoryConfig
+      : undefined;
     // Kept even when disabled, so turning the sandbox off does not throw away
     // the template, limits and secrets someone set up. Secrets come back from
     // the server masked; sending the mask back keeps the stored value.
@@ -930,6 +1030,24 @@ export default function AgentDetailPage({ agentId: agentIdProp, ownedByFlow = fa
     nextConfig.humanInTheLoop = hitlConfig && Object.keys(hitlConfig).length > 0 ? hitlConfig : undefined;
     // Absent = reminders off.
     nextConfig.reminders = remindersConfig && Object.keys(remindersConfig).length > 0 ? remindersConfig : undefined;
+    // Absent = background sub-agents off.
+    nextConfig.backgroundSubagents = backgroundSubagentsConfig && Object.keys(backgroundSubagentsConfig).length > 0 ? backgroundSubagentsConfig : undefined;
+    // Absent = canvases off.
+    nextConfig.canvas = canvasConfig?.enabled === true ? { enabled: true } : undefined;
+    // Absent = Cowork off; when on, every tool group as checked (nothing is implied from a missing one).
+    nextConfig.cowork = coworkConfigForSave(coworkConfig);
+    // Absent = one session per conversation. Settings kept while "Each conversation" is picked are not stored: they
+    // would still turn on steering for the agent's ordinary sessions, under fields the editor shows as inactive. Only
+    // the invite rules apply then: a portal may open a room with this agent ("Add people", "New room": the portal's own
+    // switches), and that room follows them.
+    const sharedSessions = Boolean(sessionConfig?.scope && sessionConfig.scope !== 'conversation');
+    nextConfig.session = sharedSessions
+      ? sessionConfig
+      : sessionConfig?.invite
+        ? { invite: sessionConfig.invite }
+        : undefined;
+    // What a message gets while the agent works: a room and a conversation of one person alike. Absent = refused.
+    nextConfig.busy = busyConfig && Object.keys(busyConfig).length > 0 ? busyConfig : undefined;
     nextConfig.clientTools = normalizeClientTools(clientToolsConfig);
     nextConfig.clientToolSurfaces = clientToolSurfaces && Object.keys(clientToolSurfaces).length > 0 ? clientToolSurfaces : undefined;
     // Absent = files off.
@@ -1220,6 +1338,8 @@ export default function AgentDetailPage({ agentId: agentIdProp, ownedByFlow = fa
           <Text size="sm">
             {connection?.authType === 'console_identity'
               ? tIdentity('optionLabel')
+              : connection?.authType === 'workload_grant'
+                ? tWorkload('optionLabel')
               : connection?.hasApiKey
                 ? t('connectModal.apiKey')
                 : connection?.credentialProviderKey
@@ -1335,6 +1455,20 @@ export default function AgentDetailPage({ agentId: agentIdProp, ownedByFlow = fa
           />
         </ConfigBlock>
 
+        <ConfigBlock id="citations" icon={<IconQuote size={15} />} title={t('config.citations')}>
+          <AgentCitationSettings
+            value={citations}
+            onChange={setCitations}
+            available={{
+              knowledge: configForm.values.knowledgeBindings.some((binding) => binding.key),
+              web_search: Boolean(capabilityBindingOf(toolBindings, 'websearch')),
+              web_fetch: Boolean(capabilityBindingOf(toolBindings, 'webfetch')),
+              // MCP resource links come from MCP servers and from MCP tools of the tool library.
+              mcp: toolBindings.some((binding) => binding.source === 'mcp' || binding.source === 'tool'),
+            }}
+          />
+        </ConfigBlock>
+
         <ConfigBlock id="guardrails" icon={<IconShield size={15} />} title={t('config.guardrails')}>
           {/*
             One guardrail per row, each naming the hooks it covers on THIS
@@ -1378,8 +1512,13 @@ export default function AgentDetailPage({ agentId: agentIdProp, ownedByFlow = fa
     hasAny: hasReminders,
   });
 
+  const sectionAvailable = (id: string) =>
+    id === 'session' ? roomsSection.available
+      : id === 'canvas' ? canvasStatus.state !== 'missing'
+        : id === 'cowork' ? coworkStatus.state !== 'missing'
+          : true;
   const sectionShown = (id: string) =>
-    (id === 'basic' || !(isConnected || isFlow)) && !(ownedByFlow && OWNED_HIDDEN_SECTIONS.has(id)) && sectionVisible(id);
+    (id === 'basic' || !(isConnected || isFlow)) && !(ownedByFlow && OWNED_HIDDEN_SECTIONS.has(id)) && sectionAvailable(id) && sectionVisible(id);
   // The divider above a section is skipped for the first one SHOWN — with "only changed" on, that is not always General.
   const firstShownSection = BUILD_SECTION_ORDER.find(sectionShown);
   // A section the agent does not use is one line ("Not set · Set up") — unless someone opened it, it differs from the
@@ -1392,6 +1531,21 @@ export default function AgentDetailPage({ agentId: agentIdProp, ownedByFlow = fa
   const openSection = (id: string) => setExpandedUnset((current) => new Set([...current, id]));
   const jumpToSection = (id: string) =>
     document.getElementById(`config-${id}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+
+  // The tools as the approvals table lists them, and whether together they make the lethal trifecta (warned about next to the Tools list and in Approvals).
+  const hitlToolConfig = {
+    toolBindings: listedToolBindings,
+    knowledgeBindings: configForm.values.knowledgeBindings.filter((b) => b.key),
+    knowledgeToolMode: configForm.values.knowledgeToolMode,
+    subagents,
+    skills,
+    memory: memoryConfig,
+    sandbox: sandboxConfig,
+  };
+  const agentTrifecta = classifyLethalTrifecta(
+    hitlToolRows(hitlToolConfig, hitlConfig, clientToolsConfig, toolKinds),
+    { facts: trifectaFacts, approvalOff: hitlConfig?.toolApproval?.enabled === false },
+  );
 
   const buildSection = (id: string, description: string, body: ReactNode, meta?: ReactNode) =>
     sectionShown(id) ? (
@@ -1420,6 +1574,7 @@ export default function AgentDetailPage({ agentId: agentIdProp, ownedByFlow = fa
       parts: id === 'basic' && !isFlow
         ? [
           { id: 'knowledge', title: t('config.knowledgeEngine') },
+          { id: 'citations', title: t('config.citations') },
           { id: 'guardrails', title: t('config.guardrails') },
           { id: 'pii', title: tPii('title') },
         ]
@@ -1436,7 +1591,62 @@ export default function AgentDetailPage({ agentId: agentIdProp, ownedByFlow = fa
     ? versions.find((version) => version.version === agent.publishedVersion) ?? null
     : null;
 
+  // Web search / Web page fetch / Browser: each the agent's system binding, edited in a section of its own (like Sandbox).
+  const capabilitySection = (id: AgentCapabilityId) => {
+    const binding = capabilityBindingOf(toolBindings, id);
+    const service = capabilityServiceLabel(id, binding, capabilityServices);
+    return buildSection(
+      id,
+      t(`capabilities.${id}.description`),
+      <AgentCapabilityPanel
+        id={id}
+        binding={binding}
+        onChange={(next) => setToolBindings((current) => withCapabilityBinding(current, id, next))}
+        services={capabilityServices}
+        readOnly={readOnly}
+        onGoToSection={jumpToSection}
+      />,
+      binding ? (
+        <Badge size="xs" color="teal" variant="light" w="fit-content">
+          {service ?? (id === 'websearch' ? t('capabilities.websearch.badgeAuto') : t('capabilities.badgeOn'))}
+        </Badge>
+      ) : null,
+    );
+  };
+  const capabilitySections = Object.fromEntries(AGENT_CAPABILITIES.map((def) => [def.id, capabilitySection(def.id)]));
+
+  // Media: the image tools, one system binding drawn from the kind list (`mediaCapabilities.ts`).
+  const mediaToolBinding = mediaBindingOf(toolBindings);
+  const mediaCounts = mediaBadgeCounts(mediaToolBinding);
+  const inputModalitiesOf = (key: string) =>
+    (models.find((m) => m.key === key)?.capabilities as { inputModalities?: string[] } | null | undefined)?.inputModalities;
+  const mediaSection = buildSection(
+    'media',
+    t('media.description'),
+    <AgentMediaPanel
+      binding={mediaToolBinding}
+      onChange={(next) => setToolBindings((current) => withMediaBinding(current, next))}
+      models={mediaModels}
+      facts={{
+        hasBucket: Boolean(attachmentsConfig?.bucketKey?.trim()),
+        uploads: attachmentsConfig?.enabled === true && Boolean(attachmentsConfig?.bucketKey?.trim()),
+        // The additional models count too: a person can pick one that cannot see.
+        agentModelSeesImages: everyModelSeesImages(
+          [configForm.values.modelKey, ...additionalModels.map((entry) => entry.modelKey)],
+          inputModalitiesOf,
+        ),
+      }}
+      readOnly={readOnly}
+      onGoToSection={jumpToSection}
+    />,
+    mediaCounts.on > 0 ? (
+      <Badge size="xs" color="teal" variant="light" w="fit-content">{t('media.badgeOn', mediaCounts)}</Badge>
+    ) : null,
+  );
+
   const buildSectionElements: Record<string, ReactNode> = {
+    ...capabilitySections,
+    media: mediaSection,
     basic: buildSection(
       'basic',
       isFlow ? flowTexts.flowBuildDescription : 'What this agent is, which model answers, and what it knows and is guarded by.',
@@ -1460,28 +1670,39 @@ export default function AgentDetailPage({ agentId: agentIdProp, ownedByFlow = fa
     tools: buildSection(
       'tools',
       t('config.toolsDescription'),
-      <AgentToolsList
-        agentId={agentId}
-        bindings={toolBindings}
-        onBindingsChange={handleToolBindingsChange}
-        onServersChanged={() => setOwnedMcpVersion((version) => version + 1)}
-        readOnly={readOnly}
-      />,
+      <Stack gap="sm">
+        <LethalTrifectaAlert result={agentTrifecta} variant="compact" onGoToSection={jumpToSection} />
+        <AgentToolsList
+          agentId={agentId}
+          bindings={toolBindings}
+          onBindingsChange={handleToolBindingsChange}
+          onServersChanged={() => setOwnedMcpVersion((version) => version + 1)}
+          readOnly={readOnly}
+          onGoToSection={jumpToSection}
+        />
+      </Stack>,
     ),
     subagents: buildSection(
       'subagents',
       'Roles this agent can hand work to, and the guards around that.',
-      <AgentSubagentsPanel
-        subagents={subagents}
-        policy={subagentPolicy}
-        agents={projectAgents}
-        models={models.map((model) => ({ key: model.key, name: model.name }))}
-        currentAgentKey={agent.key}
-        onChange={(nextSubagents, nextPolicy) => {
-          setSubagents(nextSubagents);
-          setSubagentPolicy(nextPolicy);
-        }}
-      />,
+      <Stack gap="md">
+        <AgentSubagentsPanel
+          subagents={subagents}
+          policy={subagentPolicy}
+          agents={projectAgents}
+          models={models.map((model) => ({ key: model.key, name: model.name }))}
+          currentAgentKey={agent.key}
+          onChange={(nextSubagents, nextPolicy) => {
+            setSubagents(nextSubagents);
+            setSubagentPolicy(nextPolicy);
+          }}
+        />
+        <AgentBackgroundSubagentsSettings
+          value={backgroundSubagentsConfig}
+          onChange={setBackgroundSubagentsConfig}
+          hasSubagents={subagents.some((entry) => entry.enabled !== false)}
+        />
+      </Stack>,
       subagents.length > 0 ? (
         <Badge size="xs" variant="light" w="fit-content">{subagents.length} sub-agents</Badge>
       ) : null,
@@ -1507,7 +1728,7 @@ export default function AgentDetailPage({ agentId: agentIdProp, ownedByFlow = fa
     ),
     memory: buildSection(
       'memory',
-      'What this agent remembers across runs, backed by a store from the Memory module.',
+      'What this agent remembers across runs: facts in a store from the Memory module, and what was said in earlier conversations.',
       <AgentMemoryPanel
         value={memoryConfig}
         onChange={setMemoryConfig}
@@ -1518,7 +1739,7 @@ export default function AgentDetailPage({ agentId: agentIdProp, ownedByFlow = fa
           )
         }
       />,
-      memoryConfig?.enabled ? (
+      memoryConfig?.enabled || memoryConfig?.history?.enabled ? (
         <Badge size="xs" color="teal" variant="light" w="fit-content">on</Badge>
       ) : null,
     ),
@@ -1532,6 +1753,7 @@ export default function AgentDetailPage({ agentId: agentIdProp, ownedByFlow = fa
         </Badge>
       ) : null,
     ),
+    session: roomsSection.available ? buildSection('session', roomsSection.description, roomsSection.body, roomsSection.meta) : null,
     callback: buildSection(
       'callback',
       t('runSettings.sectionDescription'),
@@ -1553,6 +1775,7 @@ export default function AgentDetailPage({ agentId: agentIdProp, ownedByFlow = fa
         onChange={handleFilesChange}
         agentKey={agent.key}
         showErrors={filesSaveRefused}
+        mediaUsesBucket={mediaUsesBucket(mediaBindingOf(toolBindings))}
       />,
       filesEnabled(attachmentsConfig) ? (
         <Badge size="xs" color="teal" variant="light" w="fit-content">
@@ -1587,15 +1810,9 @@ export default function AgentDetailPage({ agentId: agentIdProp, ownedByFlow = fa
         agentId={agentId}
         clientTools={clientToolsConfig}
         toolKinds={toolKinds}
-        toolConfig={{
-          toolBindings,
-          knowledgeBindings: configForm.values.knowledgeBindings.filter((b) => b.key),
-          knowledgeToolMode: configForm.values.knowledgeToolMode,
-          subagents,
-          skills,
-          memory: memoryConfig,
-          sandbox: sandboxConfig,
-        }}
+        trifectaFacts={trifectaFacts}
+        onGoToSection={jumpToSection}
+        toolConfig={hitlToolConfig}
       />,
       hitlConfig?.toolApproval?.enabled !== false || hitlConfig?.askUser?.enabled ? (
         <Badge size="xs" color="orange" variant="light" w="fit-content">
@@ -1611,7 +1828,7 @@ export default function AgentDetailPage({ agentId: agentIdProp, ownedByFlow = fa
       <AgentAdvancedSettings
         value={runtimeConfig}
         onChange={setRuntimeConfig}
-        toolNames={toolBindings.flatMap((binding) => binding.toolNames ?? [])}
+        toolNames={listedToolBindings.flatMap((binding) => binding.toolNames ?? [])}
         maxTokens={maxTokens}
         onMaxTokensChange={(next) => setMaxTokens(next !== undefined && next > 0 ? Math.floor(next) : undefined)}
         maxTokensLabels={{
@@ -1626,6 +1843,24 @@ export default function AgentDetailPage({ agentId: agentIdProp, ownedByFlow = fa
         onGoToSection={(section) => document.getElementById(`config-${section}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
       />
       </>,
+    ),
+    canvas: buildSection(
+      'canvas',
+      t('canvas.description'),
+      <AgentCanvasPanel value={canvasConfig} onChange={setCanvasConfig} status={canvasStatus} readOnly={readOnly} />,
+      <AgentCanvasBadge value={canvasConfig} status={canvasStatus} />,
+    ),
+    cowork: buildSection(
+      'cowork',
+      tCowork('agent.description'),
+      <AgentCoworkPanel
+        value={coworkConfig}
+        onChange={setCoworkConfig}
+        status={coworkStatus}
+        connections={coworkExternalConnections(agent?.config)}
+        readOnly={readOnly}
+      />,
+      <AgentCoworkBadge value={coworkConfig} status={coworkStatus} />,
     ),
     variables: buildSection(
       'variables',
@@ -1792,6 +2027,7 @@ export default function AgentDetailPage({ agentId: agentIdProp, ownedByFlow = fa
             variablesLoading={variablesLoading}
             isConnected={isConnected}
             sessionCount={sessions.length}
+            boundToolCount={boundToolSummary(listedToolBindings).named}
             onStartSession={() => setStartSessionOpen(true)}
             // Overview links by the OLD flat names on purpose — it should not
             // have to know how the tabs are grouped, so the alias table that
@@ -1826,7 +2062,7 @@ export default function AgentDetailPage({ agentId: agentIdProp, ownedByFlow = fa
         <Tabs.Panel value="sessions">
           <SectionCard
             title="Sessions"
-            description="Every conversation with this agent — console tests, API, A2A and trigger runs. Click one to inspect it; sessions started here can be continued."
+            description="Every conversation with this agent — tests in Cognipeer, API, A2A and trigger runs. Click one to inspect it; sessions started here can be continued."
           >
             {remindersViewAvailable ? (
               <SegmentedControl
@@ -1901,7 +2137,7 @@ export default function AgentDetailPage({ agentId: agentIdProp, ownedByFlow = fa
         <Tabs.Panel value="configure">
           <Group justify="space-between" mb="sm">
             <Text size="sm" c="dimmed">
-              {isConnected || isFlow ? 1 : BUILD_SECTION_ORDER.filter((id) => !(ownedByFlow && OWNED_HIDDEN_SECTIONS.has(id))).length} sections
+              {isConnected || isFlow ? 1 : BUILD_SECTION_ORDER.filter((id) => !(ownedByFlow && OWNED_HIDDEN_SECTIONS.has(id)) && sectionAvailable(id)).length} sections
               {ownedByFlow
                 ? ''
                 : agent.publishedVersion
@@ -2017,7 +2253,7 @@ export default function AgentDetailPage({ agentId: agentIdProp, ownedByFlow = fa
         {/*
           Deploy — the lifecycle of a config that is already written:
           freeze it (Versions), expose it (Publish), start it on its own
-          (Triggers), or take it out of the console entirely (Export).
+          (Triggers), or take it out of Cognipeer entirely (Export).
         */}
         {ownedByFlow ? null : (
         <Tabs.Panel value="deploy">
@@ -2295,6 +2531,8 @@ export default function AgentDetailPage({ agentId: agentIdProp, ownedByFlow = fa
                   agentId={agentId}
                   agentName={agent.name}
                   declaredVariables={agent.config?.variables}
+                  agentSession={sessionWithBusy({ session: sessionConfig, busy: busyConfig })}
+                  agentHasKnowledge={roomsSection.hasKnowledge ?? draftHasKnowledge}
                   versions={versions.map((version) => version.version)}
                   onShowRuns={(trigger) => {
                     setSessionsTrigger(trigger);
@@ -2312,7 +2550,7 @@ export default function AgentDetailPage({ agentId: agentIdProp, ownedByFlow = fa
             <ConfigSection
               id="export"
               title="Export"
-              description="Take the agent out of the console — a manifest to re-import elsewhere, or a runnable agent-sdk project."
+              description="Take the agent out of Cognipeer — a manifest to re-import elsewhere, or a runnable agent-sdk project."
             >
               <AgentExportPanel
                 agentId={agentId}
@@ -2327,7 +2565,7 @@ export default function AgentDetailPage({ agentId: agentIdProp, ownedByFlow = fa
         )}
 
         {/*
-          Usage — how to call this agent from outside the console. Its own
+          Usage — how to call this agent from outside Cognipeer. Its own
           tab because it is what someone integrating the agent opens first,
           and it had been buried as the second item of Observe's rail.
         */}

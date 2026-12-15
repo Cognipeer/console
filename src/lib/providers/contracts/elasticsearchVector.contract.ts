@@ -10,6 +10,7 @@ import type {
   VectorListResult,
 } from '../domains/vector';
 import { FULL_FILTER_OPERATORS } from '../domains/vectorFilter';
+import { assertElasticsearchNodeAllowed, elasticsearchTransportOptions } from './elasticsearchEndpoint';
 import {
   esQueryVectors,
   esVectorDocument,
@@ -58,6 +59,7 @@ const DEFAULT_DIMENSIONS = 1536;
 function buildEsClient(
   credentials: ElasticsearchCredentials,
   settings: ElasticsearchSettings,
+  transport: Record<string, unknown>,
   ClientClass: new (config: Record<string, unknown>) => EsClient,
 ): EsClient {
   const { apiKey, username, password } = credentials;
@@ -67,7 +69,7 @@ function buildEsClient(
     throw new Error("Elasticsearch requires either a node URL or a cloudId setting.");
   }
 
-  const config: Record<string, unknown> = {};
+  const config: Record<string, unknown> = { ...transport };
 
   if (cloudId) {
     config.cloud = { id: cloudId };
@@ -196,11 +198,16 @@ export const ElasticsearchVectorProviderContract: ProviderContract<
     'vector.filterRaw': true,
     'vector.supportsHybrid': true,
   },
-  async createRuntime({ credentials, settings, providerKey, logger }) {
+  async validateSettings({ settings, tenantId }) {
+    await assertElasticsearchNodeAllowed(settings, { tenantId });
+  },
+  async createRuntime({ tenantId, operatorConnection, credentials, settings, providerKey, logger }) {
+    const owner = { tenantId, operatorConnection };
+    await assertElasticsearchNodeAllowed(settings, owner);
     // eslint-disable-next-line @typescript-eslint/no-explicit-any, @typescript-eslint/ban-ts-comment
     // @ts-ignore – @elastic/elasticsearch is an optional peer dependency
     const { Client } = await import(/* webpackIgnore: true */ '@elastic/elasticsearch') as any;
-    const client: EsClient = buildEsClient(credentials, settings, Client);
+    const client: EsClient = buildEsClient(credentials, settings, elasticsearchTransportOptions(owner), Client);
 
     const runtime: VectorProviderRuntime = {
       async close(): Promise<void> {

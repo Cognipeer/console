@@ -39,9 +39,8 @@
  *
  * ── DEPENDENCY RULE ─────────────────────────────────────────────────────────
  * Client-bundle safe: `hooks/contract` and `services/guardrail/constants` only
- * — the same two `policyFamilyMeta.ts` is allowed. Never `hooks/legacy`,
- * `hooks/engine` or `@/lib/database`, each of which constructs providers on
- * load. No React, no `@tabler/icons-react`: an icon is a NAME here (see
+ * — the same two `policyFamilyMeta.ts` is allowed. Never `hooks/engine`
+ * or `@/lib/database`, each of which constructs providers on load. No React, no `@tabler/icons-react`: an icon is a NAME here (see
  * `families.ts`), which is what lets the server, a plain unit test and the
  * client all import this module.
  */
@@ -182,8 +181,7 @@ interface PolicyFieldCommon {
    *     (`minEntropy`, `maxArgDepth`, `timeoutMs`),
    *   · an OVERRIDE of a value that is already inherited from somewhere
    *     (`failMode`, a rule's own `action`, the per-policy block `message`),
-   *   · a compatibility carry-over only an upgrade writes (`legacyCategories`,
-   *     `word_filter.regexes`),
+   *   · a compatibility carry-over (`word_filter.regexes`),
    *   · a dial nobody reaches for until they have watched the policy run
    *     (`allowValues`, `runIf`, the `tool_access` argument-path declarations).
    *
@@ -221,7 +219,8 @@ interface PolicyFieldCommon {
   /** Heading this field sits under, for a form long enough to need them
    *  (`tool_access` has twenty). Fields with no group render first, in order. */
   group?: string;
-  /** Progressive disclosure — hide a field whose value cannot matter yet. */
+  /** Progressive disclosure — hide a field whose value cannot matter yet.
+   *  A hidden field is never required (`validatePolicyField`). */
   visibleWhen?: (config: PolicyFieldConfig) => boolean;
   validate?: PolicyFieldValidator;
 }
@@ -339,11 +338,11 @@ export interface StringListFieldSpec extends PolicyFieldCommon {
 
 /**
  * `Record<string, boolean>`. `word_filter.builtinLists`,
- * `moderation.categories`, `pii.legacyCategories`.
+ * `moderation.categories`.
  *
  * `options` present = a closed, labelled key set rendered as checkboxes.
- * `options` absent = the keys come from whatever is stored (a lifted
- * `legacyCategories` map), and the control can only list and toggle them.
+ * `options` absent = the keys come from whatever is stored, and the control can
+ * only list and toggle them.
  */
 export interface FlagMapFieldSpec extends PolicyFieldCommon {
   kind: 'flag_map';
@@ -648,7 +647,10 @@ export function validatePolicyField(
   });
 
   if (isEmptyFieldValue(value)) {
-    if (spec.required && enabled) {
+    // A field `visibleWhen` hides cannot matter for this config, so it cannot
+    // be required by it either (the model of a lexicon moderation policy).
+    const shown = !spec.visibleWhen || spec.visibleWhen(config);
+    if (spec.required && enabled && shown) {
       return issue(`${spec.label} is needed before this policy can run.`, 'required');
     }
     if (spec.kind === 'item_list' && enabled && (spec.minItems ?? 0) > 0) {
@@ -667,7 +669,7 @@ export function validatePolicyField(
 /**
  * Every field of one policy, in declaration order.
  *
- * NOT the authority. `validateGuardrailHooks` (hooks/legacy.ts) is, and it runs
+ * NOT the authority. `validateGuardrailHooks` (hooks/validate.ts) is, and it runs
  * behind the database barrel where a client bundle cannot reach it. This is the
  * editor's immediate feedback, and every rule it applies is one the server also
  * applies — a client validator that is stricter blocks a save the server would

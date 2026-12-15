@@ -28,6 +28,12 @@ import type { PlanLease } from '@/lib/limits';
 import { concurrencyRefusal, releaseQuietly, tryPoolLease } from '@/lib/services/planLeases';
 import { browserEntityId } from './entityId';
 import { matchesProjectScope, redactTypedText, sanitizePersistedUrl } from './internals';
+import {
+  maskSessionConfig,
+  openSessionConfig,
+  persistableSessionConfig,
+  resolveSessionConfigPlaceholders,
+} from './sessionConfigSecrets';
 import type {
   BrowserAction,
   BrowserActionResult,
@@ -91,8 +97,13 @@ browserManager.setUploadResolver(async (ctx, fileIds) => {
 });
 
 function serializeSession(record: IBrowserSession): BrowserSessionView {
-  const { _id, ...rest } = record;
-  return { ...rest, id: typeof _id === 'string' ? _id : _id?.toString() ?? '' };
+  const { _id, config, ...rest } = record;
+  return {
+    ...rest,
+    // Rows saved before the secrets were kept out may still carry them.
+    config: maskSessionConfig(config) ?? config,
+    id: typeof _id === 'string' ? _id : _id?.toString() ?? '',
+  };
 }
 
 function serializeEvent(record: IBrowserSessionEvent): BrowserSessionEventView {
@@ -151,10 +162,13 @@ export async function createBrowserSession(
     // explicit `config.storageState` on the request wins, and passing `null`
     // clears it for one session (a flow that must start logged out).
     const storedProfile = readBrowserStorageState(browser);
+    // The profile's stored settings are sealed; a request that sends back the
+    // placeholder (a config copied from a read) means the profile's own value.
+    const profileDefaults = openSessionConfig(browser.defaultSessionConfig);
     const config: IBrowserSessionConfig = {
       ...(storedProfile ? { storageState: storedProfile } : {}),
-      ...(browser.defaultSessionConfig ?? {}),
-      ...(input.config ?? {}),
+      ...profileDefaults,
+      ...(input.config ? resolveSessionConfigPlaceholders(input.config, profileDefaults) : {}),
     };
     if (input.config && 'storageState' in input.config && !input.config.storageState) {
       delete config.storageState;
@@ -194,15 +208,11 @@ export async function createBrowserSession(
     const releaseOwnSessionLease = () => releaseSessionLease(sessionKey);
 
     // What the session ROW stores is not what the context gets. `storageState`
-    // is a live login and `proxy`/`httpCredentials` carry passwords; the row is
-    // read by the sessions list, the API and the UI, so the secrets stay in the
-    // in-memory `config` and never reach the database.
-    const persistedConfig: IBrowserSessionConfig = { ...config };
-    delete persistedConfig.storageState;
-    delete persistedConfig.httpCredentials;
-    if (persistedConfig.proxy) {
-      persistedConfig.proxy = { ...persistedConfig.proxy, password: undefined };
-    }
+    // is a live login, `proxy`/`httpCredentials` carry passwords and header
+    // values can carry keys; the row is read by the sessions list, the API and
+    // the UI, so the secrets stay in the in-memory `config` and never reach the
+    // database.
+    const persistedConfig = persistableSessionConfig(config);
 
     // Attribution is stamped at creation (request ALS in scope); the rollup
     // event is emitted once per session when it ends.

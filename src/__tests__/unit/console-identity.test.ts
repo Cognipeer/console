@@ -327,7 +327,9 @@ describe('issuer', () => {
     expect(consoleIdentityDiscovery('t-1')).toMatchObject({
       issuer: `${ISSUER_BASE}/t-1`,
       jwks_uri: `${ISSUER_BASE}/t-1/.well-known/jwks.json`,
+      // Only what Console signs ID tokens and client assertions with: workload grants (ES256) are no ID token.
       id_token_signing_alg_values_supported: ['RS256'],
+      token_endpoint_auth_signing_alg_values_supported: ['RS256'],
     });
   });
 });

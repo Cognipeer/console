@@ -10,10 +10,9 @@
  * entry. Studio reads the ratings back per session and per agent
  * ({@link listAgentFeedback}, {@link summarizeAgentFeedback}).
  *
- * A message is addressed by its stable id — derived from the conversation, its
- * place in the transcript and its timestamp ({@link messageIdOf}), so nothing has
- * to be written into the transcript to rate a message and a running turn is
- * never disturbed — or by its index.
+ * A message is addressed by its stable id — the one the message store keeps with
+ * it ({@link messageIdOf}), so rating a message never writes to the transcript
+ * and a running turn is never disturbed — or by its index (`seq`).
  */
 
 import { randomBytes } from 'node:crypto';
@@ -69,24 +68,20 @@ export class FeedbackError extends Error {
 export type MessageRef = { id?: string; index?: number };
 
 /** Finds the message a reference names: its index, id and the message itself. */
-export function resolveMessageRef(
-    conversation: Pick<IAgentConversation, '_id' | 'messages'>,
+export async function resolveMessageRef(
+    db: Pick<DatabaseProvider, 'findAgentConversationMessage'>,
+    conversationId: string,
     ref: MessageRef,
-): { index: number; id: string; message: IAgentConversationMessage } | null {
-    const messages = conversation.messages ?? [];
-    const conversationId = String(conversation._id);
+): Promise<{ index: number; id: string; message: IAgentConversationMessage } | null> {
+    let stored = null;
     if (ref.id) {
-        for (let index = 0; index < messages.length; index += 1) {
-            if (messageIdOf(conversationId, index, messages[index]) === ref.id) {
-                return { index, id: ref.id, message: messages[index] };
-            }
-        }
-        return null;
+        stored = await db.findAgentConversationMessage(conversationId, { id: ref.id });
+    } else if (ref.index !== undefined && Number.isInteger(ref.index) && ref.index >= 0) {
+        stored = await db.findAgentConversationMessage(conversationId, { seq: ref.index });
     }
-    if (ref.index !== undefined && Number.isInteger(ref.index) && ref.index >= 0 && ref.index < messages.length) {
-        return { index: ref.index, id: messageIdOf(conversationId, ref.index, messages[ref.index]), message: messages[ref.index] };
-    }
-    return null;
+    if (!stored) return null;
+    const { id, seq, ...message } = stored;
+    return { index: seq, id, message };
 }
 
 // ── Reading what a person sent ──────────────────────────────────────────
@@ -167,7 +162,7 @@ export async function recordMessageFeedback(input: RecordFeedbackInput): Promise
             || (input.agentKey !== undefined && conversation.agentKey !== input.agentKey)) {
             throw new FeedbackError(404, 'session_not_found', 'Session not found.');
         }
-        const found = resolveMessageRef(conversation, input.message);
+        const found = await resolveMessageRef(db, input.conversationId, input.message);
         if (!found) throw new FeedbackError(404, 'message_not_found', 'That message is not in this session.');
         if (found.message.role !== 'assistant') throw new FeedbackError(400, 'not_an_answer', 'Only an answer can be rated.');
 

@@ -1,4 +1,5 @@
-import { MongoClient, type Db, type Collection } from 'mongodb';
+import type { Collection, Db, MongoClient } from 'mongodb';
+import { getConfig } from '@/lib/core/config';
 import type { ProviderContract } from '../types';
 import type {
   CreateVectorIndexInput,
@@ -18,6 +19,7 @@ import {
   resolveHybridOptions,
   type VectorHybridChannelHit,
 } from '../domains/vectorHybrid';
+import { assertMongoUriAllowed, connectProviderMongoClient, validateMongoUriCredential } from './mongoEndpoint';
 import { toMongoQueryFilter } from './vectorFilterTranslators';
 
 interface MongoDbVectorCredentials {
@@ -53,12 +55,11 @@ type VectorDocument = {
 };
 
 async function getMongoCollection(
-  uri: string,
+  connection: { uri: string; tenantId: string },
   database: string,
   collectionName: string,
 ): Promise<{ client: MongoClient; db: Db; coll: Collection<VectorDocument> }> {
-  const client = new MongoClient(uri);
-  await client.connect();
+  const client = await connectProviderMongoClient(connection.uri, connection.tenantId);
   const db = client.db(database);
   const coll = db.collection<VectorDocument>(collectionName);
   return { client, db, coll };
@@ -169,7 +170,10 @@ export const MongoDbVectorProviderContract: ProviderContract<
     // one was configured.
     'vector.supportsHybrid': true,
   },
-  async createRuntime({ credentials, settings, providerKey, logger }) {
+  async validateSettings({ credentials, isOnPrem, tenantId }) {
+    await validateMongoUriCredential(credentials?.uri, isOnPrem, tenantId);
+  },
+  async createRuntime({ tenantId, credentials, settings, providerKey, logger }) {
     if (!credentials?.uri?.trim()) {
       throw new Error('MongoDB connection URI is required.');
     }
@@ -180,7 +184,9 @@ export const MongoDbVectorProviderContract: ProviderContract<
       throw new Error('MongoDB collection name is required.');
     }
 
-    const uri = credentials.uri.trim();
+    const connection = { uri: credentials.uri.trim(), tenantId };
+    // Rows saved before the URI was checked, and a name that now answers differently, are not covered by the save-time check
+    await assertMongoUriAllowed(connection.uri, getConfig().deployment.isOnPrem, tenantId);
     const database = settings.database.trim();
     const collectionName = settings.collection.trim();
     const indexName = settings.indexName?.trim() || 'vector_index';
@@ -192,7 +198,7 @@ export const MongoDbVectorProviderContract: ProviderContract<
       async createIndex(input: CreateVectorIndexInput): Promise<VectorIndexHandle> {
         // MongoDB Atlas vector search indexes must be created via Atlas UI or API.
         // This method validates connectivity and returns a handle for the configured collection.
-        const { client, coll } = await getMongoCollection(uri, database, collectionName);
+        const { client, coll } = await getMongoCollection(connection, database, collectionName);
         try {
           await coll.findOne({}, { projection: { _id: 1 } });
           logger?.info?.('MongoDB Atlas collection verified', { providerKey, database, collectionName });
@@ -248,7 +254,7 @@ export const MongoDbVectorProviderContract: ProviderContract<
         const coll_ = (meta.collectionName as string) || collectionName;
         const vf = (meta.vectorField as string) || vectorField;
 
-        const { client, coll } = await getMongoCollection(uri, db, coll_);
+        const { client, coll } = await getMongoCollection(connection, db, coll_);
         try {
           const ops = items.map((item) => ({
             replaceOne: {
@@ -287,7 +293,7 @@ export const MongoDbVectorProviderContract: ProviderContract<
         const limit = fused ? hybridCandidateCount(query.topK) : query.topK;
         const mongoFilter = query.filter ? toMongoQueryFilter(query.filter) : undefined;
 
-        const { client, coll } = await getMongoCollection(uri, db, coll_);
+        const { client, coll } = await getMongoCollection(connection, db, coll_);
         try {
           const densePipeline: Record<string, unknown>[] = [
             {
@@ -362,7 +368,7 @@ export const MongoDbVectorProviderContract: ProviderContract<
         const db = (meta.database as string) || database;
         const coll_ = (meta.collectionName as string) || collectionName;
 
-        const { client, coll } = await getMongoCollection(uri, db, coll_);
+        const { client, coll } = await getMongoCollection(connection, db, coll_);
         try {
           await coll.deleteMany({ _id: { $in: ids } } as Parameters<typeof coll.deleteMany>[0]);
           logger?.debug?.('MongoDB deleted vectors', { providerKey, count: ids.length });
@@ -379,7 +385,7 @@ export const MongoDbVectorProviderContract: ProviderContract<
         const limit = input?.limit ?? 100;
         const skip = input?.cursor ? parseInt(input.cursor, 10) : 0;
 
-        const { client, coll } = await getMongoCollection(uri, db, coll_);
+        const { client, coll } = await getMongoCollection(connection, db, coll_);
         try {
           // Whole-collection total: estimatedDocumentCount reads collection
           // metadata; countDocuments() would scan every document on Cosmos.

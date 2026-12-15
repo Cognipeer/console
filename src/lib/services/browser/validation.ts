@@ -108,7 +108,7 @@ export const createBrowserInputSchema = z.object({
   description: optionalTrimmedString(1_000),
   status: z.enum(['active', 'disabled']).optional(),
   artifactBucketKey: optionalTrimmedString(120),
-  defaultSessionConfig: sessionConfigSchema.optional(),
+  defaultSessionConfig: sessionConfigSchema.omit({ storageState: true }).optional(),
   defaultModelKey: optionalTrimmedString(120),
   defaultRunOptions: z.object({
     maxSteps: z.number().int().min(1).max(500).optional(),

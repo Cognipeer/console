@@ -386,7 +386,7 @@ export async function testProviderConnection(
   });
 
   if (LOCAL_DRIVERS.has(input.driver)) {
-    return done({ ok: null, message: 'This provider runs inside the console; there is no connection to test.' });
+    return done({ ok: null, message: 'This provider runs inside Cognipeer; there is no connection to test.' });
   }
 
   // The driver's own checks first (as when the provider is saved), then every outbound target goes through the guard

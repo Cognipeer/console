@@ -9,6 +9,8 @@ import type {
   VectorListInput,
   VectorListResult,
 } from '../domains/vector';
+import { chromaServer } from './chromaEndpoint';
+import { assertVectorUrlAllowed, guardedVectorFetchOptions } from './vectorEndpoint';
 import { toChromaWhere } from './vectorFilterTranslators';
 
 interface ChromaCredentials {
@@ -67,20 +69,17 @@ type ChromaCollection = {
   }>;
 };
 
-function buildClient(credentials: ChromaCredentials, settings: ChromaSettings, ChromaClientClass: new (config: Record<string, unknown>) => ChromaClient): ChromaClient {
+function buildClient(
+  url: string,
+  fetchOptions: Record<string, unknown> | undefined,
+  credentials: ChromaCredentials,
+  settings: ChromaSettings,
+  ChromaClientClass: new (config: Record<string, unknown>) => ChromaClient,
+): ChromaClient {
   const { apiKey } = credentials;
-  const { host, port, scheme, baseUrl, tenant, database } = settings;
+  const { tenant, database } = settings;
 
-  const trimmedBase = baseUrl?.trim();
-  const resolvedHost = host && host.trim().length > 0 ? host.trim() : 'localhost';
-  const resolvedPort = port ?? 8000;
-  const resolvedScheme = scheme || 'http';
-
-  const url = trimmedBase && trimmedBase.length > 0
-    ? trimmedBase
-    : `${resolvedScheme}://${resolvedHost}:${resolvedPort}`;
-
-  const config: Record<string, unknown> = { path: url };
+  const config: Record<string, unknown> = { path: url, ...(fetchOptions ? { fetchOptions } : {}) };
 
   if (tenant) {
     config.tenant = tenant;
@@ -230,11 +229,18 @@ export const ChromaVectorProviderContract: ProviderContract<
     // anything to fuse with.
     'vector.supportsHybrid': false,
   },
-  async createRuntime({ credentials, settings, providerKey, logger }) {
+  async validateSettings({ settings, tenantId }) {
+    const server = chromaServer(settings);
+    await assertVectorUrlAllowed(server.field, server.url, { tenantId });
+  },
+  async createRuntime({ tenantId, operatorConnection, credentials, settings, providerKey, logger }) {
+    const owner = { tenantId, operatorConnection };
+    const server = chromaServer(settings);
+    await assertVectorUrlAllowed(server.field, server.url, owner);
     // eslint-disable-next-line @typescript-eslint/no-explicit-any, @typescript-eslint/ban-ts-comment
     // @ts-ignore – chromadb is an optional peer dependency
     const { ChromaClient } = await import(/* webpackIgnore: true */ 'chromadb') as any;
-    const client: ChromaClient = buildClient(credentials, settings, ChromaClient);
+    const client: ChromaClient = buildClient(server.url, guardedVectorFetchOptions(owner), credentials, settings, ChromaClient);
 
     const runtime: VectorProviderRuntime = {
       async createIndex(input: CreateVectorIndexInput): Promise<VectorIndexHandle> {

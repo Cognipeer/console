@@ -136,6 +136,7 @@ describe('agents.hitl messages', () => {
       'session/PendingActionCards.tsx',
       'session/AgentSessionView.tsx',
       'studio/AgentHumanInTheLoopPanel.tsx',
+      'studio/LethalTrifectaAlert.tsx',
       'studio/SessionList.tsx',
     ];
     const used = new Set<string>();

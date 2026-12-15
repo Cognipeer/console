@@ -22,6 +22,8 @@ export interface ResolvedReplica {
   routeId?: string;
   /** Managed route only: the connection the runtime is built from. */
   connectionId?: string;
+  /** Managed route only: how its upstream counts the prompt (see `ManagedRoute.usageCounting`). */
+  usageCounting?: 'inclusive' | 'exclusive';
 }
 
 /**
@@ -63,7 +65,7 @@ function managedReplicas(model: IModel): ResolvedReplica[] {
     providerKey: model.providerKey,
     modelKey: model.key,
     modelId: model.modelId,
-    kind: model.category === 'embedding' ? 'embedding' : 'chat',
+    kind: model.category === 'embedding' || model.category === 'stt' || model.category === 'tts' || model.category === 'ocr' ? model.category : 'chat',
   });
   return routes.map((route, index) => ({
     index,
@@ -74,6 +76,7 @@ function managedReplicas(model: IModel): ResolvedReplica[] {
     driver: route.driver,
     routeId: route.id,
     connectionId: route.connectionId,
+    ...(route.usageCounting ? { usageCounting: route.usageCounting } : {}),
   }));
 }
 

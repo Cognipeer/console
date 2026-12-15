@@ -62,14 +62,28 @@ describe('scanWithCognipeer', () => {
 });
 
 describe('piiService ad-hoc functions · engine dispatch', () => {
-  it('detectPii defaults to the regex engine (unchanged pre-existing behaviour, locale-aware label)', async () => {
-    const result = await detectPii({ text: 'hello@example.com', locale: 'tr' });
+  it('detectPii with engine:"cognipeer" labels in the requested locale', async () => {
+    const result = await detectPii({ text: 'hello@example.com', locale: 'tr', engine: 'cognipeer' });
     expect(result.findings[0].label).toBe('E-posta adresi');
+    expect(result.findings[0].message).toBe('E-posta adresi tespit edildi');
+    // GPS coordinates are a category only the cognipeer engine's catalog has.
+    const geo = await detectPii({ text: 'Konum: 41.0082, 28.9784', engine: 'cognipeer' });
+    expect(geo.findings.map((f) => f.category)).toContain('geoCoordinates');
   });
 
-  it('detectPii with engine:"cognipeer" uses the package\'s own (English-only) label', async () => {
-    const result = await detectPii({ text: 'hello@example.com', locale: 'tr', engine: 'cognipeer' });
+  it('detectPii with no engine (an internal caller: log redaction, Flows) stays on the regex engine', async () => {
+    const geo = await detectPii({ text: 'Konum: 41.0082, 28.9784' });
+    expect(geo.findings.map((f) => f.category)).not.toContain('geoCoordinates');
+  });
+
+  it('detectPii with engine:"cognipeer" and no locale keeps the package\'s own English label', async () => {
+    const result = await detectPii({ text: 'hello@example.com', engine: 'cognipeer' });
     expect(result.findings[0].label).toBe('Email address');
+  });
+
+  it('detectPii with engine:"regex" still runs the in-house engine', async () => {
+    const result = await detectPii({ text: 'hello@example.com', locale: 'tr', engine: 'regex' });
+    expect(result.findings[0].label).toBe('E-posta adresi');
   });
 
   it('redactPii/maskPii produce a rewritten outputText via the cognipeer engine', async () => {

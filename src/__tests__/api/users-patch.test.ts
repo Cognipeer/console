@@ -28,6 +28,7 @@ vi.mock('@/lib/services/projects/projectService', () => ({
 }));
 vi.mock('@/lib/email/mailer', () => ({ sendEmail: vi.fn().mockResolvedValue(true) }));
 
+import { registerDirectoryAttributeSyncResolver } from '@/enterprise/directory-attribute-sync';
 import { resetRateLimitStore } from '@/lib/services/auth/rateLimiter';
 import { enqueueAuditLog } from '@/server/api/plugin';
 import { usersApiPlugin } from '@/server/api/plugins/users';
@@ -128,7 +129,7 @@ describe('PATCH /api/users/:id', () => {
   });
 
   describe('the request', () => {
-    it('needs a JSON object with at least one of name, email and role, and nothing else', async () => {
+    it('needs a JSON object with at least one of name, email, role, department and costCenter, and nothing else', async () => {
       for (const body of ['[]', '"text"', '{}', { nickname: 'x' }, { name: 'Fine Name', extra: 1 }]) {
         const res = await patch('member-1', OWNER, body);
         expect(res.statusCode, JSON.stringify(body)).toBe(400);
@@ -231,6 +232,85 @@ describe('PATCH /api/users/:id', () => {
 
     it('lets an admin edit another admin', async () => {
       expect((await patch('admin-2', ADMIN, { name: 'Alma Renamed' })).statusCode).toBe(200);
+    });
+  });
+
+  describe('department and cost centre', () => {
+    afterEach(() => {
+      registerDirectoryAttributeSyncResolver(null);
+    });
+
+    it('sets both, trimmed, and lists them as changed', async () => {
+      const res = await patch('member-1', ADMIN, { department: '  Sales ', costCenter: 'CC-100' });
+      expect(res.statusCode).toBe(200);
+      expect(reply(res).changed).toEqual(['department', 'costCenter']);
+      expect(db.updateUser).toHaveBeenCalledWith('member-1', { department: 'Sales', costCenter: 'CC-100' });
+      expect(reply(res).user).toMatchObject({ department: 'Sales', costCenter: 'CC-100' });
+    });
+
+    it('clears with null or an empty string, and an already empty field is not a change', async () => {
+      users['member-1'].department = 'Sales';
+      const cleared = await patch('member-1', ADMIN, { department: null, costCenter: '' });
+      expect(cleared.statusCode).toBe(200);
+      expect(reply(cleared).changed).toEqual(['department']);
+      // the key is present (with no value): that is what tells a provider to remove the attribute
+      const written = db.updateUser.mock.calls[0][1] as Record<string, unknown>;
+      expect(Object.keys(written)).toEqual(['department']);
+      expect(written.department).toBeUndefined();
+    });
+
+    it('ignores a value equal to the stored one', async () => {
+      users['member-1'].costCenter = 'CC-100';
+      const res = await patch('member-1', ADMIN, { costCenter: 'CC-100' });
+      expect(res.statusCode).toBe(200);
+      expect(reply(res).changed).toEqual([]);
+      expect(db.updateUser).not.toHaveBeenCalled();
+    });
+
+    it('refuses a value that is not text or is too long, and writes nothing', async () => {
+      for (const body of [{ department: 7 }, { costCenter: ['a'] }, { department: 'x'.repeat(121) }]) {
+        const res = await patch('member-1', ADMIN, body);
+        expect(res.statusCode, JSON.stringify(body)).toBe(400);
+        expect(reply(res).code).toBe('invalid_body');
+      }
+      expect(db.updateUser).not.toHaveBeenCalled();
+    });
+
+    it('refuses a field the directory fills, and still allows one it does not map', async () => {
+      registerDirectoryAttributeSyncResolver(async () => ({ ldap: ['costCenter'] }));
+      const locked = await patch('ldap-1', OWNER, { costCenter: 'CC-9' });
+      expect(locked.statusCode).toBe(409);
+      expect(reply(locked).code).toBe('directory_managed');
+      expect(db.updateUser).not.toHaveBeenCalled();
+
+      const free = await patch('ldap-1', OWNER, { department: 'Support' });
+      expect(free.statusCode).toBe(200);
+      expect(reply(free).changed).toEqual(['department']);
+    });
+
+    it('refuses the fields of a directory account while the connection settings cannot be read, and writes nothing', async () => {
+      users['ldap-1'].costCenter = 'Directory-Centre';
+      registerDirectoryAttributeSyncResolver(async () => { throw new Error('settings unreadable'); });
+      const res = await patch('ldap-1', OWNER, { costCenter: 'Manual-Centre' });
+      expect(res.statusCode).toBe(409);
+      expect(reply(res).code).toBe('directory_managed');
+      expect(db.updateUser).not.toHaveBeenCalled();
+
+      // A local account is not the directory's: it stays editable.
+      const local = await patch('member-1', ADMIN, { costCenter: 'CC-100' });
+      expect(local.statusCode).toBe(200);
+    });
+
+    it('leaves a directory account editable when no connection maps anything', async () => {
+      const res = await patch('ldap-1', OWNER, { costCenter: 'CC-9' });
+      expect(res.statusCode).toBe(200);
+    });
+
+    it('refuses to edit the attributes of an external account', async () => {
+      users['ext-1'] = { _id: 'ext-1', role: 'user', tenantId: TENANT, email: 'ext@acme.test', name: 'Ext Person', kind: 'external' };
+      const res = await patch('ext-1', OWNER, { department: 'Sales' });
+      expect(res.statusCode).toBe(409);
+      expect(reply(res).code).toBe('external_user');
     });
   });
 

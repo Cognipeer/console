@@ -7,7 +7,8 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { OpenAiModelProviderContract } from '@/lib/providers/contracts/modelContracts';
-import { completion as completionBody, json, stubUpstream, type Upstream } from '../helpers/nativeGateway';
+import type { ModelProviderRuntime } from '@/lib/providers/domains/model';
+import { chatByDefault, completion as completionBody, json, stubUpstream, type Upstream } from '../helpers/nativeGateway';
 
 const hoisted = vi.hoisted(() => ({
   getModelByKey: vi.fn(),
@@ -35,10 +36,11 @@ vi.mock('@/lib/services/agents/agentSpendLimits', () => ({
 }));
 vi.mock('@/lib/services/models/runtimeService', () => ({
   buildModelRuntime: async () => ({
-    runtime: await (OpenAiModelProviderContract.createRuntime as (ctx: unknown) => unknown)({
+    // OpenAI's own default is Responses; these tests pin the Chat Completions wire.
+    runtime: chatByDefault(await (OpenAiModelProviderContract.createRuntime as (ctx: unknown) => Promise<ModelProviderRuntime>)({
       tenantId: 't', projectId: 'p', providerKey: 'prov', credentials: { apiKey: 'sk-live' }, settings: {}, metadata: {},
       logger: { info() {}, warn() {}, error() {}, debug() {} },
-    }),
+    })),
     record: { key: 'prov', driver: 'openai' },
   }),
 }));

@@ -76,6 +76,27 @@ export default function ResourceUsagePanel({ uses, usedBy, onOpen, compact, hide
   );
 }
 
+/**
+ * The edges as rows: one row per resource, relationship and status. A resource that refers to this one from several
+ * fields the same way (an agent that names a model in two places, say) is one row with a count, not a repeated row.
+ * The first edge of a group stands for it; the order of first appearance is kept.
+ */
+export function groupEdges(edges: ResourceEdgeView[]): Array<{ edge: ResourceEdgeView; count: number }> {
+  const groups = new Map<string, { edge: ResourceEdgeView; count: number }>();
+  for (const edge of edges) {
+    const other = edge.other;
+    const identity = other.id ?? other.key ?? other.crn;
+    // A reference with nothing to tell it apart is never merged with another.
+    const key = identity
+      ? [edge.direction, edge.kind, edge.status, other.type, identity].join('\u0000')
+      : `#${groups.size}`;
+    const group = groups.get(key);
+    if (group) group.count += 1;
+    else groups.set(key, { edge, count: 1 });
+  }
+  return [...groups.values()];
+}
+
 function Section({
   title,
   edges,
@@ -88,17 +109,23 @@ function Section({
   compact?: boolean;
 }) {
   const { t } = useLabel();
+  const rows = groupEdges(edges);
   return (
     <div>
       <Text fw={600} size="sm" mb={4}>
-        {title} {edges.length > 0 ? <span className="ds-muted">({edges.length})</span> : null}
+        {title} {rows.length > 0 ? <span className="ds-muted">({rows.length})</span> : null}
       </Text>
-      {edges.length === 0 ? (
+      {rows.length === 0 ? (
         <Text size="sm" c="dimmed">{t('usage.none')}</Text>
       ) : (
         <Stack gap={compact ? 4 : 8}>
-          {edges.map((edge, i) => (
-            <EdgeRow key={`${edge.kind}:${edge.field}:${edge.other.type}:${edge.other.id ?? edge.other.key}:${i}`} edge={edge} onOpen={onOpen} />
+          {rows.map(({ edge, count }, i) => (
+            <EdgeRow
+              key={`${edge.kind}:${edge.field}:${edge.other.type}:${edge.other.id ?? edge.other.key}:${i}`}
+              edge={edge}
+              count={count}
+              onOpen={onOpen}
+            />
           ))}
         </Stack>
       )}
@@ -122,7 +149,16 @@ export function statusHelp(
   return specific ?? t(`usage.help.${status}`);
 }
 
-function EdgeRow({ edge, onOpen }: { edge: ResourceEdgeView; onOpen?: (ref: ResourceRefView) => void }) {
+function EdgeRow({
+  edge,
+  count = 1,
+  onOpen,
+}: {
+  edge: ResourceEdgeView;
+  /** How many references of the same kind the row stands for. */
+  count?: number;
+  onOpen?: (ref: ResourceRefView) => void;
+}) {
   const { t, label } = useLabel();
   const other = edge.other;
   const openable = Boolean(onOpen && other.id);
@@ -166,6 +202,7 @@ function EdgeRow({ edge, onOpen }: { edge: ResourceEdgeView; onOpen?: (ref: Reso
           </Group>
           <div className="ds-muted" style={{ fontSize: 12, marginTop: 2 }}>
             {edgeKindLabel(t, edge.kind)}
+            {count > 1 ? <span data-testid="resource-edge-count"> ×{count}</span> : null}
             {other.name && other.key ? <> · <span style={MONO}>{other.key}</span></> : null}
             {edge.status !== 'missing' && other.projectDisplay ? <> · <ProjectCell display={other.projectDisplay} /></> : null}
           </div>

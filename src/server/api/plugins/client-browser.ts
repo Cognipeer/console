@@ -5,6 +5,7 @@
 import { isPlanLimitError, planLimitErrorBody } from '@/lib/limits/errors';
 import type { FastifyPluginAsync } from 'fastify';
 import { createLogger } from '@/lib/core/logger';
+import { authz } from '@/lib/iam/routeAuthz';
 import { isQuotaExceededError, quotaExceededBody } from '@/lib/quota/serviceQuota';
 import {
   getBrowserErrorMessage,
@@ -44,6 +45,7 @@ import {
   readJsonBody,
   withClientApiRequestContext,
 } from '../fastify-utils';
+import { optionalQueryLimit, querySkip } from '../utils/pagingQuery';
 import {
   browserFlowHandlers,
   browserProfileHandlers,
@@ -183,7 +185,7 @@ export const clientBrowserApiPlugin: FastifyPluginAsync = async (app) => {
           search: query.search,
           createdFrom: parseDateParam(query.createdFrom),
           createdTo: parseDateParam(query.createdTo),
-          limit: query.limit ? Number(query.limit) : undefined,
+          limit: optionalQueryLimit(query.limit),
         },
       );
       return reply.code(200).send({ sessions });
@@ -218,8 +220,8 @@ export const clientBrowserApiPlugin: FastifyPluginAsync = async (app) => {
         { tenantDbName: ctx.tenantDbName, tenantId: ctx.tenantId, projectId: ctx.projectId },
         sessionId,
         {
-          limit: query.limit ? Number(query.limit) : undefined,
-          skip: query.skip ? Number(query.skip) : undefined,
+          limit: optionalQueryLimit(query.limit),
+          skip: querySkip(query.skip),
         },
       );
       return reply.code(200).send({ events });
@@ -412,7 +414,8 @@ export const clientBrowserApiPlugin: FastifyPluginAsync = async (app) => {
 
   app.put('/client/v1/browser/browsers/:idOrKey/profile', withClientApiRequestContext(profiles.uploadProfile));
   app.delete('/client/v1/browser/browsers/:idOrKey/profile', withClientApiRequestContext(profiles.deleteProfile));
-  app.get('/client/v1/browser/sessions/:sessionKey/profile', withClientApiRequestContext(profiles.exportSessionProfile));
+  // Hands out the session's cookies and storage (a saved login included): the level that sets that login, not read.
+  app.get('/client/v1/browser/sessions/:sessionKey/profile', { config: authz.service('browser', 'write') }, withClientApiRequestContext(profiles.exportSessionProfile));
   app.get('/client/v1/browser/sessions/:sessionKey/diagnostics', withClientApiRequestContext(profiles.observations));
   app.get('/client/v1/browser/sessions/:sessionKey/find', withClientApiRequestContext(profiles.find));
 };

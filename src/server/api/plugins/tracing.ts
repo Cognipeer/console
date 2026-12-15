@@ -15,6 +15,7 @@ import { AgentTracingService } from '@/lib/services/agentTracing';
 import { getEntitySeries, getEntitySummaries } from '@/lib/services/entityMetrics';
 import { resolveHealthRange as resolveHealthRangeFor, sparkBucketMs, type HealthRange } from '@/lib/services/entityMetrics/healthRange';
 import { resolveTraceSession } from '@/lib/services/agents/traceSession';
+import { parseDateQueryRange } from '@/lib/utils/dateQueryParam';
 import { parseDashboardDateFilterFromSearchParams } from '@/lib/utils/dashboardDateFilter';
 import {
   authorizeServiceForRequest,
@@ -297,8 +298,10 @@ export const tracingApiPlugin: FastifyPluginAsync = async (app) => {
       const { projectId, session } = await requireProjectContextForRequest(request);
       const searchParams = new URLSearchParams(request.query as Record<string, string>);
       const filter = parseDashboardDateFilterFromSearchParams(searchParams);
-      const from = searchParams.get('from') || filter.from?.toISOString();
-      const to = searchParams.get('to') || filter.to?.toISOString();
+      const range = parseDateQueryRange({ from: searchParams.get('from'), to: searchParams.get('to') });
+      if ('error' in range) return reply.code(400).send({ error: range.error });
+      const from = range.from ?? filter.from?.toISOString();
+      const to = range.to ?? filter.to?.toISOString();
       const timezone = searchParams.get('timezone') || undefined;
 
       const overview = await AgentTracingService.getDashboardOverview(
@@ -332,6 +335,8 @@ export const tracingApiPlugin: FastifyPluginAsync = async (app) => {
       if ('error' in metadataFilter) {
         return reply.code(400).send({ error: metadataFilter.error });
       }
+      const range = parseDateQueryRange(query);
+      if ('error' in range) return reply.code(400).send({ error: range.error });
       // A tracing session of an agent is a turn of somebody's session: the sessions of an agent whose other
       // people's sessions the caller may not view are left out. The default caller gets one plain read; a
       // restricted caller's page is filled from further reads, so it is not short while the list goes on.
@@ -347,12 +352,12 @@ export const tracingApiPlugin: FastifyPluginAsync = async (app) => {
           latest = await AgentTracingService.listSessions(session.tenantDbName, projectId, {
             // `agentName` is accepted as the spelling the session rows use.
             agent: query.agent ?? query.agentName,
-            from: query.from,
+            from: range.from,
             limit: String(size),
             query: query.query,
             skip: String(position),
             status: query.status,
-            to: query.to,
+            to: range.to,
             // Only sessions with truncatedEvents > 0 (a truncated/cut-off model
             // response somewhere in the session).
             truncated: query.truncated === 'true' ? true : undefined,
@@ -448,6 +453,8 @@ export const tracingApiPlugin: FastifyPluginAsync = async (app) => {
       if ('error' in metadataFilter) {
         return reply.code(400).send({ error: metadataFilter.error });
       }
+      const range = parseDateQueryRange(query);
+      if ('error' in range) return reply.code(400).send({ error: range.error });
       const { skip, limit } = offsetPageOf(query);
       let latest: Awaited<ReturnType<typeof AgentTracingService.listThreads>> | undefined;
       const page = await pageOfVisibleRows(request, {
@@ -459,12 +466,12 @@ export const tracingApiPlugin: FastifyPluginAsync = async (app) => {
         fetchPage: async (position, size) => {
           latest = await AgentTracingService.listThreads(session.tenantDbName, projectId, {
             agent: query.agent,
-            from: query.from,
+            from: range.from,
             limit: String(size),
             skip: String(position),
             status: query.status,
             threadId: query.threadId,
-            to: query.to,
+            to: range.to,
             ...(query.flowId?.trim() ? { flowId: query.flowId.trim() } : {}),
             ...metadataFilter,
           });
@@ -536,14 +543,21 @@ export const tracingApiPlugin: FastifyPluginAsync = async (app) => {
       const { agentName } = request.params as { agentName: string };
       const searchParams = new URLSearchParams(request.query as Record<string, string>);
       const filter = parseDashboardDateFilterFromSearchParams(searchParams);
+      const range = parseDateQueryRange({ from: searchParams.get('from'), to: searchParams.get('to') });
+      if ('error' in range) return reply.code(400).send({ error: range.error });
+      const bucket = searchParams.get('bucket');
+      if (bucket && bucket !== 'hour' && bucket !== 'day') {
+        return reply.code(400).send({ error: 'bucket must be "hour" or "day"' });
+      }
       const result = await AgentTracingService.getAgentOverview(
         session.tenantDbName,
         projectId,
         agentName,
         {
-          from: searchParams.get('from') || filter.from?.toISOString(),
+          bucket: bucket === 'hour' ? 'hour' : undefined,
+          from: range.from ?? filter.from?.toISOString(),
           timezone: searchParams.get('timezone') || undefined,
-          to: searchParams.get('to') || filter.to?.toISOString(),
+          to: range.to ?? filter.to?.toISOString(),
         },
       );
 
@@ -565,8 +579,10 @@ export const tracingApiPlugin: FastifyPluginAsync = async (app) => {
     try {
       const { projectId, session } = await requireProjectContextForRequest(request);
       const query = (request.query ?? {}) as Record<string, string | undefined>;
-      const from = query.from
-        || new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+      const range = parseDateQueryRange(query);
+      if ('error' in range) return reply.code(400).send({ error: range.error });
+      const from = range.from
+        ?? new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
       const limit = Number.parseInt(query.limit || '50', 10);
       const result = await AgentTracingService.listRecentAgents(
         session.tenantDbName,
@@ -574,7 +590,7 @@ export const tracingApiPlugin: FastifyPluginAsync = async (app) => {
         {
           from,
           limit: Number.isFinite(limit) ? limit : 50,
-          to: query.to,
+          to: range.to,
         },
       );
 
@@ -742,14 +758,16 @@ export const tracingApiPlugin: FastifyPluginAsync = async (app) => {
       const { modelName } = request.params as { modelName: string };
       const searchParams = new URLSearchParams(request.query as Record<string, string>);
       const filter = parseDashboardDateFilterFromSearchParams(searchParams);
+      const range = parseDateQueryRange({ from: searchParams.get('from'), to: searchParams.get('to') });
+      if ('error' in range) return reply.code(400).send({ error: range.error });
       const result = await AgentTracingService.getModelOverview(
         session.tenantDbName,
         projectId,
         modelName,
         {
-          from: searchParams.get('from') || filter.from?.toISOString(),
+          from: range.from ?? filter.from?.toISOString(),
           timezone: searchParams.get('timezone') || undefined,
-          to: searchParams.get('to') || filter.to?.toISOString(),
+          to: range.to ?? filter.to?.toISOString(),
         },
       );
 

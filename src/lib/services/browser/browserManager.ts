@@ -18,6 +18,7 @@
  * intentionally storage-agnostic.
  */
 
+import { globMatch } from '@/lib/utils/globMatch';
 import { randomUUID } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
@@ -32,6 +33,12 @@ import {
   type BrowserProxyRouting,
 } from '@/lib/core/browserProxyConfig';
 import { registerShutdownHandler } from '@/lib/core/lifecycle';
+import {
+  ConnectionGuard,
+  PRIVATE_NETWORK_REFUSAL,
+  isLocalHostname,
+  isPrivateIpAddress,
+} from './connectionGuard';
 import {
   getConcurrencyLimiter,
   type ConcurrencyHandle,
@@ -141,6 +148,7 @@ type PwPage = PwLocatorRoot & {
   mouse: { wheel(deltaX: number, deltaY: number): Promise<void> };
   screenshot(options?: Record<string, unknown>): Promise<Buffer>;
   pdf(options?: Record<string, unknown>): Promise<Buffer>;
+  setContent(html: string, options?: Record<string, unknown>): Promise<void>;
   setDefaultTimeout(ms: number): void;
   setDefaultNavigationTimeout(ms: number): void;
   on(event: string, handler: (arg: never) => unknown): void;
@@ -167,6 +175,16 @@ const PENDING_HOSTS_REPORTED = 5;
 const REF_PROBE_TIMEOUT_MS = 2_000;
 /** How long a snapshot waits for a navigation in flight before giving up on it. */
 const SNAPSHOT_SETTLE_MS = 3_000;
+/** A4 in the CSS pixels (96 dpi) Chromium prints with. */
+const A4_VIEWPORT = { width: 794, height: 1123 };
+
+/** `renderHtmlToPdf` with `fitToOnePage`: the content is too long for one A4 page at Chromium's smallest scale. */
+export class PdfTooLongError extends Error {
+  constructor(height: number, maxHeight: number) {
+    super(`The content is ${height} px high and one page holds at most ${maxHeight} px; turn off "Fit to one page" or shorten it`);
+    this.name = 'PdfTooLongError';
+  }
+}
 /** Per-session ring buffer size for console messages and failed requests. */
 const OBSERVATION_BUFFER = 200;
 /** What the local resolver answered for a host: only private, some public, or nothing in time. */
@@ -213,6 +231,15 @@ interface NetworkFailureRecord {
   at: Date;
 }
 
+/** What the connection guard refused for a session: how many connections, and the number of each host's last one. */
+interface GuardRefusals {
+  count: number;
+  lastByHost: Map<string, number>;
+}
+
+/** Hosts remembered in `GuardRefusals`; a page can ask for any number of them. */
+const GUARD_REFUSED_HOSTS_KEPT = 1000;
+
 interface LiveSession {
   sessionKey: string;
   tenantId: string;
@@ -236,6 +263,9 @@ interface LiveSession {
   lastDialog?: { type: string; message: string; action: 'accept' | 'dismiss'; at: Date };
   /** The proxy this session's requests go through, if any: the profile's own, else the deployment's. */
   egressProxy?: BrowserProxyRouting;
+  /** The connection guard this session's requests go through, when the private-network rule applies to what it connects to. */
+  guard?: ConnectionGuard;
+  guardRefusals: GuardRefusals;
   /** Requests sent and not yet finished or failed, with their host, newest last. */
   inflight: Map<object, string>;
   /** Redirect hops still being checked against the egress policy (see `watchRedirects`). */
@@ -438,6 +468,8 @@ class BrowserManager {
 
     const limiter = getConcurrencyLimiter();
     const handle = await limiter.acquire(input.tenantId, { timeoutMs: 60_000 });
+    let guard: ConnectionGuard | undefined;
+    const guardRefusals: GuardRefusals = { count: 0, lastByHost: new Map() };
 
     try {
       const browser = await this.getBrowser();
@@ -471,6 +503,15 @@ class BrowserManager {
       };
       if (sessionConfig.timezoneId) contextOptions.timezoneId = sessionConfig.timezoneId;
       if (sessionConfig.proxy?.server) contextOptions.proxy = sessionConfig.proxy;
+      // With no outside proxy the browser connects by itself, resolving the
+      // names itself; the guard resolves, checks and connects instead, so the
+      // address that was checked is the one connected to. Through an outside
+      // proxy that proxy resolves the names and the rule can only be applied
+      // to the name, as before.
+      if (cfg.blockPrivateNetwork && !sessionConfig.proxy?.server && !this.launchProxy) {
+        guard = new ConnectionGuard({ onRefused: (host) => recordGuardRefusal(guardRefusals, host) });
+        contextOptions.proxy = { server: `http://127.0.0.1:${await guard.start()}` };
+      }
       if (sessionConfig.extraHTTPHeaders) {
         contextOptions.extraHTTPHeaders = sessionConfig.extraHTTPHeaders;
       }
@@ -561,6 +602,8 @@ class BrowserManager {
         console: [],
         networkFailures: [],
         egressProxy,
+        guard,
+        guardRefusals,
         inflight: new Map(),
         egressChecks: new Set(),
         onClose: input.onClose,
@@ -587,6 +630,7 @@ class BrowserManager {
       logger.info('Session opened', { sessionKey, tenantId: input.tenantId });
       return { sessionKey };
     } catch (err) {
+      await guard?.stop();
       handle.release();
       throw err;
     }
@@ -607,6 +651,7 @@ class BrowserManager {
       }
       await live.context.close().catch(() => undefined);
     } finally {
+      await live.guard?.stop();
       live.concurrencyHandle.release();
     }
 
@@ -1052,6 +1097,7 @@ class BrowserManager {
             throw new Error(decision.reason ?? 'Browser navigation blocked by egress policy');
           }
           const earlier = new Set(live.inflight.keys());
+          const refusedBefore = live.guardRefusals.count;
           await this.activePage(live).goto(action.url, {
             // Playwright's own default. 'load' waits for every last
             // subresource on the page -- trackers, fonts, third-party
@@ -1063,8 +1109,10 @@ class BrowserManager {
             waitUntil: action.waitUntil ?? 'domcontentloaded',
             timeout: action.timeout,
           }).catch((err: unknown) => {
-            throw describeNavigationFailure(live, err, earlier);
+            throw guardRefusal(live, refusedBefore, action.url) ?? describeNavigationFailure(live, err, earlier);
           });
+          const refusal = guardRefusal(live, refusedBefore, action.url);
+          if (refusal) throw refusal;
           break;
         }
         case 'click': {
@@ -1264,11 +1312,14 @@ class BrowserManager {
           throw new Error(decision.reason ?? 'Browser navigation blocked by egress policy');
         }
         const earlier = new Set(live.inflight.keys());
+        const refusedBefore = live.guardRefusals.count;
         // Same reasoning as `goto`: `load` waits on every third-party
         // resource, which a filtering proxy may never answer.
         await page.goto(action.url, { waitUntil: 'domcontentloaded' }).catch((err: unknown) => {
-          throw describeNavigationFailure(live, err, earlier);
+          throw guardRefusal(live, refusedBefore, action.url as string) ?? describeNavigationFailure(live, err, earlier);
         });
+        const refusal = guardRefusal(live, refusedBefore, action.url);
+        if (refusal) throw refusal;
       }
     } else if (action.op === 'switch') {
       const index = action.index ?? 0;
@@ -1489,6 +1540,47 @@ class BrowserManager {
     const buffer = await this.activePage(live).pdf(opts);
     await this.settleEgress(live);
     return { buffer, contentType: 'application/pdf' };
+  }
+
+  /**
+   * HTML to an A4 PDF in a context of its own on the shared browser. JavaScript is off and every request but
+   * `data:` URLs is aborted, so the document reaches neither the network nor local files. `fitToOnePage`
+   * scales the content down to one A4 page without margins (use body padding). `timeoutMs` bounds the whole
+   * render; the context is closed in every case, and at once when `signal` aborts.
+   */
+  async renderHtmlToPdf(html: string, options: { timeoutMs: number; fitToOnePage?: boolean; signal?: AbortSignal }): Promise<Buffer> {
+    const browser = await this.getBrowser();
+    const context = await browser.newContext({ javaScriptEnabled: false, viewport: A4_VIEWPORT });
+    const close = (): void => {
+      void context.close().catch(() => undefined);
+    };
+    options.signal?.addEventListener('abort', close, { once: true });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const render = (async () => {
+        await context.route('**/*', (route) => (route.request().url().startsWith('data:') ? route.continue() : route.abort()));
+        const page = await context.newPage();
+        page.setDefaultTimeout(options.timeoutMs);
+        await page.setContent(html, { waitUntil: 'domcontentloaded' });
+        if (!options.fitToOnePage) return page.pdf({ format: 'A4', printBackground: true, preferCSSPageSize: true });
+        const height = Number(await page.evaluate('document.documentElement.scrollHeight')) || 1;
+        // Scaled a little below the exact fit so rounding never pushes the last line onto a second page.
+        const scale = Math.min(1, (A4_VIEWPORT.height / height) * 0.98);
+        // 0.1 is the smallest scale Chromium prints with; below it the rest of the content would not fit.
+        if (scale < 0.1) throw new PdfTooLongError(height, Math.floor((A4_VIEWPORT.height * 0.98) / 0.1));
+        // No page range: if the content still ran over, the PDF gets a second page instead of losing it.
+        return page.pdf({ format: 'A4', printBackground: true, margin: { top: 0, right: 0, bottom: 0, left: 0 }, scale });
+      })();
+      render.catch(() => undefined);
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`Rendering took longer than ${options.timeoutMs} ms`)), options.timeoutMs);
+      });
+      return await Promise.race([render, timeout]);
+    } finally {
+      if (timer) clearTimeout(timer);
+      options.signal?.removeEventListener('abort', close);
+      await context.close().catch(() => undefined);
+    }
   }
 
   /**
@@ -1768,6 +1860,28 @@ function describeNavigationFailure(live: LiveSession, err: unknown, earlier: Set
   return err;
 }
 
+function recordGuardRefusal(refusals: GuardRefusals, rawHost: string): void {
+  const host = normalizeHost(rawHost);
+  refusals.count += 1;
+  // Put back at the end, so the host dropped below is the one refused longest ago.
+  refusals.lastByHost.delete(host);
+  refusals.lastByHost.set(host, refusals.count);
+  if (refusals.lastByHost.size > GUARD_REFUSED_HOSTS_KEPT) {
+    const [oldest] = refusals.lastByHost.keys();
+    refusals.lastByHost.delete(oldest);
+  }
+}
+
+/**
+ * The error for a navigation whose own host the connection guard refused after
+ * the early check let it through: the same text and status as a refusal there.
+ */
+function guardRefusal(live: LiveSession, refusedBefore: number, url: string): Error | undefined {
+  const host = getSafeUrlHost(url);
+  if (!host || (live.guardRefusals.lastByHost.get(host) ?? 0) <= refusedBefore) return undefined;
+  return new Error(PRIVATE_NETWORK_REFUSAL);
+}
+
 function getSafeUrlHost(rawUrl: string): string | undefined {
   try {
     return normalizeHost(new URL(rawUrl).hostname);
@@ -1778,16 +1892,6 @@ function getSafeUrlHost(rawUrl: string): string | undefined {
 
 function normalizeHost(host: string): string {
   return host.replace(/^\[/, '').replace(/\]$/, '').replace(/\.$/, '').toLowerCase();
-}
-
-function isLocalHostname(host: string): boolean {
-  return (
-    host === 'localhost'
-    || host.endsWith('.localhost')
-    || host === 'localhost.localdomain'
-    || host.endsWith('.local')
-    || host.endsWith('.internal')
-  );
 }
 
 /** Top-level domains no public resolver answers for: reserved or never delegated, used for private networks. */
@@ -1876,46 +1980,6 @@ async function withTimeout<T, F>(promise: Promise<T>, ms: number, fallback: F): 
   }
 }
 
-function isPrivateIpAddress(ip: string): boolean {
-  const family = isIP(ip);
-  if (family === 4) {
-    const parts = ip.split('.').map((part) => Number(part));
-    const [a, b] = parts;
-    if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) {
-      return true;
-    }
-
-    return (
-      a === 0
-      || a === 10
-      || a === 127
-      || (a === 100 && b >= 64 && b <= 127)
-      || (a === 169 && b === 254)
-      || (a === 172 && b >= 16 && b <= 31)
-      || (a === 192 && b === 168)
-      || (a === 198 && (b === 18 || b === 19))
-      || a >= 224
-    );
-  }
-
-  if (family === 6) {
-    const normalized = ip.toLowerCase();
-    const firstGroup = Number.parseInt(normalized.split(':')[0] || '0', 16);
-    if (normalized.startsWith('::ffff:')) {
-      return isPrivateIpAddress(normalized.slice('::ffff:'.length));
-    }
-
-    return (
-      normalized === '::'
-      || normalized === '::1'
-      || (Number.isFinite(firstGroup) && (firstGroup & 0xfe00) === 0xfc00)
-      || (Number.isFinite(firstGroup) && (firstGroup & 0xffc0) === 0xfe80)
-    );
-  }
-
-  return true;
-}
-
 function matchHost(host: string, pattern: string): boolean {
   const lowerHost = host.toLowerCase();
   const lowerPattern = pattern.trim().toLowerCase();
@@ -1927,9 +1991,7 @@ function matchHost(host: string, pattern: string): boolean {
     return lowerHost.endsWith(suffix);
   }
   if (lowerPattern.includes('*')) {
-    const escaped = lowerPattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&');
-    const regex = new RegExp(`^${escaped.replace(/\*/g, '.*')}$`);
-    return regex.test(lowerHost);
+    return globMatch(lowerPattern, lowerHost);
   }
   return lowerHost.endsWith(`.${lowerPattern}`);
 }

@@ -1,5 +1,5 @@
-import { EnterpriseUpsell } from '@/components/enterprise/EnterpriseUpsell';
+import { PackageUpgradeNotice } from '@/components/license/PackageUpgradeNotice';
 
 export default function Page() {
-  return <EnterpriseUpsell module="data-retention" />;
+  return <PackageUpgradeNotice feature="data-retention" reason="installation" />;
 }

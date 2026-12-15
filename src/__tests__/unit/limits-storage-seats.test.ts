@@ -114,12 +114,15 @@ describe('checkSeats', () => {
     expect(await checkSeats({ tenantId: 't1', kind: 'console' })).toMatchObject({ allowed: false, used: 3, limit: 3 });
   });
 
-  it('counts portal seats with portal_user and honours adding', async () => {
+  it('counts portal seats with portal_user accounts and external accounts, and honours adding (soft: passing the limit is allowed with no ceiling)', async () => {
     setPlan('on', { seats: { portal: 10 } });
-    h.db.iamCountUsers.mockResolvedValue(8);
+    // (portal_user accounts and external accounts are counted separately and added: 5 + 3)
+    h.db.iamCountUsers.mockImplementation(async (filter: unknown) => ((filter as { external?: boolean }).external === true ? 3 : 5));
     expect((await checkSeats({ tenantId: 't1', kind: 'portal', adding: 2 })).allowed).toBe(true);
-    expect((await checkSeats({ tenantId: 't1', kind: 'portal', adding: 3 })).allowed).toBe(false);
-    expect(h.db.iamCountUsers).toHaveBeenCalledWith(expect.objectContaining({ roles: ['portal_user'] }));
+    // over the limit but with no ceiling in the plan: still admitted, reported as an overage
+    expect(await checkSeats({ tenantId: 't1', kind: 'portal', adding: 3 })).toMatchObject({ allowed: true, outcome: 'overage' });
+    expect(h.db.iamCountUsers).toHaveBeenCalledWith(expect.objectContaining({ roles: ['portal_user'], external: false }));
+    expect(h.db.iamCountUsers).toHaveBeenCalledWith(expect.objectContaining({ external: true, status: 'active' }));
   });
 
   it('does not count when there is no seat limit, and fails open on errors', async () => {

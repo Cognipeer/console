@@ -5,8 +5,23 @@ import { getConfig } from '@/lib/core/config';
 import { createLogger } from '@/lib/core/logger';
 import { registerShutdownHandler } from '@/lib/core/lifecycle';
 import { registerHealthCheck } from '@/lib/core/health';
+// Registers the edition's further providers (the enterprise edition's PostgreSQL) before getDatabase() runs.
+import '@/enterprise/db-mixins';
+import { getDatabaseProviderFactory } from '@/enterprise/database-providers';
 
 const log = createLogger('database');
+
+/** Health check body shared by both providers: `ping()` answers or the database is down. */
+function providerHealth(provider: DatabaseProvider) {
+  return async () => {
+    try {
+      await provider.ping();
+      return { status: 'ok' as const };
+    } catch (error) {
+      return { status: 'down' as const, message: error instanceof Error ? error.message : String(error) };
+    }
+  };
+}
 
 let dbProvider: DatabaseProvider | null = null;
 
@@ -33,8 +48,11 @@ let dbProvider: DatabaseProvider | null = null;
  *    shutdown handler (`registerShutdownHandler`). Tests should call
  *    `disconnectDatabase()` in their teardown to release resources.
  *
- * 3. **Provider selection** – Determined by `DB_PROVIDER` env var (`sqlite` or
- *    `mongodb`). SQLite is the default for self-hosted / on-prem setups.
+ * 3. **Provider selection** – Determined by `DB_PROVIDER` env var (`sqlite`,
+ *    `mongodb`, or a provider the edition registers in
+ *    `@/enterprise/database-providers`). SQLite is the default for self-hosted /
+ *    on-prem setups when it is unset; a value it does not recognise is refused,
+ *    never read as SQLite.
  *
  * @returns The shared `DatabaseProvider` instance.
  */
@@ -44,6 +62,12 @@ export async function getDatabase(): Promise<DatabaseProvider> {
   }
 
   const cfg = getConfig();
+  // An unrecognised DB_PROVIDER reads as the default (sqlite) in the config; never open that in its place. Start-up
+  // refuses it already; this covers a process that reaches the database without the start-up check (a script).
+  const providerSetting = cfg.settings.errors.find((error) => error.key === 'DB_PROVIDER');
+  if (providerSetting) {
+    throw new Error(providerSetting.message);
+  }
 
   if (cfg.database.provider === 'sqlite') {
     // ── SQLite provider ──────────────────────────────────────────────
@@ -53,17 +77,18 @@ export async function getDatabase(): Promise<DatabaseProvider> {
     log.info('SQLite connected successfully', { dataDir: cfg.database.dataDir });
 
     // Register health check
-    registerHealthCheck('sqlite', async () => {
-      try {
-        // Simple liveness check – run a trivial query
-        const mainDb = (provider as SQLiteProvider).getMainDbHandle();
-        if (!mainDb) return { status: 'down', message: 'No database handle' };
-        mainDb.prepare('SELECT 1').get();
-        return { status: 'ok' };
-      } catch (error) {
-        return { status: 'down', message: error instanceof Error ? error.message : String(error) };
-      }
-    });
+    registerHealthCheck('sqlite', providerHealth(provider));
+  } else if (cfg.database.provider !== 'mongodb') {
+    // ── A provider the edition registers (enterprise: postgres) ──────
+    const name = cfg.database.provider;
+    const factory = getDatabaseProviderFactory(name);
+    if (!factory) {
+      throw new Error(`DB_PROVIDER=${name} is not available in this edition`);
+    }
+    const provider = await factory(cfg);
+    dbProvider = provider;
+    log.info('Database connected successfully', { provider: name });
+    registerHealthCheck(name, providerHealth(provider));
   } else {
     // ── MongoDB provider (default) ───────────────────────────────────
     if (!cfg.database.uri) {
@@ -87,16 +112,7 @@ export async function getDatabase(): Promise<DatabaseProvider> {
     log.info('MongoDB connected successfully', { singleDatabase: cfg.database.singleDatabase });
 
     // Register health check
-    registerHealthCheck('mongodb', async () => {
-      try {
-        const client = (provider as MongoDBProvider).getClient();
-        if (!client) return { status: 'down', message: 'No client' };
-        await client.db('admin').command({ ping: 1 });
-        return { status: 'ok' };
-      } catch (error) {
-        return { status: 'down', message: error instanceof Error ? error.message : String(error) };
-      }
-    });
+    registerHealthCheck('mongodb', providerHealth(provider));
   }
 
   if (cfg.database.tenantScopeMismatch === 'warn') {
@@ -174,11 +190,15 @@ export async function disconnectDatabase(): Promise<void> {
 // Export the provider interface for type safety
 export type { DatabaseProvider } from './provider.interface';
 export { AgentRunConflictError, AgentRunIdempotencyKeyTakenError } from './provider.interface';
+export { AGENT_REMINDER_SERIES_SLOT_TAKEN } from './provider.interface';
+export type { AgentReminderSeriesPatch, AgentReminderSeriesState, IAgentReminderSeries } from './provider.interface';
 export {
   ENTITY_METRIC_BUCKET_MS,
   ENTITY_LATENCY_BUCKET_UPPER_MS,
   ENTITY_LATENCY_BUCKET_FIELDS,
   ENTITY_METRIC_COUNTER_FIELDS,
+  AGENT_TRACING_DAILY_DIMS,
+  AGENT_TRACING_DAILY_COUNTERS,
 } from './provider.interface';
 export type {
   IUser,
@@ -189,11 +209,25 @@ export type {
   ProjectRole,
   ProjectMembershipSource,
   ITenant,
+  ITenantOffboarding,
+  ITenantOffboardingCertificate,
+  ITenantOffboardingPending,
+  ITenantOffboardingStepResult,
+  TenantLifecycleStatus,
   IProject,
   IAuditLog,
   IApiToken,
   IAgentTracingSession,
   IAgentTracingEvent,
+  AgentTracingDailyKind,
+  AgentTracingDailyDim,
+  AgentTracingDailyCounter,
+  AgentTracingDailyCounters,
+  AgentTracingDailyGroupField,
+  AgentTracingDailyQuery,
+  AgentTracingSessionRollupFields,
+  IAgentTracingDailyRow,
+  IAgentTracingDailyGroup,
   IModel,
   IModelReplica,
   IModelUsageLog,
@@ -204,8 +238,11 @@ export type {
   UsageActorType,
   UsageSource,
   IUsageDaily,
+  IUsageDailyDayTotals,
   IUsageDailyIncrement,
+  UsageDailyDayQuery,
   EntityMetricType,
+  EntityMetricStoredType,
   EntityMetricSource,
   EntityMetricCounterField,
   EntityMetricCounters,
@@ -316,6 +353,7 @@ export type {
   EvaluationTargetKind,
   EvaluationRunStatus,
   EvaluationRunMode,
+  EvaluationRunActorType,
   EvaluationDatasetSource,
   EvaluationScorerType,
   EvaluationTurnMode,
@@ -337,6 +375,8 @@ export type {
   IRedTeamCustomAttempt,
   IRedTeamCustomJudgeLens,
   IRedTeamCustomDetectors,
+  IRedTeamProbeSource,
+  IRedTeamOverRefusalBreakdown,
   IRedTeamRunAttempt,
   IRedTeamRunGuard,
   RedTeamInconclusiveReason,
@@ -364,6 +404,8 @@ export type {
   AnalysisRunMode,
   AnalysisConversationSource,
   IPiiPolicy,
+  IPiiScanLog,
+  PiiScanOperation,
   IPiiCustomPattern,
   PiiAction,
   PiiEngine,
@@ -436,6 +478,16 @@ export type {
   IRagChunkConfig,
   IRagOcrSettings,
   IRagExtractionConfig,
+  IRagSafetyConfig,
+  IRagTableSchema,
+  IRagTableColumn,
+  IRagTableImport,
+  IRagFieldGuideEntry,
+  RagTableColumnType,
+  RagTableColumnRole,
+  IRagSafetyStage,
+  IRagRetrievalSafetyStage,
+  RagSafetyPiiAction,
   IRagDocumentExtraction,
   RagDocumentStatus,
   IReranker,
@@ -464,11 +516,33 @@ export type {
   IMcpRequestLog,
   IMcpRequestAggregate,
   McpLogServerScope,
+  McpRequestLogFilter,
+  IMcpToolRequestSummary,
   IMcpAuditLog,
   McpAuditAction,
   McpServerStatus,
   McpAuthType,
   IMcpAuthConfig,
+  IMcpOAuthConfig,
+  IWorkloadGrantConnectionConfig,
+  McpOAuthGrant,
+  McpOAuthConnectionMode,
+  McpServerWriteFence,
+  OAuthProviderId,
+  OAuthAppGrant,
+  OAuthAppClientAuth,
+  OAuthAppRegistration,
+  OAuthAppStatus,
+  OAuthConsumerKind,
+  IOAuthAppEndpoints,
+  IOAuthAppUsage,
+  IOAuthApp,
+  OAuthAppUnsetKey,
+  OAuthConnectionOwnerType,
+  OAuthConnectionStatus,
+  IOAuthConnection,
+  OAuthConnectionUnsetKey,
+  OAuthConnectionFilter,
   McpSourceType,
   McpExposureProtocol,
   McpAccessMode,
@@ -476,7 +550,6 @@ export type {
   IMcpRemoteConfig,
   IMcpStdioConfig,
   IMcpSandboxResources,
-  IMcpAegisConfig,
   IMcpGuardrailConfig,
   McpStdioRuntime,
   McpStdioExecutionMode,
@@ -487,14 +560,28 @@ export type {
   McpHubStatus,
   IAgent,
   IAgentOwner,
+  IAgentFlowOwner,
+  IAgentPersonOwner,
   IAgentConfig,
   IAgentConversation,
   IAgentConversationActivityRow,
+  IAgentConversationMessage,
   IAgentConversationMessageTally,
+  IAgentConversationStoredMessage,
+  IAgentConversationWithMessages,
   IAgentConversationListItem,
   IAgentConversationSearchHit,
   IAgentConversationSearchMatch,
   IAgentConversationState,
+  IAgentRunCheckpoint,
+  AgentRunCheckpointWrite,
+  IAgentSessionConfig,
+  IAgentSessionOverride,
+  IAgentSessionCallOverride,
+  AgentSessionScopeKind,
+  AgentSessionWhenBusy,
+  AgentSessionRole,
+  AgentRoomKind,
   IAgentPendingAction,
   IAgentMessageFeedback,
   IAgentMessageVersion,
@@ -528,6 +615,8 @@ export type {
   IAgentSkillPolicy,
   IResourceAccessList,
   IAgentResourceOwner,
+  IPersonResourceOwner,
+  IMcpServerOwner,
   OwnedResourceListFilter,
   IAgentMemoryConfig,
   IAgentSandboxConfig,
@@ -548,6 +637,7 @@ export type {
   IAgentApprovalReason,
   AgentHitlUnattendedPolicy,
   IAgentMessagePendingAction,
+  IAgentMcpOAuthRequest,
   IAgentPendingActionResolution,
   IAgentUserQuestion,
   AgentPendingActionKind,
@@ -657,6 +747,7 @@ export type {
   IamPageRequest,
   IamUserQuery,
   IamUserFilter,
+  UserWriteGuard,
   IamGroupQuery,
   IamGroupFilter,
   IamTokenQuery,
@@ -665,11 +756,13 @@ export type {
   IExternalModelPricing,
   IExternalPricingVersion,
   IGpuHost,
+  IGpuHostConnection,
+  GpuHostConnectionMode,
   IGpuSlice,
   ILlmDeployment,
-  IGpuFleetCommand,
-  IGpuFleetEvent,
-  IGpuFleetSettings,
+  IDeviceCenterCommand,
+  IDeviceCenterEvent,
+  IDeviceCenterSettings,
   ILlmPool,
   GpuHostStatus,
   GpuHostProvider,
@@ -677,13 +770,14 @@ export type {
   GpuHostGpuFramework,
   GpuSliceKind,
   LlmDeploymentRuntime,
+  LlmDeploymentModality,
   LlmDeploymentDesiredState,
   LlmDeploymentActualState,
   LlmPoolAlgorithm,
   LlmPoolStatus,
-  GpuFleetCommandStatus,
+  DeviceCenterCommandStatus,
   AgentDistributionMode,
-  // Agent Runtime Sandbox (independent of gpu fleet)
+  // Agent Runtime Sandbox (independent of device center)
   ISandboxRunner,
   ISandboxTemplate,
   ISandboxInstance,

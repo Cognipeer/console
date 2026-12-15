@@ -9,12 +9,21 @@
  *
  * Credentials never travel. An embedded MCP server / tool keeps only the
  * SHAPE of its auth (type, header name, username) and a stdio server only its
- * env var NAMES, so the importer knows what to ask for. Internal and
- * composite MCP servers are bound to this project's own resources and are
- * not embedded — they stay plain references.
+ * env var NAMES, so the importer knows what to ask for. Locators carry no
+ * credential either: a URL keeps its scheme, host and path but its user info
+ * password, its credential-named or credential-shaped query values, a
+ * credential in its path and its fragment are replaced by a placeholder, and
+ * stdio launch arguments are masked the same way (`mcp/locatorSecrets.ts`).
+ * An OpenAPI document names its server address in `servers[].url`, so that
+ * address is masked inside the document text too. A plain value (`?region=eu`,
+ * an id) is kept. Always masked, there is no way to ask for them in clear: the
+ * importer supplies what the placeholder stands for. Internal and composite
+ * MCP servers are bound to this project's own resources and are not embedded —
+ * they stay plain references.
  */
 
-import { runWithTenantScope, type IAgentConfig, type IAgentToolBinding, type IMcpServer, type ITool } from '@/lib/database';
+import { runWithTenantScope, type IAgentConfig, type IAgentToolBinding, type IMcpServer, type ITool, type IWorkloadGrantConnectionConfig } from '@/lib/database';
+import { maskArgs, maskLocatorUrl, maskOpenApiSpecServers } from '@/lib/services/mcp/locatorSecrets';
 
 export const MANIFEST_RESOURCE_TYPES = ['skills', 'prompts', 'mcpServers', 'tools'] as const;
 export type ManifestResourceType = typeof MANIFEST_RESOURCE_TYPES[number];
@@ -26,9 +35,13 @@ export interface ManifestAuthShape {
     username?: string;
 }
 
-/** An MCP server's auth shape: also `console_identity`, which needs no credential (the importing workspace signs its own tokens). */
+/**
+ * An MCP server's auth shape: also `console_identity` and `workload_grant`, which need no credential (the importing
+ * workspace signs its own tokens and grants). A workload grant's settings say where it is exchanged: nothing secret.
+ */
 export interface ManifestMcpAuthShape extends Omit<ManifestAuthShape, 'type'> {
-    type: ManifestAuthShape['type'] | 'console_identity';
+    type: ManifestAuthShape['type'] | 'console_identity' | 'workload_grant';
+    workloadGrant?: IWorkloadGrantConnectionConfig;
 }
 
 export interface ManifestSkillResource {
@@ -146,6 +159,27 @@ function authShape(auth: { type?: string; headerName?: string; username?: string
     };
 }
 
+function mcpAuthShape(auth: IMcpServer['upstreamAuth']): ManifestMcpAuthShape {
+    if (auth?.type === 'console_identity') return { type: 'console_identity' };
+    if (auth?.type === 'workload_grant') {
+        // The resource names a path prefix of the server's address, so it is masked like that address; a clean one is unchanged.
+        const { authorizationServer, resource } = auth.workloadGrant ?? {};
+        return {
+            type: 'workload_grant',
+            ...(auth.workloadGrant
+                ? {
+                    workloadGrant: {
+                        ...auth.workloadGrant,
+                        ...(typeof authorizationServer === 'string' ? { authorizationServer: maskLocatorUrl(authorizationServer) } : {}),
+                        ...(typeof resource === 'string' ? { resource: maskLocatorUrl(resource) } : {}),
+                    },
+                }
+                : {}),
+        };
+    }
+    return authShape(auth);
+}
+
 function mcpResource(server: IMcpServer): ManifestMcpResource | { skip: string } {
     const sourceType = server.sourceType ?? 'openapi';
     if (sourceType === 'internal' || sourceType === 'composite') {
@@ -155,10 +189,10 @@ function mcpResource(server: IMcpServer): ManifestMcpResource | { skip: string }
         key: server.key,
         name: server.name,
         ...(server.description ? { description: server.description } : {}),
-        auth: server.upstreamAuth?.type === 'console_identity' ? { type: 'console_identity' as const } : authShape(server.upstreamAuth),
+        auth: mcpAuthShape(server.upstreamAuth),
     };
     if (sourceType === 'remote' && server.remoteConfig) {
-        return { ...base, sourceType, remoteConfig: { url: server.remoteConfig.url, transport: server.remoteConfig.transport } };
+        return { ...base, sourceType, remoteConfig: { url: maskLocatorUrl(server.remoteConfig.url), transport: server.remoteConfig.transport } };
     }
     if (sourceType === 'stdio' && server.stdioConfig) {
         const stdio = server.stdioConfig;
@@ -168,7 +202,7 @@ function mcpResource(server: IMcpServer): ManifestMcpResource | { skip: string }
             stdioConfig: {
                 runtime: stdio.runtime,
                 packageName: stdio.packageName,
-                ...(stdio.args?.length ? { args: [...stdio.args] } : {}),
+                ...(stdio.args?.length ? { args: maskArgs(stdio.args) } : {}),
                 ...(stdio.env && Object.keys(stdio.env).length ? { envKeys: Object.keys(stdio.env) } : {}),
                 executionMode: stdio.executionMode,
                 ...(stdio.executionMode === 'sandbox' && stdio.sandbox
@@ -181,8 +215,8 @@ function mcpResource(server: IMcpServer): ManifestMcpResource | { skip: string }
         return {
             ...base,
             sourceType,
-            openApiSpec: server.openApiSpec,
-            ...(server.upstreamBaseUrl ? { upstreamBaseUrl: server.upstreamBaseUrl } : {}),
+            openApiSpec: maskOpenApiSpecServers(server.openApiSpec),
+            ...(server.upstreamBaseUrl ? { upstreamBaseUrl: maskLocatorUrl(server.upstreamBaseUrl) } : {}),
         };
     }
     return { skip: 'its source definition is incomplete' };
@@ -194,9 +228,9 @@ function toolResource(tool: ITool, type: ManifestToolResource['type']): Manifest
         name: tool.name,
         ...(tool.description ? { description: tool.description } : {}),
         type,
-        ...(tool.openApiSpec ? { openApiSpec: tool.openApiSpec } : {}),
-        ...(tool.upstreamBaseUrl ? { upstreamBaseUrl: tool.upstreamBaseUrl } : {}),
-        ...(tool.mcpEndpoint ? { mcpEndpoint: tool.mcpEndpoint } : {}),
+        ...(tool.openApiSpec ? { openApiSpec: maskOpenApiSpecServers(tool.openApiSpec) } : {}),
+        ...(tool.upstreamBaseUrl ? { upstreamBaseUrl: maskLocatorUrl(tool.upstreamBaseUrl) } : {}),
+        ...(tool.mcpEndpoint ? { mcpEndpoint: maskLocatorUrl(tool.mcpEndpoint) } : {}),
         ...(tool.mcpTransport ? { mcpTransport: tool.mcpTransport } : {}),
         auth: authShape(tool.upstreamAuth),
     };

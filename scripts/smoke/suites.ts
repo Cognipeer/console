@@ -262,8 +262,21 @@ export const suites: Suite[] = [
         {
           body: {
             name: `Smoke Guardrail ${ctx.stamp}`,
-            type: 'custom',
-            customPrompt: 'Flag any message that contains the word "forbidden".',
+            // A regex policy: judged locally, no model or network needed.
+            hooks: {
+              policies: [
+                {
+                  id: 'smoke-forbidden',
+                  family: 'regex',
+                  enabled: true,
+                  hooks: ['input.pre'],
+                  rules: [
+                    { id: 'forbidden', label: 'The word forbidden', pattern: '\\bforbidden\\b', flags: 'gi', maxMatchChars: 16 },
+                  ],
+                },
+              ],
+              bindings: { 'input.pre': { enabled: true } },
+            },
           },
         },
       );
@@ -332,7 +345,7 @@ export const suites: Suite[] = [
         {
           body: {
             name: `Smoke Dataset ${ctx.stamp}`,
-            items: [{ input: 'What is 2+2?', expected: '4' }],
+            items: [{ id: 'two-plus-two', input: [{ role: 'user', content: 'What is 2+2?' }], expected: { reference: '4' } }],
           },
         },
       );
@@ -360,6 +373,9 @@ export const suites: Suite[] = [
         {
           body: {
             name: `Smoke Analysis ${ctx.stamp}`,
+            // Without a decision model every field is extracted, which needs an extraction model. The key is stored,
+            // not resolved, when the definition is created, and nothing runs the definition here.
+            extractionModelKey: `smoke-extraction-${ctx.stamp}`,
             fieldSet: [
               { key: 'sentiment', type: 'enum', enumValues: ['positive', 'negative'] },
               { key: 'summary', type: 'string' },
@@ -417,7 +433,7 @@ export const suites: Suite[] = [
         body: {
           name: `Smoke Alert ${ctx.stamp}`,
           module: 'models',
-          metric: 'error_rate',
+          metric: 'model_error_rate',
           condition: { operator: 'gt', threshold: 0.5 },
           windowMinutes: 15,
         },
@@ -452,8 +468,8 @@ export const suites: Suite[] = [
   {
     module: 'cluster',
     run: async (c) => {
-      await c.step('cluster overview', 'GET', '/api/cluster/overview', OK);
-      await c.step('cluster instances', 'GET', '/api/cluster/instances', OK);
+      await c.step('cluster overview', 'GET', '/api/cluster/overview', OK, { licensed: true });
+      await c.step('cluster instances', 'GET', '/api/cluster/instances', OK, { licensed: true });
     },
   },
 
@@ -543,10 +559,10 @@ export const suites: Suite[] = [
   {
     module: 'sandbox',
     run: async (c) => {
-      await c.step('list runners', 'GET', '/api/sandbox/runners', OK);
-      await c.step('list templates', 'GET', '/api/sandbox/templates', OK);
-      await c.step('list volumes', 'GET', '/api/sandbox/volumes', OK);
-      await c.step('list instances', 'GET', '/api/sandbox/instances', OK);
+      await c.step('sandbox settings', 'GET', '/api/sandbox/settings', OK, { licensed: true });
+      await c.step('list templates', 'GET', '/api/sandbox/templates', OK, { licensed: true });
+      await c.step('list volumes', 'GET', '/api/sandbox/volumes', OK, { licensed: true });
+      await c.step('list instances', 'GET', '/api/sandbox/instances', OK, { licensed: true });
     },
   },
 

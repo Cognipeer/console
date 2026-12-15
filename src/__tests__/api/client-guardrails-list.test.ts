@@ -16,7 +16,7 @@
  *   · a webhook policy's bearer token, url and secret refs never leave the
  *     server;
  *   · `hooksSummary.servable` answers "can I evaluate tool.pre against this
- *     one?" without a second request, for authored AND legacy rows.
+ *     one?" without a second request.
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -49,8 +49,7 @@ vi.mock('@/lib/database', () => {
 
 // The whole barrel, because the client plugin imports the dashboard plugin for
 // the shared half of this surface and that one reaches for far more of it.
-// `hooks/legacy` (the lift) and `families/regex` (the diagnostic) are NOT
-// mocked — they are the logic under test.
+// `families/regex` (the diagnostic) is NOT mocked — it is the logic under test.
 vi.mock('@/lib/services/guardrail', () => ({
   buildDefaultPresetPolicy: vi.fn(),
   createGuardrail: vi.fn(),
@@ -77,7 +76,7 @@ vi.mock('@/lib/services/guardrail', () => ({
 
 import { requireApiTokenFromHeader, ApiTokenAuthError } from '@/lib/services/apiTokenAuth';
 import { getDatabase } from '@/lib/database';
-import { createGuardrail, evaluateGuardrail, listGuardrails } from '@/lib/services/guardrail';
+import { createGuardrail, listGuardrails } from '@/lib/services/guardrail';
 import { clientGuardrailsApiPlugin } from '@/server/api/plugins/client-guardrails';
 import { createMockDb } from '../helpers/db.mock';
 import { createFastifyApiTestApp, parseJsonBody } from '../helpers/fastify-api';
@@ -101,7 +100,7 @@ const AUTH_CTX = {
 const WEBHOOK_BEARER = 'sk-partner-do-not-leak';
 const SYNC_BLOCK = { timing: 'sync', onFail: 'block' } as const;
 
-/** An AUTHORED config: hooksVersion >= 1, so `ensureHooks` uses it verbatim. */
+/** A stored config, used verbatim. */
 const AUTHORED_GUARDRAIL = {
   id: 'gr-1',
   tenantId: 'tenant-1',
@@ -165,9 +164,9 @@ const AUTHORED_GUARDRAIL = {
   },
 };
 
-/** A LEGACY row: no `hooks`, no `hooksVersion`, and no project — the shape the
- *  key-scoped routes reach through their workspace-level fallback. */
-const WORKSPACE_LEGACY_GUARDRAIL = {
+/** A workspace-level row: no project — the shape the key-scoped routes reach
+ *  through their workspace-level fallback. It has no `mode` column. */
+const WORKSPACE_GUARDRAIL = {
   id: 'gr-2',
   tenantId: 'tenant-1',
   key: 'workspace-pii',
@@ -178,9 +177,38 @@ const WORKSPACE_LEGACY_GUARDRAIL = {
   enabled: true,
   createdBy: 'user-1',
   createdAt: '2026-07-01T10:00:00.000Z',
-  policy: {
-    pii: { enabled: true, action: 'block', categories: { email: true } },
+  hooksVersion: 2,
+  hooks: {
+    contractVersion: 2,
+    policies: [
+      {
+        id: 'pii-1',
+        family: 'pii',
+        enabled: true,
+        hooks: ['input.pre', 'output.pre'],
+        schedule: SYNC_BLOCK,
+        piiPolicyKey: 'default-pii',
+      },
+    ],
+    bindings: {
+      'input.pre': { enabled: true, schedule: SYNC_BLOCK },
+      'output.pre': { enabled: true, schedule: SYNC_BLOCK },
+    },
   },
+};
+
+/** A row with no `hooks` at all (an older database): nothing is configured. */
+const NO_HOOKS_GUARDRAIL = {
+  id: 'gr-4',
+  tenantId: 'tenant-1',
+  key: 'bare',
+  name: 'Bare',
+  type: 'preset',
+  target: 'input',
+  action: 'block',
+  enabled: true,
+  createdBy: 'user-1',
+  createdAt: '2026-07-02T10:00:00.000Z',
 };
 
 const OTHER_PROJECT_GUARDRAIL = {
@@ -210,7 +238,6 @@ interface ListedGuardrail {
   effectiveMode: string;
   hooksSummary: {
     contractVersion: number;
-    authored: boolean;
     servable: string[];
     bindings: Record<string, { enabled: boolean; timing: string; onFail: string }>;
     policies: Array<Record<string, unknown>>;
@@ -227,7 +254,7 @@ describe('GET /api/client/v1/guardrails', () => {
     mockFn(getDatabase).mockResolvedValue(createMockDb());
     mockFn(listGuardrails).mockResolvedValue([
       AUTHORED_GUARDRAIL,
-      WORKSPACE_LEGACY_GUARDRAIL,
+      WORKSPACE_GUARDRAIL,
       OTHER_PROJECT_GUARDRAIL,
     ]);
     app = await createFastifyApiTestApp(clientGuardrailsApiPlugin);
@@ -320,7 +347,6 @@ describe('GET /api/client/v1/guardrails', () => {
     });
     expect(guardrail.effectiveMode).toBe('monitor');
     expect(guardrail.hooksSummary.contractVersion).toBe(2);
-    expect(guardrail.hooksSummary.authored).toBe(true);
   });
 
   it('answers "can I evaluate tool.pre against this one?" without a second request', async () => {
@@ -339,17 +365,25 @@ describe('GET /api/client/v1/guardrails', () => {
     });
   });
 
-  it('summarises a legacy row from the lift, exactly as the engine would resolve it', async () => {
+  it('summarises a workspace-level row from its own hooks', async () => {
     const body = parseJsonBody<{ guardrails: ListedGuardrail[] }>((await list()).body);
-    const legacy = body.guardrails.find((guardrail) => guardrail.key === 'workspace-pii');
+    const workspace = body.guardrails.find((guardrail) => guardrail.key === 'workspace-pii');
 
-    expect(legacy).toBeDefined();
-    // Derived on read, not authored — a caller must be able to tell.
-    expect(legacy?.hooksSummary.authored).toBe(false);
-    expect(legacy?.hooksSummary.servable).toEqual(['input.pre', 'output.pre']);
-    expect(legacy?.hooksSummary.policies.some((policy) => policy.family === 'pii')).toBe(true);
-    // No mode column on a legacy row: `enabled` is what makes it enforcing.
-    expect(legacy?.effectiveMode).toBe('enforce');
+    expect(workspace).toBeDefined();
+    expect(workspace?.hooksSummary.servable).toEqual(['input.pre', 'output.pre']);
+    expect(workspace?.hooksSummary.policies.some((policy) => policy.family === 'pii')).toBe(true);
+    // No mode column: `enabled` is what makes it enforcing.
+    expect(workspace?.effectiveMode).toBe('enforce');
+  });
+
+  it('summarises a row with no hooks as serving nothing, not as a derived config', async () => {
+    mockFn(listGuardrails).mockResolvedValue([NO_HOOKS_GUARDRAIL]);
+
+    const body = parseJsonBody<{ guardrails: ListedGuardrail[] }>((await list()).body);
+    const bare = body.guardrails[0];
+
+    expect(bare.hooksSummary.servable).toEqual([]);
+    expect(bare.hooksSummary.policies).toEqual([]);
   });
 
   it('folds `enabled` into effectiveMode', async () => {
@@ -531,118 +565,5 @@ describe('POST /api/client/v1/guardrails — regex rule diagnostics', () => {
     const response = await create('(?i)secret', undefined, false);
 
     expect(response.statusCode).toBe(201);
-  });
-});
-
-/**
- * The retired Aegis client surface. `@cognipeer/console-sdk` ≤ 1.7.x still
- * calls these three paths; a bare Fastify 404 there is indistinguishable from
- * a typo, and a consumer whose catch block treats transport errors as an
- * outage fails OPEN on the call that was meant to gate a tool. The routes
- * answer 410 with the replacement path instead — behind the same auth and
- * RBAC as every other route on this surface.
- */
-describe('retired /api/client/v1/aegis/* surface answers 410 Gone', () => {
-  let app: Awaited<ReturnType<typeof createFastifyApiTestApp>>;
-
-  beforeEach(async () => {
-    vi.clearAllMocks();
-    mockFn(requireApiTokenFromHeader).mockResolvedValue(AUTH_CTX);
-    mockFn(getDatabase).mockResolvedValue(createMockDb());
-    app = await createFastifyApiTestApp(clientGuardrailsApiPlugin);
-  });
-
-  afterEach(async () => {
-    await app.close();
-  });
-
-  const CASES = [
-    {
-      method: 'POST' as const,
-      url: '/api/client/v1/aegis/evaluate',
-      replacement: '/api/client/v1/guardrails/hooks/evaluate',
-    },
-    {
-      method: 'GET' as const,
-      url: '/api/client/v1/aegis/shields',
-      replacement: '/api/client/v1/guardrails',
-    },
-    {
-      method: 'GET' as const,
-      url: '/api/client/v1/aegis/shields/shield_123/audit',
-      replacement: null,
-    },
-  ];
-
-  type GoneBody = {
-    error: { type: string; code: string; message: string; replacement: string | null };
-  };
-
-  function call(
-    method: 'GET' | 'POST',
-    url: string,
-    headers: Record<string, string> = { authorization: 'Bearer tok_abc' },
-  ) {
-    return app.inject({
-      method,
-      url,
-      headers: method === 'POST' ? { ...headers, 'content-type': 'application/json' } : headers,
-      // What a 1.7.x `client.aegis.evaluate()` sends. It must not be evaluated.
-      ...(method === 'POST' ? { payload: { shieldId: 'shield_123', input: 'rm -rf /' } } : {}),
-    });
-  }
-
-  it.each(CASES)('$method $url → 410 naming the replacement', async ({ method, url, replacement }) => {
-    const response = await call(method, url);
-    const body = parseJsonBody<GoneBody>(response.body);
-
-    expect(response.statusCode).toBe(410);
-    expect(body.error).toMatchObject({ type: 'gone', code: 'aegis_removed', replacement });
-    expect(body.error.message.length).toBeGreaterThan(0);
-    expect(response.headers.deprecation).toBe('true');
-    if (replacement) {
-      expect(response.headers.link).toBe(`<${replacement}>; rel="successor-version"`);
-      expect(body.error.message).toContain(replacement);
-    } else {
-      expect(response.headers.link).toBeUndefined();
-    }
-    // A retired path evaluates and lists nothing.
-    expect(evaluateGuardrail).not.toHaveBeenCalled();
-    expect(listGuardrails).not.toHaveBeenCalled();
-  });
-
-  it('points the audit caller at the evaluation-log surface and the trace id, with no token-facing replacement', async () => {
-    const body = parseJsonBody<GoneBody>(
-      (await call('GET', '/api/client/v1/aegis/shields/shield_123/audit')).body,
-    );
-
-    expect(body.error.replacement).toBeNull();
-    expect(body.error.message).toContain('/api/guardrails/:id/evaluations');
-    expect(body.error.message).toContain('traceId');
-  });
-
-  it.each(CASES)('$method $url still answers 401, not 410, without a valid token', async ({ method, url }) => {
-    mockFn(requireApiTokenFromHeader).mockRejectedValue(new ApiTokenAuthError('Invalid token', 401));
-
-    const response = await call(method, url, { authorization: 'Bearer nope' });
-
-    expect(response.statusCode).toBe(401);
-  });
-
-  it('applies guardrail RBAC first — the /aegis prefix maps to the guardrails service', async () => {
-    mockFn(requireApiTokenFromHeader).mockResolvedValue({
-      ...AUTH_CTX,
-      user: {
-        _id: 'user-2',
-        role: 'user',
-        tenantId: 'tenant-1',
-        servicePermissions: { guardrails: 'none' },
-      },
-    });
-
-    const response = await call('GET', '/api/client/v1/aegis/shields');
-
-    expect(response.statusCode).toBe(403);
-    expect(parseJsonBody<{ error: string }>(response.body).error).toContain('guardrails');
   });
 });

@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { Readable } from 'node:stream';
 import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
-import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
+import type { FastifyPluginAsync, FastifyReply } from 'fastify';
 import { createLogger } from '@/lib/core/logger';
 import { abortSignalOnDisconnect } from '../requestAbort';
 import { authz } from '@/lib/iam/routeAuthz';
@@ -35,14 +35,14 @@ import { logModelUsage } from '@/lib/services/models/usageLogger';
 import { parseDashboardDateFilterFromSearchParams } from '@/lib/utils/dashboardDateFilter';
 import {
   applyStreamHeaders,
-  authorizeServiceForRequest,
   readJsonBody,
   requireProjectContextForRequest,
-  resolveSessionRbacContext,
   sendProjectContextError,
   withApiRequestContext,
-  type ApiSessionContext,
 } from '../fastify-utils';
+import { hideUnreadableOverviewSections } from '../utils/overviewAccess';
+
+export { hideUnreadableOverviewSections };
 
 const logger = createLogger('api:dashboard');
 
@@ -89,32 +89,6 @@ function sanitize(value: unknown, max = 20000) {
     return { preview: str.slice(0, max), truncated: true };
   } catch {
     return '[unserializable]';
-  }
-}
-
-/**
- * Blank the overview sections of services the caller cannot read (the policy
- * engine decides, with project narrowing and the token cap). The caller's user
- * row and groups are loaded once and handed to the three checks.
- */
-export async function hideUnreadableOverviewSections(
-  request: FastifyRequest,
-  session: ApiSessionContext,
-  data: Awaited<ReturnType<typeof getDashboardData>>,
-): Promise<void> {
-  const rbac = await resolveSessionRbacContext(session);
-  const [models, vector, tracing] = await Promise.all(
-    (['models', 'vector', 'tracing'] as const).map((service) =>
-      authorizeServiceForRequest(request, service, { level: 'read', rbac })),
-  );
-  if (!models.allowed) data.stats.models = { total: 0, llm: 0, embedding: 0 };
-  if (!vector.allowed) data.stats.vectors = { providers: 0, indexes: 0 };
-  if (!tracing.allowed) {
-    data.stats.tracing = { totalSessions: 0, totalTokens: 0, activeSessions: 0 };
-    data.stats.apiCalls = { total: 0, trend: 0 };
-    data.recentActivity = [];
-    data.recentSessions = [];
-    data.daily = [];
   }
 }
 

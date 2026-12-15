@@ -43,7 +43,28 @@ export interface ClientToolResolveBody {
     error?: string;
 }
 
-export type ResolveBody = ApprovalResolveBody | QuestionResolveBody | ClientToolResolveBody;
+/** Body of `POST …/actions/:actionId/resolve` for a sign-in: connected (the call runs again), or given up. */
+export type McpOAuthResolveBody = { connected: true } | { cancelled: true };
+
+export type ResolveBody = ApprovalResolveBody | QuestionResolveBody | ClientToolResolveBody | McpOAuthResolveBody;
+
+/** What a sign-in request (`mcp_oauth`) asks for: the server, and why. Null for another kind or a malformed one. */
+export function mcpOAuthRequestOfView(
+    action: Pick<PendingActionView, 'kind' | 'args'>,
+): { serverId: string; serverName: string; reason: 'not_connected' | 'needs_reauth' } | null {
+    if (action.kind !== 'mcp_oauth' || !action.args || typeof action.args !== 'object') return null;
+    const args = action.args as Record<string, unknown>;
+    if (typeof args.serverId !== 'string' || !args.serverId) return null;
+    return {
+        serverId: args.serverId,
+        serverName: typeof args.serverName === 'string' && args.serverName ? args.serverName : String(args.serverKey ?? args.serverId),
+        reason: args.reason === 'needs_reauth' ? 'needs_reauth' : 'not_connected',
+    };
+}
+
+function isMcpOAuthBody(body: ResolveBody): body is McpOAuthResolveBody {
+    return 'connected' in body || ('cancelled' in body && !('answers' in body));
+}
 
 // ── Which actions are open ───────────────────────────────────────────────
 
@@ -71,6 +92,9 @@ export function patchAction(
 
 /** What the server will have recorded for this answer — shown at once, before the continuation streams in. */
 export function resolutionFromBody(body: ResolveBody): IAgentPendingActionResolution {
+    if (isMcpOAuthBody(body)) {
+        return 'connected' in body ? { connected: true } : { connected: false, cancelled: true };
+    }
     if (!('decision' in body) && !('answers' in body)) {
         return body.error !== undefined ? { error: body.error } : { output: body.output };
     }
@@ -126,7 +150,9 @@ export type ResolvedKind =
     | 'expired'
     | 'cancelled'
     | 'tool_ran'
-    | 'tool_failed';
+    | 'tool_failed'
+    | 'signed_in'
+    | 'sign_in_skipped';
 
 /** How a settled action reads in the transcript. `null` while it is still pending. */
 export function resolvedKind(action: PendingActionView): ResolvedKind | null {
@@ -134,6 +160,7 @@ export function resolvedKind(action: PendingActionView): ResolvedKind | null {
     if (action.status === 'expired') return 'expired';
     if (action.status === 'cancelled') return 'cancelled';
     const resolution = action.resolution;
+    if (action.kind === 'mcp_oauth') return resolution?.connected ? 'signed_in' : 'sign_in_skipped';
     if (action.kind === 'client_tool') return resolution?.error !== undefined ? 'tool_failed' : 'tool_ran';
     if (action.kind === 'user_question') return resolution?.cancelled ? 'skipped' : 'answered';
     if (resolution?.decision === 'deny') return 'denied';

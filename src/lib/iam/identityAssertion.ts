@@ -61,6 +61,7 @@ import {
 } from 'jose';
 import { createLogger } from '@/lib/core/logger';
 import { isPrivateIpAddress, safeFetch } from '@/lib/security/outboundFetch';
+import { WAG_JWT_TYPE as WORKLOAD_GRANT_JWT_TYPE } from './workloadGrant';
 
 const logger = createLogger('iam:identity-assertion');
 
@@ -594,6 +595,13 @@ function readProfile(payload: JWTPayload): Pick<VerifiedIdentityAssertion, 'emai
 export async function verifyIdentityAssertion(input: {
   token: string;
   trust: IdentityAssertionTrust;
+  /**
+   * The `typ` header the token must carry (compared as RFC 7515 4.1.9 says: without case, `application/` optional).
+   * A workload authorization grant is `oauth-wag+jwt`; absent, any type (or none) passes.
+   */
+  expectedType?: string;
+  /** Claims the token must carry beyond `iss`, `aud`, `exp`, `iat` and `sub` (a grant needs its `jti`). */
+  requiredClaims?: string[];
 }): Promise<VerifiedIdentityAssertion> {
   const { token, trust } = input;
 
@@ -620,6 +628,13 @@ export async function verifyIdentityAssertion(input: {
     throw invalid('The assertion key id is not usable');
   }
 
+  // A workload authorization grant is never a statement about a person: a caller that does not ask for one by its type
+  // (a delegation verifier) refuses it, even when the same issuer signs both (Console's identity issuer does).
+  if (!input.expectedType && typeof header.typ === 'string'
+    && header.typ.toLowerCase().replace(/^application\//, '') === WORKLOAD_GRANT_JWT_TYPE) {
+    throw invalid('A workload authorization grant is not accepted here');
+  }
+
   const skew = trust.clockSkewSeconds ?? DEFAULT_CLOCK_SKEW_SECONDS;
   const audience = Array.isArray(trust.audience) ? trust.audience : [trust.audience];
 
@@ -631,7 +646,8 @@ export async function verifyIdentityAssertion(input: {
       issuer: trust.issuer,
       audience,
       clockTolerance: skew,
-      requiredClaims: ['iss', 'aud', 'exp', 'iat', 'sub'],
+      requiredClaims: [...new Set(['iss', 'aud', 'exp', 'iat', 'sub', ...(input.requiredClaims ?? [])])],
+      ...(input.expectedType ? { typ: input.expectedType } : {}),
     });
   } catch (error) {
     throw mapVerificationError(error);

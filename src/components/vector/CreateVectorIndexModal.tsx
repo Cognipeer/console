@@ -5,6 +5,8 @@ import { NumberInput, Select, Switch, TextInput, Textarea } from '@mantine/core'
 import { useForm } from '@mantine/form';
 import { notifications } from '@mantine/notifications';
 import { useTranslations } from '@/lib/i18n';
+import { errorMessage, isApiError } from '@/lib/api/client';
+import { useCreateVectorIndex } from '@/lib/api/queries/vector';
 import { IconDatabase, IconPlus } from '@tabler/icons-react';
 import FormShell, {
 	Checklist,
@@ -58,7 +60,8 @@ export default function CreateVectorIndexModal({
 }: CreateVectorIndexModalProps) {
 	const tPlatform = useTranslations('platformStorage');
 	const [availableProviders, setAvailableProviders] = useState<VectorProviderView[]>(providers);
-	const [submitting, setSubmitting] = useState(false);
+	const createIndex = useCreateVectorIndex();
+	const submitting = createIndex.isPending;
 	const [needsManualDetails, setNeedsManualDetails] = useState(false);
 	const wasOpenedRef = useRef(false);
 
@@ -205,38 +208,16 @@ export default function CreateVectorIndexModal({
 		// user filled in.
 		const sendManualDetails = values.createInProvider || needsManualDetails;
 
-		setSubmitting(true);
 		try {
-			const response = await fetch('/api/vector/indexes', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({
-					providerKey: values.providerKey,
-					name: values.name,
-					createInProvider: values.createInProvider,
-					dimension: sendManualDetails && values.dimension !== '' ? Number(values.dimension) : undefined,
-					metric: sendManualDetails ? (values.metric || undefined) : undefined,
-					externalId: needsManualDetails ? (values.externalId || undefined) : undefined,
-					metadata: values.description ? { description: values.description } : undefined,
-				}),
+			const data = await createIndex.mutateAsync({
+				providerKey: values.providerKey,
+				name: values.name,
+				createInProvider: values.createInProvider,
+				dimension: sendManualDetails && values.dimension !== '' ? Number(values.dimension) : undefined,
+				metric: sendManualDetails ? (values.metric || undefined) : undefined,
+				externalId: needsManualDetails ? (values.externalId || undefined) : undefined,
+				metadata: values.description ? { description: values.description } : undefined,
 			});
-
-			if (!response.ok) {
-				const errorBody = await response.json().catch(() => ({ error: 'Unknown error' }));
-				if (errorBody.code === 'VECTOR_ATTACH_REQUIRES_DETAILS') {
-					setNeedsManualDetails(true);
-					notifications.show({
-						color: 'yellow',
-						title: 'Provider details needed',
-						message: errorBody.error ?? 'Console could not read this index from the provider. Fill in the external ID, dimension and metric below, then try again.',
-						autoClose: 8000,
-					});
-					return;
-				}
-				throw new Error(errorBody.error ?? 'Failed to create index');
-			}
-
-			const data = await response.json();
 			notifications.show({
 				color: 'green',
 				title: values.createInProvider ? 'Vector index created' : 'Vector index attached',
@@ -247,14 +228,22 @@ export default function CreateVectorIndexModal({
 			reset();
 			setNeedsManualDetails(false);
 		} catch (error: unknown) {
+			if (isApiError(error) && error.code === 'VECTOR_ATTACH_REQUIRES_DETAILS') {
+				setNeedsManualDetails(true);
+				notifications.show({
+					color: 'yellow',
+					title: 'Provider details needed',
+					message: error.message || 'Cognipeer could not read this index from the provider. Fill in the external ID, dimension and metric below, then try again.',
+					autoClose: 8000,
+				});
+				return;
+			}
 			console.error(error);
 			notifications.show({
 				color: 'red',
 				title: 'Unable to create index',
-				message: error instanceof Error ? error.message : 'Unexpected error',
+				message: errorMessage(error, 'Unexpected error'),
 			});
-		} finally {
-			setSubmitting(false);
 		}
 	};
 
@@ -380,7 +369,7 @@ export default function CreateVectorIndexModal({
 			<FormSection
 				number={2}
 				title="Identity"
-				description="How this index is identified across the console and API."
+				description="How this index is identified across Cognipeer and the API."
 				done={validIdentity}
 			>
 				<FormRow cols={1}>
@@ -409,7 +398,7 @@ export default function CreateVectorIndexModal({
 				description={
 					formValues.createInProvider
 						? 'Vector dimensionality and similarity metric used by this index.'
-						: 'Console will try to read these from the provider. Fill them in only if it can\'t.'
+						: 'Cognipeer will try to read these from the provider. Fill them in only if it can\'t.'
 				}
 				done={validConfig}
 			>
@@ -425,8 +414,8 @@ export default function CreateVectorIndexModal({
 						label="Create index in provider"
 						hint={
 							formValues.createInProvider
-								? 'Console calls the provider to create a brand-new index. Turn this off to attach one that already exists there.'
-								: 'Console will attach an existing index instead of creating one — nothing is created on the provider.'
+								? 'Cognipeer calls the provider to create a brand-new index. Turn this off to attach one that already exists there.'
+								: 'Cognipeer will attach an existing index instead of creating one — nothing is created on the provider.'
 						}
 					>
 						<Switch
@@ -471,7 +460,7 @@ export default function CreateVectorIndexModal({
 							label="External ID on provider"
 							optional={!needsManualDetails}
 							required={needsManualDetails}
-							hint="Only needed if Console can't list this provider's indexes automatically. Leave blank to try the index name."
+							hint="Only needed if Cognipeer can't list this provider's indexes automatically. Leave blank to try the index name."
 						>
 							<TextInput
 								placeholder={formValues.name || 'index-name-on-provider'}

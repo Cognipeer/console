@@ -25,6 +25,8 @@
  * (createElement, not JSX: the suite only collects `.test.ts`.)
  */
 
+import { QueryClientProvider } from '@tanstack/react-query';
+import { newTestQueryClient } from '../helpers/renderWithQuery';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { createElement as h, type ReactNode } from 'react';
@@ -630,23 +632,23 @@ describe('what the page passes shows up in the samples', () => {
     expect(s.docs.map((link) => link.id)).toEqual(AGENT_DOC_LINKS.map((link) => link.id));
     expect(AGENT_DOC_LINKS).toHaveLength(9);
     expect(new Set(urls).size).toBe(AGENT_DOC_LINKS.length);
-    for (const url of urls) expect(url).toMatch(/^https:\/\/docs\.cognipeer\.com\/(console|console-sdk)\/[a-z0-9\-/]+(#[a-z-]+)?$/);
+    for (const url of urls) expect(url).toMatch(/^https:\/\/docs\.cognipeer\.com\/(platform|console-sdk)\/[a-z0-9\-/]+(#[a-z-]+)?$/);
     expect(urls).toEqual(
       expect.arrayContaining([
-        'https://docs.cognipeer.com/console/guide/integrations/agents/overview',
-        'https://docs.cognipeer.com/console/guide/agents/background-runs',
-        'https://docs.cognipeer.com/console/guide/integrations/agents/triggers',
-        'https://docs.cognipeer.com/console/guide/integrations/agents/webhook-triggers',
-        'https://docs.cognipeer.com/console/guide/integrations/agents/openai-sdk',
-        'https://docs.cognipeer.com/console/guide/integrations/agents/n8n',
-        'https://docs.cognipeer.com/console/guide/integrations/agents/open-webui',
-        'https://docs.cognipeer.com/console/guide/integrations/agents/litellm-and-a2a',
+        'https://docs.cognipeer.com/platform/guide/integrations/agents/overview',
+        'https://docs.cognipeer.com/platform/guide/agents/background-runs',
+        'https://docs.cognipeer.com/platform/guide/integrations/agents/triggers',
+        'https://docs.cognipeer.com/platform/guide/integrations/agents/webhook-triggers',
+        'https://docs.cognipeer.com/platform/guide/integrations/agents/openai-sdk',
+        'https://docs.cognipeer.com/platform/guide/integrations/agents/n8n',
+        'https://docs.cognipeer.com/platform/guide/integrations/agents/open-webui',
+        'https://docs.cognipeer.com/platform/guide/integrations/agents/litellm-and-a2a',
         'https://docs.cognipeer.com/console-sdk/api/agents',
       ]),
     );
     // The reference is the link in the header; the list does not repeat it under another name.
     expect(s.referenceDoc).toBe(AGENT_REFERENCE_DOC);
-    expect(buildDocsUrl(DEFAULT_DOCS_BASE_URL, s.referenceDoc)).toBe('https://docs.cognipeer.com/console/developer/api/agents#runs-api');
+    expect(buildDocsUrl(DEFAULT_DOCS_BASE_URL, s.referenceDoc)).toBe('https://docs.cognipeer.com/platform/developer/api/agents#runs-api');
     expect(s.docs.map((link) => link.doc)).not.toContain(s.referenceDoc);
     expect(AGENT_DOC_LINKS.map((link) => link.id)).not.toContain('runsApi');
   });
@@ -1369,7 +1371,7 @@ describe('what the old tab said and the API no longer does', () => {
 // ── The tab ───────────────────────────────────────────────────────────────
 
 const render = (node: ReactNode, locale: 'en' | 'tr' = 'en') =>
-  renderToStaticMarkup(h(MantineProvider, null, h(I18nProvider, { locale, children: node })));
+  renderToStaticMarkup(h(QueryClientProvider, { client: newTestQueryClient() }, h(MantineProvider, null, h(I18nProvider, { locale, children: node }))));
 
 const panel = (over: Partial<Parameters<typeof AgentUsagePanel>[0]> = {}) =>
   h(AgentUsagePanel, {
@@ -1445,7 +1447,7 @@ describe('the Usage tab', () => {
       expect(html).toContain(`href="${buildDocsUrl(DEFAULT_DOCS_BASE_URL, link.doc)}"`);
     }
     // The nine guides and the API reference of the header; the links of the nav stay on the page.
-    expect(html).toContain('href="https://docs.cognipeer.com/console/developer/api/agents#runs-api"');
+    expect(html).toContain('href="https://docs.cognipeer.com/platform/developer/api/agents#runs-api"');
     expect(html.match(/rel="noopener noreferrer"/g)?.length).toBe(AGENT_DOC_LINKS.length + 1);
     expect(html.match(/target="_blank"/g)?.length).toBe(AGENT_DOC_LINKS.length + 1);
   });

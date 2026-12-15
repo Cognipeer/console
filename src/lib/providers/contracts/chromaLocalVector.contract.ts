@@ -9,6 +9,8 @@ import type {
   VectorListInput,
   VectorListResult,
 } from '../domains/vector';
+import { chromaServer } from './chromaEndpoint';
+import { assertVectorUrlAllowed, guardedVectorFetchOptions } from './vectorEndpoint';
 import { toChromaWhere } from './vectorFilterTranslators';
 
 // eslint-disable-next-line @typescript-eslint/no-empty-object-type
@@ -55,6 +57,11 @@ type ChromaLocalCollection = {
     metadatas: Array<Record<string, unknown> | null> | null;
   }>;
 };
+
+/** This driver has no base URL setting: one left in the stored settings is not read. */
+function localServer(settings: ChromaLocalSettings | undefined) {
+  return chromaServer({ host: settings?.host, port: settings?.port, scheme: settings?.scheme });
+}
 
 export const ChromaLocalVectorProviderContract: ProviderContract<
   VectorProviderRuntime,
@@ -139,17 +146,21 @@ export const ChromaLocalVectorProviderContract: ProviderContract<
     // anything to fuse with.
     'vector.supportsHybrid': false,
   },
-  async createRuntime({ credentials: _credentials, settings, providerKey, logger }) {
+  async validateSettings({ settings, tenantId }) {
+    const server = localServer(settings);
+    await assertVectorUrlAllowed(server.field, server.url, { tenantId });
+  },
+  async createRuntime({ tenantId, operatorConnection, credentials: _credentials, settings, providerKey, logger }) {
+    const owner = { tenantId, operatorConnection };
+    const server = localServer(settings);
+    await assertVectorUrlAllowed(server.field, server.url, owner);
+
     // eslint-disable-next-line @typescript-eslint/no-explicit-any, @typescript-eslint/ban-ts-comment
     // @ts-ignore – chromadb is an optional peer dependency
     const { ChromaClient } = await import(/* webpackIgnore: true */ 'chromadb') as any;
 
-    const resolvedHost = settings.host?.trim() || 'localhost';
-    const resolvedPort = settings.port ?? 8000;
-    const resolvedScheme = settings.scheme || 'http';
-    const url = `${resolvedScheme}://${resolvedHost}:${resolvedPort}`;
-
-    const client: ChromaLocalClient = new ChromaClient({ path: url });
+    const fetchOptions = guardedVectorFetchOptions(owner);
+    const client: ChromaLocalClient = new ChromaClient({ path: server.url, ...(fetchOptions ? { fetchOptions } : {}) });
 
     const runtime: VectorProviderRuntime = {
       async createIndex(input: CreateVectorIndexInput): Promise<VectorIndexHandle> {

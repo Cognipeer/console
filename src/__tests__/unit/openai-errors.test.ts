@@ -4,6 +4,7 @@ import {
   normalizeInferenceError,
   OutputTokenLimitError,
 } from '@/lib/services/models/openaiErrors';
+import { ModelNotFoundError } from '@/lib/providers/contracts/upstreamError';
 
 describe('normalizeInferenceError', () => {
   it('normalizes output token exhaustion', () => {
@@ -167,6 +168,25 @@ describe('normalizeInferenceError', () => {
       status: 404,
       error: { type: 'not_found_error', code: 'model_not_found', param: 'model' },
     });
+  });
+
+  it('maps an unknown model key to 404 model_not_found whatever the key is', () => {
+    const notFound = { status: 404, error: { type: 'not_found_error', code: 'model_not_found', param: 'model' } };
+    const keys = [
+      'short-key',
+      // Longer than the gap the message pattern bridges between "model" and "not found".
+      'a-very-long-key-that-names-nothing-at-all-1234',
+      'k'.repeat(200),
+      // Text that the message patterns read as a timeout, a lost connection or a rate limit.
+      'gpt-timeout-x',
+      'econnreset-x',
+      'rate-limit-x',
+    ];
+    for (const key of keys) {
+      const normalizedError = normalizeInferenceError(new ModelNotFoundError(key));
+      expect(normalizedError, key).toMatchObject(notFound);
+      expect(normalizedError.error.message, key).toBe(`Model with key ${key} not found`);
+    }
   });
 
   it('keeps unknown errors structured', () => {

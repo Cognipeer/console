@@ -7,6 +7,7 @@
 
 import type { IWebSearchInstance, IWebSearchRunLog } from '../provider.interface';
 import type { Constructor, SqliteRow } from './types';
+import { clampSkip, sqlLimit } from '../provider/paging';
 import { SQLiteProviderBase, TABLES } from './base';
 
 export function WebSearchMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: TBase) {
@@ -160,8 +161,8 @@ export function WebSearchMixin<TBase extends Constructor<SQLiteProviderBase>>(Ba
       if (options?.from) { clauses.push('createdAt >= @from'); params.from = options.from.toISOString(); }
       if (options?.to) { clauses.push('createdAt <= @to'); params.to = options.to.toISOString(); }
 
-      const limit = options?.limit ?? 50;
-      const skip = options?.skip ?? 0;
+      const limit = sqlLimit(options?.limit, 50);
+      const skip = clampSkip(options?.skip);
       const rows = db.prepare(
         `SELECT * FROM ${TABLES.websearchRunLogs} WHERE ${clauses.join(' AND ')} ORDER BY createdAt DESC LIMIT ${limit} OFFSET ${skip}`,
       ).all(params) as SqliteRow[];

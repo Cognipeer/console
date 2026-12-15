@@ -63,7 +63,8 @@ import {
     useConnectorTriggerCatalog,
     type ConnectorTriggerCatalogState,
 } from '@/components/enterprise/EnterpriseConnectorTriggerUi';
-import type { IAgentVariable } from '@/lib/database/provider/types.domain';
+import { useTriggerSessionSection } from '@/components/enterprise/EnterpriseAgentRoomsUi';
+import type { IAgentSessionConfig, IAgentVariable } from '@/lib/database/provider/types.domain';
 import { useLocale, useTranslations } from '@/lib/i18n';
 import type { ConnectorSecretReveal, ConnectorSubscriptionWire } from '@/lib/shared/connectorTriggers';
 import { upcomingCronFires, validateTriggerCron } from '@/lib/services/agents/agentTriggerSchedule';
@@ -106,6 +107,10 @@ export interface AgentTriggersPanelProps {
     versions: number[];
     /** Open the runs this trigger started. */
     onShowRuns: (trigger: { id: string; name: string }) => void;
+    /** The agent's session settings (the page's draft): the trigger's Session section says what "as the agent" is. */
+    agentSession?: IAgentSessionConfig;
+    /** The agent answers from a knowledge base (the page's draft): the trigger's Session section keeps its runs personal. */
+    agentHasKnowledge?: boolean;
 }
 
 const TYPE_LABEL_KEY: Record<TriggerType, string> = {
@@ -156,7 +161,7 @@ function formatInZone(date: Date, locale: string, timeZone?: string): string {
 
 const fromEpoch = (seconds: number | null | undefined) => (seconds ? new Date(seconds * 1000) : null);
 
-export default function AgentTriggersPanel({ agentId, agentName, declaredVariables, versions, onShowRuns }: AgentTriggersPanelProps) {
+export default function AgentTriggersPanel({ agentId, agentName, declaredVariables, versions, onShowRuns, agentSession, agentHasKnowledge }: AgentTriggersPanelProps) {
     const t = useTranslations('agents.triggers');
     const tConfirm = useTranslations('common.confirm');
     const locale = useLocale();
@@ -377,6 +382,8 @@ export default function AgentTriggersPanel({ agentId, agentName, declaredVariabl
                     catalog={catalog}
                     declaredVariables={declaredVariables}
                     versions={versions}
+                    agentSession={agentSession}
+                    agentHasKnowledge={agentHasKnowledge}
                     onClose={() => setEditing(null)}
                     onSaved={(saved, keepOpen) => {
                         // A webhook or connector trigger stays open on the saved row: its Connect card or status holds the URL and the secret.
@@ -400,6 +407,8 @@ interface TriggerEditorProps {
     catalog: ConnectorTriggerCatalogState;
     declaredVariables?: IAgentVariable[];
     versions: number[];
+    agentSession?: IAgentSessionConfig;
+    agentHasKnowledge?: boolean;
     onClose: () => void;
     onSaved: (trigger: TriggerRow, keepOpen: boolean) => void;
     onShowRuns: (trigger: { id: string; name: string }) => void;
@@ -407,11 +416,13 @@ interface TriggerEditorProps {
 
 type EditorTab = 'settings' | 'test' | 'deliveries';
 
-function TriggerEditor({ agentId, agentName, trigger, catalog, declaredVariables, versions, onClose, onSaved, onShowRuns }: TriggerEditorProps) {
+function TriggerEditor({ agentId, agentName, trigger, catalog, declaredVariables, versions, agentSession, agentHasKnowledge, onClose, onSaved, onShowRuns }: TriggerEditorProps) {
     const t = useTranslations('agents.triggers');
     const locale = useLocale();
     const [form, setForm] = useState<TriggerForm>(() => (trigger ? formFromTrigger(trigger) : emptyTriggerForm()));
     const [problem, setProblem] = useState<TriggerFormProblem | null>(null);
+    /** The Session section (Session Rooms module) says whether its override can be saved. */
+    const [sessionValid, setSessionValid] = useState(true);
     /** Field errors the server named for the connector part (`connector.params.<key>`) and the callback, keyed like its answer. */
     const [serverErrors, setServerErrors] = useState<Record<string, string>>({});
     const [saving, setSaving] = useState(false);
@@ -434,6 +445,23 @@ function TriggerEditor({ agentId, agentName, trigger, catalog, declaredVariables
         setServerErrors({});
     };
     const errorOf = (field: TriggerFormProblem['field']) => (problem?.field === field ? t(problem.key) : undefined);
+    const preview = useMemo(() => {
+        if (form.type !== 'schedule' || validateTriggerCron(form.cron)) return null;
+        return upcomingCronFires(form.cron, form.timezone, new Date(), 3);
+    }, [form.type, form.cron, form.timezone]);
+    const onceAt = form.type === 'once' && form.onceMode === 'at' ? new Date(form.runAtLocal) : null;
+    const sessionSection = useTriggerSessionSection({
+        value: form.session,
+        onChange: (next) => set('session', next),
+        agentSession,
+        triggerName: form.name,
+        prompt: form.prompt,
+        nextFireAt: preview?.[0] ?? (onceAt && !Number.isNaN(onceAt.getTime()) ? onceAt : null),
+        onValidityChange: setSessionValid,
+        hasKnowledge: agentHasKnowledge,
+    });
+    // Consecutive section numbers: the Session section is only there when the module is.
+    const runSectionNumber = sessionSection.available ? 5 : 4;
     const connectorErrors: Record<string, string> = {
         ...serverErrors,
         // The one thing the form refuses on the connector choice is a missing pick; the schedule is judged by the server.
@@ -468,12 +496,8 @@ function TriggerEditor({ agentId, agentName, trigger, catalog, declaredVariables
     const needsSubscription = Boolean(savedConnector) && subscription === undefined;
     useEffect(() => { if (needsSubscription) void loadSubscription(); }, [needsSubscription, loadSubscription]);
 
-    const preview = useMemo(() => {
-        if (form.type !== 'schedule' || validateTriggerCron(form.cron)) return null;
-        return upcomingCronFires(form.cron, form.timezone, new Date(), 3);
-    }, [form.type, form.cron, form.timezone]);
-
     const save = async () => {
+        if (sessionSection.available && !sessionValid) return;
         const built = triggerBodyFromForm(form, declaredVariables, trigger);
         if (!built.ok) {
             setProblem(built.problem);
@@ -724,7 +748,13 @@ function TriggerEditor({ agentId, agentName, trigger, catalog, declaredVariables
                 ) : null}
             </FormSection>
 
-            <FormSection number={4} title={t('sectionRun')} description={t('sectionRunDescription')} collapsible defaultOpen={Boolean(trigger)}>
+            {sessionSection.available ? (
+                <FormSection number={4} title={sessionSection.title} description={sessionSection.description} collapsible defaultOpen={form.session !== null || !sessionValid}>
+                    {sessionSection.body}
+                </FormSection>
+            ) : null}
+
+            <FormSection number={runSectionNumber} title={t('sectionRun')} description={t('sectionRunDescription')} collapsible defaultOpen={Boolean(trigger)}>
                 <FormRow>
                     <FormField label={t('version')}>
                         <Select
@@ -778,7 +808,7 @@ function TriggerEditor({ agentId, agentName, trigger, catalog, declaredVariables
             icon={<IconCalendarTime size={16} />}
             title={trigger ? t('titleEdit') : t('titleNew')}
             subtitle={t('subtitle', { agent: agentName })}
-            primaryAction={{ label: t('save'), color: 'teal', loading: saving, onClick: () => void save() }}
+            primaryAction={{ label: t('save'), color: 'teal', loading: saving, disabled: sessionSection.available && !sessionValid, onClick: () => void save() }}
             secondaryAction={{ label: t('cancel'), onClick: onClose }}
             summary={(
                 <SummaryGroup title={t('summaryTitle')}>

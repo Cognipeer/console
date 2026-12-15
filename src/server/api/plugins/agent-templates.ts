@@ -35,7 +35,9 @@ import { prepareTriggerWrite } from './agent-triggers';
 import { requestCanNameBucket } from './files-permission';
 import { requestHasConfigRead } from './config-permission';
 import { requestHasSandboxWrite } from './sandbox-permission';
-import { guardrailByKeyInScope } from './guardrails';
+import { requestMayUseProviderCredentials } from './providers-permission';
+import { requestMayUseWorkloadGrant } from './workload-grant-permission';
+import { guardrailByKeyInScope } from '../guardrails/scope';
 
 const logger = createLogger('api:agent-templates');
 
@@ -54,8 +56,8 @@ function scopeOf({ projectId, session }: ProjectContext, query?: unknown): Agent
   return { tenantDbName: session.tenantDbName, tenantId: session.tenantId, projectId, ...connectorLocale(query) };
 }
 
-/** The create's API-layer pieces, bound to this request's caller. */
-function writeDepsFor(request: FastifyRequest, context: ProjectContext): AgentTemplateWriteDeps {
+/** The create's API-layer pieces, bound to this request's caller. Also used by the Apps module to create an app's agents. */
+export function writeDepsFor(request: FastifyRequest, context: ProjectContext): AgentTemplateWriteDeps {
   const scope = scopeOf(context, request.query);
   return {
     guardrailExists: async (key) => Boolean(await guardrailByKeyInScope(scope.tenantDbName, key, scope.projectId, context.user)),
@@ -65,6 +67,8 @@ function writeDepsFor(request: FastifyRequest, context: ProjectContext): AgentTe
       canNameBucket: (bucketKey) => requestCanNameBucket(request, scope, bucketKey),
       canReferenceConfig: () => requestHasConfigRead(request, scope.projectId),
       canUseSandbox: () => requestHasSandboxWrite(request, scope.projectId),
+      canUseProviderCredentials: () => requestMayUseProviderCredentials(request, scope.projectId),
+      canUseWorkloadGrant: () => requestMayUseWorkloadGrant(request, 'agents', scope.projectId),
     }),
     prepareTriggerWrite: ({ body, agent, actorId }) => prepareTriggerWrite({ body, agent, scope, ...(actorId ? { actorId } : {}) }),
   };

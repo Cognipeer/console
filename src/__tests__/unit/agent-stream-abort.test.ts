@@ -98,13 +98,6 @@ vi.mock('@/lib/services/guardrail/hooks/engine', () => ({
   assertContractVersion: vi.fn(),
 }));
 
-vi.mock('@/lib/services/guardrail/hooks/legacy', () => ({
-  ensureHooks: () => ({
-    hooksVersion: 1,
-    hooks: { contractVersion: 2, policies: [], bindings: {} },
-  }),
-}));
-
 /** The SDK at the boundary; `invokeImpl` decides what a run does. */
 vi.mock('@cognipeer/agent-sdk', () => {
   const hookNames = [
@@ -153,6 +146,7 @@ vi.mock('@cognipeer/agent-sdk', () => {
 
 import { getDatabase } from '@/lib/database';
 import { createMockDb } from '../helpers/db.mock';
+import { appendedMessages } from '../helpers/conversationMessages';
 import {
   __testables,
   agentRelayCallbacks,
@@ -204,14 +198,13 @@ function connectedAgent(bindings: Partial<IAgentConfig> = {}): IAgent {
   } as IAgent;
 }
 
-function conversation(messages: IAgentConversation['messages'] = []): IAgentConversation {
+function conversation(): IAgentConversation {
   return {
     _id: CONVERSATION_ID,
     tenantId: TENANT_ID,
     projectId: PROJECT_ID,
     agentKey: AGENT_KEY,
     title: 'New conversation',
-    messages,
     createdBy: 'user-1',
   };
 }
@@ -373,9 +366,8 @@ describe('internal agent — playground turn with a signal', () => {
       onTextChunk: () => controller.abort(),
     }));
 
-    expect(db.updateAgentConversation).toHaveBeenCalledTimes(1);
-    const [, patch] = db.updateAgentConversation.mock.calls[0] as [string, { messages: IAgentConversation['messages'] }];
-    expect(patch.messages.at(-1)).toMatchObject({ role: 'assistant', content: 'Hi', stopReason: 'cancelled' });
+    expect(db.appendAgentConversationMessages).toHaveBeenCalledTimes(1);
+    expect(appendedMessages(db).at(-1)).toMatchObject({ role: 'assistant', content: 'Hi', stopReason: 'cancelled' });
   });
 });
 
@@ -416,7 +408,7 @@ describe('internal agent — chat turn with a signal', () => {
     expect(response.incomplete_details).toEqual({ reason: 'cancelled' });
     const message = response.output.find((item) => item.type === 'message');
     expect(message && 'content' in message ? message.content[0].text : undefined).toBe('We open ');
-    expect(db.updateAgentConversation).not.toHaveBeenCalled();
+    expect(db.appendAgentConversationMessages).not.toHaveBeenCalled();
   });
 });
 
@@ -509,8 +501,7 @@ describe('connected agent — streaming and abort', () => {
 
     expect(response.stop_reason).toBe('cancelled');
     expect(response.status).toBe('incomplete');
-    const [, patch] = db.updateAgentConversation.mock.calls[0] as [string, { messages: IAgentConversation['messages'] }];
-    expect(patch.messages.at(-1)).toMatchObject({ role: 'assistant', content: '[NAME] is', stopReason: 'cancelled' });
+    expect(appendedMessages(db).at(-1)).toMatchObject({ role: 'assistant', content: '[NAME] is', stopReason: 'cancelled' });
   });
 
   it('chat without a signal: the connected agent now streams through onTextChunk too', async () => {

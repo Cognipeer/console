@@ -745,7 +745,7 @@ describe('the session\'s current plan', () => {
     it('reads the plan off the stored turns and never decompresses the carried state', async () => {
       const find = stateStore(2);
       const messages = [{ role: 'user' }, { role: 'assistant', plans: [written(1, [gather, write])] }];
-      const read = await readSessionPlan(dbOf(find), { _id: 'c1', messages } as never, planning);
+      const read = await readSessionPlan(dbOf(find), { _id: 'c1', messages, messageCount: messages.length } as never, planning);
       expect(read).toMatchObject({ version: 1, steps: [{ title: 'Gather' }, { title: 'Write' }] });
       expect(find).not.toHaveBeenCalled();
     });
@@ -753,7 +753,7 @@ describe('the session\'s current plan', () => {
     it('falls back to the carried state for turns stored before versions were recorded', async () => {
       const find = stateStore(2);
       const messages = [{ role: 'user' }, { role: 'assistant' }];
-      expect(await readSessionPlan(dbOf(find), { _id: 'c1', messages } as never, planning)).toMatchObject({
+      expect(await readSessionPlan(dbOf(find), { _id: 'c1', messages, messageCount: messages.length } as never, planning)).toMatchObject({
         version: 3, completion: 0.5, at: '2026-10-23T09:00:00.000Z', steps: [{ id: 1, status: 'completed' }, { id: 2, status: 'in-progress' }],
       });
       expect(find).toHaveBeenCalledTimes(1);
@@ -762,7 +762,7 @@ describe('the session\'s current plan', () => {
     it('falls back to it too when the newest recorded version has no steps to show', async () => {
       const find = stateStore(1);
       const messages = [{ role: 'assistant', plans: [written(5, [])] }];
-      expect(await readSessionPlan(dbOf(find), { _id: 'c1', messages } as never, undefined)).toMatchObject({ version: 3 });
+      expect(await readSessionPlan(dbOf(find), { _id: 'c1', messages, messageCount: messages.length } as never, undefined)).toMatchObject({ version: 3 });
       expect(find).toHaveBeenCalledTimes(1);
     });
 
@@ -771,7 +771,7 @@ describe('the session\'s current plan', () => {
       expect(await readSessionPlan(dbOf(find), { _id: 'c1', messages: [{ role: 'assistant', plans: [] }] } as never, undefined)).toBeNull();
       expect(find).not.toHaveBeenCalled();
       // The state holds two messages, the transcript three: the plan it carries is not known to be current.
-      expect(await readSessionPlan(dbOf(find), { _id: 'c1', messages: [{}, {}, {}] } as never, planning)).toBeNull();
+      expect(await readSessionPlan(dbOf(find), { _id: 'c1', messages: [{}, {}, {}], messageCount: 3 } as never, planning)).toBeNull();
     });
   });
 });

@@ -12,7 +12,6 @@ import {
   click,
   installApiMock,
   installDomStubs,
-  mount,
   q,
   qa,
   setInput,
@@ -21,6 +20,7 @@ import {
   type ApiMock,
   type Mounted,
 } from '../helpers/iamCenterUi';
+import { renderWithQuery } from '../helpers/renderWithQuery';
 import { QuotaPolicyModal, type QuotaPolicyFormData } from '@/components/quota/QuotaPolicyModal';
 import type { IQuotaPolicy } from '@/lib/database/provider.interface';
 import type { QuotaDomain } from '@/lib/quota/types';
@@ -91,7 +91,7 @@ async function open({ policy = null, seed = null, defaultDomain = 'llm', princip
     ['GET', '/api/resources', () => ({ items: REGISTRY.agent, projects: [{ id: 'proj-1', name: 'Retail' }] })],
     ['GET', '/api/iam/principals', () => ({ items: principals, nextCursor: null })],
   ]);
-  mounted = await mount(
+  mounted = await renderWithQuery(
     createElement(QuotaPolicyModal, {
       opened: true,
       onClose: () => {},
@@ -206,7 +206,7 @@ describe('a resource limit', () => {
   it('is stored by agent NAME for tracing, and a name nobody registered can be typed', async () => {
     await open({ seed: { scope: 'resource', domain: 'tracing', label: 'Cap', projectId: 'proj-1' } });
     expect(fieldLabels()).toContain('Agent name');
-    expect(hints().join(' ')).toContain('Console agents report their own name');
+    expect(hints().join(' ')).toContain('Cognipeer agents report their own name');
 
     await choose(targetField('Search agents or type a name'), 'Use "external-bot"', 'external-bot');
     // A name that lives in no project leaves the project alone.

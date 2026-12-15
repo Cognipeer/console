@@ -224,7 +224,8 @@ export const groupsApiPlugin: FastifyPluginAsync = async (app) => {
           if (!name) return reply.code(400).send({ error: 'Group name cannot be empty' });
           patch.name = name;
         }
-        if (body.description !== undefined) patch.description = body.description ? String(body.description) : undefined;
+        // An empty description clears it: null clears it on every provider; an undefined field is left as it was.
+        if (body.description !== undefined) patch.description = (body.description ? String(body.description) : null) as unknown as string | undefined;
         if (body.tenantRole !== undefined) {
           const tenantRole = parseTenantRole(body.tenantRole);
           if (!tenantRole.ok) {

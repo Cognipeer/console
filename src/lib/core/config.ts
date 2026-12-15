@@ -12,6 +12,7 @@
  */
 
 import { normalizeDocsBaseUrl } from '@/lib/docs/docsLinks';
+import { RETENTION_CLASS_IDS, isRetentionClassId, type RetentionClassId } from '@/lib/retention/classes';
 
 /* ------------------------------------------------------------------ */
 /*  Config Source Abstraction                                          */
@@ -36,8 +37,31 @@ class EnvConfigSource implements ConfigSource {
 /*  Typed Config Shape                                                */
 /* ------------------------------------------------------------------ */
 
+/**
+ * The values DB_PROVIDER accepts (read strictly, see `choice`). A provider an edition adds goes in this list:
+ * `postgres` is enterprise-only (the community edition has no factory for it and refuses it at start-up).
+ */
+export const DATABASE_PROVIDERS = ['mongodb', 'sqlite', 'postgres'] as const;
+export type DatabaseProviderName = (typeof DATABASE_PROVIDERS)[number];
+
+/** Other spellings of a DB_PROVIDER value that environments already use: read as that value, with a warning. */
+export const DATABASE_PROVIDER_ALIASES: Readonly<Record<string, DatabaseProviderName>> = { mongo: 'mongodb' };
+
 export interface AppConfig {
   nodeEnv: string;
+
+  /**
+   * The settings read strictly because they decide where data goes or how strict a check is (`choice`): DB_PROVIDER,
+   * DEPLOYMENT_MODE, QUEUE_PROVIDER, CACHE_PROVIDER, RATE_LIMIT_PROVIDER, AUTHZ_SHARED_RESOURCE_ON_OUTAGE. `errors`
+   * holds the ones set to a value that is not recognised (validateConfig reports them, start-up refuses them in every
+   * environment), `notices` the ones written as an alias or in another spelling (logged as warnings at start-up).
+   * It also holds the errors of the two stdio package-source locks (MCP_STDIO_NPM_REGISTRY,
+   * MCP_STDIO_PYTHON_INDEX_URL) when one is not an http(s) address; those stop a production start-up only.
+   */
+  settings: {
+    errors: ConfigValidationError[];
+    notices: string[];
+  };
 
   /**
    * Services switched off for the whole deployment (see
@@ -54,6 +78,14 @@ export interface AppConfig {
     isOnPrem: boolean;
   };
 
+  build: {
+    /**
+     * The release this image was built as (CONSOLE_VERSION, passed by the release pipeline as a build argument).
+     * Empty outside a released image. Shown by the diagnostics page and the doctor CLI.
+     */
+    version: string;
+  };
+
   docs: {
     /**
      * Root of the docs site the docs panel and every docs link open (DOCS_BASE_URL): the public
@@ -62,6 +94,26 @@ export interface AppConfig {
      * not a rebuild.
      */
     baseUrl: string;
+  };
+
+  huggingFace: {
+    /**
+     * Where the server reaches the Hugging Face Hub API (HF_ENDPOINT, the variable the Hugging Face tools read):
+     * https://huggingface.co by default; a mirror or proxy for installs that cannot reach it. No trailing slash.
+     */
+    endpoint: string;
+    /** HF_ENDPOINT was set: the operator chose this host, so it may be on the private network. */
+    custom: boolean;
+  };
+
+  cowork: {
+    /**
+     * One switch for every runtime Cognipeer offers devices for Cowork's commands (COWORK_RUNTIMES; on unless `off`,
+     * `false`, `0` or `no`): today the Python tools. On, the Mac app downloads them in the background and its commands
+     * use them. Off, the device downloads nothing and its commands use what the computer has. Sent to the device with
+     * every Cowork call, one flag per runtime (`features.pythonTools`).
+     */
+    runtimes: boolean;
   };
 
   license: {
@@ -103,7 +155,8 @@ export interface AppConfig {
   };
 
   database: {
-    provider: 'mongodb' | 'sqlite';
+    /** `postgres` is enterprise-only (the community edition refuses it at start-up). */
+    provider: DatabaseProviderName;
     uri: string;
     mainDbName: string;
     dataDir: string;
@@ -136,6 +189,32 @@ export interface AppConfig {
      * runWithTenantScope() scope throws instead of logging a warning.
      */
     tenantScopeStrict: boolean;
+    /** PostgreSQL (DB_PROVIDER=postgres): one database, one schema, tenants kept apart by row-level security. */
+    postgres: {
+      /** DATABASE_URL, e.g. postgresql://user:pass@host:5432/cognipeer. The application role: not the owner of the tables, no BYPASSRLS. */
+      url: string;
+      /** DATABASE_MIGRATION_URL: the role that owns the schema and runs migrations. Empty = DATABASE_URL (development only: the owner bypasses nothing under FORCE ROW LEVEL SECURITY, but it can drop the policies). */
+      migrationUrl: string;
+      /** PG_APP_ROLE: the role the migrations grant table access to. Empty = the user of DATABASE_URL. */
+      appRole: string;
+      /** Connections per process (PG_POOL_MAX). Size it against the server's max_connections and the replica count. */
+      poolMax: number;
+      poolMin: number;
+      idleTimeoutMs: number;
+      connectTimeoutMs: number;
+      /**
+       * Server-side statement_timeout of the application's transactions, and the bound on its waits for a writer lock,
+       * in ms (PG_STATEMENT_TIMEOUT_MS; default 60000, 0 = none). The migrations at startup run without it.
+       */
+      statementTimeoutMs: number;
+      /** Recycle a connection after this many seconds, 0 = never (PG_MAX_LIFETIME_S). */
+      maxLifetimeSeconds: number;
+      /**
+       * PG_SSL: require (verify the certificate), no-verify, disable. When set, the only TLS policy: the URLs' TLS
+       * parameters are ignored (postgres/tls.ts). Empty = whatever DATABASE_URL (and DATABASE_MIGRATION_URL) say.
+       */
+      ssl: 'require' | 'no-verify' | 'disable' | '';
+    };
   };
 
   iam: {
@@ -143,11 +222,30 @@ export interface AppConfig {
     validateRequests: boolean;
     /** Refuse to register an /api route that declares no authorization (AUTHZ_STRICT_REGISTRATION=1; always on under NODE_ENV=test). */
     strictRegistration: boolean;
+    /**
+     * What the shared-resource decision does with a resource nobody restricted (an "open" resource) when the access
+     * engine cannot answer (AUTHZ_SHARED_RESOURCE_ON_OUTAGE). `open` (default) keeps it in the run, as before;
+     * `closed` leaves it out as well. A restricted resource is left out in both. Read strictly (`choice`): a value
+     * that is neither is refused at start-up and reads as `closed`.
+     */
+    sharedResourceOnOutage: 'open' | 'closed';
   };
 
   evaluation: {
     /** How evaluation targets are invoked (EVALUATION_INVOKER). `gateway` routes through the gateway; otherwise in-process. */
     invoker: 'gateway' | 'direct';
+    /** A running run without a heartbeat for this long is declared lost (EVALUATION_RUN_STALE_MS). */
+    runStaleMs: number;
+    /** How often a running run writes its heartbeat (EVALUATION_RUN_HEARTBEAT_MS). */
+    runHeartbeatMs: number;
+    /** How often a running executor looks for a cancel request (EVALUATION_RUN_CANCEL_POLL_MS). */
+    runCancelPollMs: number;
+    /** Timeout of one model / knowledge-base target call (EVALUATION_TARGET_TIMEOUT_MS). */
+    targetTimeoutMs: number;
+    /** Timeout of one agent target call (EVALUATION_AGENT_TIMEOUT_MS). */
+    agentTimeoutMs: number;
+    /** Timeout of one judge call (EVALUATION_JUDGE_TIMEOUT_MS). */
+    judgeTimeoutMs: number;
   };
 
   auth: {
@@ -155,10 +253,17 @@ export interface AppConfig {
     jwtExpiresIn: string;
     providerEncryptionSecret: string;
     /**
+     * Earlier values of `providerEncryptionSecret` (PROVIDER_ENCRYPTION_SECRET_PREVIOUS, comma separated, most
+     * recent first). Tried only to DECRYPT, after the current secret and before the JWT-secret fallback, so a
+     * rotated secret keeps stored credentials readable; they are encrypted under the current secret the next time
+     * they are saved. Empty (default) when unset. Never logged. Entries are trimmed, blanks and repeats dropped.
+     */
+    providerEncryptionSecretPrevious: string[];
+    /**
      * Sign-in without a workspace finds the account through the cross-tenant
-     * user directory. When true (legacy), an address the directory does not
-     * know is also looked up in every tenant, one tenant database after the
-     * other, and registered in the directory when found
+     * user directory. When true (legacy), the address is also looked up in
+     * every tenant the directory does not list for it, one tenant database
+     * after the other, and registered in the directory when found
      * (AUTH_LOGIN_TENANT_SCAN). Default true for this release, because the
      * directory can be incomplete for older accounts; it will default to false
      * in a later release. A note is logged at startup while it is on.
@@ -204,6 +309,38 @@ export interface AppConfig {
     crmApiUrl: string;
     /** Must equal CRM's SUPPORT_HANDOFF_SECRET_CONSOLE. */
     handoffSecret: string;
+  };
+
+  /**
+   * OAuth apps the deployment offers every workspace (Settings → OAuth apps lists them as the deployment's): for each
+   * provider, `OAUTH_APP_<PROVIDER>_CLIENT_ID` and `OAUTH_APP_<PROVIDER>_CLIENT_SECRET` (PROVIDER one of
+   * {@link DEPLOYMENT_OAUTH_PROVIDERS}, upper case), and for Microsoft `OAUTH_APP_MICROSOFT_DIRECTORY` (default
+   * `organizations`: a multi-tenant app). Offered when both are set. A workspace can turn one off or limit it, never
+   * change its client; the secret is read here at each use and never stored. Sign-ins only (no client-credentials grant).
+   */
+  oauthApps: {
+    deployment: DeploymentOAuthClient[];
+  };
+
+  /**
+   * The native apps (Mac, iPhone and iPad) as the portal offers them to its end users: the "Apps" menu with the download
+   * links, the portal address to type into an app and the app sessions the person is signed in with. `enabled` only shows
+   * or hides that in the portal; it does not change native sign-in. A download URL that is empty hides that platform's card.
+   */
+  nativeApps: {
+    /** NATIVE_APPS_ENABLED, default true. */
+    enabled: boolean;
+    /** NATIVE_APPS_MAC_DOWNLOAD_URL (http or https; unset = the official link, empty = hidden). */
+    macDownloadUrl: string;
+    /** NATIVE_APPS_IOS_DOWNLOAD_URL (http or https; empty = hidden). */
+    iosDownloadUrl: string;
+    /**
+     * NATIVE_APPS_TUNNEL_MAC_DOWNLOAD_URL: Cognipeer Tunnel (device agent) for Mac, shown on the gateway's Device agent tab
+     * (http or https; empty = hidden, the default: the tunnel is opened to chosen workspaces only).
+     */
+    tunnelMacDownloadUrl: string;
+    /** NATIVE_APPS_TUNNEL_WINDOWS_DOWNLOAD_URL: Cognipeer Tunnel for Windows (http or https; empty = hidden). */
+    tunnelWindowsDownloadUrl: string;
   };
 
   smtp: {
@@ -255,7 +392,11 @@ export interface AppConfig {
     maxTrackedKeys: number;
     /**
      * Requests one client address may make to the client and public APIs per
-     * minute, counted before authentication. 0 (the default) turns it off.
+     * minute, counted before authentication. 0 turns it off. Unset it is
+     * DEFAULT_SAAS_CLIENT_API_IP_RATE_LIMIT_PER_MINUTE on a hosted deployment
+     * (`DEPLOYMENT_MODE=saas`) that has TRUSTED_PROXIES set, and 0 otherwise: the
+     * limit counts the address the server vouches for, which without
+     * TRUSTED_PROXIES is the proxy's own, so every caller would share one counter.
      */
     clientApiIpPerMinute: number;
   };
@@ -292,8 +433,6 @@ export interface AppConfig {
     tracingStaleSessionMinutes: number;
     /** How often the stale tracing-session finalizer runs. */
     tracingFinalizerIntervalMs: number;
-    /** Minimum gap between plan-retention sweeps triggered by tracing ingest, per tenant and project. 0 sweeps on every ingest request. */
-    tracingRetentionSweepIntervalMs: number;
     /** Per-channel timeout when delivering an alert notification. */
     alertChannelTimeoutMs: number;
     /** New projects get the default alert rules (the default set of the rule templates). */
@@ -545,7 +684,7 @@ export interface AppConfig {
     ragReindexConcurrency: number;
     vectorMigrationConcurrency: number;
     crawlerRunConcurrency: number;
-    /** Re-queue crawl runs that were in flight when the process stopped (CRAWLER_RESTART_ORPHANED_RUNS, default on). */
+    /** Re-queue crawl runs whose process stopped — handed back at shutdown or orphaned (CRAWLER_RESTART_ORPHANED_RUNS, default on); off fails them. */
     crawlerRestartOrphanedRuns: boolean;
     browserActionConcurrency: number;
     batchItemConcurrency: number;
@@ -585,6 +724,17 @@ export interface AppConfig {
     runConcurrency: number;
     /** A `queued` run older than this with no worker is republished by the reconciler. */
     runRequeueAfterMs: number;
+    /**
+     * Durable runs (`AGENT_DURABLE_RUNS`, on by default): a background run's turn writes
+     * sparse checkpoints, a shutting-down node hands its runs to another node, and the reconciler
+     * continues an orphaned run from its checkpoint instead of failing it `worker_lost`.
+     * See docs/guide/agent-background-execution.md "Durable runs".
+     */
+    durableRuns: boolean;
+    /** Least time between two checkpoints a turn writes on its own (a side-effecting tool always writes one first). */
+    checkpointIntervalMs: number;
+    /** How many times one run is continued on another node before it fails `worker_lost` (a run that keeps killing nodes). */
+    runMaxRecoveries: number;
     /** Default class: queued+running runs per tenant, every mode (sync, inline, background); 0 = no cap. The tenant quota `maxConcurrentAgentRuns` lowers it. */
     runMaxActivePerTenant: number;
     /** Default class: queued+running runs per project; 0 = off. */
@@ -607,12 +757,23 @@ export interface AppConfig {
     triggerMisfireGraceMs: number;
     /** Concurrent agent chat turns per node (the `agent` queue). */
     chatConcurrency: number;
+    /**
+     * The message store migration at boot (conversationStoreBootMigration.ts): a tenant whose conversations still keep
+     * their transcript inline, or carry room rotation fields, is migrated before the node serves. Off: the boot only
+     * warns, and `scripts/migrate-conversation-messages.ts` is run by hand.
+     */
+    messageStoreBootMigration: boolean;
     /** Incoming trigger webhooks (`POST /api/public/hooks/:tenantId/:hookId`). */
     webhooks: {
       /** Largest accepted delivery body (min 16 KiB, max 25 MiB). */
       bodyLimitBytes: number;
       /** Runs one trigger's webhook starts per minute; 0 = off. */
       rateLimitPerMinute: number;
+    };
+    /** Importing an agent from a definition document (`POST /api/agents/import/document[/preview]`). */
+    import: {
+      /** Largest document accepted, in bytes (min 16 KiB, max 25 MiB). */
+      maxDocumentBytes: number;
     };
     /** Reminders agents set for themselves (`reminder_set`): the platform ceilings over every agent's own settings. */
     reminders: {
@@ -622,6 +783,34 @@ export interface AppConfig {
       maxHorizonHours: number;
       maxActivePerSession: number;
       maxFiresPerSession: number;
+      /** Repeating reminders: the ceilings over every agent's `reminders.recurring`. */
+      recurring: {
+        /** Off = no agent is offered `repeat` and running series stop at their next occurrence. */
+        enabled: boolean;
+        maxActiveSeriesPerUser: number;
+        maxDurationDays: number;
+        maxOccurrences: number;
+        maxPerMonth: number;
+      };
+    };
+    /** Canvases (src/lib/canvas): the limits every agent's canvas tools and the people editing canvases work within. */
+    canvas: {
+      /** Off = no agent is offered the canvas tools (the stored canvases stay readable). */
+      enabled: boolean;
+      /** Largest content of one version, in bytes (UTF-8). */
+      maxContentBytes: number;
+      /** Canvases one conversation may make. */
+      maxPerConversation: number;
+      /** Versions kept per canvas besides version 1 (older ones are pruned). */
+      maxVersions: number;
+      /** Bytes of every version of one person's canvases. */
+      maxBytesPerOwner: number;
+      /** Find/replace pairs in one `canvas_edit` call. */
+      maxEditsPerCall: number;
+      /** The active canvas's content is put in the turn's context up to this many bytes. */
+      stateInlineBytes: number;
+      /** Bytes `canvas_read` returns per call. */
+      readChunkBytes: number;
     };
   };
 
@@ -650,10 +839,23 @@ export interface AppConfig {
    * may change them within each class's range.
    */
   retention: {
-    /** Off = no scheduled sweep and no manual purge. */
+    /** Off = no scheduled sweep. A manual purge ("Clean now") still runs: every node keeps consuming the queue. */
     enabled: boolean;
-    /** Scheduled sweeps only count what they would remove (manual purges still act). */
+    /**
+     * Scheduled sweeps only count what they would remove, except for the classes in `enforceClasses` and a pilot
+     * tenant's `enforceTenants` (manual purges always act). Off = every class acts.
+     */
     dryRun: boolean;
+    /**
+     * Classes the scheduled sweep enforces while `dryRun` is on (`RETENTION_ENFORCE_CLASSES`, comma-separated):
+     * they delete or redact, every other class only counts. An unknown class name refuses start-up.
+     */
+    enforceClasses: RetentionClassId[];
+    /**
+     * Pilot tenants (`RETENTION_ENFORCE_TENANTS`, `slug:class,class;slug2:class`): classes enforced for that tenant
+     * on top of `enforceClasses`, while `dryRun` is on. Keyed by tenant slug or database name.
+     */
+    enforceTenants: Record<string, RetentionClassId[]>;
     /** Seconds between scheduled sweeps (min 60). */
     intervalSeconds: number;
     /** Wall-clock budget of one sweep job before it hands the rest to a follow-up job (10..840 s). */
@@ -667,7 +869,26 @@ export interface AppConfig {
     /** How long destruction records (audit rows of service `retention`) are kept (min 1095). */
     recordsDays: number;
     /** Deployment default per data class (`RETENTION_<CLASS>_DAYS`); unset = the class's built-in default. */
-    classDays: Partial<Record<'content' | 'telemetry' | 'trace' | 'jobs' | 'metrics' | 'alerts' | 'audit' | 'usage' | 'results', number>>;
+    classDays: Partial<Record<'content' | 'telemetry' | 'trace' | 'jobs' | 'metrics' | 'alerts' | 'audit' | 'usage' | 'results' | 'conversations', number>>;
+    /**
+     * The longest duration per data class on this deployment (`RETENTION_<CLASS>_MAX_DAYS`, optional): it lowers the
+     * class ceiling (the class maximum on SaaS; on-prem none, so 3650 days) for every tenant, policy and per-entity
+     * setting alike; unset = no deployment cap. Never below the class floor (a floor beats every cap).
+     */
+    classMaxDays: Partial<Record<'content' | 'telemetry' | 'trace' | 'jobs' | 'metrics' | 'alerts' | 'audit' | 'usage' | 'results' | 'conversations', number>>;
+    /**
+     * Days a lower cap waits before it shortens anything (0..90): a lower plan cap over the policy, and any new or lower
+     * cap over a per-entity setting (src/lib/retention/planCaps.ts).
+     */
+    planDowngradeGraceDays: number;
+  };
+
+  /** Tenant offboarding (src/lib/tenancy/offboarding.ts, docs/guide/data-retention.md "Tenant offboarding"). */
+  offboarding: {
+    /** Export window: days between a deletion request and the purge, when the request names none (0..365). */
+    windowDays: number;
+    /** Years the billing records (credit ledger, monthly plan meters) outlive the tenant (1..30). */
+    billingYears: number;
   };
 
   /**
@@ -702,6 +923,58 @@ export interface AppConfig {
     /** `serverInfo.name` the gateway answers `initialize` with. */
     serverInfoName: string;
 
+    /**
+     * OAuth 2.0 upstreams (`upstreamAuth.type: 'oauth2'`): whose connection a call uses. A server shares one
+     * connection (`tenant`) or uses each person's own (`user`); the rest decides what happens when a person's own
+     * connection is needed and cannot be asked for.
+     */
+    oauth: {
+      /** `MCP_OAUTH_DEFAULT_CONNECTION_MODE`: the mode of a server that has none set (and the form's default). */
+      defaultConnectionMode: 'tenant' | 'user';
+      /**
+       * `MCP_OAUTH_TENANT_FALLBACK`: a server may choose "the person's own, else the shared connection"
+       * (`user_then_tenant`). Off (default): that mode is refused when saved and a stored one acts as `user`.
+       */
+      tenantFallback: boolean;
+      /**
+       * `MCP_OAUTH_UNATTENDED_RUNS`: a per-user server in a run with no one present (trigger, schedule, flow,
+       * background): `deny` (default) refuses the call; `accountable_user` uses the connection of the person the
+       * run is accountable to (who set the trigger up).
+       */
+      unattendedRuns: 'deny' | 'accountable_user';
+      /**
+       * `MCP_OAUTH_PERSON_CHANNELS`: a per-user server called for a verified person where no sign-in can be asked
+       * for (a messaging channel, the API, an MCP client, a voice session): `own` (default) uses that person's own
+       * connection when they have one; `deny` always refuses.
+       */
+      personChannels: 'own' | 'deny';
+      /** `MCP_OAUTH_NOTIFY_REFUSED`: e-mail the person whose connection a refused call needed (at most once a day per server). */
+      notifyRefused: boolean;
+      /** `MCP_OAUTH_AUTHORIZE_TIMEOUT_SECONDS`: how long a paused agent turn waits for the person to connect. Min 60. */
+      authorizeTimeoutSeconds: number;
+    };
+
+    /**
+     * What a server's tool list may bring in when its tools are discovered (create, refresh, the Tools service's MCP
+     * tools). Each is a positive number with a floor; a blank, zero, negative or unreadable value takes the default,
+     * so the bound cannot be switched off by a slip (raise it to allow more).
+     */
+    discovery: {
+      /** `MCP_MAX_TOOLS_PER_SERVER`: most tools kept from one server's list, the rest dropped. Min 1. */
+      maxTools: number;
+      /** `MCP_MAX_DISCOVERY_BYTES`: most bytes of the whole tool list (as received). Min 64 KiB. */
+      maxBytes: number;
+      /** `MCP_MAX_TOOL_SCHEMA_BYTES`: most bytes of one tool's input schema; a bigger one is flagged for review. Min 1 KiB. */
+      maxSchemaBytes: number;
+    };
+
+    /**
+     * `MCP_DEFAULT_CALL_RATE_LIMIT_PER_MINUTE`: tool calls per caller and server per minute for a server that has no
+     * rate-limit rules of its own; its own rules replace this. 0 = no default limit. Whole number 0..1,000,000 (the
+     * largest a server rule may be); blank, negative or unreadable takes the default.
+     */
+    defaultCallRateLimitPerMinute: number;
+
     /** Calls to the upstream an OpenAPI or remote MCP server points at. */
     upstream: {
       /** Largest response body (bytes) read from an upstream; a bigger one fails the call. Min 64 KiB. */
@@ -727,16 +1000,51 @@ export interface AppConfig {
     /** Stdio (npx/uvx) servers run as subprocesses of this process, from one pool shared by all tenants. */
     stdio: {
       /**
-       * Whether stdio servers may run as subprocesses of this process. Default:
-       * on for a self-hosted deployment, off for a hosted (`saas`) one;
-       * `MCP_STDIO_ENABLED` set to `false`, `0`, `no` or `off` (any case) turns
-       * it off and any other value turns it on.
+       * Whether stdio servers may run as subprocesses of this process. A
+       * subprocess is a process of this host under the gateway's own operating
+       * system user, with that user's file access and network reach: it is not
+       * isolated, and creating or editing such a server needs admin-level MCP
+       * permission. Default: on for a self-hosted deployment, off for a hosted
+       * (`saas`) one; `MCP_STDIO_ENABLED` set to `false`, `0`, `no` or `off`
+       * (any case) turns it off and any other value turns it on. Sandbox
+       * execution is a separate mode and is not affected.
        */
       enabled: boolean;
       /** Subprocesses running at once, all tenants together. */
       maxConcurrent: number;
       /** Subprocesses one tenant may run at once; 0 = only `maxConcurrent` limits. Default: half the pool, at least 1. */
       maxConcurrentPerTenant: number;
+      /** Longest one stdio run may take (ms), from start to answer. Min 1000; an unset, blank, zero or unreadable value takes the default. */
+      timeoutMs: number;
+      /** Most one stdio run may write to its standard output (bytes). Min 65536; an unset, blank, zero or unreadable value takes the default. */
+      maxOutputBytes: number;
+      /**
+       * `MCP_STDIO_PACKAGE_ALLOWLIST`: the packages a stdio server may name, comma separated: an exact package name,
+       * `@scope/*` or a `prefix*` pattern. Empty (default) = no restriction. Entries are kept as written (trimmed,
+       * blanks and repeats dropped; matching is the runner's), and no entry is ever dropped for its shape, so a
+       * mistyped list restricts instead of silently allowing everything.
+       */
+      packageAllowlist: string[];
+      /**
+       * `MCP_STDIO_NPM_REGISTRY`: the npm registry every stdio child uses, forced over the server's own settings.
+       * Empty (default) = not locked. An http(s) address; anything else is not applied and is reported as a
+       * configuration error (a production start-up refuses it). May hold credentials: never logged.
+       */
+      npmRegistry: string;
+      /** `MCP_STDIO_PYTHON_INDEX_URL`: the same for the Python package index (uv / pip). Empty = not locked. */
+      pythonIndexUrl: string;
+      /**
+       * `MCP_STDIO_ENFORCE_PIN_AT_RUN` (default on): a stdio server whose package is not an exact version fails at
+       * run time, not only when it is saved. Off for a transition (`false`, `0`, `no` or `off`, any case; any other
+       * value, blank included, is on).
+       */
+      enforcePinAtRun: boolean;
+      /**
+       * `MCP_STDIO_ISOLATE_HOME` (default on): each tenant's children get their own HOME and package cache under the
+       * data directory. Off (`false`, `0`, `no` or `off`, any case) = the gateway user's HOME and caches, as before;
+       * any other value, blank included, is on.
+       */
+      isolateHome: boolean;
     };
 
     /** `/api/public/mcp/...`, the endpoints of servers whose access mode is `public`. */
@@ -795,9 +1103,13 @@ function boundedAgentRunConfig(source: ConfigSource) {
     triggerTickMs: atLeast(int(source, 'AGENT_TRIGGER_TICK_MS', 30_000), 5_000),
     triggerMisfireGraceMs: atLeast(int(source, 'AGENT_TRIGGER_MISFIRE_GRACE_MS', 3_600_000), 0),
     chatConcurrency: atLeast(int(source, 'AGENT_CHAT_CONCURRENCY', 4), 1),
+    messageStoreBootMigration: bool(source, 'AGENT_MESSAGE_STORE_BOOT_MIGRATION', true),
     webhooks: {
       bodyLimitBytes: Math.min(atLeast(int(source, 'AGENT_WEBHOOK_BODY_LIMIT_BYTES', 5_242_880), 16_384), 26_214_400),
       rateLimitPerMinute: atLeast(int(source, 'AGENT_WEBHOOK_RATE_LIMIT_PER_MINUTE', 60), 0),
+    },
+    import: {
+      maxDocumentBytes: Math.min(atLeast(int(source, 'AGENT_IMPORT_MAX_DOCUMENT_BYTES', 2 * 1024 * 1024), 16_384), 26_214_400),
     },
     reminders: {
       enabled: bool(source, 'AGENT_REMINDERS_ENABLED', true),
@@ -806,6 +1118,24 @@ function boundedAgentRunConfig(source: ConfigSource) {
       maxHorizonHours: Math.min(atLeast(int(source, 'AGENT_REMINDER_MAX_HORIZON_HOURS', 168), 1), 720),
       maxActivePerSession: atLeast(int(source, 'AGENT_REMINDER_MAX_ACTIVE_PER_SESSION', 10), 1),
       maxFiresPerSession: atLeast(int(source, 'AGENT_REMINDER_MAX_FIRES_PER_SESSION', 100), 1),
+      recurring: {
+        enabled: bool(source, 'AGENT_REMINDER_SERIES_ENABLED', true),
+        maxActiveSeriesPerUser: Math.min(atLeast(int(source, 'AGENT_REMINDER_SERIES_MAX_ACTIVE_PER_USER', 20), 1), 100),
+        maxDurationDays: Math.min(atLeast(int(source, 'AGENT_REMINDER_SERIES_MAX_DAYS', 90), 1), 366),
+        maxOccurrences: Math.min(atLeast(int(source, 'AGENT_REMINDER_SERIES_MAX_OCCURRENCES', 90), 1), 1000),
+        maxPerMonth: Math.min(atLeast(int(source, 'AGENT_REMINDER_SERIES_MAX_PER_MONTH', 744), 1), 744),
+      },
+    },
+    canvas: {
+      enabled: bool(source, 'AGENT_CANVAS_ENABLED', true),
+      // A version is one database row: at most 4 MB whatever is set.
+      maxContentBytes: Math.min(atLeast(int(source, 'AGENT_CANVAS_MAX_CONTENT_BYTES', 256 * 1024), 1024), 4 * 1024 * 1024),
+      maxPerConversation: atLeast(int(source, 'AGENT_CANVAS_MAX_PER_CONVERSATION', 20), 1),
+      maxVersions: atLeast(int(source, 'AGENT_CANVAS_MAX_VERSIONS', 100), 2),
+      maxBytesPerOwner: atLeast(int(source, 'AGENT_CANVAS_MAX_BYTES_PER_OWNER', 50 * 1024 * 1024), 64 * 1024),
+      maxEditsPerCall: Math.min(atLeast(int(source, 'AGENT_CANVAS_MAX_EDITS_PER_CALL', 20), 1), 100),
+      stateInlineBytes: Math.min(atLeast(int(source, 'AGENT_CANVAS_STATE_INLINE_BYTES', 24 * 1024), 0), 256 * 1024),
+      readChunkBytes: Math.min(atLeast(int(source, 'AGENT_CANVAS_READ_CHUNK_BYTES', 64 * 1024), 4 * 1024), 1024 * 1024),
     },
   };
 }
@@ -813,7 +1143,9 @@ function boundedAgentRunConfig(source: ConfigSource) {
 /**
  * `MCP_STDIO_ENABLED` when set (`false`, `0`, `no` or `off`, any case, turn it
  * off). Unset: on for a self-hosted deployment, off for a hosted (SaaS) one,
- * where a subprocess would run on a host shared by tenants.
+ * where a subprocess would run on a host shared by tenants. The self-hosted
+ * default stays on (creating such a server needs admin-level MCP permission);
+ * the runner's own notes and the configuration guide describe what that means.
  */
 function stdioEnabled(source: ConfigSource, onPrem: boolean): boolean {
   const raw = source.get('MCP_STDIO_ENABLED');
@@ -821,20 +1153,90 @@ function stdioEnabled(source: ConfigSource, onPrem: boolean): boolean {
   return !['false', '0', 'no', 'off'].includes(raw.trim().toLowerCase());
 }
 
+/** On unless set to `false`, `0`, `no` or `off` (any case): unset, blank or any other value is on. */
+function onUnlessOff(source: ConfigSource, key: string): boolean {
+  const raw = source.get(key);
+  if (raw === undefined || raw.trim() === '') return true;
+  return !['false', '0', 'no', 'off'].includes(raw.trim().toLowerCase());
+}
+
 /**
  * The stdio subprocess pool and one tenant's share of it. The share defaults to
  * half the pool (at least 1) so that one tenant cannot hold every slot; an unset,
  * negative or unreadable value takes the default, and 0 leaves the pool as the
- * only limit.
+ * only limit. A run's time and output limits are bounded like the other MCP time
+ * and byte limits: a minimum, and the default for anything that is not a
+ * positive number.
  */
-function stdioPoolConfig(source: ConfigSource, onPrem: boolean) {
+function stdioPoolConfig(source: ConfigSource, onPrem: boolean, problems: SettingProblems) {
   const maxConcurrent = Math.max(int(source, 'MCP_STDIO_MAX_CONCURRENT', 8), 0);
   const share = int(source, 'MCP_STDIO_MAX_CONCURRENT_PER_TENANT', -1);
   return {
     enabled: stdioEnabled(source, onPrem),
     maxConcurrent,
     maxConcurrentPerTenant: share >= 0 ? share : Math.max(Math.floor(maxConcurrent / 2), 1),
+    // A limit of 0 (or NaN) would stop every run at once, so these two never take one: blank, zero, negative or
+    // unreadable falls back to the default, and a value under the minimum is raised to it.
+    timeoutMs: Math.max(positiveInt(source, 'MCP_STDIO_TIMEOUT_MS', 90_000), 1000),
+    maxOutputBytes: Math.max(positiveInt(source, 'MCP_STDIO_MAX_OUTPUT_BYTES', 8 * 1024 * 1024), 64 * 1024),
+    // The package controls. The two switches are on unless switched off, like MCP_STDIO_ENABLED: a value that is
+    // not "off" must never turn a protection off. The list keeps every entry it is given (see `AppConfig`).
+    packageAllowlist: [...new Set(list(source, 'MCP_STDIO_PACKAGE_ALLOWLIST', []))],
+    npmRegistry: packageSourceUrl(source, 'MCP_STDIO_NPM_REGISTRY', problems),
+    pythonIndexUrl: packageSourceUrl(source, 'MCP_STDIO_PYTHON_INDEX_URL', problems),
+    enforcePinAtRun: onUnlessOff(source, 'MCP_STDIO_ENFORCE_PIN_AT_RUN'),
+    isolateHome: onUnlessOff(source, 'MCP_STDIO_ISOLATE_HOME'),
   };
+}
+
+/**
+ * What a server's tool list may bring in. The floors keep each bound usable; a blank, zero, negative or unreadable
+ * value takes the default (`positiveInt`), so a slip cannot remove the bound. Raise it to allow more.
+ */
+function mcpDiscoveryConfig(source: ConfigSource) {
+  return {
+    maxTools: positiveInt(source, 'MCP_MAX_TOOLS_PER_SERVER', 500),
+    maxBytes: Math.max(positiveInt(source, 'MCP_MAX_DISCOVERY_BYTES', 8 * 1024 * 1024), 64 * 1024),
+    maxSchemaBytes: Math.max(positiveInt(source, 'MCP_MAX_TOOL_SCHEMA_BYTES', 64 * 1024), 1024),
+  };
+}
+
+/** The largest `max` an operator's own MCP rate-limit rule may have (`MCP_RATE_LIMIT_MAX`, rateLimitRules.ts). */
+const MCP_DEFAULT_RATE_LIMIT_CEILING = 1_000_000;
+
+/**
+ * Whole number from 0 (digits only, spaces around it ignored). A blank, a sign, a fraction, an exponent, text or a
+ * number too large to be exact takes the fallback: `int` would read `-5` as -5, and `1e5` as 1.
+ */
+function wholeNumber(source: ConfigSource, key: string, fallback: number): number {
+  const raw = source.get(key)?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return fallback;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) ? value : fallback;
+}
+
+/**
+ * The address of a package source the gateway forces on every stdio child (an npm registry, a Python index). Unset or
+ * blank: '' (not locked). An http(s) address is kept as written, trimmed; the credentials it may hold are the
+ * operator's choice and are never logged. Anything else is not applied ('') and is reported as an error (a production
+ * start-up refuses it): a lock that quietly does nothing is worse than none. The message does not repeat the value.
+ */
+function packageSourceUrl(source: ConfigSource, key: string, problems: SettingProblems): string {
+  const raw = source.get(key);
+  if (raw === undefined || raw.trim() === '') return '';
+  const value = raw.trim();
+  try {
+    const url = new URL(value);
+    if ((url.protocol === 'http:' || url.protocol === 'https:') && url.hostname !== '') return value;
+  } catch {
+    // reported below
+  }
+  problems.errors.push({
+    key,
+    message: `${key} is not an http or https address (value not shown), so the package source is not locked. `
+      + `Use a full address such as https://registry.example.com/, or leave ${key} unset.`,
+  });
+  return '';
 }
 
 /** The endpoint-wide request rate defaults to this many times the per-address one. */
@@ -854,16 +1256,56 @@ function publicRateConfig(source: ConfigSource) {
   };
 }
 
-function retentionConfig(source: ConfigSource): AppConfig['retention'] {
+/** A list of retention class names; an unknown one is an error start-up refuses (enforcement decides what is deleted). */
+function retentionClassList(key: string, raw: string[], problems: SettingProblems): RetentionClassId[] {
+  const unknown = raw.filter((name) => !isRetentionClassId(name));
+  if (unknown.length > 0) {
+    problems.errors.push({
+      key,
+      message: `${key} names unknown retention classes: ${unknown.map(printableSetting).join(', ')}. `
+        + `Use: ${RETENTION_CLASS_IDS.join(', ')}.`,
+      alwaysFatal: true,
+    });
+  }
+  return [...new Set(raw.filter(isRetentionClassId))];
+}
+
+function retentionEnforceTenants(source: ConfigSource, problems: SettingProblems): Record<string, RetentionClassId[]> {
+  const key = 'RETENTION_ENFORCE_TENANTS';
+  // No prototype: an entry named `__proto__` or `constructor` is an entry like any other.
+  const out: Record<string, RetentionClassId[]> = Object.create(null);
+  for (const [index, entry] of semicolonList(source, key, []).entries()) {
+    const colon = entry.indexOf(':');
+    const tenant = colon > 0 ? entry.slice(0, colon).trim() : '';
+    const classes = colon > 0 ? entry.slice(colon + 1).split(',').map((s) => s.trim()).filter(Boolean) : [];
+    if (!tenant || classes.length === 0) {
+      problems.errors.push({
+        key,
+        message: `${key} entry ${index + 1} is not \`<tenant slug>:<class>[,<class>...]\`.`,
+        alwaysFatal: true,
+      });
+      continue;
+    }
+    out[tenant] = [...new Set([...(Object.hasOwn(out, tenant) ? out[tenant] : []), ...retentionClassList(key, classes, problems)])];
+  }
+  return out;
+}
+
+function retentionConfig(source: ConfigSource, problems: SettingProblems): AppConfig['retention'] {
   const classDays: AppConfig['retention']['classDays'] = {};
-  for (const id of ['content', 'telemetry', 'trace', 'jobs', 'metrics', 'alerts', 'audit', 'usage', 'results'] as const) {
+  const classMaxDays: AppConfig['retention']['classMaxDays'] = {};
+  for (const id of ['content', 'telemetry', 'trace', 'jobs', 'metrics', 'alerts', 'audit', 'usage', 'results', 'conversations'] as const) {
     const days = positiveInt(source, `RETENTION_${id.toUpperCase()}_DAYS`, 0);
     if (days > 0) classDays[id] = days;
+    const maxDays = positiveInt(source, `RETENTION_${id.toUpperCase()}_MAX_DAYS`, 0);
+    if (maxDays > 0) classMaxDays[id] = maxDays;
   }
   return {
     enabled: bool(source, 'RETENTION_ENGINE_ENABLED', true),
-    // Upgrades must not start deleting data unannounced: an operator turns the sweep on.
+    // Upgrades must not start deleting data unannounced: an operator turns the sweep on, class by class.
     dryRun: bool(source, 'RETENTION_DRY_RUN', true),
+    enforceClasses: retentionClassList('RETENTION_ENFORCE_CLASSES', list(source, 'RETENTION_ENFORCE_CLASSES', []), problems),
+    enforceTenants: retentionEnforceTenants(source, problems),
     intervalSeconds: Math.max(int(source, 'RETENTION_INTERVAL_SECONDS', 3600), 60),
     budgetSeconds: Math.min(Math.max(int(source, 'RETENTION_BUDGET_SECONDS', 240), 10), 840),
     batchSize: Math.min(Math.max(int(source, 'RETENTION_BATCH_SIZE', 500), 50), 5000),
@@ -871,11 +1313,56 @@ function retentionConfig(source: ConfigSource): AppConfig['retention'] {
     auditMinDays: Math.max(int(source, 'RETENTION_AUDIT_MIN_DAYS', 365), 30),
     recordsDays: Math.max(int(source, 'RETENTION_RECORDS_DAYS', 1095), 1095),
     classDays,
+    classMaxDays,
+    planDowngradeGraceDays: Math.min(Math.max(int(source, 'RETENTION_PLAN_DOWNGRADE_GRACE_DAYS', 14), 0), 90),
   };
 }
 
 function str(source: ConfigSource, key: string, fallback: string): string {
   return source.get(key) ?? fallback;
+}
+
+/** The providers a deployment can offer an OAuth app of (`OAUTH_APP_<PROVIDER>_CLIENT_ID`); see `AppConfig.oauthApps`. */
+export const DEPLOYMENT_OAUTH_PROVIDERS = [
+  'google', 'microsoft', 'atlassian', 'github', 'salesforce', 'notion', 'asana', 'monday', 'calendly', 'bitbucket',
+] as const;
+export type DeploymentOAuthProvider = (typeof DEPLOYMENT_OAUTH_PROVIDERS)[number];
+
+export interface DeploymentOAuthClient {
+  provider: DeploymentOAuthProvider;
+  clientId: string;
+  clientSecret: string;
+  /** Microsoft only: the Entra directory the app signs in to. */
+  directory?: string;
+}
+
+function deploymentOAuthClients(source: ConfigSource): DeploymentOAuthClient[] {
+  const clients: DeploymentOAuthClient[] = [];
+  for (const provider of DEPLOYMENT_OAUTH_PROVIDERS) {
+    const env = `OAUTH_APP_${provider.toUpperCase()}`;
+    const clientId = str(source, `${env}_CLIENT_ID`, '').trim();
+    const clientSecret = str(source, `${env}_CLIENT_SECRET`, '').trim();
+    if (!clientId || !clientSecret) continue;
+    const directory = provider === 'microsoft' ? str(source, `${env}_DIRECTORY`, '').trim() || 'organizations' : undefined;
+    clients.push({ provider, clientId, clientSecret, ...(directory ? { directory } : {}) });
+  }
+  return clients;
+}
+
+/** The official public download of the Mac app (the default of NATIVE_APPS_MAC_DOWNLOAD_URL). */
+export const DEFAULT_NATIVE_MAC_DOWNLOAD_URL = 'https://cognipeerappreleases.blob.core.windows.net/releases/macos/stable/Cognipeer.dmg';
+
+/** An http(s) URL: unset gives the fallback, an empty value gives '' (hidden), anything that is not http(s) gives ''. */
+function httpUrl(source: ConfigSource, key: string, fallback: string): string {
+  const raw = source.get(key);
+  if (raw === undefined) return fallback;
+  const value = raw.trim();
+  try {
+    const url = new URL(value);
+    return url.protocol === 'http:' || url.protocol === 'https:' ? value : '';
+  } catch {
+    return '';
+  }
 }
 
 function int(source: ConfigSource, key: string, fallback: number): number {
@@ -909,6 +1396,9 @@ function list(source: ConfigSource, key: string, fallback: string[]): string[] {
   return raw.split(',').map((s) => s.trim()).filter(Boolean);
 }
 
+/** The per-address limit on the client and public APIs a hosted deployment starts with (CLIENT_API_IP_RATE_LIMIT_PER_MINUTE unset). */
+export const DEFAULT_SAAS_CLIENT_API_IP_RATE_LIMIT_PER_MINUTE = 600;
+
 /** Like `list`, split on `;` (for entries whose own value is a comma-separated list). */
 function semicolonList(source: ConfigSource, key: string, fallback: string[]): string[] {
   const raw = source.get(key);
@@ -916,6 +1406,10 @@ function semicolonList(source: ConfigSource, key: string, fallback: string[]): s
   return raw.split(';').map((s) => s.trim()).filter(Boolean);
 }
 
+/**
+ * An unrecognised value silently becomes `fallback`. Only for settings where that is harmless (a log format);
+ * a setting that decides where data goes, or how strict a security check is, uses `choice`.
+ */
 function oneOf<T extends string>(
   source: ConfigSource,
   key: string,
@@ -924,6 +1418,72 @@ function oneOf<T extends string>(
 ): T {
   const raw = source.get(key);
   if (raw && allowed.includes(raw as T)) return raw as T;
+  return fallback;
+}
+
+type SettingProblems = AppConfig['settings'];
+
+/** A value short and plain enough to repeat in a log line (never a pasted connection string or secret). */
+function printableSetting(raw: string): string {
+  return /^[A-Za-z0-9_.-]{1,32}$/.test(raw.trim()) ? `"${raw.trim()}"` : '(value not shown)';
+}
+
+/**
+ * A setting that decides where data goes, or how strict a security check is. Unset or blank keeps `fallback`. A
+ * value is matched trimmed and in any case, against `allowed` and then `aliases`; a match written differently is
+ * used and noted in `problems.notices`. Any other value is an error in `problems.errors`, which start-up refuses in
+ * every environment: `oneOf` would use the fallback instead, and a typo would quietly send the data elsewhere (an
+ * empty, ephemeral database, a queue that lives in one process's memory) or relax a check (open signup, a warning
+ * where a refusal was meant).
+ *
+ * A refused value reads as `refusedAs` (by default `fallback`), for code that reads the config without the start-up
+ * check, such as a script. A security setting passes its strictest value there.
+ */
+function choice<T extends string>(
+  source: ConfigSource,
+  key: string,
+  allowed: readonly T[],
+  fallback: T,
+  problems: SettingProblems,
+  aliases: Readonly<Record<string, T>> = {},
+  refusedAs: T = fallback,
+): T {
+  const raw = source.get(key);
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const value = raw.trim().toLowerCase();
+  const resolved = (allowed as readonly string[]).includes(value)
+    ? (value as T)
+    : Object.prototype.hasOwnProperty.call(aliases, value) ? aliases[value] : undefined;
+  if (resolved === undefined) {
+    problems.errors.push({
+      key,
+      message: `${key}=${printableSetting(raw)} is not a value this build recognises. `
+        + `Use one of: ${[...allowed, ...Object.keys(aliases)].join(', ')}; or leave ${key} unset for ${fallback}.`,
+      alwaysFatal: true,
+    });
+    return refusedAs;
+  }
+  if (resolved !== raw) {
+    problems.notices.push(`${key}=${printableSetting(raw)} is read as ${resolved}; set ${key}=${resolved}.`);
+  }
+  return resolved;
+}
+
+/**
+ * A duration in milliseconds that must not be misread: digits only, 0 included. Anything else is an error start-up
+ * refuses in every environment (`int` would read `60s` as 60 ms, and `1e5` as 1).
+ */
+function strictMilliseconds(source: ConfigSource, key: string, fallback: number, problems: SettingProblems): number {
+  const raw = source.get(key);
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const value = Number(raw.trim());
+  if (/^\d+$/.test(raw.trim()) && Number.isSafeInteger(value)) return value;
+  problems.errors.push({
+    key,
+    message: `${key}=${printableSetting(raw)} is not a whole number of milliseconds. Use digits only (0 turns it off), `
+      + `or leave ${key} unset for ${fallback}.`,
+    alwaysFatal: true,
+  });
   return fallback;
 }
 
@@ -975,7 +1535,7 @@ function validatePortalHost(cfg: AppConfig): ConfigValidationError[] {
       // `console.example.com` under `example.com` would be read as the portals of a workspace named "console".
       errors.push({
         key: 'PORTAL_BASE_DOMAIN',
-        message: `PORTAL_BASE_DOMAIN must not contain the Console host (${consoleHost}, from APP_URL). Use a domain of its own, e.g. portal.${baseDomain}.`,
+        message: `PORTAL_BASE_DOMAIN must not contain the Cognipeer host (${consoleHost}, from APP_URL). Use a domain of its own, e.g. portal.${baseDomain}.`,
       });
     }
   }
@@ -984,7 +1544,7 @@ function validatePortalHost(cfg: AppConfig): ConfigValidationError[] {
     if (problem) {
       errors.push({ key: 'PORTAL_HOST', message: `PORTAL_HOST ${problem}.` });
     } else if (fixedHost === consoleHost) {
-      errors.push({ key: 'PORTAL_HOST', message: 'PORTAL_HOST must not be the Console host (APP_URL): portals need a host of their own.' });
+      errors.push({ key: 'PORTAL_HOST', message: 'PORTAL_HOST must not be the Cognipeer host (APP_URL): portals need a host of their own.' });
     }
   }
   if (fixedHostTenant && !fixedHost) {
@@ -1033,9 +1593,24 @@ function webhookRetrySchedule(source: ConfigSource): number[] {
   return parsed.length > 0 ? parsed : DEFAULT_WEBHOOK_RETRY_SCHEDULE_SECONDS;
 }
 
+/** `HF_ENDPOINT`: an http(s) URL of a Hugging Face mirror or proxy; anything else keeps the public Hub. */
+const DEFAULT_HF_ENDPOINT = 'https://huggingface.co';
+function huggingFaceEndpoint(raw: string | undefined): AppConfig['huggingFace'] {
+  const value = (raw ?? '').trim().replace(/\/+$/, '');
+  if (!value) return { endpoint: DEFAULT_HF_ENDPOINT, custom: false };
+  try {
+    const url = new URL(value);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return { endpoint: DEFAULT_HF_ENDPOINT, custom: false };
+    return { endpoint: value, custom: value !== DEFAULT_HF_ENDPOINT };
+  } catch {
+    return { endpoint: DEFAULT_HF_ENDPOINT, custom: false };
+  }
+}
+
 function buildConfig(source: ConfigSource): AppConfig {
   const nodeEnv = str(source, 'NODE_ENV', 'development');
-  const databaseProvider = oneOf(source, 'DB_PROVIDER', ['mongodb', 'sqlite'], 'sqlite');
+  const settings: SettingProblems = { errors: [], notices: [] };
+  const databaseProvider = choice(source, 'DB_PROVIDER', DATABASE_PROVIDERS, 'sqlite', settings, DATABASE_PROVIDER_ALIASES);
   const smtpUser = str(source, 'SMTP_USER', '');
   const smtpPass = str(source, 'SMTP_PASS', '');
   const sendGridApiKey = str(source, 'SENDGRID_API_KEY', '');
@@ -1044,23 +1619,36 @@ function buildConfig(source: ConfigSource): AppConfig {
   );
   const useSendGrid = Boolean(sendGridApiKey && !hasExplicitSmtpTransport);
   // SQLite is the self-hosted default, so it decides the mode unless an operator says otherwise.
-  const deploymentMode = oneOf(
+  // It also decides the MongoDB layout (MONGODB_SINGLE_DATABASE defaults to on for onprem), so it is read strictly.
+  const deploymentMode = choice(
     source,
     'DEPLOYMENT_MODE',
     ['saas', 'onprem'],
     databaseProvider === 'sqlite' ? 'onprem' : 'saas',
+    settings,
   );
 
   return {
     nodeEnv,
+    settings,
 
     deployment: {
       mode: deploymentMode,
       isOnPrem: deploymentMode === 'onprem',
     },
 
+    build: {
+      version: str(source, 'CONSOLE_VERSION', '').trim(),
+    },
+
     docs: {
       baseUrl: normalizeDocsBaseUrl(source.get('DOCS_BASE_URL')),
+    },
+
+    huggingFace: huggingFaceEndpoint(source.get('HF_ENDPOINT')),
+
+    cowork: {
+      runtimes: onUnlessOff(source, 'COWORK_RUNTIMES'),
     },
 
     services: {
@@ -1095,35 +1683,59 @@ function buildConfig(source: ConfigSource): AppConfig {
       connectTimeoutMs: int(source, 'MONGODB_CONNECT_TIMEOUT_MS', 10000),
       socketTimeoutMs: int(source, 'MONGODB_SOCKET_TIMEOUT_MS', 45000),
       serverSelectionTimeoutMs: int(source, 'MONGODB_SERVER_SELECTION_TIMEOUT_MS', 30000),
-      tenantScopeMismatch: oneOf(source, 'DB_TENANT_SCOPE_MISMATCH', ['error', 'warn'], 'warn'),
+      tenantScopeMismatch: choice(source, 'DB_TENANT_SCOPE_MISMATCH', ['error', 'warn'], 'warn', settings, {}, 'error'),
       singleDatabase: bool(
         source,
         'MONGODB_SINGLE_DATABASE',
         deploymentMode === 'onprem' && databaseProvider === 'mongodb',
       ),
       tenantScopeStrict: source.get('TENANT_SCOPE_STRICT') === '1',
+      postgres: {
+        url: str(source, 'DATABASE_URL', ''),
+        migrationUrl: str(source, 'DATABASE_MIGRATION_URL', ''),
+        appRole: str(source, 'PG_APP_ROLE', ''),
+        poolMax: int(source, 'PG_POOL_MAX', 10),
+        poolMin: int(source, 'PG_POOL_MIN', 0),
+        idleTimeoutMs: int(source, 'PG_IDLE_TIMEOUT_MS', 30000),
+        connectTimeoutMs: int(source, 'PG_CONNECT_TIMEOUT_MS', 10000),
+        statementTimeoutMs: strictMilliseconds(source, 'PG_STATEMENT_TIMEOUT_MS', 60_000, settings),
+        maxLifetimeSeconds: int(source, 'PG_MAX_LIFETIME_S', 0),
+        ssl: choice<'require' | 'no-verify' | 'disable' | ''>(source, 'PG_SSL', ['require', 'no-verify', 'disable'], '', settings, {}, 'require'),
+      },
     },
 
     iam: {
       validateRequests: source.get('IAM_VALIDATE_REQUESTS') === '1',
       strictRegistration: source.get('AUTHZ_STRICT_REGISTRATION') === '1',
+      // Decides how strict an access check is, so it is read strictly: a typo is refused at start-up (and reads as
+      // `closed` for code that skips the start-up check), never quietly the open default.
+      sharedResourceOnOutage: choice<'open' | 'closed'>(
+        source, 'AUTHZ_SHARED_RESOURCE_ON_OUTAGE', ['open', 'closed'], 'open', settings, {}, 'closed',
+      ),
     },
 
     evaluation: {
       invoker: source.get('EVALUATION_INVOKER') === 'gateway' ? 'gateway' : 'direct',
+      runStaleMs: positiveInt(source, 'EVALUATION_RUN_STALE_MS', 600_000),
+      runHeartbeatMs: positiveInt(source, 'EVALUATION_RUN_HEARTBEAT_MS', 30_000),
+      runCancelPollMs: positiveInt(source, 'EVALUATION_RUN_CANCEL_POLL_MS', 5_000),
+      targetTimeoutMs: positiveInt(source, 'EVALUATION_TARGET_TIMEOUT_MS', 180_000),
+      agentTimeoutMs: positiveInt(source, 'EVALUATION_AGENT_TIMEOUT_MS', 600_000),
+      judgeTimeoutMs: positiveInt(source, 'EVALUATION_JUDGE_TIMEOUT_MS', 120_000),
     },
 
     auth: {
       jwtSecret: str(source, 'JWT_SECRET', 'jwt-key-change-me'),
       jwtExpiresIn: str(source, 'JWT_EXPIRES_IN', '7d'),
       providerEncryptionSecret: str(source, 'PROVIDER_ENCRYPTION_SECRET', ''),
+      providerEncryptionSecretPrevious: [...new Set(list(source, 'PROVIDER_ENCRYPTION_SECRET_PREVIOUS', []))],
       loginTenantScan: bool(source, 'AUTH_LOGIN_TENANT_SCAN', true),
       loginAccountMaxAttempts: Math.max(0, int(source, 'AUTH_LOGIN_ACCOUNT_MAX_ATTEMPTS', 20)),
       passwordChangeEndsSessions: bool(source, 'AUTH_PASSWORD_CHANGE_ENDS_SESSIONS', true),
     },
 
     registration: {
-      mode: oneOf(source, 'REGISTRATION_MODE', ['open', 'beta', 'disabled'], 'open'),
+      mode: choice(source, 'REGISTRATION_MODE', ['open', 'beta', 'disabled'], 'open', settings, {}, 'disabled'),
       bootstrapOrgName: str(source, 'BOOTSTRAP_ORG_NAME', ''),
       bootstrapAdminEmail: str(source, 'BOOTSTRAP_ADMIN_EMAIL', ''),
       bootstrapAdminPassword: str(source, 'BOOTSTRAP_ADMIN_PASSWORD', ''),
@@ -1134,6 +1746,18 @@ function buildConfig(source: ConfigSource): AppConfig {
       baseUrl: str(source, 'SUPPORT_BASE_URL', '').replace(/\/$/, ''),
       crmApiUrl: str(source, 'SUPPORT_CRM_API_URL', '').replace(/\/$/, ''),
       handoffSecret: str(source, 'SUPPORT_HANDOFF_SECRET', ''),
+    },
+
+    oauthApps: {
+      deployment: deploymentOAuthClients(source),
+    },
+
+    nativeApps: {
+      enabled: bool(source, 'NATIVE_APPS_ENABLED', true),
+      macDownloadUrl: httpUrl(source, 'NATIVE_APPS_MAC_DOWNLOAD_URL', DEFAULT_NATIVE_MAC_DOWNLOAD_URL),
+      iosDownloadUrl: httpUrl(source, 'NATIVE_APPS_IOS_DOWNLOAD_URL', ''),
+      tunnelMacDownloadUrl: httpUrl(source, 'NATIVE_APPS_TUNNEL_MAC_DOWNLOAD_URL', ''),
+      tunnelWindowsDownloadUrl: httpUrl(source, 'NATIVE_APPS_TUNNEL_WINDOWS_DOWNLOAD_URL', ''),
     },
 
     smtp: {
@@ -1161,7 +1785,7 @@ function buildConfig(source: ConfigSource): AppConfig {
     },
 
     cache: {
-      provider: oneOf(source, 'CACHE_PROVIDER', ['none', 'memory', 'redis'], 'memory'),
+      provider: choice(source, 'CACHE_PROVIDER', ['none', 'memory', 'redis'], 'memory', settings),
       ttlSeconds: int(source, 'CACHE_TTL_SECONDS', 300),
       redis: {
         url: str(source, 'REDIS_URL', ''),
@@ -1170,10 +1794,16 @@ function buildConfig(source: ConfigSource): AppConfig {
     },
 
     rateLimit: {
-      provider: oneOf(source, 'RATE_LIMIT_PROVIDER', ['mongodb', 'memory', 'redis'], 'mongodb'),
+      provider: choice(source, 'RATE_LIMIT_PROVIDER', ['mongodb', 'memory', 'redis'], 'mongodb', settings),
       syncIntervalMs: int(source, 'RATE_LIMIT_SYNC_INTERVAL_MS', 5000),
       maxTrackedKeys: positiveInt(source, 'RATE_LIMIT_MAX_TRACKED_KEYS', 100_000),
-      clientApiIpPerMinute: Math.max(0, int(source, 'CLIENT_API_IP_RATE_LIMIT_PER_MINUTE', 0)),
+      clientApiIpPerMinute: Math.max(0, int(
+        source,
+        'CLIENT_API_IP_RATE_LIMIT_PER_MINUTE',
+        deploymentMode === 'saas' && list(source, 'TRUSTED_PROXIES', []).length > 0
+          ? DEFAULT_SAAS_CLIENT_API_IP_RATE_LIMIT_PER_MINUTE
+          : 0,
+      )),
     },
 
     quota: {
@@ -1201,7 +1831,6 @@ function buildConfig(source: ConfigSource): AppConfig {
       entityMetricsMaxBufferedRowsPerTenant: Math.max(int(source, 'ENTITY_METRICS_MAX_BUFFERED_ROWS_PER_TENANT', 10_000), 100),
       tracingStaleSessionMinutes: Math.max(int(source, 'TRACING_STALE_SESSION_MINUTES', 360), 5),
       tracingFinalizerIntervalMs: Math.max(int(source, 'TRACING_FINALIZER_INTERVAL_MS', 300_000), 10_000),
-      tracingRetentionSweepIntervalMs: Math.max(int(source, 'TRACING_RETENTION_SWEEP_INTERVAL_MS', 3_600_000), 0),
       alertChannelTimeoutMs: Math.max(int(source, 'ALERT_CHANNEL_TIMEOUT_MS', 10_000), 1_000),
       defaultAlertRulesOnCreate: bool(source, 'ALERT_DEFAULT_RULES_ON_CREATE', true),
     },
@@ -1273,16 +1902,19 @@ function buildConfig(source: ConfigSource): AppConfig {
         'CRAWLER_ALLOW_PRIVATE_NETWORK_OPT_IN',
         deploymentMode === 'onprem',
       ),
-      crawlerResolvedPrivatePolicy: oneOf(
+      crawlerResolvedPrivatePolicy: choice(
         source,
         'CRAWLER_RESOLVED_PRIVATE_POLICY',
         ['refuse', 'warn'],
         deploymentMode === 'onprem' ? 'warn' : 'refuse',
+        settings,
+        {},
+        'refuse',
       ),
       providerPrivateNetworks: semicolonList(source, 'PROVIDER_PRIVATE_NETWORKS', []),
       providerPrivateNetworksDeny: list(source, 'PROVIDER_PRIVATE_NETWORKS_DENY', []),
       defaultTimeoutMs: int(source, 'OUTBOUND_HTTP_DEFAULT_TIMEOUT_MS', 30_000),
-      providerRuntimeGuard: oneOf(source, 'PROVIDER_RUNTIME_GUARD', ['enforce', 'warn'], 'warn'),
+      providerRuntimeGuard: choice(source, 'PROVIDER_RUNTIME_GUARD', ['enforce', 'warn'], 'warn', settings, {}, 'enforce'),
     },
 
     systemModels: {
@@ -1316,7 +1948,7 @@ function buildConfig(source: ConfigSource): AppConfig {
     },
 
     queue: {
-      provider: oneOf(source, 'QUEUE_PROVIDER', ['auto', 'memory', 'bullmq'] as const, 'auto'),
+      provider: choice(source, 'QUEUE_PROVIDER', ['auto', 'memory', 'bullmq'] as const, 'auto', settings),
       redis: {
         url: str(source, 'QUEUE_REDIS_URL', ''),
         prefix: str(source, 'QUEUE_PREFIX', 'console:q:'),
@@ -1351,6 +1983,9 @@ function buildConfig(source: ConfigSource): AppConfig {
       sessionEventRetentionDays: Math.max(int(source, 'AGENT_SESSION_EVENT_RETENTION_DAYS', 30), 1),
       stateMaxBytes: Math.min(Math.max(int(source, 'AGENT_STATE_MAX_BYTES', DEFAULT_AGENT_STATE_MAX_BYTES), 100_000), 15_000_000),
       ...boundedAgentRunConfig(source),
+      durableRuns: bool(source, 'AGENT_DURABLE_RUNS', true),
+      checkpointIntervalMs: Math.max(int(source, 'AGENT_CHECKPOINT_INTERVAL_MS', 10_000), 1_000),
+      runMaxRecoveries: Math.min(Math.max(int(source, 'AGENT_RUN_MAX_RECOVERIES', 2), 0), 10),
     },
 
     webhooks: {
@@ -1361,7 +1996,12 @@ function buildConfig(source: ConfigSource): AppConfig {
       deliveryRetentionDays: Math.max(int(source, 'WEBHOOK_DELIVERY_RETENTION_DAYS', 30), 1),
     },
 
-    retention: retentionConfig(source),
+    retention: retentionConfig(source, settings),
+
+    offboarding: {
+      windowDays: Math.min(Math.max(int(source, 'TENANT_OFFBOARDING_WINDOW_DAYS', 30), 0), 365),
+      billingYears: Math.min(Math.max(int(source, 'TENANT_OFFBOARDING_BILLING_YEARS', 10), 1), 30),
+    },
 
     mcp: {
       errorMessageMaxChars: Math.max(int(source, 'MCP_ERROR_MESSAGE_MAX_CHARS', 8 * 1024), 256),
@@ -1373,6 +2013,19 @@ function buildConfig(source: ConfigSource): AppConfig {
       logClientMetaMaxBytes: Math.max(int(source, 'MCP_LOG_CLIENT_META_MAX_BYTES', 2048), 256),
       allowedOrigins: list(source, 'MCP_ALLOWED_ORIGINS', []),
       serverInfoName: str(source, 'MCP_SERVER_INFO_NAME', 'cognipeer-mcp-gateway').trim() || 'cognipeer-mcp-gateway',
+      discovery: mcpDiscoveryConfig(source),
+      defaultCallRateLimitPerMinute: Math.min(
+        wholeNumber(source, 'MCP_DEFAULT_CALL_RATE_LIMIT_PER_MINUTE', 1200),
+        MCP_DEFAULT_RATE_LIMIT_CEILING,
+      ),
+      oauth: {
+        defaultConnectionMode: oneOf(source, 'MCP_OAUTH_DEFAULT_CONNECTION_MODE', ['tenant', 'user'], 'tenant'),
+        tenantFallback: bool(source, 'MCP_OAUTH_TENANT_FALLBACK', false),
+        unattendedRuns: oneOf(source, 'MCP_OAUTH_UNATTENDED_RUNS', ['deny', 'accountable_user'], 'deny'),
+        personChannels: oneOf(source, 'MCP_OAUTH_PERSON_CHANNELS', ['own', 'deny'], 'own'),
+        notifyRefused: bool(source, 'MCP_OAUTH_NOTIFY_REFUSED', true),
+        authorizeTimeoutSeconds: Math.max(int(source, 'MCP_OAUTH_AUTHORIZE_TIMEOUT_SECONDS', 900), 60),
+      },
       upstream: {
         maxResponseBytes: Math.max(int(source, 'MCP_UPSTREAM_MAX_RESPONSE_BYTES', 8 * 1024 * 1024), 64 * 1024),
         timeoutMs: Math.max(int(source, 'MCP_UPSTREAM_TIMEOUT_MS', 90_000), 1000),
@@ -1384,7 +2037,7 @@ function buildConfig(source: ConfigSource): AppConfig {
         maxBufferedBytes: Math.max(int(source, 'MCP_SSE_MAX_BUFFERED_BYTES', 8 * 1024 * 1024), 0),
         keepaliveMs: Math.max(int(source, 'MCP_SSE_KEEPALIVE_MS', 25_000), 0),
       },
-      stdio: stdioPoolConfig(source, deploymentMode === 'onprem'),
+      stdio: stdioPoolConfig(source, deploymentMode === 'onprem', settings),
       public: {
         ...publicRateConfig(source),
         bodyLimitBytes: Math.max(int(source, 'MCP_PUBLIC_BODY_LIMIT_BYTES', 1024 * 1024), 1024),
@@ -1403,6 +2056,140 @@ function buildConfig(source: ConfigSource): AppConfig {
 export interface ConfigValidationError {
   key: string;
   message: string;
+  /**
+   * Start-up refuses it in every environment, not only in production (configRefusesToStart): running on would
+   * put the data somewhere else than the operator asked for, or relax a security check.
+   */
+  alwaysFatal?: boolean;
+}
+
+/** Whether start-up must stop on these errors: any error in production, an `alwaysFatal` one everywhere. */
+export function configRefusesToStart(cfg: AppConfig, errors: readonly ConfigValidationError[]): boolean {
+  if (errors.length === 0) return false;
+  return cfg.nodeEnv === 'production' || errors.some((error) => error.alwaysFatal);
+}
+
+/** A DNS name (labels of letters, digits, `-` and `_`), an IPv4 address, or a bracketed IPv6 address. */
+const LOG_HOST_RE = /^(?:[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?(?:\.[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?)*|\[[0-9A-Fa-f:.]{2,45}\])$/;
+
+/** `host` or `host:port` (port 1-65535), or null. */
+function hostEntryForLog(entry: string, allowPort: boolean): string | null {
+  const match = /^(\[[^\]]*\]|[^:]*)(?::([0-9]{1,5}))?$/.exec(entry);
+  if (!match || !LOG_HOST_RE.test(match[1])) return null;
+  if (match[2] === undefined) return entry;
+  const port = Number(match[2]);
+  return allowPort && port >= 1 && port <= 65535 ? entry : null;
+}
+
+/**
+ * Where a MongoDB connection string points, for a log line: the scheme and the hosts, never the credentials, the
+ * database path or the options. Nothing of the string is shown unless it passes the rules of the driver's parser
+ * (mongodb-connection-string-url) and stricter ones; otherwise a fixed text says why, without any part
+ * of the string:
+ *
+ * - The user part must be separated by the only `@` in the string, with `: / ? # [ ] @` percent-encoded in the user
+ *   name and password, as the driver requires.
+ * - Without a user part nothing tells the hosts apart from a user and password whose `@` is missing (in
+ *   `mongodb://user:1234/db` the driver reads a host `user` on port 1234), so they are not shown.
+ * - Every host is a DNS name, an IPv4 or a bracketed IPv6 address with an optional port 1-65535; `mongodb+srv` takes
+ *   one host and no port.
+ */
+export function mongoTargetForLog(uri: string): string {
+  const notParsed = 'target not shown (URI could not be parsed)';
+  const match = /^(mongodb|mongodb\+srv):\/\/(.*)$/.exec(uri);
+  if (!match || /[^\x21-\x7e]/.test(uri)) return notParsed; // blanks, control or non-ASCII characters
+  const [, scheme, afterScheme] = match;
+  const at = afterScheme.indexOf('@');
+  if (at === -1) return 'hosts not shown (the URI has no user part to tell them apart from)';
+  if (afterScheme.indexOf('@', at + 1) !== -1) return notParsed;
+  const userInfo = afterScheme.slice(0, at);
+  const colon = userInfo.indexOf(':');
+  const user = colon === -1 ? userInfo : userInfo.slice(0, colon);
+  const password = colon === -1 ? '' : userInfo.slice(colon + 1);
+  if (user === '' || /[:/?#[\]@]/.test(user) || /[:/?#[\]@]/.test(password)) return notParsed;
+  try {
+    decodeURIComponent(user);
+    decodeURIComponent(password);
+  } catch {
+    return notParsed;
+  }
+  const afterUser = afterScheme.slice(at + 1);
+  const hostsEnd = afterUser.search(/[/?]/);
+  const hosts = (hostsEnd === -1 ? afterUser : afterUser.slice(0, hostsEnd)).split(',');
+  const srv = scheme === 'mongodb+srv';
+  if (srv && hosts.length !== 1) return notParsed;
+  const shown = hosts.map((entry) => hostEntryForLog(entry, !srv));
+  if (shown.some((entry) => entry === null)) return notParsed;
+  return `${scheme}://${shown.join(',')}`;
+}
+
+/**
+ * Where a PostgreSQL connection URL points, for a log line: `host:port/database`, never the user, the password or the
+ * parameters. Nothing of the URL is shown unless it passes the rules of the driver's parser (pg-connection-string)
+ * and stricter ones; otherwise a fixed text says why, without any part of the URL:
+ *
+ * - Only the URL form (`postgres://`, `postgresql://`); a key=value string is not shown.
+ * - The user part must be separated by the only `@` in the URL, with `: / ? # [ ] @` percent-encoded in the user name
+ *   and password.
+ * - Without a user part nothing tells the host apart from a user and password whose `@` is missing (in
+ *   `postgresql://user:1234/db` the driver reads a host `user` on port 1234), so it is not shown.
+ * - One host (a DNS name, an IPv4 or a bracketed IPv6 address) with an optional port 1-65535, a plain database name,
+ *   and no parameter that names another host, port or database (`host`, `hostaddr`, `port`, `dbname`).
+ */
+export function postgresTargetForLog(url: string): string {
+  const notParsed = 'target not shown (URL could not be parsed)';
+  const match = /^postgres(?:ql)?:\/\/(.*)$/.exec(url);
+  if (!match || /[^\x21-\x7e]/.test(url)) return notParsed; // blanks, control or non-ASCII characters
+  const afterScheme = match[1];
+  const at = afterScheme.indexOf('@');
+  if (at === -1) return 'host not shown (the URL has no user part to tell it apart from)';
+  if (afterScheme.indexOf('@', at + 1) !== -1) return notParsed;
+  const userInfo = afterScheme.slice(0, at);
+  const colon = userInfo.indexOf(':');
+  const user = colon === -1 ? userInfo : userInfo.slice(0, colon);
+  const password = colon === -1 ? '' : userInfo.slice(colon + 1);
+  if (user === '' || /[:/?#[\]@]/.test(user) || /[:/?#[\]@]/.test(password)) return notParsed;
+  try {
+    decodeURIComponent(user);
+    decodeURIComponent(password);
+  } catch {
+    return notParsed;
+  }
+  const parts = /^([^/?#]*)(?:\/([^/?#]*))?(?:\?([^#]*))?$/.exec(afterScheme.slice(at + 1));
+  if (!parts) return notParsed;
+  const [, hostEntry, database = '', query = ''] = parts;
+  const host = hostEntryForLog(hostEntry, true);
+  if (host === null || (database !== '' && !/^[A-Za-z0-9_.-]{1,63}$/.test(database))) return notParsed;
+  const redirects = query.split('&').some((pair) => ['host', 'hostaddr', 'port', 'dbname'].includes(pair.split('=')[0].toLowerCase()));
+  if (redirects) return notParsed;
+  return database === '' ? host : `${host}/${database}`;
+}
+
+/** A path or name from a setting, for a log line, when it is plain enough to repeat. */
+function plainForLog(value: string, pattern: RegExp, what: string): string {
+  return pattern.test(value) ? value : `(${what} not shown)`;
+}
+
+/** One start-up log line: the database provider in use and where it points, without credentials. */
+export function describeDatabaseTarget(cfg: AppConfig): string {
+  const { database } = cfg;
+  const mainDb = plainForLog(database.mainDbName, /^[A-Za-z0-9_-]{1,64}$/, 'name');
+  switch (database.provider) {
+    case 'sqlite':
+      return `Database: sqlite, data directory ${plainForLog(database.dataDir, /^[A-Za-z0-9_.\/~-]{1,256}$/, 'path')}, `
+        + `main database ${mainDb}`;
+    case 'mongodb':
+      return `Database: mongodb, ${mongoTargetForLog(database.uri)}, main database ${mainDb}, `
+        + (database.singleDatabase ? 'one database for every tenant' : 'one database per tenant');
+    case 'postgres': {
+      const timeout = database.postgres.statementTimeoutMs;
+      return `Database: postgres, ${postgresTargetForLog(database.postgres.url)}, main database ${mainDb}, `
+        + `statement timeout ${timeout > 0 ? `${timeout} ms` : 'off'}`;
+    }
+    default:
+      // A provider added to DATABASE_PROVIDERS: give it a case above that names its target (without credentials).
+      return `Database: ${String(database.provider)}`;
+  }
 }
 
 /**
@@ -1427,10 +2214,13 @@ export function isParsableJwtDuration(value: string): boolean {
 }
 
 export function validateConfig(cfg: AppConfig): ConfigValidationError[] {
-  const errors: ConfigValidationError[] = [];
+  const errors: ConfigValidationError[] = [...cfg.settings.errors];
 
   if (cfg.database.provider === 'mongodb' && !cfg.database.uri) {
     errors.push({ key: 'MONGODB_URI', message: 'MongoDB connection string is required when DB_PROVIDER=mongodb' });
+  }
+  if (cfg.database.provider === 'postgres' && !cfg.database.postgres.url) {
+    errors.push({ key: 'DATABASE_URL', message: 'PostgreSQL connection string is required when DB_PROVIDER=postgres' });
   }
   if (!cfg.auth.jwtSecret) {
     errors.push({ key: 'JWT_SECRET', message: 'JWT secret is required for authentication' });
@@ -1508,7 +2298,7 @@ export function validateConfig(cfg: AppConfig): ConfigValidationError[] {
         key: 'APP_URL',
         message:
           `APP_URL ${appUrlError} in production. Set APP_URL (preferred) or `
-          + 'NEXT_PUBLIC_APP_URL (legacy) to the public Console origin.',
+          + 'NEXT_PUBLIC_APP_URL (legacy) to the public Cognipeer origin.',
       });
     }
     if (cfg.logging.logRequestBody) {

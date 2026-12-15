@@ -6,6 +6,7 @@ import { planLimitsActive } from '@/lib/limits/mode';
 import type { PlanLimitKind } from '@/lib/limits/types';
 import { buildUsageSummary } from '@/lib/limits/usageSummary';
 import { requireSessionContext, withApiRequestContext } from '../fastify-utils';
+import { optionalQueryLimit } from '../utils/pagingQuery';
 import { authz } from '@/lib/iam/routeAuthz';
 
 /** Every route here is gated by the "license" service (the same one its path prefix maps to). */
@@ -60,11 +61,10 @@ export const usageApiPlugin: FastifyPluginAsync = async (app) => {
         since = parsed;
       }
       const kind = EVENT_KINDS.find((candidate) => candidate === query.kind);
-      const limit = query.limit ? Number.parseInt(query.limit, 10) : undefined;
       let events = await listLimitEvents(session.tenantId, {
         since,
         kind,
-        limit: limit !== undefined && Number.isFinite(limit) ? limit : undefined,
+        limit: optionalQueryLimit(query.limit),
       });
       if (query.dimension) events = events.filter((event) => event.dimension === query.dimension);
       return reply.code(200).send({ events });

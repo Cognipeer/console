@@ -9,7 +9,7 @@ export default defineConfig({
     environment: 'node',
     globals: true,
     setupFiles: ['src/__tests__/setup.ts'],
-    include: ['src/__tests__/**/*.test.ts'],
+    include: ['src/__tests__/**/*.test.ts', 'src/modules/**/__tests__/**/*.test.ts'],
     pool: 'forks',
     // Many tests import a slice of the server (or build the Fastify app) inside
     // the test body. Cold, that import alone can take more than the 5 s default

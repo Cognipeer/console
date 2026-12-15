@@ -62,8 +62,34 @@ async function runtimeOf(
   });
 }
 
-export const openAiRuntime = (settings: Record<string, unknown> = {}, apiKey = 'sk-test') =>
+/** The OpenAI provider as it is built, with its own default Upstream API (Responses). */
+export const openAiDefaultRuntime = (settings: Record<string, unknown> = {}, apiKey = 'sk-test') =>
   runtimeOf(OpenAiModelProviderContract, { apiKey }, settings);
+
+/**
+ * The OpenAI provider with its models defaulting to Chat Completions. OpenAI's real default is Responses; most of
+ * the gateway tests pin the Chat Completions wire format and script chat-shaped upstream answers, so they get this one.
+ * A model that saves `upstreamApi` still wins, and `openAiDefaultRuntime` is the untouched provider.
+ */
+export const openAiRuntime = async (settings: Record<string, unknown> = {}, apiKey = 'sk-test'): Promise<ModelProviderRuntime> =>
+  chatByDefault(await openAiDefaultRuntime(settings, apiKey));
+
+/** A native provider runtime whose models call Chat Completions unless they save an `upstreamApi` (see `openAiRuntime`). */
+export function chatByDefault<T extends ModelProviderRuntime>(runtime: T): T {
+  const pinned = <C extends { modelSettings?: Record<string, unknown> }>(config: C): C => ({
+    ...config,
+    modelSettings: { upstreamApi: 'chat', ...config.modelSettings },
+  });
+  return {
+    ...runtime,
+    ...(runtime.createNativeProviderSpec
+      ? { createNativeProviderSpec: (config: Parameters<NonNullable<T['createNativeProviderSpec']>>[0]) => runtime.createNativeProviderSpec!(pinned(config)) }
+      : {}),
+    ...(runtime.createNativeChatClient
+      ? { createNativeChatClient: (config: Parameters<NonNullable<T['createNativeChatClient']>>[0], transport?: Parameters<NonNullable<T['createNativeChatClient']>>[1]) => runtime.createNativeChatClient!(pinned(config), transport) }
+      : {}),
+  };
+}
 
 export const compatibleRuntime = (baseUrl = 'https://llm.internal/v1') =>
   runtimeOf(OpenAiCompatibleModelProviderContract, { apiKey: 'k' }, { baseUrl });

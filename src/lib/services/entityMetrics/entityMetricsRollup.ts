@@ -27,7 +27,7 @@ import {
   ENTITY_METRIC_COUNTER_FIELDS,
   type EntityMetricCounters,
   type EntityMetricSource,
-  type EntityMetricType,
+  type EntityMetricStoredType,
   type IEntityMetricIncrement,
 } from '@/lib/database/provider/types.base';
 import { addLatency, emptyCounters } from './latencyHistogram';
@@ -51,7 +51,7 @@ export interface EntityMetricInput {
   tenantDbName?: string;
   tenantId?: string;
   projectId?: string;
-  entityType: EntityMetricType;
+  entityType: EntityMetricStoredType;
   entityKey: string;
   source: EntityMetricSource;
   /** 'none' = counters only (requests 0). Default 'ok'. */
@@ -81,7 +81,7 @@ export interface EntityMetricInput {
 interface BufferedRow {
   tenantId: string;
   projectId: string;
-  entityType: EntityMetricType;
+  entityType: EntityMetricStoredType;
   entityKey: string;
   source: EntityMetricSource;
   bucketMs: number;

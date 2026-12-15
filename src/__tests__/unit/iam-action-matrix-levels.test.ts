@@ -24,10 +24,10 @@ const render = (node: ReactNode, locale: 'en' | 'tr' = 'en') =>
 
 const LEVELS = ['read', 'write', 'admin'] as const;
 const group = (level: (typeof LEVELS)[number]): CatalogAction => ({
-  id: level[0].toUpperCase() + level.slice(1), kind: 'group', level, labelKey: `iam.action.group.${level}`, labelParams: {},
+  id: level[0].toUpperCase() + level.slice(1), kind: 'group', level, labelKey: `iam.action.group.${level}`, labelParams: {}, enforced: true,
 });
 const serviceAction = (service: string, level: (typeof LEVELS)[number]): CatalogAction => ({
-  id: `${service}.${level}`, kind: 'service', level, service, labelKey: `iam.action.service.${level}`, labelParams: { service },
+  id: `${service}.${level}`, kind: 'service', level, service, labelKey: `iam.action.service.${level}`, labelParams: { service }, enforced: true,
 });
 
 const catalog: IamCatalog = {

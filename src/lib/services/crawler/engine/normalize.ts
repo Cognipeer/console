@@ -5,6 +5,8 @@
  * crawler.js so existing user expectations stay intact.
  */
 
+import { globMatch } from '@/lib/utils/globMatch';
+
 const JUNK_PARAMS = new Set([
   'utm_source', 'utm_medium', 'utm_campaign', 'utm_content', 'utm_term',
   'fbclid', 'gclid', 'ref', '_ga', 'mc_cid', 'mc_eid',
@@ -116,10 +118,7 @@ export function matchesAny(host: string, patterns?: string[]): boolean {
       if (h === trimmed) return true;
       continue;
     }
-    const regex = new RegExp(
-      '^' + trimmed.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$',
-    );
-    if (regex.test(h)) return true;
+    if (globMatch(trimmed, h)) return true;
   }
   return false;
 }

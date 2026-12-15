@@ -66,6 +66,28 @@ export function readMcpGuardrailOptions(data: unknown): McpGuardrailOption[] {
  */
 export const DEFAULT_TOOL_GUARDRAIL_KEY = 'tool-safety-default';
 
+/**
+ * The tenant-wide guardrail a NEW server from outside Console starts with when it is created with no guardrail of its
+ * own (`DEFAULT_MCP_RESULT_CHECK_KEY` in `lib/services/mcp/defaultResultCheck.ts`; a test keeps the two equal). It
+ * checks results for hidden instructions and credentials and only records what it finds. The server's binding says
+ * `monitor` too, so the check never blocks whatever the guardrail's own mode becomes.
+ */
+export const DEFAULT_RESULT_CHECK_GUARDRAIL_KEY = 'mcp-result-check-default';
+
+/**
+ * The source types a new server starts with the default result check for: the ones whose tool definitions and results
+ * come from outside Console (`startsWithDefaultResultCheck` in `defaultResultCheck.ts`, which a test compares this list
+ * with). An internal-service server and a composite one are not among them.
+ */
+export const DEFAULT_RESULT_CHECK_SOURCES: readonly string[] = ['remote', 'stdio', 'openapi'];
+
+/** Is this the binding a new server starts with: the default result check, in monitor mode? */
+export function isDefaultResultCheckBinding(
+  binding: { mode?: string; guardrailKey?: string } | null | undefined,
+): boolean {
+  return binding?.mode === 'monitor' && binding.guardrailKey === DEFAULT_RESULT_CHECK_GUARDRAIL_KEY;
+}
+
 /** A guardrail template meant for MCP servers, from the guardrail module's catalog. */
 export interface McpGuardrailTemplate {
   key: string;
@@ -96,17 +118,28 @@ export function readAppliedMcpGuardrail(data: unknown): McpGuardrailOption | und
   return isRecord(data) ? readMcpGuardrailOptions({ guardrails: [data.guardrail] })[0] : undefined;
 }
 
-/** Picker entries; a selected key that is not listed (deleted, or another project's) stays visible. */
+/**
+ * The plain label of a bound guardrail that the picker's list does not hold. The list is the project's own guardrails; a
+ * tenant-wide one (the two defaults) is not in it, whether or not it exists. `resolved` is what the server answered
+ * (`GET /api/mcp/:id` looks the key up project first, then tenant-wide): true = it exists, false = it is gone, absent =
+ * not known, which never calls a default "not found".
+ */
+export function unlistedGuardrailLabel(key: string, resolved?: boolean | null): string {
+  if (key === DEFAULT_TOOL_GUARDRAIL_KEY) return 'Default tool guardrail';
+  if (key === DEFAULT_RESULT_CHECK_GUARDRAIL_KEY && resolved !== false) return 'Default result check';
+  if (resolved === true) return `${key} · workspace-wide`;
+  return `${key} · not found`;
+}
+
+/** Picker entries; a selected key that is not listed (a tenant-wide default, deleted, or another project's) stays visible. */
 export function mcpGuardrailSelectData(
   options: McpGuardrailOption[],
   selectedKey?: string | null,
+  resolved?: boolean | null,
 ): Array<{ value: string; label: string }> {
   const data = options.map((option) => ({ value: option.key, label: `${option.name} · ${MODE_LABELS[option.mode]}` }));
   if (selectedKey && !options.some((option) => option.key === selectedKey)) {
-    data.unshift({
-      value: selectedKey,
-      label: selectedKey === DEFAULT_TOOL_GUARDRAIL_KEY ? 'Default tool guardrail' : `${selectedKey} · not found`,
-    });
+    data.unshift({ value: selectedKey, label: unlistedGuardrailLabel(selectedKey, resolved) });
   }
   return data;
 }

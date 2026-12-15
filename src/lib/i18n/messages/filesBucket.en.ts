@@ -248,7 +248,7 @@ export const filesBucketEn = {
   import: {
     title: 'Import from storage',
     intro:
-      'Register the objects that already sit in the storage provider under this bucket’s location as files. Use it when the storage was filled from outside the console.',
+      'Register the objects that already sit in the storage provider under this bucket’s location as files. Use it when the storage was filled from outside Cognipeer.',
     scansLabel: 'Location that will be scanned',
     safe: 'Nothing in the storage is changed or deleted. Objects that already have a file record are skipped.',
     markdownNote: 'Imported files come without a Markdown copy. Convert them from the file’s details when you need one.',

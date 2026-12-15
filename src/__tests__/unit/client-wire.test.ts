@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  isClientSessionEvent,
   normalizeClientResolveBody,
   toClientErrorBody,
   toClientEventData,
@@ -57,6 +58,15 @@ describe('client wire spelling', () => {
     expect(toClientEventFrame({ type: 'agent.message.delta', data: { text: 'hi' }, createdAt: 'now' })).toEqual({
       type: 'agent.message.delta', data: { text: 'hi' }, created_at: 'now',
     });
+  });
+
+  it('keeps the stored parts of a running turn\'s text, and the place of a delta in it, to the console', () => {
+    expect(isClientSessionEvent('agent.message.part', { text: 'hi', end: 2 })).toBe(false);
+    expect(isClientSessionEvent('agent.reasoning.part', { text: 'hm', end: 2 })).toBe(false);
+    expect(isClientSessionEvent('agent.message', { content: 'hi' })).toBe(true);
+    for (const type of ['agent.message.delta', 'agent.reasoning.delta']) {
+      expect(toClientEventFrame({ type, data: { text: 'hi', offset: 12, afterSeq: 4 }, createdAt: 'now' }).data).toEqual({ text: 'hi' });
+    }
   });
 
   it('spells a pending action for a client', () => {

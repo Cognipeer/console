@@ -23,6 +23,7 @@ import { reloadConfig } from '@/lib/core/config';
 import { disconnectDatabase, getDatabase } from '@/lib/database';
 import type { IMcpServer } from '@/lib/database';
 import { createMcpServer } from '@/lib/services/mcp';
+import { ALL_MCP_OPTIONS } from '../helpers/mcp-capabilities';
 import { executeMcpTool } from '@/lib/services/mcp/mcpService';
 import { recordEntityMetric } from '@/lib/services/entityMetrics/entityMetricsRollup';
 
@@ -69,7 +70,7 @@ beforeAll(async () => {
     sourceType: 'composite',
     upstreamAuth: { type: 'none' },
     compositeConfig: { members: [{ serverId: String(member._id) }] },
-  });
+  }, undefined, ALL_MCP_OPTIONS);
 });
 
 beforeEach(() => {

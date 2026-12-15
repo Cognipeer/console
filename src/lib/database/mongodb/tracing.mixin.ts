@@ -5,16 +5,116 @@
  */
 
 import { ObjectId } from 'mongodb';
-import type {
-  AgentTracingSessionEventDelta,
-  IAgentTracingDashboardAggregate,
-  IAgentTracingSession,
-  IAgentTracingEvent,
+import {
+  AGENT_TRACING_DAILY_COUNTERS,
+  type AgentTracingDailyQuery,
+  type AgentTracingSessionEventDelta,
+  type AgentTracingSessionRollupFields,
+  type IAgentTracingDailyGroup,
+  type IAgentTracingDailyRow,
+  type IAgentTracingDashboardAggregate,
+  type IAgentTracingSession,
+  type IAgentTracingEvent,
 } from '../provider.interface';
+import { agentTracingDailyGroupFields, dayAfter, toAgentTracingDailyGroup } from '../provider/agentTracingDailySql';
 import type { Constructor } from './types';
 import { MongoDBProviderBase, COLLECTIONS, logger } from './base';
 import { ensureTenantCollectionsIndexes } from './indexManifest';
 import { isTruncatedFinishReason, normalizeFinishReason } from '@/lib/shared/finishReason';
+
+type Projection = Record<string, 0 | 1>;
+
+const asksFor = (key: string, field: string) => key === field || key.startsWith(`${field}.`);
+
+/**
+ * Whether MongoDB reads a projection as an inclusion: decided by the fields other than `_id`, which may be
+ * included in an exclusion projection and excluded in an inclusion one. Only `_id` named: its own value decides.
+ */
+function isInclusion(projection: Projection): boolean {
+  const fields = Object.entries(projection).filter(([key]) => key !== '_id');
+  if (fields.length === 0) return projection._id === 1;
+  return fields.some(([, value]) => value === 1);
+}
+
+/**
+ * What a step keeps when retention removes its content: the redaction stores `sectionShells` and `errorType`
+ * (../../shared/tracingSectionShells) and unsets `sections`, `metadata` and `error`. An inclusion projection that
+ * includes sections (or a part of them) also gets the shells; one that includes the error, the error type. An
+ * exclusion projection already returns both kept fields unless it names them.
+ */
+function withKeptShapeProjection(projection: Projection | undefined): Projection | undefined {
+  if (!projection || !isInclusion(projection)) return projection;
+  const included = Object.keys(projection).filter((key) => projection[key] === 1);
+  return {
+    ...projection,
+    ...(included.some((key) => asksFor(key, 'sections')) ? { sectionShells: 1 } : {}),
+    ...(included.some((key) => asksFor(key, 'error')) ? { errorType: 1 } : {}),
+  };
+}
+
+/** `projectValue`'s result for a value an inclusion path cannot reach: the field is left out. */
+const OMIT = Symbol('omit');
+
+/**
+ * The part of a field's value a projection's dotted paths below that field select, the way MongoDB applies them:
+ * through arrays element by element. Under an inclusion, a value that is not a document, with path left to follow,
+ * is left out (dropped from an array, omitted from its parent). `include` = an inclusion projection (keep only
+ * these paths), otherwise an exclusion one (remove them).
+ */
+function projectValue(value: unknown, paths: string[][], include: boolean): unknown {
+  if (paths.length === 0) return value;
+  if (Array.isArray(value)) {
+    return value.map((item) => projectValue(item, paths, include)).filter((item) => item !== OMIT);
+  }
+  if (value === null || typeof value !== 'object') return include ? OMIT : value;
+  const source = value as Record<string, unknown>;
+  const heads = new Map<string, string[][]>();
+  for (const [head, ...rest] of paths) heads.set(head, [...(heads.get(head) ?? []), rest]);
+  const out: Record<string, unknown> = include ? {} : { ...source };
+  for (const [head, rest] of heads) {
+    if (!(head in source)) continue;
+    const whole = rest.some((path) => path.length === 0);
+    if (include) {
+      const kept = whole ? source[head] : projectValue(source[head], rest, true);
+      if (kept !== OMIT) out[head] = kept;
+    } else if (whole) {
+      delete out[head];
+    } else {
+      out[head] = projectValue(source[head], rest, false);
+    }
+  }
+  return out;
+}
+
+/** A kept value rebuilt for `field`, cut to what the caller's projection asked of that field. */
+function projectKept(field: string, value: unknown, projection: Projection | undefined): unknown {
+  if (!projection) return value;
+  const include = isInclusion(projection);
+  if (include && projection[field] === 1) return value;
+  const paths = Object.entries(projection)
+    .filter(([key, v]) => key.startsWith(`${field}.`) && v === (include ? 1 : 0))
+    .map(([key]) => key.slice(field.length + 1).split('.'));
+  const projected = projectValue(value, paths, include);
+  return projected === OMIT ? undefined : projected;
+}
+
+/**
+ * A redacted step reads as its shells (sections) and error type (error), cut to the caller's projection as the
+ * stored fields would have been; the two kept fields stay internal.
+ */
+function withKeptShape<T extends IAgentTracingEvent>(event: T, projection?: Projection): T {
+  const { sectionShells, errorType, ...rest } = event as T & { sectionShells?: unknown; errorType?: unknown };
+  const out = rest as T;
+  if (out.sections == null && Array.isArray(sectionShells) && projection?.sections !== 0) {
+    const sections = projectKept('sections', sectionShells, projection);
+    if (sections !== undefined) out.sections = sections as IAgentTracingEvent['sections'];
+  }
+  if (out.error == null && typeof errorType === 'string' && projection?.error !== 0) {
+    const error = projectKept('error', { type: errorType }, projection);
+    if (error !== undefined) out.error = error as IAgentTracingEvent['error'];
+  }
+  return out;
+}
 
 export function TracingMixin<TBase extends Constructor<MongoDBProviderBase>>(Base: TBase) {
   return class TracingOps extends Base {
@@ -26,11 +126,12 @@ export function TracingMixin<TBase extends Constructor<MongoDBProviderBase>>(Bas
         COLLECTIONS.agentTracingSessions,
         COLLECTIONS.agentTracingEvents,
         COLLECTIONS.agentTracingThreads,
+        COLLECTIONS.agentTracingDaily,
       ]);
     }
 
     private buildAgentTracingDashboardMatch(
-      filters?: { from?: string; to?: string },
+      filters?: { from?: string; to?: string; createdFrom?: string },
       projectId?: string,
     ): Record<string, unknown> {
       const match: Record<string, unknown> = {};
@@ -42,6 +143,10 @@ export function TracingMixin<TBase extends Constructor<MongoDBProviderBase>>(Bas
         if (filters.from) startedAt.$gte = new Date(filters.from);
         if (filters.to) startedAt.$lte = new Date(filters.to);
         match.startedAt = startedAt;
+      }
+      // Sessions created from this instant on (the days before it are read from the daily rollup).
+      if (filters?.createdFrom) {
+        match.createdAt = { $gte: new Date(filters.createdFrom) };
       }
       return match;
     }
@@ -941,6 +1046,10 @@ export function TracingMixin<TBase extends Constructor<MongoDBProviderBase>>(Bas
         if (typeof filters.to === 'string') startedAt.$lte = new Date(filters.to);
         query.startedAt = startedAt;
       }
+      // Sessions created from this instant on (the days before it are read from the daily rollup).
+      if (typeof filters?.createdFrom === 'string') {
+        query.createdAt = { $gte: new Date(filters.createdFrom) };
+      }
 
       const freeText =
         typeof filters?.query === 'string' ? filters.query.trim() : '';
@@ -1005,7 +1114,7 @@ export function TracingMixin<TBase extends Constructor<MongoDBProviderBase>>(Bas
     }
 
     async aggregateAgentTracingDashboard(
-      filters?: { from?: string; to?: string; timezone?: string },
+      filters?: { from?: string; to?: string; timezone?: string; createdFrom?: string },
       projectId?: string,
     ): Promise<IAgentTracingDashboardAggregate> {
       await this.ensureTracingIndexes();
@@ -1199,6 +1308,7 @@ export function TracingMixin<TBase extends Constructor<MongoDBProviderBase>>(Bas
             agentSessionsCount > 0 ? Math.round(agentTokens / agentSessionsCount) : 0,
           averageDurationMs:
             agentSessionsCount > 0 ? Math.round(agentDurationMs / agentSessionsCount) : 0,
+          totalDurationMs: agentDurationMs,
         };
       });
 
@@ -1273,6 +1383,7 @@ export function TracingMixin<TBase extends Constructor<MongoDBProviderBase>>(Bas
               totalTokens: this.toAggregateNumber(row.totalTokens),
               averageDurationMs:
                 daySessionsCount > 0 ? Math.round(dayDurationMs / daySessionsCount) : 0,
+              totalDurationMs: dayDurationMs,
             };
           }).slice(-30),
         },
@@ -1342,19 +1453,20 @@ export function TracingMixin<TBase extends Constructor<MongoDBProviderBase>>(Bas
     ): Promise<IAgentTracingEvent[]> {
       await this.ensureTracingIndexes();
       const db = this.getTenantDb();
+      const projection = withKeptShapeProjection(options?.projection);
       const events = await db
         .collection<IAgentTracingEvent>(COLLECTIONS.agentTracingEvents)
         .find(
           projectId ? { sessionId, projectId } : { sessionId },
-          options?.projection ? { projection: options.projection } : undefined,
+          projection ? { projection } : undefined,
         )
         .sort({ sequence: 1, timestamp: 1 })
         .toArray();
 
-      return events.map((event: IAgentTracingEvent) => ({
+      return events.map((event: IAgentTracingEvent) => withKeptShape({
         ...event,
         _id: event._id?.toString(),
-      }));
+      }, options?.projection));
     }
 
     async getAgentTracingWaitState(
@@ -1399,10 +1511,10 @@ export function TracingMixin<TBase extends Constructor<MongoDBProviderBase>>(Bas
         return null;
       }
 
-      return {
+      return withKeptShape({
         ...event,
         _id: event._id?.toString(),
-      };
+      });
     }
 
     async updateAgentTracingEvent(
@@ -1431,7 +1543,7 @@ export function TracingMixin<TBase extends Constructor<MongoDBProviderBase>>(Bas
 
       if (Object.keys(updateData).length === 0) {
         const event = await collection.findOne(query);
-        return event ? { ...event, _id: event._id?.toString() } : null;
+        return event ? withKeptShape({ ...event, _id: event._id?.toString() }) : null;
       }
 
       const result = await collection.findOneAndUpdate(
@@ -1442,10 +1554,10 @@ export function TracingMixin<TBase extends Constructor<MongoDBProviderBase>>(Bas
 
       if (!result) return null;
 
-      return {
+      return withKeptShape({
         ...result,
         _id: result._id.toString(),
-      };
+      });
     }
 
     async deleteAgentTracingEvents(sessionId: string, projectId?: string): Promise<number> {
@@ -1455,5 +1567,104 @@ export function TracingMixin<TBase extends Constructor<MongoDBProviderBase>>(Bas
         .deleteMany(projectId ? { sessionId, projectId } : { sessionId });
       return result.deletedCount ?? 0;
     }
+
+    // ── agent_tracing_daily (services/tracing/tracingDailyRollup.ts) ──
+
+    async forEachAgentTracingSessionCreated(
+      range: { from: Date; to: Date },
+      onBatch: (sessions: AgentTracingSessionRollupFields[]) => Promise<void> | void,
+    ): Promise<void> {
+      await this.ensureTracingIndexes();
+      // One cursor over the day (the createdAt retention index); the compactor needs no order.
+      const cursor = this.getTenantDb()
+        .collection<IAgentTracingSession>(COLLECTIONS.agentTracingSessions)
+        .find({ createdAt: { $gte: range.from, $lt: range.to } }, { projection: ROLLUP_SESSION_PROJECTION })
+        .batchSize(ROLLUP_SESSION_BATCH);
+      try {
+        let batch: AgentTracingSessionRollupFields[] = [];
+        for await (const session of cursor) {
+          batch.push(session as AgentTracingSessionRollupFields);
+          if (batch.length >= ROLLUP_SESSION_BATCH) {
+            await onBatch(batch);
+            batch = [];
+          }
+        }
+        if (batch.length > 0) await onBatch(batch);
+      } finally {
+        await cursor.close();
+      }
+    }
+
+    async getEarliestAgentTracingSessionCreatedAt(): Promise<Date | null> {
+      await this.ensureTracingIndexes();
+      const first = await this.getTenantDb()
+        .collection<IAgentTracingSession>(COLLECTIONS.agentTracingSessions)
+        .find({ createdAt: { $type: 'date' } }, { projection: { createdAt: 1 } })
+        .sort({ createdAt: 1 })
+        .limit(1)
+        .next();
+      return first?.createdAt instanceof Date ? first.createdAt : null;
+    }
+
+    async replaceAgentTracingDailyDay(day: string, rows: IAgentTracingDailyRow[]): Promise<void> {
+      await this.ensureTracingIndexes();
+      const collection = this.getTenantDb().collection(COLLECTIONS.agentTracingDaily);
+      await collection.deleteMany({ day });
+      // Ordered: the day's marker, last, is written only once every other row is.
+      // (string ids: the driver's default schema types `_id` as an ObjectId)
+      if (rows.length > 0) await collection.insertMany(rows.map((row) => ({ ...row })) as never[], { ordered: true });
+    }
+
+    async getAgentTracingDailyCoverage(options?: { settledBefore?: Date }): Promise<Date | null> {
+      await this.ensureTracingIndexes();
+      const filter: Record<string, unknown> = { kind: 'day' };
+      if (options?.settledBefore) filter.compactedAtMs = { $lte: options.settledBefore.getTime() };
+      const latest = await this.getTenantDb()
+        .collection(COLLECTIONS.agentTracingDaily)
+        .find(filter, { projection: { day: 1 } })
+        .sort({ day: -1 })
+        .limit(1)
+        .next();
+      return dayAfter(latest?.day);
+    }
+
+    async aggregateAgentTracingDaily(query: AgentTracingDailyQuery): Promise<IAgentTracingDailyGroup[]> {
+      await this.ensureTracingIndexes();
+      const groupBy = agentTracingDailyGroupFields(query);
+      const match: Record<string, unknown> = { kind: query.kind, day: { $lt: query.beforeDay } };
+      if (query.projectId !== undefined) match.projectId = query.projectId;
+      if (query.startFromDay || query.startToDay) {
+        match.startDay = {
+          ...(query.startFromDay ? { $gte: query.startFromDay } : {}),
+          ...(query.startToDay ? { $lte: query.startToDay } : {}),
+        };
+      }
+      if (query.agentName !== undefined) match.agentName = query.agentName;
+      if (query.key !== undefined) match.key = query.key;
+      if (query.excludeFlowOwned) match.flowOwned = { $ne: true };
+
+      const group: Record<string, unknown> = {
+        _id: groupBy.length > 0 ? Object.fromEntries(groupBy.map((field) => [field, `$${field}`])) : null,
+        lastActivityMs: { $max: '$lastActivityMs' },
+      };
+      for (const counter of AGENT_TRACING_DAILY_COUNTERS) group[counter] = { $sum: `$${counter}` };
+
+      const rows = await this.getTenantDb()
+        .collection(COLLECTIONS.agentTracingDaily)
+        .aggregate<Record<string, unknown> & { _id: Record<string, unknown> | null }>([{ $match: match }, { $group: group }])
+        .toArray();
+      return rows
+        .map(({ _id, ...sums }) => toAgentTracingDailyGroup({ ...sums, ...(_id ?? {}) }, groupBy))
+        .filter((row) => row !== null);
+    }
   };
 }
+
+/** The session fields the compactor reads. */
+const ROLLUP_SESSION_PROJECTION = {
+  _id: 0, sessionId: 1, projectId: 1, agentName: 1, agentVersion: 1, agentModel: 1, source: 1, status: 1, metadata: 1,
+  startedAt: 1, createdAt: 1, durationMs: 1, modelsUsed: 1, toolsUsed: 1, totalEvents: 1, totalInputTokens: 1,
+  totalOutputTokens: 1, totalCachedInputTokens: 1, totalReasoningTokens: 1, errorEvents: 1, toolErrors: 1,
+  aiErrors: 1, truncatedEvents: 1,
+} as const;
+const ROLLUP_SESSION_BATCH = 1000;

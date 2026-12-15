@@ -38,6 +38,7 @@ import {
   readJsonBody,
   withClientApiRequestContext,
 } from '../fastify-utils';
+import { optionalQueryLimit, queryLimit, querySkip } from '../utils/pagingQuery';
 import { kbBindingRefusal } from '../ragOwnedResources';
 
 const logger = createLogger('api:client-crawler');
@@ -338,7 +339,7 @@ export const clientCrawlerApiPlugin: FastifyPluginAsync = async (app) => {
         {
           crawlerKey: query.crawlerKey,
           status: query.status as never,
-          limit: query.limit ? Number(query.limit) : undefined,
+          limit: optionalQueryLimit(query.limit),
         },
       );
       return reply.code(200).send({ jobs });
@@ -373,8 +374,8 @@ export const clientCrawlerApiPlugin: FastifyPluginAsync = async (app) => {
         { tenantDbName: ctx.tenantDbName, tenantId: ctx.tenantId, projectId: projectOf(ctx) },
         jobId,
         {
-          limit: query.limit ? Number(query.limit) : 100,
-          skip: query.skip ? Number(query.skip) : 0,
+          limit: queryLimit(query.limit, 100),
+          skip: querySkip(query.skip),
           type: query.type,
         },
       );

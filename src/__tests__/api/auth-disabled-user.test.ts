@@ -113,12 +113,18 @@ describe('disabled users and the auth routes', () => {
     expect(TokenManager.generateToken).not.toHaveBeenCalled();
   }
 
+  // A refusal still costs one comparison, against a dummy hash, never against the stored one.
+  function expectOnlyDummyCompare(stored: unknown) {
+    expect(bcrypt.compare).toHaveBeenCalledTimes(1);
+    expect(bcrypt.compare).not.toHaveBeenCalledWith(expect.anything(), stored);
+  }
+
   describe('POST /api/auth/login', () => {
-    it('slug + local password: generic 401, password never checked', async () => {
+    it('slug + local password: generic 401, stored hash never compared', async () => {
       db.findUserByEmail.mockResolvedValue(disabledUser as never);
       const res = await login({ email: activeUser.email, password: 'pw-123456', slug: tenant.slug });
       expectGenericFailure(res);
-      expect(bcrypt.compare).not.toHaveBeenCalled();
+      expectOnlyDummyCompare(disabledUser.password);
     });
 
     it('slug + external authenticator vouching for the user: generic 401', async () => {
@@ -127,7 +133,7 @@ describe('disabled users and the auth routes', () => {
       expectGenericFailure(res);
     });
 
-    it('directory (known-tenant) lookup: generic 401, password never checked', async () => {
+    it('directory (known-tenant) lookup: generic 401, stored hash never compared', async () => {
       db.listTenantsForUser.mockResolvedValue([
         { tenantId: 'tenant-1', tenantSlug: 'acme-corp', tenantDbName: tenant.dbName, tenantCompanyName: 'Acme', email: activeUser.email },
       ] as never);
@@ -136,10 +142,10 @@ describe('disabled users and the auth routes', () => {
       db.findUserByEmail.mockResolvedValue(disabledUser as never);
       const res = await login({ email: activeUser.email, password: 'pw-123456' });
       expectGenericFailure(res);
-      expect(bcrypt.compare).not.toHaveBeenCalled();
+      expectOnlyDummyCompare(disabledUser.password);
     });
 
-    it('all-tenants fallback lookup (AUTH_LOGIN_TENANT_SCAN): generic 401, password never checked, directory not populated', async () => {
+    it('all-tenants fallback lookup (AUTH_LOGIN_TENANT_SCAN): generic 401, stored hash never compared, directory not populated', async () => {
       process.env.AUTH_LOGIN_TENANT_SCAN = 'true';
       reloadConfig();
       try {
@@ -148,7 +154,7 @@ describe('disabled users and the auth routes', () => {
         db.findUserByEmail.mockResolvedValue(disabledUser as never);
         const res = await login({ email: activeUser.email, password: 'pw-123456' });
         expectGenericFailure(res);
-        expect(bcrypt.compare).not.toHaveBeenCalled();
+        expectOnlyDummyCompare(disabledUser.password);
         expect(db.registerUserInDirectory).not.toHaveBeenCalled();
       } finally {
         delete process.env.AUTH_LOGIN_TENANT_SCAN;
@@ -160,7 +166,7 @@ describe('disabled users and the auth routes', () => {
       db.findUserByEmail.mockResolvedValue({ ...externalUser, canLogin: true } as never);
       const res = await login({ email: activeUser.email, password: 'pw-123456', slug: tenant.slug });
       expectGenericFailure(res);
-      expect(bcrypt.compare).not.toHaveBeenCalled();
+      expectOnlyDummyCompare(externalUser.password);
       registerExternalAuthenticator(async () => ({ outcome: 'pass', user: { ...externalUser, canLogin: true } as unknown as IUser }));
       expectGenericFailure(await login({ email: activeUser.email, password: 'pw-123456', slug: tenant.slug }));
     });

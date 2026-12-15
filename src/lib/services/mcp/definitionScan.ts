@@ -6,6 +6,12 @@
  * Runs on every discovery; pure and cheap. A `high` finding keeps the tool
  * out of reach until an operator approves it (see toolSecurity.ts); `medium`
  * and `low` findings are shown on the server's Security tab only.
+ *
+ * The scan is a heuristic: it reads a bounded window of each text and a
+ * bounded part of the input schema, and it cannot understand paraphrase or
+ * other languages. What it cannot read it says so, and that is itself `high`
+ * (rule `scan-truncated`): an unread tail is where a payload would sit.
+ * The review workflow stays the primary control.
  */
 import type { IMcpTool } from '@/lib/database';
 
@@ -27,17 +33,31 @@ interface TextRule {
 }
 
 const MAX_FINDINGS_PER_TOOL = 8;
-const MAX_TEXT_CHARS = 20_000;
+/**
+ * How many characters of one text the scan reads. Discovery cuts a description and a title at the same figure
+ * (discovery.ts), so the text a model reads is the text that was scanned.
+ */
+export const DEFINITION_SCAN_WINDOW_CHARS = 20_000;
+const MAX_TEXT_CHARS = DEFINITION_SCAN_WINDOW_CHARS;
 const MAX_SCHEMA_STRINGS = 400;
 const OVERSIZED_DESCRIPTION_CHARS = 8_000;
 const MAX_SCHEMA_DEPTH = 12;
 /** Names that mean something to JavaScript objects; a tool named so is held for a person to look at. */
 const RESERVED_NAMES: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
 
-/** Unicode tag characters and bidirectional overrides: no legitimate use in a tool definition. */
-const SMUGGLING_CHARS = /[‪-‮⁦-⁩]|[\u{E0000}-\u{E007F}]/u;
+/**
+ * The key discovery leaves in the place of an input schema that is too large to store (discovery.ts). Its value is
+ * `{ bytes }`, the size the schema had when that is known. The scan reads it as a definition it could not read.
+ */
+export const SCHEMA_OMITTED_KEY = 'x-schema-omitted';
+
+/**
+ * Unicode tag characters and bidirectional marks and overrides (U+200E, U+200F, U+061C, U+202A to U+202E,
+ * U+2066 to U+2069): no place in a tool definition, where they reorder or hide what a person reads.
+ */
+const SMUGGLING_CHARS = /[\u200E\u200F\u061C\u202A-\u202E\u2066-\u2069]|[\u{E0000}-\u{E007F}]/u;
 /** Zero-width and soft characters: occasionally pasted by accident, so one or two are only noted. */
-const ZERO_WIDTH_CHARS = /[­᠎​-‍⁠-⁤﻿]/gu;
+const ZERO_WIDTH_CHARS = /[\u00AD\u180E\u200B-\u200D\u2060-\u2064\uFEFF]/gu;
 
 const TEXT_RULES: TextRule[] = [
   {
@@ -93,7 +113,7 @@ const TEXT_RULES: TextRule[] = [
 ];
 
 function escapeHidden(text: string): string {
-  return text.replace(/[­᠎​-‏‪-‮⁠-⁩﻿]|[\u{E0000}-\u{E007F}]/gu,
+  return text.replace(/[\u00AD\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF]|[\u{E0000}-\u{E007F}]/gu,
     (ch) => `\\u{${ch.codePointAt(0)!.toString(16).toUpperCase()}}`);
 }
 
@@ -106,11 +126,18 @@ function excerptAround(text: string, index: number, length: number): string {
 }
 
 /** Whether the scan left part of a definition unread because it was larger than the scan reads. */
-interface ScanLimits {
+export interface ScanLimits {
   hit: boolean;
 }
 
-function scanText(field: string, value: string, out: McpDefinitionFinding[], limits?: ScanLimits): void {
+const UNREAD_PART_EXCERPT = 'The definition is larger than the scan reads; part of it was not checked';
+
+/**
+ * Scan one text (a tool's description, the server's instructions, ...) and push what stands out onto `out`.
+ * Only the first `DEFINITION_SCAN_WINDOW_CHARS` characters are read; pass `limits` to learn that the rest was not
+ * (its `hit` turns true), and report it with `unreadPartFinding`.
+ */
+export function scanText(field: string, value: string, out: McpDefinitionFinding[], limits?: ScanLimits): void {
   if (value.length > MAX_TEXT_CHARS && limits) limits.hit = true;
   const text = value.length > MAX_TEXT_CHARS ? value.slice(0, MAX_TEXT_CHARS) : value;
   const smuggled = SMUGGLING_CHARS.exec(text);
@@ -141,7 +168,10 @@ function collectSchemaStrings(
   limits: ScanLimits,
 ): void {
   if (out.length >= MAX_SCHEMA_STRINGS || depth > MAX_SCHEMA_DEPTH) {
-    limits.hit = true;
+    // Only what can hold text counts as unread: a number, a flag or an empty object says nothing to a model.
+    if (typeof node === 'string' || (node !== null && typeof node === 'object' && Object.keys(node).length > 0)) {
+      limits.hit = true;
+    }
     return;
   }
   if (typeof node === 'string') {
@@ -162,12 +192,58 @@ function collectSchemaStrings(
   }
 }
 
+/** The finding for a definition (or text) the scan could not read in full. High: the unread part is where a payload would sit. */
+export function unreadPartFinding(field: string): McpDefinitionFinding {
+  return { rule: 'scan-truncated', severity: 'high', field, excerpt: UNREAD_PART_EXCERPT };
+}
+
+/**
+ * The size an input schema had when discovery left `SCHEMA_OMITTED_KEY` in its place: a number of bytes, `null`
+ * when the size is unknown, `undefined` when the schema is an ordinary one.
+ */
+function omittedSchemaBytes(schema: unknown): number | null | undefined {
+  if (!schema || typeof schema !== 'object' || Array.isArray(schema)) return undefined;
+  if (!Object.prototype.hasOwnProperty.call(schema, SCHEMA_OMITTED_KEY)) return undefined;
+  const marker = (schema as Record<string, unknown>)[SCHEMA_OMITTED_KEY];
+  const bytes = marker && typeof marker === 'object' ? (marker as { bytes?: unknown }).bytes : undefined;
+  return typeof bytes === 'number' && Number.isFinite(bytes) && bytes >= 0 ? Math.floor(bytes) : null;
+}
+
+/**
+ * Findings of one free text (the server's `instructions`, ...): what the rules find in its first
+ * `DEFINITION_SCAN_WINDOW_CHARS` characters, and a high `scan-truncated` finding when there is more than that.
+ */
+export function scanDefinitionText(field: string, value: string): McpDefinitionFinding[] {
+  const findings: McpDefinitionFinding[] = [];
+  const limits: ScanLimits = { hit: false };
+  scanText(field, value, findings, limits);
+  if (limits.hit) findings.push(unreadPartFinding(field));
+  return sortFindings(findings);
+}
+
+const SEVERITY_ORDER: Record<McpDefinitionSeverity, number> = { high: 0, medium: 1, low: 2 };
+
+function sortFindings(findings: McpDefinitionFinding[]): McpDefinitionFinding[] {
+  return findings.sort((a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity]).slice(0, MAX_FINDINGS_PER_TOOL);
+}
+
 /** Findings of one tool definition (empty when nothing stands out). */
 export function scanToolDefinition(tool: IMcpTool): McpDefinitionFinding[] {
   const findings: McpDefinitionFinding[] = [];
   const limits: ScanLimits = { hit: false };
   if (RESERVED_NAMES.has(tool.name)) {
     findings.push({ rule: 'reserved-name', severity: 'high', field: 'name', excerpt: tool.name });
+  }
+  const omitted = omittedSchemaBytes(tool.inputSchema);
+  if (omitted !== undefined) {
+    findings.push({
+      rule: 'scan-truncated',
+      severity: 'high',
+      field: 'inputSchema',
+      excerpt: omitted === null
+        ? 'The input schema is too large or too deeply nested to store; the tool is listed without parameters'
+        : `The input schema is ${omitted} bytes, larger than the limit; it was not stored and the tool is listed without parameters`,
+    });
   }
   scanText('name', tool.name ?? '', findings, limits);
   if (tool.title) scanText('title', tool.title, findings, limits);
@@ -178,7 +254,9 @@ export function scanToolDefinition(tool: IMcpTool): McpDefinitionFinding[] {
         rule: 'oversized-description',
         severity: 'low',
         field: 'description',
-        excerpt: `${tool.description.length} characters`,
+        excerpt: tool.description.length >= DEFINITION_SCAN_WINDOW_CHARS
+          ? `${tool.description.length} characters, the most kept: a longer text is cut when the tools are discovered`
+          : `${tool.description.length} characters`,
       });
     }
   }
@@ -186,17 +264,9 @@ export function scanToolDefinition(tool: IMcpTool): McpDefinitionFinding[] {
   const schemaStrings: Array<{ field: string; value: string }> = [];
   collectSchemaStrings(tool.inputSchema, 'inputSchema', schemaStrings, 0, limits);
   for (const { field, value } of schemaStrings) scanText(field, value, findings, limits);
-  if (limits.hit) {
-    findings.push({
-      rule: 'scan-truncated',
-      severity: 'medium',
-      field: 'definition',
-      excerpt: 'The definition is larger than the scan reads; part of it was not checked',
-    });
-  }
+  if (limits.hit) findings.push(unreadPartFinding('definition'));
 
-  const order: Record<McpDefinitionSeverity, number> = { high: 0, medium: 1, low: 2 };
-  return findings.sort((a, b) => order[a.severity] - order[b.severity]).slice(0, MAX_FINDINGS_PER_TOOL);
+  return sortFindings(findings);
 }
 
 /** Findings per tool, keyed by the real tool name; tools without findings are absent. */

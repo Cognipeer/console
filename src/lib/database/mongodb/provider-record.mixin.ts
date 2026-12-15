@@ -86,6 +86,19 @@ export function ProviderRecordMixin<TBase extends Constructor<MongoDBProviderBas
       };
     }
 
+    async swapProviderCredentials(id: string, expectedCredentialsEnc: string | null, credentialsEnc: string): Promise<boolean> {
+      const db = this.getTenantDb();
+      const idFilter: Filter<IProviderRecord> = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { _id: id };
+      // `null` also matches a missing field (no credential stored), as SQLite's `IS NULL` does.
+      const result = await db
+        .collection<IProviderRecord>(COLLECTIONS.providers)
+        .updateOne(
+          { ...idFilter, credentialsEnc: expectedCredentialsEnc } as Filter<IProviderRecord>,
+          { $set: { credentialsEnc, updatedAt: new Date() } },
+        );
+      return result.matchedCount === 1;
+    }
+
     async findProviderById(id: string): Promise<IProviderRecord | null> {
       const db = this.getTenantDb();
       const idFilter: Filter<IProviderRecord> = ObjectId.isValid(id)
@@ -248,6 +261,26 @@ export function ProviderRecordMixin<TBase extends Constructor<MongoDBProviderBas
         count: result.count,
         resetAt: result.resetAt,
       };
+    }
+
+    async listRateLimitCounters(
+      prefix: string,
+      options: { limit: number; suffix?: string },
+    ): Promise<Array<{ key: string; count: number; resetAt: Date }>> {
+      const suffix = options.suffix || undefined;
+      const rows = await this.getTenantDb()
+        .collection<{ _id: string; count: number; resetAt: Date }>(COLLECTIONS.rateLimits)
+        .find({
+          // The suffix is its own condition: it may overlap the prefix
+          // (`…:perDay:` and `:user:u1` in `…:perDay:user:u1`).
+          ...(suffix ? { $and: [{ _id: { $regex: `${this.escapeRegex(suffix)}$` } }] } : {}),
+          _id: { $regex: `^${this.escapeRegex(prefix)}` },
+          resetAt: { $gte: new Date() },
+        })
+        .sort({ count: -1 })
+        .limit(Math.max(1, Math.floor(options.limit)))
+        .toArray();
+      return rows.map((row) => ({ key: String(row._id), count: row.count, resetAt: row.resetAt }));
     }
   };
 }

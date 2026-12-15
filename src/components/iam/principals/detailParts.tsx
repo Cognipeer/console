@@ -239,6 +239,18 @@ export function IdentityFacts({
       </Text>
     );
   }
+  if (summary.type === 'user' && (extras.department || extras.costCenter)) {
+    return (
+      <Text size="xs" c="dimmed" mt={6} data-testid="allocation-facts">
+        {[
+          extras.department ? `${td('profile.department')}: ${extras.department}` : null,
+          extras.costCenter ? `${td('profile.costCenter')}: ${extras.costCenter}` : null,
+        ]
+          .filter(Boolean)
+          .join(' · ')}
+      </Text>
+    );
+  }
   return null;
 }
 
@@ -251,6 +263,8 @@ export function PersonFacts({ extras, summary, locale }: { extras: PrincipalExtr
   const kind = extras.kind === 'external' || summary.kind === 'external' ? 'external' : extras.canLogin === false || summary.kind === 'service' ? 'service' : 'person';
   rows.push([td('drawer.facts.type'), td(`badges.kinds.${kind}`)]);
   rows.push([td('drawer.facts.source'), providerLabel(td, extras.authProvider ?? summary.authProvider ?? 'local')]);
+  if (extras.department) rows.push([td('profile.department'), extras.department]);
+  if (extras.costCenter) rows.push([td('profile.costCenter'), extras.costCenter]);
   const created = extras.createdAt ?? summary.createdAt;
   if (created) rows.push([td('drawer.facts.created'), formatDateTime(created, locale)]);
   if (extras.invitedAt) rows.push([td('drawer.facts.invited'), formatDateTime(extras.invitedAt, locale)]);

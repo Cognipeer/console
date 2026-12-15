@@ -151,7 +151,7 @@ describeForEachProvider('Agent message feedback', (getDb) => {
   it('deleting a conversation takes its ratings with it', async () => {
     const db = getDb();
     const conversation = await db.createAgentConversation({
-      tenantId, projectId, agentKey, title: 't', messages: [], createdBy: 'u1',
+      tenantId, projectId, agentKey, title: 't', createdBy: 'u1',
     });
     const conversationId = String(conversation._id);
     await db.upsertAgentMessageFeedback(row({ conversationId }));

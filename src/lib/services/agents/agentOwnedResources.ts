@@ -11,6 +11,7 @@ import {
     getDatabase,
     runWithTenantScope,
     type IAgentResourceOwner,
+    type IMcpServerOwner,
     type OwnedResourceListFilter,
 } from '@/lib/database';
 import { createLogger } from '@/lib/core/logger';
@@ -20,19 +21,46 @@ const logger = createLogger('agent-owned-resources');
 /** Longest agent id accepted from a request (ids are 24-hex ObjectIds or UUIDs). */
 const MAX_AGENT_ID_LENGTH = 128;
 
-/** Whether `agentId` may use a record: a shared record (no owner) is usable by any agent, an owned one by its agent only. */
-export function isUsableByAgent(record: { owner?: IAgentResourceOwner | null } | null | undefined, agentId: string | undefined): boolean {
+/**
+ * Whether `agentId` may use a record: a shared record (no owner) is usable by any agent, an agent's own one by that
+ * agent only. A person's own MCP server is refused here: whether an agent is that person's is a read, made by
+ * `isRecordUsableByAgent`.
+ */
+export function isUsableByAgent(record: { owner?: IMcpServerOwner | null } | null | undefined, agentId: string | undefined): boolean {
     if (!record) return false;
-    return !record.owner || (Boolean(agentId) && record.owner.agentId === agentId);
+    const owner = record.owner;
+    if (!owner) return true;
+    return owner.kind === 'agent' && Boolean(agentId) && owner.agentId === agentId;
 }
+
+/**
+ * `isUsableByAgent` for every owner: a server a person added in a portal (`IPersonResourceOwner`) is usable by an
+ * agent that person made for themselves (`IAgentPersonOwner`), and by no other agent. The agent is read only then.
+ */
+export async function isRecordUsableByAgent(
+    tenantDbName: string,
+    record: { owner?: IMcpServerOwner | null } | null | undefined,
+    agentId: string | undefined,
+): Promise<boolean> {
+    if (!record) return false;
+    const owner = record.owner;
+    if (owner?.kind !== 'person') return isUsableByAgent(record, agentId);
+    if (!agentId) return false;
+    const agent = await runWithTenantScope(tenantDbName, (db) => db.findAgentById(agentId)).catch(() => null);
+    return agent?.owner?.kind === 'person' && agent.owner.userId === owner.userId;
+}
+
+/** What an agent id is made of (24-hex ObjectIds, UUIDs): never a `:`, so never another kind of owner key. */
+const AGENT_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
 
 /** The agent id a request names (`ownerAgentId` on a create, `agentId` on a list): absent, or a sane id, or an error. */
 export function readAgentIdInput(value: unknown, field: string): { ok: true; agentId?: string } | { ok: false; error: string } {
     if (value === undefined || value === null || value === '') return { ok: true };
-    if (typeof value !== 'string' || value.trim().length === 0 || value.length > MAX_AGENT_ID_LENGTH) {
+    const agentId = typeof value === 'string' ? value.trim() : '';
+    if (!agentId || agentId.length > MAX_AGENT_ID_LENGTH || !AGENT_ID_PATTERN.test(agentId)) {
         return { ok: false, error: `${field} must be an agent id` };
     }
-    return { ok: true, agentId: value.trim() };
+    return { ok: true, agentId };
 }
 
 /**

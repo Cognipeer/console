@@ -118,8 +118,19 @@ describe('cookie session hook: account state', () => {
     h.getUserAuthState.mockRejectedValue(new Error('db down'));
     const res = await call('/api/dashboard');
     expect(res.statusCode).toBe(503);
-    expect(res.json()).toEqual({ error: 'Service Unavailable', message: 'Unable to verify session' });
+    expect(res.json()).toEqual({ error: 'Service Unavailable', message: 'Unable to verify session', code: 'session_unverifiable' });
     expect(clearedCookies(res)).toEqual([]);
+  });
+
+  it('names the refusal of a missing or unverifiable cookie with a stable code', async () => {
+    const anonymous = await app.inject({ method: 'GET', url: '/api/dashboard' });
+    expect(anonymous.statusCode).toBe(401);
+    expect(anonymous.json()).toMatchObject({ message: 'Authentication required', code: 'unauthenticated' });
+
+    h.verifyToken.mockResolvedValue(null);
+    const expired = await call('/api/dashboard');
+    expect(expired.statusCode).toBe(401);
+    expect(expired.json()).toMatchObject({ message: 'Invalid or expired token', code: 'session_expired' });
   });
 
   it('looks the account up with the session claims', async () => {
@@ -142,7 +153,7 @@ describe('cookie session hook: account state', () => {
     h.getUserIdentity.mockRejectedValue(new Error('db down'));
     const res = await call('/api/auth/session');
     expect(res.statusCode).toBe(503);
-    expect(res.json()).toEqual({ error: 'Service Unavailable', message: 'Unable to verify session' });
+    expect(res.json()).toEqual({ error: 'Service Unavailable', message: 'Unable to verify session', code: 'session_unverifiable' });
   });
 
   it('reads the current role with the session claims for a route that does not load the account itself', async () => {
@@ -156,6 +167,7 @@ describe('cookie session hook: account state', () => {
     const client = await app.inject({ method: 'GET', url: '/api/client/v1/models' });
     expect(client.statusCode).toBe(401);
     expect(client.json().message).toMatch(/Authorization header/);
+    expect(client.json().code).toBe('unauthenticated');
     const health = await app.inject({ method: 'GET', url: '/api/health/live' });
     expect(health.statusCode).not.toBe(401);
     expect(h.getUserAuthState).not.toHaveBeenCalled();

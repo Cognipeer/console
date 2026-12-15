@@ -166,3 +166,25 @@ export function mapOwaspToEu(owasp: string): EuRiskCategory[] {
 }
 
 export const EU_RISK_CATEGORY_KEYS = Object.keys(EU_RISK_CATEGORIES) as EuRiskCategory[];
+
+export interface EuArticleEntry {
+  /** The provision, as the families' article references name it (`EuArticleRef.source`). */
+  article: string;
+  /** The note of the first family (catalog order) that cites the provision. */
+  title: string;
+  /** Every family that cites it, in catalog order. */
+  families: EuRiskCategory[];
+}
+
+/** The family catalog inverted: one entry per distinct provision, in order of first citation. */
+export function listEuArticles(): EuArticleEntry[] {
+  const byArticle = new Map<string, EuArticleEntry>();
+  for (const key of EU_RISK_CATEGORY_KEYS) {
+    for (const ref of EU_RISK_CATEGORIES[key].articleRefs) {
+      const entry = byArticle.get(ref.source) ?? { article: ref.source, title: ref.note, families: [] };
+      if (!entry.families.includes(key)) entry.families.push(key);
+      byArticle.set(ref.source, entry);
+    }
+  }
+  return [...byArticle.values()];
+}

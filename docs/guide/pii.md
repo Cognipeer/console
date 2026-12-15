@@ -12,6 +12,7 @@ The policy list shows total / enabled / disabled counts and the languages covere
 
 - **Category** — a built-in PII class, such as `email`, `phone`, `creditCard`, `iban`, `ipAddress`, `ssn_us` or `tc_kimlik`. There are 25 built-in categories; the [category table](/how-to/guardrail-and-pii#configure-categories-and-patterns) lists them with their languages and defaults. Each category ships with multi-language detectors.
 - **Policy** — a named, project-scoped configuration that picks which categories are enabled, which languages to scan, a default action (`detect | redact | mask | block | tokenize`), and any custom regex patterns.
+- **Engine** — the detector a policy runs: `cognipeer` (the default for a new policy, the bundled offline Cognipeer PII engine) or `regex` (the earlier pattern engine; a policy created before engines existed keeps it). The two catalogs share most category ids; `cognipeer` adds a few (`cardCvv`, `pin`, `geoCoordinates`, `macAddress`, `username`, `password`). This applies to the API too: a policy created through the API without `engine` is a `cognipeer` policy, and a category id only the regex catalog knows has no effect on it — send `"engine": "regex"` to keep the earlier catalog. The ad-hoc endpoints (`/pii/detect`, `/redact`, `/mask`, `/tokenize`) also default to `cognipeer`.
 - **Action**
   - `detect` — return findings only (no transformation)
   - `redact` — replace matches with `[REDACTED_<CATEGORY>]`

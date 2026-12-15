@@ -8,6 +8,7 @@
 import { createHash } from 'node:crypto';
 import { getDatabase, type AgentRevision, type IAgent, type IAgentRunRevision } from '@/lib/database';
 import { stableStringify } from '@/lib/services/alerts/ruleShape';
+import { personOwnerOf } from '@/lib/utils/ownedAgents';
 
 /**
  * What `executeAgentChat` is handed: one published version, the published
@@ -42,7 +43,8 @@ async function loadAgent(tenantDbName: string, agentKey: string, projectId: stri
   const db = await getDatabase();
   await db.switchToTenant(tenantDbName);
   const agent = await db.findAgentByKey(agentKey, projectId);
-  if (!agent) throw new Error(`Agent "${agentKey}" not found`);
+  // A person's own agent (made in a portal) runs only in its portal, for that person: no test of it exists.
+  if (!agent || personOwnerOf(agent)) throw new Error(`Agent "${agentKey}" not found`);
   return { db, agent };
 }
 

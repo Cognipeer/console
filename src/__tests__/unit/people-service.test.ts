@@ -5,7 +5,9 @@
 import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('@/lib/database', () => ({ runWithTenantScope: vi.fn() }));
+vi.mock('@/lib/services/users/peopleAudit', () => ({ recordPeopleAudit: vi.fn() }));
 
+import { runWithTenantScope } from '@/lib/database';
 import { findUserByIdSafe, newBatchId, summarizeBulk, updatePerson } from '@/lib/services/users/peopleService';
 
 const dbReturning = (value: unknown) => ({ findUserById: vi.fn().mockResolvedValue(value) });
@@ -64,5 +66,27 @@ describe('updatePerson', () => {
       {},
     );
     expect(result).toBe(before);
+  });
+
+  const context = { tenantDbName: 'tenant_acme', tenantId: 't1', actor: { type: 'user' as const, userId: 'a1' } };
+  const person = { _id: 'u1', tenantId: 't1', role: 'user', name: 'Una', email: 'una@x.test', password: '', licenseId: 'FREE', department: 'Old' } as never;
+
+  it('sets the department and cost centre, and a null clears with the key still present', async () => {
+    const updateUser = vi.fn().mockResolvedValue({ _id: 'u1' });
+    vi.mocked(runWithTenantScope).mockImplementation((async (_name: string, fn: (db: unknown) => unknown) => fn({ updateUser })) as never);
+
+    await updatePerson(context, person, { department: null, costCenter: 'CC-1' });
+    const written = updateUser.mock.calls[0][1] as Record<string, unknown>;
+    expect(Object.keys(written).sort()).toEqual(['costCenter', 'department']);
+    expect(written.department).toBeUndefined();
+    expect(written.costCenter).toBe('CC-1');
+  });
+
+  it('does not touch an attribute the patch does not name', async () => {
+    const updateUser = vi.fn().mockResolvedValue({ _id: 'u1' });
+    vi.mocked(runWithTenantScope).mockImplementation((async (_name: string, fn: (db: unknown) => unknown) => fn({ updateUser })) as never);
+
+    await updatePerson(context, person, { name: 'Una Renamed' });
+    expect(Object.keys(updateUser.mock.calls[0][1] as object)).toEqual(['name']);
   });
 });

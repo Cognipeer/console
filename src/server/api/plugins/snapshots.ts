@@ -15,8 +15,9 @@
  * see .integration-handoff/snapshots.md.
  */
 
-import type { FastifyPluginAsync } from 'fastify';
+import type { FastifyPluginAsync, FastifyRequest } from 'fastify';
 import { createLogger } from '@/lib/core/logger';
+import { parseCustomPatternsInput } from '@/lib/services/pii';
 import type { IPiiCustomPattern } from '@/lib/database';
 import {
   listSnapshotFilterOptions,
@@ -25,9 +26,12 @@ import {
 import { enqueueSnapshotDataset } from '@/lib/services/snapshots/snapshotJob';
 import type { SnapshotFilters, SnapshotSource } from '@/lib/services/snapshots/types';
 import {
+  authorizationRefusalOf,
+  authorizeServiceForRequest,
   readJsonBody,
   requireProjectContextForRequest,
   sendProjectContextError,
+  serviceRefusalError,
   withApiRequestContext,
 } from '../fastify-utils';
 
@@ -35,10 +39,26 @@ const logger = createLogger('api:snapshots');
 
 const SOURCES: SnapshotSource[] = ['gateway', 'tracing'];
 
-function parseDate(value: string | undefined): Date | undefined {
-  if (!value) return undefined;
-  const parsed = new Date(value);
-  return Number.isNaN(parsed.getTime()) ? undefined : parsed;
+/** A `from` / `to` value that is present but not a date: 400, never an unbounded range. */
+class InvalidDateError extends Error {}
+
+const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * An invalid non-empty value used to be dropped silently, which widened the
+ * range to "everything". A date-only `to` means the whole of that UTC day, so
+ * it is moved to the day's last millisecond (`new Date('2026-11-09')` is
+ * midnight and would exclude the day itself).
+ */
+function parseDate(value: unknown, field: string, endOfDay = false): Date | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (typeof value !== 'string') throw new InvalidDateError(`\`${field}\` must be a valid date`);
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  const parsed = new Date(trimmed);
+  if (Number.isNaN(parsed.getTime())) throw new InvalidDateError(`\`${field}\` must be a valid date`);
+  if (endOfDay && DATE_ONLY.test(trimmed)) parsed.setUTCHours(23, 59, 59, 999);
+  return parsed;
 }
 
 interface SnapshotRequestBody {
@@ -63,8 +83,8 @@ interface SnapshotRequestBody {
 
 function parseFilters(body: SnapshotRequestBody): SnapshotFilters {
   return {
-    from: parseDate(body.from),
-    to: parseDate(body.to),
+    from: parseDate(body.from, 'from'),
+    to: parseDate(body.to, 'to', true),
     modelKey: typeof body.modelKey === 'string' && body.modelKey.trim() ? body.modelKey.trim() : undefined,
     agentName: typeof body.agentName === 'string' && body.agentName.trim() ? body.agentName.trim() : undefined,
     status: body.status === 'success' || body.status === 'error' ? body.status : undefined,
@@ -77,17 +97,31 @@ function parseSource(body: SnapshotRequestBody): SnapshotSource | undefined {
   return SOURCES.includes(body.source as SnapshotSource) ? (body.source as SnapshotSource) : undefined;
 }
 
+/**
+ * The traffic a snapshot samples belongs to another service (gateway usage logs
+ * -> models, agent traces -> tracing): reading it needs read access to that
+ * service as well as the evaluations access the route prefix already requires.
+ */
+async function requireSourceRead(request: FastifyRequest, source: SnapshotSource): Promise<void> {
+  const service = source === 'tracing' ? 'tracing' : 'models';
+  const result = await authorizeServiceForRequest(request, service, { level: 'read' });
+  if (!result.allowed) throw serviceRefusalError(request, result);
+}
+
 export const snapshotsApiPlugin: FastifyPluginAsync = async (app) => {
   app.get('/snapshots/filters', withApiRequestContext(async (request, reply) => {
     try {
       const { projectId, session } = await requireProjectContextForRequest(request);
-      const query = request.query as { from?: string; to?: string };
+      const query = request.query as { from?: string; to?: string; source?: string };
+      await requireSourceRead(request, query.source === 'tracing' ? 'tracing' : 'gateway');
       const options = await listSnapshotFilterOptions(
         { tenantDbName: session.tenantDbName, tenantId: session.tenantId, projectId, userId: session.userId },
-        { from: parseDate(query.from), to: parseDate(query.to) },
+        { from: parseDate(query.from, 'from'), to: parseDate(query.to, 'to', true) },
       );
       return reply.code(200).send(options);
     } catch (error) {
+      if (authorizationRefusalOf(error)) throw error;
+      if (error instanceof InvalidDateError) return reply.code(400).send({ error: error.message });
       logger.error('Snapshot filter options error', { error });
       return sendProjectContextError(reply, error)
         ?? reply.code(500).send({ error: error instanceof Error ? error.message : 'Internal error' });
@@ -102,12 +136,15 @@ export const snapshotsApiPlugin: FastifyPluginAsync = async (app) => {
       if (!source) {
         return reply.code(400).send({ error: '`source` must be "gateway" or "tracing"' });
       }
+      await requireSourceRead(request, source);
       const preview = await previewSnapshot(
         { tenantDbName: session.tenantDbName, tenantId: session.tenantId, projectId, userId: session.userId },
         { source, filters: parseFilters(body) },
       );
       return reply.code(200).send(preview);
     } catch (error) {
+      if (authorizationRefusalOf(error)) throw error;
+      if (error instanceof InvalidDateError) return reply.code(400).send({ error: error.message });
       logger.error('Snapshot preview error', { error });
       return sendProjectContextError(reply, error)
         ?? reply.code(500).send({ error: error instanceof Error ? error.message : 'Internal error' });
@@ -132,6 +169,11 @@ export const snapshotsApiPlugin: FastifyPluginAsync = async (app) => {
       if (strategy !== 'mask' && strategy !== 'pseudonym') {
         return reply.code(400).send({ error: '`anonymize.strategy` must be "mask" or "pseudonym"' });
       }
+      await requireSourceRead(request, source);
+      const customPatterns = parseCustomPatternsInput(body.anonymize.customPatterns);
+      if (customPatterns.error) {
+        return reply.code(400).send({ error: customPatterns.error });
+      }
       // Background job: the scan is too slow to hold the request open (large
       // tracing snapshots died on proxy timeouts). 202 + datasetId; the
       // wizard polls the dataset's metadata.snapshot.status.
@@ -150,14 +192,14 @@ export const snapshotsApiPlugin: FastifyPluginAsync = async (app) => {
             ...(typeof body.anonymize.salt === 'string' && body.anonymize.salt.length > 0
               ? { salt: body.anonymize.salt }
               : {}),
-            customPatterns: Array.isArray(body.anonymize.customPatterns)
-              ? body.anonymize.customPatterns
-              : undefined,
+            customPatterns: customPatterns.patterns,
           },
         },
       );
       return reply.code(202).send(result);
     } catch (error) {
+      if (authorizationRefusalOf(error)) throw error;
+      if (error instanceof InvalidDateError) return reply.code(400).send({ error: error.message });
       if (error instanceof Error && /required|must/.test(error.message)) {
         return reply.code(400).send({ error: error.message });
       }

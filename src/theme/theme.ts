@@ -1,4 +1,5 @@
 import { createTheme, MantineColorsTuple, MantineThemeOverride, rem } from '@mantine/core';
+import { formatChartValue } from '@/lib/utils/formatChartValue';
 
 // Cognipeer Design System teal scale (50 → 900) mapped to the Mantine 10-stop tuple.
 // Shade 5 is the canonical accent (#0fba94); shade 6 is the strong/hover variant.
@@ -246,6 +247,14 @@ const explicitComponentDefaults: MantineThemeOverride['components'] = {
       transitionProps: { duration: 120 },
     },
   },
+  // Charts without their own `valueFormatter` show grouped numbers (256,789), not raw ones.
+  AreaChart: { defaultProps: { valueFormatter: formatChartValue } },
+  BarChart: { defaultProps: { valueFormatter: formatChartValue } },
+  LineChart: { defaultProps: { valueFormatter: formatChartValue } },
+  CompositeChart: { defaultProps: { valueFormatter: formatChartValue } },
+  ScatterChart: { defaultProps: { valueFormatter: formatChartValue } },
+  DonutChart: { defaultProps: { valueFormatter: formatChartValue } },
+  PieChart: { defaultProps: { valueFormatter: formatChartValue } },
 };
 
 const componentDefaults = withHelperTextBelowControl(explicitComponentDefaults);

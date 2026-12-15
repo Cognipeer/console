@@ -6,7 +6,8 @@
  * synchronous single-process, so this is race-free and fast).
  */
 
-import type { IUsageDaily, IUsageDailyIncrement } from '../provider.interface';
+import type { IUsageDaily, IUsageDailyDayTotals, IUsageDailyIncrement, UsageDailyDayQuery } from '../provider.interface';
+import { USAGE_DAY_COUNTERS, toUsageDayTotals, usageDayUnitNames } from '../provider/usageDailyDay';
 import type { Constructor, SqliteRow } from './types';
 import { SQLiteProviderBase, TABLES } from './base';
 
@@ -194,6 +195,71 @@ export function UsageRollupMixin<TBase extends Constructor<SQLiteProviderBase>>(
         .all({ ...params, limit: filter.limit ?? 1000 }) as SqliteRow[];
 
       return rows.map((row) => this.mapUsageDailyRow(row));
+    }
+
+    async aggregateUsageDailyByDay(q: UsageDailyDayQuery): Promise<IUsageDailyDayTotals[]> {
+      const db = this.getTenantDb();
+      const clauses = ['service = @service'];
+      const params: Record<string, unknown> = { service: q.service };
+      if (q.refKey !== undefined) { clauses.push('refKey = @refKey'); params.refKey = q.refKey; }
+      if (q.projectId !== undefined) { clauses.push('projectId = @projectId'); params.projectId = q.projectId; }
+      (q.excludeSources ?? []).forEach((source, i) => { clauses.push(`source <> @xs${i}`); params[`xs${i}`] = source; });
+      if (q.fromDay) { clauses.push('day >= @fromDay'); params.fromDay = q.fromDay; }
+      if (q.toDay) { clauses.push('day <= @toDay'); params.toDay = q.toDay; }
+      const unitNames = usageDayUnitNames(q.units);
+      unitNames.forEach((name, i) => { params[`up${i}`] = `$.${name}`; });
+      const sums = [
+        ...USAGE_DAY_COUNTERS.map((f) => `SUM(COALESCE(${f}, 0)) AS ${f}`),
+        ...unitNames.map((_, i) => `SUM(COALESCE(json_extract(units, @up${i}), 0)) AS u${i}`),
+      ];
+      const rows = db
+        .prepare(`SELECT day, ${sums.join(', ')} FROM ${TABLES.usageDaily} WHERE ${clauses.join(' AND ')} GROUP BY day ORDER BY day ASC`)
+        .all(params) as SqliteRow[];
+      return rows.map((row) => toUsageDayTotals(String(row.day), row, unitNames));
+    }
+
+    async forEachUsageDaily(
+      filter: {
+        service: string;
+        refKeys?: string[];
+        projectId?: string;
+        userId?: string;
+        agentKey?: string;
+        fromDay: string;
+        toDay: string;
+        limit: number;
+      },
+      visit: (row: IUsageDaily) => void,
+    ): Promise<{ truncated: boolean }> {
+      if (filter.refKeys && filter.refKeys.length === 0) return { truncated: false };
+      const clauses = ['service = @service', 'day >= @fromDay', 'day <= @toDay'];
+      const params: Record<string, unknown> = {
+        service: filter.service,
+        fromDay: filter.fromDay,
+        toDay: filter.toDay,
+        limit: filter.limit,
+      };
+      if (filter.refKeys) {
+        const names = filter.refKeys.map((_, i) => `refKey${i}`);
+        filter.refKeys.forEach((key, i) => { params[names[i]] = key; });
+        clauses.push(`refKey IN (${names.map((n) => `@${n}`).join(', ')})`);
+      }
+      for (const column of ['projectId', 'userId', 'agentKey'] as const) {
+        if (filter[column] !== undefined) {
+          clauses.push(`${column} = @${column}`);
+          params[column] = filter[column];
+        }
+      }
+      // iterate() streams row by row instead of materialising the range.
+      const rows = this.getTenantDb()
+        .prepare(`SELECT * FROM ${TABLES.usageDaily} WHERE ${clauses.join(' AND ')} ORDER BY day DESC LIMIT @limit`)
+        .iterate(params) as IterableIterator<SqliteRow>;
+      let count = 0;
+      for (const row of rows) {
+        visit(this.mapUsageDailyRow(row));
+        count += 1;
+      }
+      return { truncated: count >= filter.limit };
     }
 
     private mapUsageDailyRow(row: SqliteRow): IUsageDaily {

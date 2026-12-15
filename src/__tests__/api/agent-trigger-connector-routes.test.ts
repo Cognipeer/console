@@ -566,7 +566,7 @@ describe.each([
       });
 
       it.each([
-        [402, 'permission_error', 'service_unavailable', 'Connectors require an active ENTERPRISE license.'],
+        [402, 'permission_error', 'service_unavailable', 'Your package doesn\'t include Connectors. Upgrade your package to use it.'],
         [403, 'permission_error', 'service_unavailable', 'Connector triggers start agent runs, and the Agents service is off for this workspace.'],
         [409, 'invalid_request_error', 'account_required', 'The connector "GitHub" has no connected account'],
         [404, 'not_found_error', 'NOT_FOUND', 'Connector not found'],

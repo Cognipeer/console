@@ -27,6 +27,7 @@ import {
   serializeMcpServer,
   updateMcpServer,
 } from '@/lib/services/mcp';
+import { ALL_MCP_OPTIONS } from '../helpers/mcp-capabilities';
 
 const TENANT_DB_NAME = 'mcp_instructions_tenant';
 const USER_ID = 'user-1';
@@ -118,7 +119,7 @@ describe('MCP server instructions', () => {
       sourceType: 'composite',
       upstreamAuth: { type: 'none' },
       compositeConfig: { members: [{ serverId: String(a._id) }, { serverId: String(b._id) }] },
-    });
+    }, undefined, ALL_MCP_OPTIONS);
     const text = resolveMcpInstructions(composite)!;
     expect(text).toMatch(/^## Member A\n/);
     expect(text).toContain('\n\n## Member B\n');

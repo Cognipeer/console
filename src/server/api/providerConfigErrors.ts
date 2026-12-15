@@ -1,7 +1,9 @@
 import type { FastifyReply } from 'fastify';
 import { ProviderInUseError, ProviderKeyExistsError, ProviderSettingsError } from '@/lib/providers/errors';
 import { ManagedProviderError, ManagedProviderReadOnlyError, PlatformRecordReadOnlyError } from '@/lib/services/providers/managedProviderErrors';
+import { ManagedByPersonalDevicesError } from '@/lib/services/models/deviceModelErrors';
 import { ProviderEndpointError } from '@/lib/services/providers/providerEndpointGuard';
+import { ModelHubRowInUseError } from '@/enterprise/model-hub-deletions';
 
 /** A provider configuration the console refuses: an endpoint the outbound guard does not allow, or a setting the driver cannot work with. */
 export function isProviderConfigError(error: unknown): error is ProviderEndpointError | ProviderSettingsError {
@@ -28,6 +30,14 @@ export function sendProviderConfigError(reply: FastifyReply, error: unknown): bo
   }
   if (error instanceof PlatformRecordReadOnlyError) {
     void reply.code(403).send({ error: error.message, code: error.code });
+    return true;
+  }
+  if (error instanceof ManagedByPersonalDevicesError) {
+    void reply.code(409).send({ error: error.message, code: error.code });
+    return true;
+  }
+  if (error instanceof ModelHubRowInUseError) {
+    void reply.code(409).send({ ...error.details, error: error.message, code: error.code });
     return true;
   }
   if (error instanceof ManagedProviderError) {

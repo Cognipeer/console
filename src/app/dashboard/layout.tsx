@@ -10,9 +10,9 @@ import { isUserDisabled } from '@/lib/services/users/userAuthState';
 import { normalizeServicePermissions } from '@/lib/security/rbac';
 import { collectAccessibleProjectIds } from '@/lib/services/projects/accessibleProjects';
 import { isSupportEntryPointEnabled } from '@/lib/services/support/supportHandoff';
-import { LicenseManager } from '@/lib/license/license-manager';
-import { resolveLiveLicenseForTenant } from '@/lib/license/tenantLicense';
-import { getDisabledServices } from '@/lib/services/availability/serviceAvailability';
+import { recentErrorsOwnerOf } from '@/lib/support/recentErrorsOwner';
+import { getDisabledServices, getUnlicensedServices } from '@/lib/services/availability/serviceAvailability';
+import { servicesLeftOutOfMenu } from '@/lib/utils/dashboardServices';
 
 interface DashboardRouteLayoutProps {
   children: ReactNode;
@@ -73,26 +73,33 @@ export default async function DashboardRouteLayout({ children }: DashboardRouteL
     redirect('/p');
   }
 
-  if ((role === 'user' || role === 'project_admin') && assignedProjectCount === 0) {
+  // A member with no project has nothing to open, unless an admin granted them a service for the whole workspace
+  // (a tenant-level service permission is honoured by the API without a project, so the page must open too).
+  const grantedServices = normalizeServicePermissions(user.servicePermissions);
+  const hasWorkspaceGrant = Object.values(grantedServices).some((level) => level !== 'none');
+  if ((role === 'user' || role === 'project_admin') && assignedProjectCount === 0 && !hasWorkspaceGrant) {
     redirect('/no-project');
   }
 
-  // The same live license the API guard decides enterprise routes by, so an enterprise page is
-  // offered as an upsell instead of loading into a row of 402s. Unknown (lookup failed) gates nothing.
-  const enterpriseLicensed = await (async () => {
+  // The same live license package the API guard decides module routes by, so the page of a module
+  // the package leaves out is offered as an upsell instead of loading into a row of 402s. The license
+  // alone: a module the environment also switches off is still one the package leaves out. Unknown
+  // (license unreadable, lookup failed) gates nothing.
+  const unlicensedModules = await (async () => {
     try {
-      const license = await resolveLiveLicenseForTenant(tenantId);
-      return LicenseManager.isEnterpriseActive(license.licenseType, license.licenseExpiresAt);
+      const unlicensed = await getUnlicensedServices(tenantId);
+      return unlicensed ? [...unlicensed.keys()] : undefined;
     } catch {
       return undefined;
     }
   })();
 
   // The services this deployment or the tenant's license switched off (the same answer the API gate
-  // refuses them by): the menus leave them out. Unknown (lookup failed) switches nothing off.
+  // refuses them by): the menus leave them out, except a module whose page is the package upsell above.
+  // Unknown (lookup failed) switches nothing off.
   const disabledServices = await (async () => {
     try {
-      return [...(await getDisabledServices(tenantId)).keys()];
+      return servicesLeftOutOfMenu((await getDisabledServices(tenantId)).values());
     } catch {
       return [];
     }
@@ -103,9 +110,10 @@ export default async function DashboardRouteLayout({ children }: DashboardRouteL
       supportEnabled={isSupportEntryPointEnabled()}
       isOnPrem={getConfig().deployment.isOnPrem}
       planUsageEnabled={planLimitsActive()}
-      enterpriseLicensed={enterpriseLicensed}
+      unlicensedModules={unlicensedModules}
       disabledServices={disabledServices}
       docsBaseUrl={getConfig().docs.baseUrl}
+      recentErrorsOwner={recentErrorsOwnerOf(tenantId, userId)}
       user={{
         name: user.name || (email ? email.split('@')[0] : 'Account'),
         email,

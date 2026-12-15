@@ -88,6 +88,14 @@ export function ProviderRecordMixin<TBase extends Constructor<SQLiteProviderBase
       return this.findProviderById(id);
     }
 
+    async swapProviderCredentials(id: string, expectedCredentialsEnc: string | null, credentialsEnc: string): Promise<boolean> {
+      const db = this.getTenantDb();
+      const result = db
+        .prepare(`UPDATE ${TABLES.providers} SET credentialsEnc = @credentialsEnc, updatedAt = @updatedAt WHERE id = @id AND credentialsEnc IS @expected`)
+        .run({ id, credentialsEnc, expected: expectedCredentialsEnc, updatedAt: this.now() });
+      return result.changes === 1;
+    }
+
     async findProviderById(id: string): Promise<IProviderRecord | null> {
       const db = this.getTenantDb();
       const row = db.prepare(`SELECT * FROM ${TABLES.providers} WHERE id = @id`).get({ id }) as SqliteRow | undefined;
@@ -178,6 +186,34 @@ export function ProviderRecordMixin<TBase extends Constructor<SQLiteProviderBase
       ).get({ key }) as { count: number; resetAt: string };
 
       return { count: updated.count, resetAt: new Date(updated.resetAt) };
+    }
+
+    async listRateLimitCounters(
+      prefix: string,
+      options: { limit: number; suffix?: string },
+    ): Promise<Array<{ key: string; count: number; resetAt: Date }>> {
+      const db = this.getTenantDb();
+      const suffix = options.suffix || undefined;
+      // LIKE ignores the case of ASCII letters and keys are case-sensitive, so
+      // the rows are checked again against the exact prefix. The suffix is
+      // compared on its own, not in the pattern: it may overlap the prefix
+      // (`…:perDay:` and `:user:u1` in `…:perDay:user:u1`).
+      const rows = db.prepare(
+        `SELECT key, count, resetAt FROM ${TABLES.rateLimits}
+         WHERE key LIKE @pattern ESCAPE '\\' AND substr(key, 1, @plen) = @prefix AND resetAt >= @nowIso
+         ${suffix ? 'AND length(key) >= @slen AND substr(key, length(key) - @slen + 1) = @suffix' : ''}
+         ORDER BY count DESC LIMIT @limit`,
+      ).all({
+        pattern: `${prefix.replace(/[\\%_]/g, '\\$&')}%`,
+        prefix,
+        plen: prefix.length,
+        nowIso: new Date().toISOString(),
+        limit: Math.max(1, Math.floor(options.limit)),
+        ...(suffix ? { suffix, slen: suffix.length } : {}),
+      }) as Array<{ key: string; count: number; resetAt: string }>;
+      return rows
+        .filter((row) => row.key.startsWith(prefix) && (!suffix || row.key.endsWith(suffix)))
+        .map((row) => ({ key: row.key, count: row.count, resetAt: new Date(row.resetAt) }));
     }
 
     protected mapProviderRow(r: SqliteRow): IProviderRecord {

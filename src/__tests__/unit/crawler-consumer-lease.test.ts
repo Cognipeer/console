@@ -18,7 +18,12 @@ vi.mock('@/lib/core/queue', () => ({
   }),
 }));
 vi.mock('@/lib/services/planLeases', () => ({ runJobUnderLease: h.runJobUnderLease }));
-vi.mock('@/lib/services/crawler/crawlerJobService', () => ({ runCrawlJobLocal: h.runCrawlJobLocal }));
+vi.mock('@/lib/core/lifecycle', () => ({ onShutdownStart: vi.fn(), registerShutdownHandler: vi.fn() }));
+vi.mock('@/lib/services/crawler/crawlerJobService', () => ({
+  runCrawlJobLocal: h.runCrawlJobLocal,
+  startCrawlHandOff: vi.fn(),
+  handOffLocalCrawls: vi.fn(),
+}));
 
 import { startCrawlerQueueConsumer } from '@/lib/services/crawler/crawlerConsumer';
 

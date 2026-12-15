@@ -145,7 +145,7 @@ export const quotaApiPlugin: FastifyPluginAsync = async (app) => {
         domain: body.domain,
         enabled: body.enabled ?? true,
         label: body.label ?? 'Custom policy',
-        limits: body.limits,
+        limits: fields.limits ?? body.limits,
         priority: Number(body.priority ?? 100),
         projectId,
         scope: body.scope,

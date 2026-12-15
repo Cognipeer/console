@@ -52,8 +52,10 @@ async function runtimeOf(
   });
 }
 
+// OpenAI and Azure default to Responses; this file pins their Chat Completions wire (a test may pass its own
+// `upstreamApi`), and Responses has its own tests. The other drivers ignore the key.
 const config = (modelId: string, modelSettings: Record<string, unknown> = {}, category: 'llm' | 'embedding' = 'llm', options?: { maxRetries?: number }) =>
-  ({ modelId, category, modelSettings, options }) as never;
+  ({ modelId, category, modelSettings: { upstreamApi: 'chat', ...modelSettings }, options }) as never;
 
 const USER: NativeChatRequest = { messages: [{ role: 'user', content: 'hi' }] };
 const LOOKUP = { name: 'lookup', description: 'Find a thing', parameters: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] } };

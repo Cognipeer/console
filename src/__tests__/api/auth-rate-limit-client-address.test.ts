@@ -39,16 +39,24 @@ import {
 import { authApiPlugin } from '@/server/api/plugins/auth';
 import { createFastifyApiTestApp, parseJsonBody } from '../helpers/fastify-api';
 
+// `counters`: the address bucket of the route, plus for forgot-password the one per-account counter of its single address.
 const routes = [
-  { name: 'login', url: '/api/auth/login', limit: LOGIN_RATE_LIMIT.maxAttempts, body: {} },
-  { name: 'register', url: '/api/auth/register', limit: REGISTER_RATE_LIMIT.maxAttempts, body: {} },
+  { name: 'login', url: '/api/auth/login', limit: LOGIN_RATE_LIMIT.maxAttempts, body: {}, counters: 1 },
+  { name: 'register', url: '/api/auth/register', limit: REGISTER_RATE_LIMIT.maxAttempts, body: {}, counters: 1 },
   {
     name: 'forgot-password',
     url: '/api/auth/forgot-password',
     limit: PASSWORD_RESET_RATE_LIMIT.maxAttempts,
     body: { email: 'jane@acme.com' },
+    counters: 2,
   },
-  { name: 'reset-password', url: '/api/auth/reset-password', limit: PASSWORD_RESET_RATE_LIMIT.maxAttempts, body: {} },
+  {
+    name: 'reset-password',
+    url: '/api/auth/reset-password',
+    limit: PASSWORD_RESET_RATE_LIMIT.maxAttempts,
+    body: {},
+    counters: 1,
+  },
 ];
 
 describe('auth routes: client address in the rate-limit key', () => {
@@ -91,34 +99,18 @@ describe('auth routes: client address in the rate-limit key', () => {
 
     expect(refused.statusCode).toBe(429);
     expect(Number(refused.headers['retry-after'])).toBeGreaterThan(0);
-    expect(getRateLimitStoreSize()).toBe(1);
+    expect(getRateLimitStoreSize()).toBe(route.counters);
     expect(getRateLimitLongestKeyLength()).toBeLessThan(64);
   });
 
-  it('login: valid addresses keep a bucket each, apart from the shared one', async () => {
+  it('login: rotating the forwarded address does not give a new bucket', async () => {
     const login = (forwardedFor: string) => post('/api/auth/login', {}, forwardedFor);
 
     for (let i = 0; i < LOGIN_RATE_LIMIT.maxAttempts; i++) {
-      expect((await login('203.0.113.9')).statusCode).toBe(400);
+      expect((await login(`203.0.113.${i}`)).statusCode).toBe(400);
     }
-    expect((await login('203.0.113.9')).statusCode).toBe(429);
-
-    expect((await login('203.0.113.10')).statusCode).toBe(400);
-    expect((await login('2001:db8::9')).statusCode).toBe(400);
-    expect((await login('not-an-address')).statusCode).toBe(400);
-    expect(getRateLimitStoreSize()).toBe(4);
-  });
-
-  it('login: the same address with a different port is the same client', async () => {
-    // Each attempt arrives from a new connection, so the port is different every time.
-    for (let i = 0; i < LOGIN_RATE_LIMIT.maxAttempts; i++) {
-      expect((await post('/api/auth/login', {}, `203.0.113.9:${40000 + i}`)).statusCode).toBe(400);
-      expect((await post('/api/auth/login', {}, `[2001:db8::7]:${40000 + i}`)).statusCode).toBe(400);
-    }
-
-    expect((await post('/api/auth/login', {}, '203.0.113.9:50000')).statusCode).toBe(429);
-    expect((await post('/api/auth/login', {}, '[2001:db8::7]:50000')).statusCode).toBe(429);
-    expect(getRateLimitStoreSize()).toBe(2);
+    expect((await login('198.51.100.77')).statusCode).toBe(429);
+    expect(getRateLimitStoreSize()).toBe(1);
   });
 
   it('login: a refused request is answered as before', async () => {

@@ -11,9 +11,6 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
 
 const hoisted = vi.hoisted(() => ({
   getDatabase: vi.fn(),
@@ -44,19 +41,22 @@ vi.mock('@/lib/core/queue', () => ({
   getQueue: vi.fn(async () => ({ publish: hoisted.publish })),
 }));
 
-import { getDatabase } from '@/lib/database';
-import { SQLiteProvider } from '@/lib/database/sqlite.provider';
+import { getDatabase, type IAgentConversation } from '@/lib/database';
+import type { SQLiteProvider } from '@/lib/database/sqlite.provider';
+import { DEVICE_CONTENT_TAG } from '@/lib/services/rag/access/exposure';
+import { openTestDatabase, type TestDatabase } from '@/__tests__/helpers/testDatabase';
 import crypto from 'node:crypto';
 import { encryptObject } from '@/lib/utils/crypto';
 import {
   AGENT_RUN_CALLBACK_QUEUE,
   fireAgentRunCallback,
   deliverAgentRunCallbackJob,
+  redeliverAgentRunCallback,
   signAgentRunCallback,
 } from '@/lib/services/agents/agentRunService';
 
 let db: SQLiteProvider;
-let tmpDir: string;
+let testDb: TestDatabase<SQLiteProvider>;
 let tenantId: string;
 const dbName = 'tenant_callback';
 const PROJECT_ID = 'proj-1';
@@ -64,9 +64,8 @@ const AGENT_KEY = 'support-bot';
 
 beforeEach(async () => {
   vi.clearAllMocks();
-  tmpDir = mkdtempSync(path.join(tmpdir(), 'agent-run-callback-'));
-  db = new SQLiteProvider(tmpDir, 'test_main');
-  await db.connect();
+  testDb = await openTestDatabase<SQLiteProvider>();
+  db = testDb.db;
   (getDatabase as ReturnType<typeof vi.fn>).mockResolvedValue(db);
   const tenant = await db.createTenant({
     companyName: 'Acme',
@@ -82,11 +81,10 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  await db.disconnect();
-  rmSync(tmpDir, { recursive: true, force: true });
+  await testDb.close();
 });
 
-async function makeRun(callbackUrl: string | null, callbackSecret?: string) {
+async function makeRun(callbackUrl: string | null, callbackSecret?: string, extra: { conversationId?: string; result?: Record<string, unknown> } = {}) {
   return db.createAgentRun({
     callbackSecret: callbackSecret ? encryptObject(callbackSecret) : null,
     mode: 'background',
@@ -100,6 +98,7 @@ async function makeRun(callbackUrl: string | null, callbackSecret?: string) {
     callbackUrl,
     callbackStatus: callbackUrl ? 'pending' : null,
     callbackAttempts: 0,
+    ...extra,
   });
 }
 
@@ -314,5 +313,105 @@ describe('callback wire format (signing, stable event id, public ids)', () => {
     expect(init.headers).not.toHaveProperty('x-cognipeer-signature');
     expect(init.headers['x-cognipeer-event-id']).toBe(`evt_${String(run._id)}_succeeded`);
     expect(init.headers['content-type']).toBe('application/json');
+  });
+});
+
+describe('callback of a session that holds content from the person\'s device', () => {
+  async function session(tags: string[]): Promise<string> {
+    const created = await db.createAgentConversation({
+      tenantId, projectId: PROJECT_ID, agentKey: AGENT_KEY, title: 'Files', messages: [], createdBy: 'person-1',
+    } as Omit<IAgentConversation, '_id' | 'createdAt' | 'updatedAt'>);
+    const id = String(created._id);
+    if (tags.length > 0) await db.addAgentConversationRestriction(id, tags);
+    return id;
+  }
+
+  function payload(runId: string, conversationId: string, event: 'succeeded' | 'failed', data: Record<string, unknown>) {
+    return { runId, tenantId, tenantDbName: dbName, projectId: PROJECT_ID, conversationId, callbackUrl: 'https://example.com/webhook', event, data };
+  }
+
+  function sentData(): Record<string, unknown> {
+    const [, init] = hoisted.safeFetch.mock.calls[0] as [string, { body: string }];
+    return (JSON.parse(init.body) as { data: Record<string, unknown> }).data;
+  }
+
+  it('sends the event without the answer', async () => {
+    const run = await makeRun('https://example.com/webhook');
+    const conversationId = await session([DEVICE_CONTENT_TAG]);
+    await deliverAgentRunCallbackJob(payload(String(run._id), conversationId, 'succeeded', { result: { output_text: 'the contract says 4.2 M' } }));
+
+    expect(sentData()).toEqual({ result: null, restricted: true });
+    const after = await db.getAgentRunById(String(run._id), tenantId, PROJECT_ID);
+    expect(after?.callbackStatus).toBe('delivered');
+  });
+
+  it('keeps the reason of a failure but not its words', async () => {
+    const run = await makeRun('https://example.com/webhook');
+    const conversationId = await session([DEVICE_CONTENT_TAG, 'p1:handbook']);
+    await deliverAgentRunCallbackJob(payload(String(run._id), conversationId, 'failed', { errorReason: 'precondition_failed', message: 'quoted text' }));
+
+    expect(sentData()).toEqual({ errorReason: 'precondition_failed', restricted: true });
+  });
+
+  it('sends the answer of a session without such content as it is', async () => {
+    const run = await makeRun('https://example.com/webhook');
+    const conversationId = await session(['p1:handbook']);
+    await deliverAgentRunCallbackJob(payload(String(run._id), conversationId, 'succeeded', { result: { output_text: 'hello' } }));
+
+    expect(sentData()).toEqual({ result: { output_text: 'hello' } });
+  });
+
+  it('holds the answer back when the session cannot be read', async () => {
+    const run = await makeRun('https://example.com/webhook');
+    const conversationId = await session([]);
+    const read = vi.spyOn(db, 'findAgentConversationById').mockRejectedValueOnce(new Error('store down'));
+    await deliverAgentRunCallbackJob(payload(String(run._id), conversationId, 'succeeded', { result: { output_text: 'hello' } }));
+
+    expect(read).toHaveBeenCalledWith(conversationId);
+    expect(sentData()).toEqual({ result: null, restricted: true });
+  });
+
+  // A session that is gone shows nothing about what it held: its run's callback says what happened, not what it said.
+  it('holds the answer back when the session was deleted after the callback was queued', async () => {
+    const conversationId = await session([DEVICE_CONTENT_TAG]);
+    const run = await makeRun('https://example.com/webhook', undefined, { conversationId });
+    await db.deleteAgentConversation(conversationId);
+    await deliverAgentRunCallbackJob(payload(String(run._id), conversationId, 'succeeded', { result: { output_text: 'the contract says 4.2 M' } }));
+
+    expect(sentData()).toEqual({ result: null, restricted: true });
+  });
+
+  it('holds the words of a failure back on a retry made after the session was deleted', async () => {
+    const conversationId = await session([DEVICE_CONTENT_TAG]);
+    const run = await makeRun('https://example.com/webhook', undefined, { conversationId });
+    const job = payload(String(run._id), conversationId, 'failed', { errorReason: 'agent_error', message: 'quoted text' });
+    hoisted.safeFetch.mockResolvedValueOnce(new Response(null, { status: 500 }));
+    await expect(deliverAgentRunCallbackJob(job)).rejects.toThrow();
+    await db.deleteAgentConversation(conversationId);
+    await deliverAgentRunCallbackJob(job);
+
+    expect(hoisted.safeFetch).toHaveBeenCalledTimes(2);
+    for (const [, init] of hoisted.safeFetch.mock.calls as Array<[string, { body: string }]>) {
+      expect((JSON.parse(init.body) as { data: unknown }).data).toEqual({ errorReason: 'agent_error', restricted: true });
+    }
+  });
+
+  it('holds the stored answer back on a redelivery made after the session was deleted', async () => {
+    const conversationId = await session([DEVICE_CONTENT_TAG]);
+    const run = await makeRun('https://example.com/webhook', undefined, { conversationId, result: { output_text: 'the contract says 4.2 M' } });
+    await db.deleteAgentConversation(conversationId);
+    expect(await redeliverAgentRunCallback(run)).toBe(true);
+    const job = hoisted.publish.mock.calls.at(-1)?.[2] as Parameters<typeof deliverAgentRunCallbackJob>[0];
+    expect(job).toMatchObject({ conversationId, data: { result: { output_text: 'the contract says 4.2 M' } } });
+    await deliverAgentRunCallbackJob(job);
+
+    expect(sentData()).toEqual({ result: null, restricted: true });
+  });
+
+  it('holds the answer back when the callback names no session', async () => {
+    const run = await makeRun('https://example.com/webhook');
+    await deliverAgentRunCallbackJob(payload(String(run._id), '', 'succeeded', { result: { output_text: 'hello' } }));
+
+    expect(sentData()).toEqual({ result: null, restricted: true });
   });
 });

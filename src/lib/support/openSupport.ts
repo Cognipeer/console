@@ -1,6 +1,7 @@
 'use client';
 
 import { apiRequest } from '@/lib/api/client';
+import { getRecentApiErrors } from '@/lib/support/recentApiErrors';
 
 type HandoffResponse = { url: string; diagnosticsUnavailable?: boolean };
 
@@ -13,6 +14,7 @@ export type SupportDiagnostic = {
 
 /** Everything the CRM needs to reproduce the problem; it redacts on its side. */
 function buildDiagnostics(diagnostic: SupportDiagnostic) {
+  const recentApiErrors = getRecentApiErrors().slice(0, 10);
   return {
     category: diagnostic.category ?? 'application_error',
     error: diagnostic.error,
@@ -20,6 +22,8 @@ function buildDiagnostics(diagnostic: SupportDiagnostic) {
     page: window.location.pathname,
     environment: process.env.NEXT_PUBLIC_ENV || process.env.NODE_ENV,
     occurredAt: new Date().toISOString(),
+    // The latest failed calls of this tab, so Support can find each one by its request id.
+    ...(recentApiErrors.length > 0 ? { recentApiErrors } : {}),
   };
 }
 

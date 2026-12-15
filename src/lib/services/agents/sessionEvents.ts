@@ -17,6 +17,15 @@
  *   writer.emitLive(type, data)
  *     published at once, never stored (text deltas)
  *
+ * The words of a running turn are streamed as deltas; what a turn has written
+ * for a while, or before it goes on to something else, is also stored in parts
+ * (`agent.message.part`, `agent.reasoning.part`: see `turnTextParts.ts`), so
+ * a client that joins in the middle can be given what was said before. Both name
+ * a place in the turn's text (a delta its `offset`, a part its `end`), which is
+ * how a reader puts the two together without repeating or losing a word. A delta
+ * also names the stored event it came after (`afterSeq`): it is published at
+ * once, and that event only when it is written.
+ *
  * Properties this keeps:
  *
  *  - `seq` is increasing per conversation, and the stored log numbers its events
@@ -44,6 +53,7 @@ import { createLogger } from '@/lib/core/logger';
 import type { DatabaseProvider, IAgentSessionEvent } from '@/lib/database';
 import { AgentSessionEventSeqConflictError } from '@/lib/database/provider/errors';
 import { publishSessionWebhooks } from '@/lib/services/webhooks/sessionWebhookEvents';
+import { notifySessionEventObservers } from './sessionEventObservers';
 
 const logger = createLogger('agents:session-events');
 
@@ -59,13 +69,21 @@ export type SessionEventType =
   | 'action.required'
   | 'action.resolved'
   | 'agent.output_file'
+  | 'agent.canvas'
   | 'agent.message'
+  // Text of a turn still running, for who joins it later: `{ text, end }`.
+  | 'agent.message.part'
+  | 'agent.reasoning.part'
   | 'session.status_idle'
   | 'session.error'
   | 'session.work_done'
   | 'session.usage'
   | 'session.truncated'
-  | 'budget.reached';
+  | 'budget.reached'
+  // A message written while the agent worked: it waits for the agent, was changed, or taken back (never its text).
+  | 'input.queued'
+  | 'input.edited'
+  | 'input.withdrawn';
 
 /** Never persisted — published to live subscribers only. */
 export type SessionLiveEventType = 'agent.message.delta' | 'agent.reasoning.delta';
@@ -109,7 +127,8 @@ export interface SessionEventFrame {
 
 /** `data` above this serializes to a truncated copy with `_truncated: true`. */
 export const SESSION_EVENT_MAX_DATA_BYTES = 16 * 1024;
-const MAX_STRING_CHARS = 2_000;
+/** A string of at most this many characters is never cut, whatever the size of the event. */
+export const SESSION_EVENT_MAX_STRING_CHARS = 2_000;
 const MAX_VALUE_PREVIEW_CHARS = 1_000;
 
 /**
@@ -130,7 +149,7 @@ export function truncateSessionEventData(data: Record<string, unknown>): Record<
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(data)) {
     if (typeof value === 'string') {
-      out[key] = value.length > MAX_STRING_CHARS ? `${value.slice(0, MAX_STRING_CHARS)}…` : value;
+      out[key] = value.length > SESSION_EVENT_MAX_STRING_CHARS ? `${value.slice(0, SESSION_EVENT_MAX_STRING_CHARS)}…` : value;
       continue;
     }
     let serialized: string | undefined;
@@ -291,7 +310,8 @@ export interface SessionEventWriterOptions {
   /**
    * When set, the events that are also webhook events (`session.idled`,
    * `session.work_done`, `action.required`, `budget.reached`) are published to
-   * the tenant's webhook subscriptions once they are stored.
+   * the tenant's webhook subscriptions once they are stored. Registered session
+   * event observers (`sessionEventObservers.ts`) are called with the stored batch too.
    */
   tenantDbName?: string;
   /** Defaults to the process-wide bus. */
@@ -340,6 +360,8 @@ const URGENT_TYPES = new Set<string>([
   'action.required',
   'action.resolved',
   'agent.output_file',
+  // A canvas write: the open canvas panel follows it as it lands.
+  'agent.canvas',
   'agent.message',
   'budget.reached',
 ]);
@@ -380,12 +402,21 @@ export function createSessionEventWriter(options: SessionEventWriterOptions): Se
   let closed = false;
   let chain: Promise<void> = Promise.resolve();
   let nextSeq = 1;
+  /** `nextSeq` is the log's (false until it is read, and after a failed read). */
+  let numbered = false;
+  /** Events handed to a write that has not ended yet. */
+  let writing = 0;
+  /** Parts of the turn's text emitted since the last event of another kind: streamed text does not wait for them. */
+  let partsSince = 0;
 
   // Read once up front; the first flush waits for it. A failed read starts at 1
   // and relies on the conflict retry.
   const seeded = Promise.resolve()
     .then(() => db.getAgentSessionMaxSeq(conversationId))
-    .then((max) => { nextSeq = (Number.isFinite(max) ? max : 0) + 1; })
+    .then((max) => {
+      nextSeq = (Number.isFinite(max) ? max : 0) + 1;
+      numbered = true;
+    })
     .catch((error) => {
       logger.warn('Could not read the session max seq; starting at 1', { conversationId, error: String(error) });
     });
@@ -409,9 +440,11 @@ export function createSessionEventWriter(options: SessionEventWriterOptions): Se
     try {
       await db.appendAgentSessionEvents(rows);
       nextSeq += events.length;
+      writing -= events.length;
       return rows;
     } catch (error) {
       if (!(error instanceof AgentSessionEventSeqConflictError)) {
+        writing -= events.length;
         logger.warn('Session events dropped (write failed)', { conversationId, count: events.length, error: String(error) });
         return null;
       }
@@ -448,6 +481,7 @@ export function createSessionEventWriter(options: SessionEventWriterOptions): Se
       const alsoStored = new Set(retryError instanceof AgentSessionEventSeqConflictError ? retryError.writtenIds : []);
       retried = retried.filter((row) => alsoStored.has(row._id));
     }
+    writing -= events.length;
     const rows = [...stored, ...retried];
     return rows.length > 0 ? rows : null;
   };
@@ -455,7 +489,9 @@ export function createSessionEventWriter(options: SessionEventWriterOptions): Se
   // Live text deltas reach this node's followers per chunk, but cross to other
   // nodes (Redis) coalesced: one PUBLISH per ~100 ms / 512 chars, not per token.
   // The answer's text and the model's reasoning text each coalesce on their own.
-  const deltaBuffers: Record<SessionLiveEventType, { text: string; timer: ReturnType<typeof setTimeout> | null }> = {
+  // `offset` is the place of the first buffered character (the chunks follow one another),
+  // `afterSeq` the event they all came after: an event in between sends the earlier ones off.
+  const deltaBuffers: Record<SessionLiveEventType, { text: string; offset?: number; afterSeq?: number; timer: ReturnType<typeof setTimeout> | null }> = {
     'agent.message.delta': { text: '', timer: null },
     'agent.reasoning.delta': { text: '', timer: null },
   };
@@ -464,11 +500,13 @@ export function createSessionEventWriter(options: SessionEventWriterOptions): Se
     if (delta.timer) clearTimeout(delta.timer);
     delta.timer = null;
     if (!delta.text) return;
-    const text = delta.text;
+    const { text, offset, afterSeq } = delta;
     delta.text = '';
+    delta.offset = undefined;
+    delta.afterSeq = undefined;
     bus.publish(conversationId, {
       type,
-      data: { text },
+      data: { text, ...(offset !== undefined ? { offset } : {}), ...(afterSeq !== undefined ? { afterSeq } : {}) },
       ...(runId ? { runId } : {}),
       createdAt: new Date().toISOString(),
     }, { scope: 'remote' });
@@ -501,6 +539,13 @@ export function createSessionEventWriter(options: SessionEventWriterOptions): Se
       }).catch((error) => {
         logger.warn('Session webhook events not published', { conversationId, error: String(error) });
       });
+      // Registered observers see the same stored batch. Cheap and never throws.
+      await notifySessionEventObservers(rows, {
+        tenantDbName: options.tenantDbName, tenantId, projectId, agentKey, conversationId,
+        ...(runId ? { runId } : {}),
+      }).catch((error) => {
+        logger.warn('Session event observers not notified', { conversationId, error: String(error) });
+      });
     }
   };
 
@@ -515,6 +560,7 @@ export function createSessionEventWriter(options: SessionEventWriterOptions): Se
     if (buffer.length === 0) return chain;
     const batch = buffer;
     buffer = [];
+    writing += batch.length;
     chain = chain.then(() => writeBatch(batch)).catch((error) => {
       logger.warn('Session event flush failed', { conversationId, error: String(error) });
     });
@@ -534,6 +580,7 @@ export function createSessionEventWriter(options: SessionEventWriterOptions): Se
     emit(type, data = {}) {
       if (closed) return;
       buffer.push({ id: newSessionEventId(), type, data: truncateSessionEventData(data), createdAt: new Date() });
+      partsSince = type === 'agent.message.part' || type === 'agent.reasoning.part' ? partsSince + 1 : 0;
       if (buffer.length >= maxBatchSize) {
         void flush();
       } else {
@@ -544,13 +591,23 @@ export function createSessionEventWriter(options: SessionEventWriterOptions): Se
     emitLive(type, data = {}) {
       if (closed) return;
       if ((type === 'agent.message.delta' || type === 'agent.reasoning.delta') && typeof data.text === 'string') {
+        // A chunk that names its place also names the newest event emitted before it (not a part), by the seq that event has
+        // or is about to get: it reaches a follower after its write, so the chunk can overtake it.
+        const afterSeq = typeof data.offset === 'number' && numbered
+          ? nextSeq - 1 + writing + buffer.length - partsSince
+          : undefined;
         bus.publish(conversationId, {
           type,
-          data,
+          data: { ...data, ...(afterSeq !== undefined ? { afterSeq } : {}) },
           ...(runId ? { runId } : {}),
           createdAt: new Date().toISOString(),
         }, { scope: 'local' });
         const delta = deltaBuffers[type];
+        if (delta.text && delta.afterSeq !== afterSeq) flushDelta(type);
+        if (!delta.text) {
+          delta.offset = typeof data.offset === 'number' ? data.offset : undefined;
+          delta.afterSeq = afterSeq;
+        }
         delta.text += data.text;
         if (delta.text.length >= DELTA_RELAY_CHARS) {
           flushDelta(type);
@@ -585,6 +642,8 @@ export function createSessionEventWriter(options: SessionEventWriterOptions): Se
       buffer = [];
       for (const delta of Object.values(deltaBuffers)) {
         delta.text = '';
+        delta.offset = undefined;
+        delta.afterSeq = undefined;
         if (delta.timer) clearTimeout(delta.timer);
         delta.timer = null;
       }

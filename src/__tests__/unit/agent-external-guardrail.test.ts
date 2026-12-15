@@ -12,7 +12,7 @@
  *   1. an input BLOCK must stop the turn BEFORE the remote endpoint is reached
  *      — a block that still sends the prompt upstream has already leaked it;
  *   2. an output REDACTION must reach the PERSISTED conversation, not only the
- *      returned payload. `updateAgentConversation` writes the history the next
+ *      returned payload. The message store holds the history the next
  *      turn reads back and folds into the request to the same endpoint, so a
  *      redaction applied after the write is a redaction that lasts one turn;
  *   3. a LEGACY config (the two deprecated slots, no `guardrails` array) must
@@ -103,6 +103,7 @@ vi.mock('@/lib/core/logger', async (importOriginal) => {
 
 import { getDatabase } from '@/lib/database';
 import { createMockDb } from '../helpers/db.mock';
+import { persistedTurn } from '../helpers/conversationMessages';
 import { executeAgentChatLocal, executePlaygroundChatLocal } from '@/lib/services/agents/agentService';
 
 // ── Fixtures ────────────────────────────────────────────────────────────────
@@ -147,14 +148,13 @@ function connectedAgent(bindings: Partial<IAgentConfig> = {}): IAgent {
   } as IAgent;
 }
 
-function conversation(messages: IAgentConversation['messages'] = []): IAgentConversation {
+function conversation(): IAgentConversation {
   return {
     _id: CONVERSATION_ID,
     tenantId: TENANT_ID,
     projectId: PROJECT_ID,
     agentKey: AGENT_KEY,
     title: 'New conversation',
-    messages,
     createdBy: 'user-1',
   };
 }
@@ -229,13 +229,9 @@ function sentUpstream(): Array<{ role: string; content: string }> {
   return messages;
 }
 
-/** The conversation payload actually written to the database. */
-function persisted(): { messages: IAgentConversation['messages']; title?: string } {
-  const [, patch] = db.updateAgentConversation.mock.calls[0] as [
-    string,
-    { messages: IAgentConversation['messages']; title?: string },
-  ];
-  return patch;
+/** What the turn actually wrote to the database: its messages and the title. */
+function persisted() {
+  return persistedTurn(db);
 }
 
 let db: ReturnType<typeof createMockDb>;
@@ -266,7 +262,7 @@ describe('connected agent chat — input.pre', () => {
     // The whole point of an input hook on THIS surface: a block that still
     // posts the prompt to a third party has already leaked it.
     expect(hoisted.invokeExternalAgent).not.toHaveBeenCalled();
-    expect(db.updateAgentConversation).not.toHaveBeenCalled();
+    expect(db.appendAgentConversationMessages).not.toHaveBeenCalled();
   });
 
   it('sends the REDACTED question upstream and persists that same copy', async () => {
@@ -320,9 +316,9 @@ describe('connected agent chat — output.pre', () => {
       'Output blocked by guardrail: person_name',
     );
 
-    // Ordering proof: the hook is evaluated before `updateAgentConversation`,
+    // Ordering proof: the hook is evaluated before the turn is stored,
     // so a blocked answer never lands in the history at all.
-    expect(db.updateAgentConversation).not.toHaveBeenCalled();
+    expect(db.appendAgentConversationMessages).not.toHaveBeenCalled();
   });
 });
 

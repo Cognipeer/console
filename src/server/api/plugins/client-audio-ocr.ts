@@ -341,8 +341,10 @@ function settleAudioOcrUsage(
   ctx: QuotaContext,
   pricing: Parameters<typeof calculateCost>[0],
   usage: Parameters<typeof calculateCost>[1],
+  /** A credit-paid (managed) model's cost: the USD of its credits, which its token pricing does not know. */
+  creditCost?: { currency: string; totalCost: number },
 ): void {
-  void settleUsageBudget(ctx, calculateCost(pricing, usage));
+  void settleUsageBudget(ctx, creditCost ?? calculateCost(pricing, usage));
 }
 
 export const clientAudioOcrApiPlugin: FastifyPluginAsync = async (app) => {
@@ -366,7 +368,7 @@ export const clientAudioOcrApiPlugin: FastifyPluginAsync = async (app) => {
           input: parsed.input,
         });
 
-        settleAudioOcrUsage(quotaContext, result.model.pricing, result.usage);
+        settleAudioOcrUsage(quotaContext, result.model.pricing, result.usage, result.creditCost);
 
         return reply.code(200).send({ ...result.response, request_id: result.requestId });
       } catch (error) {
@@ -425,7 +427,7 @@ export const clientAudioOcrApiPlugin: FastifyPluginAsync = async (app) => {
           translate: true,
         });
 
-        settleAudioOcrUsage(quotaContext, result.model.pricing, result.usage);
+        settleAudioOcrUsage(quotaContext, result.model.pricing, result.usage, result.creditCost);
 
         return reply.code(200).send({ ...result.response, request_id: result.requestId });
       } catch (error) {
@@ -512,7 +514,7 @@ export const clientAudioOcrApiPlugin: FastifyPluginAsync = async (app) => {
           input,
         });
 
-        settleAudioOcrUsage(quotaContext, result.model.pricing, result.usage);
+        settleAudioOcrUsage(quotaContext, result.model.pricing, result.usage, result.creditCost);
 
         reply.raw.setHeader('Content-Type', result.contentType);
         reply.raw.setHeader('Content-Length', String(result.audio.byteLength));
@@ -566,7 +568,7 @@ export const clientAudioOcrApiPlugin: FastifyPluginAsync = async (app) => {
           input: parsed.input,
         });
 
-        settleAudioOcrUsage(quotaContext, result.model.pricing, result.usage);
+        settleAudioOcrUsage(quotaContext, result.model.pricing, result.usage, result.creditCost);
 
         return reply.code(200).send({ ...result.response, request_id: result.requestId });
       } catch (error) {

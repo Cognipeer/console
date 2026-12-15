@@ -47,17 +47,6 @@ vi.mock('@/lib/services/guardrail/hooks/engine', () => ({
   assertContractVersion: vi.fn(),
 }));
 
-vi.mock('@/lib/services/guardrail/hooks/legacy', () => ({
-  ensureHooks: () => ({
-    hooksVersion: 1,
-    hooks: {
-      contractVersion: 2,
-      policies: [],
-      bindings: {},
-    },
-  }),
-}));
-
 /** The SDK at the boundary; each test scripts what `invoke()` reports. */
 vi.mock('@cognipeer/agent-sdk', () => {
   const hookNames = [
@@ -115,6 +104,7 @@ vi.mock('@cognipeer/agent-sdk', () => {
 
 import { getDatabase } from '@/lib/database';
 import { createMockDb } from '../helpers/db.mock';
+import { appendedMessages } from '../helpers/conversationMessages';
 import { executeAgentChatLocal, executePlaygroundChatLocal } from '@/lib/services/agents/agentService';
 
 const TENANT_DB = 'tenant_acme';
@@ -141,7 +131,6 @@ function conversation(): IAgentConversation {
     projectId: PROJECT_ID,
     agentKey: AGENT_KEY,
     title: 'New conversation',
-    messages: [],
     createdBy: 'user-1',
   };
 }
@@ -179,8 +168,7 @@ function mainModelCall() {
 }
 
 function persistedAssistantTurn() {
-  const update = db.updateAgentConversation.mock.calls[0][1] as unknown as { messages: Array<Record<string, unknown>> };
-  return update.messages[update.messages.length - 1];
+  return appendedMessages(db).at(-1) as unknown as Record<string, unknown>;
 }
 
 const reasoningItem = (response: { output: Array<{ type: string }> }) => response.output.find((item) => item.type === 'reasoning');
@@ -397,7 +385,7 @@ describe('what a sub-agent forwards is not the turn\'s own', () => {
     expect(persistedAssistantTurn()).toMatchObject({ reasoning: 'Parent plans.\n\nParent concludes.' });
 
     chunks.length = 0;
-    db.updateAgentConversation.mockClear();
+    db.appendAgentConversationMessages.mockClear();
     const result = await executePlaygroundChatLocal({ ...base, onReasoningChunk: (text: string) => chunks.push(text) });
     expect(chunks.join('')).toBe('Parent plans.\n\nParent concludes.');
     expect(result.reasoning).toBe('Parent plans.\n\nParent concludes.');
@@ -434,7 +422,7 @@ describe('what a sub-agent forwards is not the turn\'s own', () => {
     // Only the turn's own compaction is on the stored message.
     expect((persistedAssistantTurn().compactions as Array<{ messagesCompressed: number }>).map((c) => c.messagesCompressed)).toEqual([4]);
 
-    db.updateAgentConversation.mockClear();
+    db.appendAgentConversationMessages.mockClear();
     await executePlaygroundChatLocal({ ...base, onCompaction: (c: unknown) => live.push(c) });
     expect((persistedAssistantTurn().compactions as Array<{ messagesCompressed: number }>).map((c) => c.messagesCompressed)).toEqual([4]);
     // The caller is told of both, the child's with its name; the child's pass sits on its own run.

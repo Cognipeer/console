@@ -811,8 +811,10 @@ export async function listPromptComments(
 export async function deletePromptComment(
 	tenantDbName: string,
 	commentId: string,
+	scope: { projectId: string; promptId: string; createdBy?: string },
 ): Promise<boolean> {
+	// Only a comment of this project and prompt; `createdBy` limits it to one author (set unless the caller moderates).
 	return runWithTenantScope(tenantDbName, async (db) => {
-		return db.deletePromptComment(commentId);
+		return db.deletePromptComment(commentId, scope);
 	});
 }

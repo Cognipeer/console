@@ -1,6 +1,7 @@
 import type { ModelProviderView } from '@/lib/services/models/types';
 import type { ModelCategory } from '@/lib/database';
 import type { CatalogModel } from '@/lib/services/models/catalog/types';
+import type { PlatformModelCredits } from '@/lib/shared/platformCredits';
 
 /** A platform provider of the workspace, as `GET /api/models?includePlatform=true` lists it. */
 export type PlatformProviderView = ModelProviderView & {
@@ -28,14 +29,14 @@ export interface PlatformCatalogData {
       supportsToolCalls?: boolean;
       supportsReasoning?: boolean;
     };
-    credits?: { perCall?: number; perMillionTokens?: number };
+    credits?: PlatformModelCredits;
   }>;
 }
 
 /** A catalog row of a provider, or of a platform catalog (which may carry credits and be unavailable). */
 export type PlatformRowModel = CatalogModel & {
   unavailable?: boolean;
-  credits?: { perCall?: number; perMillionTokens?: number };
+  credits?: PlatformModelCredits;
 };
 
 /**

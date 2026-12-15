@@ -351,15 +351,18 @@ async function reindexDocuments(
 
     let failure: ReindexFailure | undefined;
     try {
-      await reingestDocument(tenantDbName, tenantId, projectId, {
-        ragModuleKey: run.ragModuleKey,
-        documentId,
-        // Carried over explicitly: the rebuilt chunks are only searchable by
-        // the same filters as before if the document's metadata goes back in
-        // with them.
-        metadata: document.metadata,
-        updatedBy: run.createdBy,
-      });
+      // A table's records are not chunked: a chunking change leaves them as they are.
+      if (!(run.reason === 'chunk-config' && document.tableSchema)) {
+        await reingestDocument(tenantDbName, tenantId, projectId, {
+          ragModuleKey: run.ragModuleKey,
+          documentId,
+          // Carried over explicitly: the rebuilt chunks are only searchable by
+          // the same filters as before if the document's metadata goes back in
+          // with them.
+          metadata: document.metadata,
+          updatedBy: run.createdBy,
+        });
+      }
       processed += 1;
     } catch (error) {
       // One unreadable document must not cost the other thousand their rebuild.

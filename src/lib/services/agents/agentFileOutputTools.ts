@@ -123,6 +123,8 @@ export interface FileOutputToolDeps {
     actorId: string;
     tokenId?: string;
     limits: ResolvedOutputsConfig;
+    /** The turn's file count when other tools share it (the Media tools); a count of its own otherwise. */
+    turn?: AgentOutputTurn;
 }
 
 export interface FileOutputTools {
@@ -136,7 +138,7 @@ export function buildFileOutputTools(deps: FileOutputToolDeps): FileOutputTools 
     const { createToolFn, zod, guard, scope, conversation, limits } = deps;
     const conversationId = String(conversation._id);
     const maxFileBytes = Math.floor(limits.maxFileSizeMb * 1024 * 1024);
-    const turn: AgentOutputTurn = { saved: 0, maxFiles: limits.maxFilesPerTurn };
+    const turn: AgentOutputTurn = deps.turn ?? { saved: 0, maxFiles: limits.maxFilesPerTurn };
     const touched = new Map<string, IAgentMessageAttachment>();
 
     // Calls of one turn can arrive together: one at a time keeps names unique, the turn's count true

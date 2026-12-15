@@ -114,18 +114,76 @@ export function IamDocsMixin<TBase extends Constructor<SQLiteProviderBase>>(Base
       return { id, data, updatedAt: new Date(updatedAt) };
     }
 
+    async iamDocCreate(
+      collection: IamCollectionName,
+      id: string,
+      data: Record<string, unknown>,
+    ): Promise<IIamDoc | null> {
+      const db = this.iamTable(collection);
+      const updatedAt = this.now();
+      const { changes } = db.prepare(
+        `INSERT INTO ${collection} (id, data, updatedAt) VALUES (@id, @data, @updatedAt) ON CONFLICT(id) DO NOTHING`,
+      ).run({ id, data: this.toJson(data), updatedAt });
+      return changes === 1 ? { id, data, updatedAt: new Date(updatedAt) } : null;
+    }
+
+    /** Whether the stored data matches every expected top-level field. */
+    private iamMatches(data: Record<string, unknown>, expect: Record<string, string | number | boolean>): boolean {
+      return Object.entries(expect).every(([field, value]) => {
+        if (!FIELD_RE.test(field)) throw new Error(`Invalid IAM field "${field}"`);
+        return data[field] === value;
+      });
+    }
+
+    async iamDocUpdateIf(
+      collection: IamCollectionName,
+      id: string,
+      expect: Record<string, string | number | boolean>,
+      data: Record<string, unknown>,
+    ): Promise<IIamDoc | null> {
+      const db = this.iamTableIfExists(collection);
+      if (!db) return null;
+      // One immediate transaction: no other writer (this process or another sharing the file) gets between the read and the write.
+      const run = db.transaction((): IIamDoc | null => {
+        const row = db.prepare(`SELECT data FROM ${collection} WHERE id = ?`).get(id) as SqliteRow | undefined;
+        if (!row || !this.iamMatches(this.parseJson<Record<string, unknown>>(row.data, {}), expect)) return null;
+        const updatedAt = this.now();
+        db.prepare(`UPDATE ${collection} SET data = @data, updatedAt = @updatedAt WHERE id = @id`).run({ id, data: this.toJson(data), updatedAt });
+        return { id, data, updatedAt: new Date(updatedAt) };
+      });
+      return run.immediate();
+    }
+
+    async iamDocDeleteIf(collection: IamCollectionName, id: string, expect: Record<string, string | number | boolean>): Promise<boolean> {
+      const db = this.iamTableIfExists(collection);
+      if (!db) return false;
+      const run = db.transaction((): boolean => {
+        const row = db.prepare(`SELECT data FROM ${collection} WHERE id = ?`).get(id) as SqliteRow | undefined;
+        if (!row || !this.iamMatches(this.parseJson<Record<string, unknown>>(row.data, {}), expect)) return false;
+        return db.prepare(`DELETE FROM ${collection} WHERE id = ?`).run(id).changes > 0;
+      });
+      return run.immediate();
+    }
+
     async iamDocList(
       collection: IamCollectionName,
-      options: { idPrefix?: string; limit?: number } = {},
+      options: { idPrefix?: string; limit?: number; afterId?: string } = {},
     ): Promise<IIamDoc[]> {
       const db = this.iamTableIfExists(collection);
       if (!db) return [];
       const limit = Math.max(1, Math.min(options.limit ?? 1000, 10_000));
-      const rows = options.idPrefix
-        ? (db
-            .prepare(`SELECT * FROM ${collection} WHERE substr(id, 1, @len) = @prefix ORDER BY id ASC LIMIT @limit`)
-            .all({ len: options.idPrefix.length, prefix: options.idPrefix, limit }) as SqliteRow[])
-        : (db.prepare(`SELECT * FROM ${collection} ORDER BY id ASC LIMIT ?`).all(limit) as SqliteRow[]);
+      const clauses: string[] = [];
+      const params: Record<string, unknown> = { limit };
+      if (options.idPrefix) {
+        clauses.push('substr(id, 1, @len) = @prefix');
+        Object.assign(params, { len: options.idPrefix.length, prefix: options.idPrefix });
+      }
+      if (options.afterId !== undefined) {
+        clauses.push('id > @afterId');
+        params.afterId = options.afterId;
+      }
+      const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')} ` : '';
+      const rows = db.prepare(`SELECT * FROM ${collection} ${where}ORDER BY id ASC LIMIT @limit`).all(params) as SqliteRow[];
       return rows.map((row) => this.mapIamRow(row));
     }
 

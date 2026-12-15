@@ -10,24 +10,30 @@
  */
 
 import {
+  Accordion,
   Box,
   Button,
   Code,
   CopyButton,
   Group,
   Paper,
+  Select,
   Stack,
   Text,
   Tooltip,
 } from '@mantine/core';
 import { IconCheck, IconCopy } from '@tabler/icons-react';
+import { useTranslations } from '@/lib/i18n';
+import type { PiiAction } from '@/lib/services/pii/types';
 
 const BASE = 'https://your-cognipeer-host';
 
 interface Props {
   policyKey: string;
   policyName: string;
-  defaultAction: string;
+  defaultAction: PiiAction;
+  /** Part of the page's own save flow (same state, same PATCH). */
+  onDefaultActionChange: (next: PiiAction) => void;
 }
 
 /** A titled, copyable code block. */
@@ -59,7 +65,9 @@ function Snippet({ title, description, code }: { title: string; description?: st
   );
 }
 
-export default function PiiApiUsage({ policyKey, policyName, defaultAction }: Props) {
+export default function PiiApiUsage({ policyKey, policyName, defaultAction, onDefaultActionChange }: Props) {
+  const t = useTranslations('pii');
+  const tAct = useTranslations('pii.actions');
   const tokenizeCurl = `curl -X POST ${BASE}/api/client/v1/pii/tokenize \\
   -H "Authorization: Bearer YOUR_API_TOKEN" \\
   -H "Content-Type: application/json" \\
@@ -196,6 +204,30 @@ console.log(restored.output_text); // originals restored`;
         description={`Apply the "${policyName}" policy and use its default action (${defaultAction}), or override it per call with the "action" field.`}
         code={scanCurl}
       />
+
+      <Accordion variant="contained" radius="md">
+        <Accordion.Item value="advanced">
+          <Accordion.Control>{t('detail.apiAdvanced.title')}</Accordion.Control>
+          <Accordion.Panel>
+            <Select
+              label={t('detail.apiAdvanced.defaultAction')}
+              description={t('detail.apiAdvanced.defaultActionHelp')}
+              value={defaultAction}
+              onChange={(v) => v && onDefaultActionChange(v as PiiAction)}
+              data={[
+                { value: 'detect', label: tAct('detect') },
+                { value: 'redact', label: tAct('redact') },
+                { value: 'mask', label: tAct('mask') },
+                { value: 'tokenize', label: tAct('tokenize') },
+                { value: 'block', label: tAct('block') },
+              ]}
+              allowDeselect={false}
+              maw={360}
+            />
+            <Text size="xs" c="dimmed" mt="xs">{t('detail.apiAdvanced.saveHint')}</Text>
+          </Accordion.Panel>
+        </Accordion.Item>
+      </Accordion>
 
       <Snippet
         title="Detect / redact / mask"

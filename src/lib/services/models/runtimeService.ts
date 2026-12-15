@@ -7,6 +7,7 @@ import type { IProviderRecord } from '@/lib/database';
 import { createLogger } from '@/lib/core/logger';
 import { assertServiceEnabled } from '@/lib/services/availability/serviceAvailability';
 import { runtimePool, hashRuntimeConfig } from '@/lib/core/runtimePool';
+import { deriveProviderSettings } from '@/lib/services/providers/derivedProviderSettings';
 
 const MANAGED_GATEWAY_ONLY = 'This model can only be used through the model gateway.';
 
@@ -61,16 +62,23 @@ export async function buildModelRuntime(
 
   // A managed call is built from the route's connection, not the record: one pooled runtime per connection.
   const runtimeDriver = managedConnection?.driver ?? record.driver;
-  const runtimeSettings = managedConnection?.settings ?? record.settings ?? {};
+  // Settings the publishing module derives for what the record leaves unset (none in the community edition); only
+  // unset keys come back, so they are laid over the stored ones without replacing a stored value. A key reported as a
+  // conflict is not derived: the stored settings decide it.
+  const derivation = managedConnection ? undefined : await deriveProviderSettings(tenantDbName, tenantId, record);
+  const derived = derivation && Object.keys(derivation.settings).length > 0 ? derivation : undefined;
+  const runtimeSettings = managedConnection?.settings
+    ?? (derived ? { ...(record.settings ?? {}), ...derived.settings } : record.settings ?? {});
   const cacheKey = managedConnection
     ? `model:${tenantId}:${record.key}:${managedConnection.id}`
     : `model:${tenantId}:${record.key}`;
   // The settings (a baseUrl, a region, an API version, ...) shape the runtime as much as the credentials do: hashed
-  // with the credentials only, an edited setting would go unseen until the pooled runtime expired.
-  let configHash = configHashes.get(loaded);
+  // with the credentials only, an edited setting would go unseen until the pooled runtime expired. Derived settings
+  // can change while the loaded record stays the same object, so a load that has them is hashed each time.
+  let configHash = derived ? undefined : configHashes.get(loaded);
   if (configHash === undefined) {
     configHash = hashRuntimeConfig({ driver: runtimeDriver, credentials, settings: runtimeSettings });
-    configHashes.set(loaded, configHash);
+    if (!derived) configHashes.set(loaded, configHash);
   }
 
   const runtime = await runtimePool.getOrCreate<ModelProviderRuntime>(

@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { reloadConfig } from '@/lib/core/config';
 import type { DatabaseProvider } from '@/lib/database';
-import { RETENTION_CLASSES, RETENTION_CLASS_IDS, RETENTION_PRESETS } from '@/lib/retention/classes';
+import { RETENTION_CLASSES, RETENTION_CLASS_IDS, RETENTION_PRESETS, keptUntilDeleted } from '@/lib/retention/classes';
 import {
   RetentionPolicyError,
   cancelPending,
@@ -39,15 +39,25 @@ afterEach(() => {
 
 describe('defaults', () => {
   it('every class, preset entry and registered collection has a concrete default', () => {
+    // The one exception: user-facing history (`conversations`) is kept until the user deletes it unless a policy sets
+    // days. A log class may never default to "forever".
+    expect(RETENTION_CLASS_IDS.filter((id) => RETENTION_CLASSES[id].untilDeleted)).toEqual(['conversations']);
     for (const id of RETENTION_CLASS_IDS) {
       const def = RETENTION_CLASSES[id];
+      if (keptUntilDeleted(id, def.defaultDays)) continue;
       expect(def.defaultDays).toBeGreaterThanOrEqual(def.minDays);
       expect(def.defaultDays).toBeLessThanOrEqual(def.maxDays);
     }
     const resolved = resolveClasses(emptyPolicy());
     for (const target of getRetentionTargets()) {
       for (const phase of target.phases) {
-        const days = phase.fixedDays ? phase.fixedDays() : resolved[phase.class].days;
+        if (phase.fixedDays) {
+          // 0: the row's own expiry (a memory store's TTL).
+          expect(phase.fixedDays(), `${target.id}/${phase.class}`).toBeGreaterThanOrEqual(0);
+          continue;
+        }
+        const days = resolved[phase.class].days;
+        if (keptUntilDeleted(phase.class, days)) continue;
         expect(days, `${target.id}/${phase.class}`).toBeGreaterThan(0);
       }
     }

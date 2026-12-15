@@ -7,6 +7,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import type { DatabaseProvider } from '@/lib/database';
 import type { IAnalysisResult } from '@/lib/database/provider/types.domain';
 import { describeForEachProvider } from './db-parity.helper';
+import { createConversationWithMessages } from '../helpers/conversationMessages';
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -177,7 +178,7 @@ describeForEachProvider('Analysis results', (getDb) => {
   });
 
   describe('listAgentConversationsForAnalysis', () => {
-    const make = (agentKey: string, createdBy: string, n = 2) => getDb().createAgentConversation({
+    const make = (agentKey: string, createdBy: string, n = 2) => createConversationWithMessages(getDb(), {
       tenantId, projectId, agentKey, title: `${agentKey}-${createdBy}`, createdBy,
       messages: Array.from({ length: n }, (_, i) => ({
         role: i % 2 === 0 ? 'user' : 'assistant', content: `message ${i}`, timestamp: new Date('2026-03-01T00:00:00Z'),

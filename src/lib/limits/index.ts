@@ -47,5 +47,6 @@ export {
   type MonthlyUsage,
 } from './meters';
 export { checkStorageStock, assertStorageStock, noteStoredBytes, getStoredBytes } from './storage';
-export { checkSeats, assertSeats, assertSeatForReEnable, countSeats, type SeatKind } from './seats';
+export { checkSeats, assertSeats, assertSeatForReEnable, countSeats, noteSeatsAfterChange, type SeatKind } from './seats';
+export { withPortalAdmission } from './admission';
 export { notePeak, getPeaks24h } from './peaks';

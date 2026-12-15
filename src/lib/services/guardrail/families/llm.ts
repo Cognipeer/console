@@ -11,8 +11,7 @@
  *   1. `runIf` GATING — the cost lever. An LLM judge on every request is what
  *      makes guardrails too expensive to leave on; `onFinding` /
  *      `onSideEffect` run it only when a cheap deterministic pass already saw
- *      something. This generalises the enforcement plane's `judge.onlyHighRisk`
- *      (aegis/engine.ts:253-254), which gated on exactly two signals.
+ *      something. It gates on exactly two signals.
  *   2. A REAL TIMEOUT, per policy. Today the only budget in the fleet is a
  *      hardcoded `GUARDRAIL_TIMEOUT_MS = 4_000` inside the AI App Gateway
  *      (aiAppGateway/policy/engine.ts:45), applied by racing the WHOLE
@@ -39,7 +38,7 @@
 
 import type { GuardrailAction } from '@/lib/database/provider/types.domain';
 import { createLogger } from '@/lib/core/logger';
-import { LEGACY_FINDING_TYPE, toLegacyAction } from '../hooks/contract';
+import { LEGACY_FINDING_TYPE, policyNeedsModel, toLegacyAction } from '../hooks/contract';
 import type {
   PolicyFamily,
   CustomPolicyConfig,
@@ -121,9 +120,7 @@ export interface FamilyRunResult {
  * DERIVED from the persisted field rather than restated, so the two cannot
  * drift: `GuardrailPolicyBase.runIf` (provider/types.domain.ts) is the
  * declaration, and this is the same union with `undefined` resolved away.
- * Absent means `'always'`, which is exactly what every lifted legacy policy
- * needs, because `evaluateGuardrail` has always run its LLM policies
- * unconditionally.
+ * Absent means `'always'`: the policy runs its model call unconditionally.
  */
 export type GuardrailPolicyRunIf = NonNullable<GuardrailPolicy['runIf']>;
 
@@ -154,8 +151,7 @@ export interface LlmFamilyRunContext extends FamilyRunContext {
    * The tool's classified side effect, for the `onSideEffect` gate.
    *
    * `undefined` MUST mean "this tool is not classified", not "no side effect":
-   * an unknown tool is itself the risk signal the enforcement plane gated on
-   * (`!shield.rules.sideEffects?.[name]`, aegis/engine.ts:253). A caller that
+   * an unknown tool is itself a risk signal. A caller that
    * substitutes `tool_access.defaultSideEffect` here erases that signal and
    * turns the judge off for exactly the calls it was kept on for.
    */
@@ -165,9 +161,7 @@ export interface LlmFamilyRunContext extends FamilyRunContext {
    * the deterministic pass already spent.
    *
    * Note the deliberate asymmetry with `policy.timeoutMs`, where 0 or absent
-   * means NO timeout (the legacy contract — `liftLegacyBindings` writes
-   * `timeoutMs: 0` so no tenant's slow-but-passing moderation model starts
-   * failing on upgrade). Here, absent means unbounded but `<= 0` means the
+   * means NO timeout (`0` is what a binding with no declared budget stores). Here, absent means unbounded but `<= 0` means the
    * budget is already spent and the policy does not start. Two conventions for
    * the same number would be a trap, so they live on two differently named
    * fields.
@@ -180,9 +174,8 @@ export interface LlmFamilyRunContext extends FamilyRunContext {
 
 /**
  * Side effects that count as "high risk" for the `onSideEffect` gate. Exactly
- * the two the enforcement plane raised a `side_effect_*` finding for
- * (aegis/engine.ts:132) — `read` and `write` did not wake the judge there and
- * do not here, so the gate's cost profile is the one operators already have.
+ * the two that raise a `side_effect_*` finding — `read` and `write` do not wake
+ * the judge.
  */
 const HIGH_RISK_SIDE_EFFECTS: ReadonlySet<SideEffect> = new Set<SideEffect>([
   'destructive',
@@ -500,13 +493,14 @@ export async function runLlmPolicy(
     return { findings: [], mutations: [], gated: [{ policyId, family, reason: gate.reason }] };
   }
 
+  // Undefined is fine for the in-memory detectors (moderation `lexicon`,
+  // prompt-shield `pattern`): `dispatch` never hands them the key.
   const modelKey = llmPolicyModelKey(policy, ctx.modelKey);
-  if (!modelKey) {
-    // Preserved quirk, and the reason `onMissingModel` exists: a legacy custom
-    // guardrail with no model evaluates nothing and passes
-    // (guardrailService.ts:358), so lifted policies carry 'skip' and only
-    // newly-authored ones fail visibly. The skip is still recorded — the whole
-    // point of the flag is that the quirk is named rather than hidden.
+  if (!modelKey && policyNeedsModel(policy)) {
+    // `onMissingModel: 'skip'` is a stored value an operator (or an older
+    // write) may carry: such a custom policy with no model evaluates nothing
+    // and passes. The skip is still recorded, so it is named rather than
+    // hidden. Absent means the policy fails visibly.
     if (family === 'custom' && policy.onMissingModel === 'skip') {
       return degrade('no evaluation model configured; policy declares onMissingModel=skip');
     }
@@ -544,7 +538,7 @@ export async function runLlmPolicy(
   const startedAt = Date.now();
   let raw: GuardrailFinding[];
   try {
-    const outcome = await withBudget(dispatch(subject, policy, action, modelKey, failMode, scope), budgetMs);
+    const outcome = await withBudget(dispatch(subject, policy, action, modelKey ?? '', failMode, scope), budgetMs);
     if (outcome.timedOut) {
       logger.warn(`${LABEL[family]} exceeded its budget`, {
         policyId,
@@ -597,8 +591,7 @@ export async function runLlmPolicy(
  * The engine is expected to hand this family a subject the DETERMINISTIC
  * families' redactions have already been applied to, so PII and credentials
  * the tenant configured a guardrail to strip are not then shipped to a
- * third-party judge model. That was explicit in the enforcement plane it
- * replaces (aegis/engine.ts:255-258) and is invisible from here.
+ * third-party judge model. That is invisible from here.
  */
 async function dispatch(
   subject: HookSubject,

@@ -56,14 +56,55 @@ export function safeReturnTo(
   }
 }
 
+/** A workspace slug: lower-case letters, digits and inner hyphens, at most 128 characters (what /auth/login accepts). */
+const WORKSPACE_SLUG = /^[a-z0-9](?:[a-z0-9-]{0,126}[a-z0-9])?$/;
+
+/**
+ * A workspace slug as a link may carry it (`/login?workspace=`), lower-cased, or '' for anything else. It is only a
+ * hint for which of the person's workspaces a password sign-in is for; it never names an authenticator.
+ */
+export function safeWorkspaceHint(value: string | null | undefined): string {
+  const slug = (typeof value === 'string' ? value : '').trim().toLowerCase();
+  return WORKSPACE_SLUG.test(slug) ? slug : '';
+}
+
 /**
  * `/login?returnTo=<encoded>` for a protected path. A value that fails
- * validation yields the bare `/login`, so a hostile path can never be echoed
- * back into the redirect.
+ * validation is left out (the bare `/login`), so a hostile path can never be
+ * echoed back into the redirect. `workspace` keeps the workspace the sign-in
+ * was for (a single sign-on that failed, a portal's own address), `ssoError`
+ * the code of a single sign-on that failed; a workspace hint that is not a
+ * slug is left out too. `prompt: 'login'` keeps "show the form" (the person
+ * is signed in to another workspace); any other prompt is left out.
  */
-export function buildLoginPath(returnTo: string | null | undefined): string {
+export function buildLoginPath(
+  returnTo: string | null | undefined,
+  options: { workspace?: string | null; ssoError?: string | null; prompt?: 'login' | null } = {},
+): string {
+  const params: string[] = [];
+  if (options.ssoError) params.push(`ssoError=${encodeURIComponent(options.ssoError)}`);
   const safe = safeReturnTo(returnTo, '');
-  return safe ? `/login?returnTo=${encodeURIComponent(safe)}` : '/login';
+  if (safe) params.push(`returnTo=${encodeURIComponent(safe)}`);
+  const workspace = safeWorkspaceHint(options.workspace);
+  if (workspace) params.push(`workspace=${workspace}`);
+  if (options.prompt === 'login') params.push('prompt=login');
+  return params.length > 0 ? `/login?${params.join('&')}` : '/login';
+}
+
+/**
+ * The query the login page sends to `/api/auth/sso/start`: the way back (a
+ * same-origin path, else /dashboard), the workspace hint and `prompt=login`,
+ * so a single sign-on that fails comes back to the same form.
+ */
+export function ssoStartQuery(
+  returnTo: string,
+  options: { workspace?: string | null; prompt?: 'login' | null } = {},
+): string {
+  const params = [`returnTo=${encodeURIComponent(safeReturnTo(returnTo))}`];
+  const workspace = safeWorkspaceHint(options.workspace);
+  if (workspace) params.push(`workspace=${workspace}`);
+  if (options.prompt === 'login') params.push('prompt=login');
+  return params.join('&');
 }
 
 /** True for the end-user portal pages (`/p`, `/p/<key>`), never for `/pricing`. */
@@ -78,6 +119,14 @@ export function isPortalPagePath(pathname: string): boolean {
  */
 export function isChannelLinkPagePath(pathname: string): boolean {
   return pathname.startsWith('/channels/link/');
+}
+
+/**
+ * True for a canvas's neutral link (`/canvas/<id>`): a link an agent gives in an answer, opened cold, so it must
+ * survive the trip through login (the page then sends a portal's canvas on to its portal).
+ */
+export function isCanvasLinkPagePath(pathname: string): boolean {
+  return /^\/canvas\/[^/]+\/?$/.test(pathname);
 }
 
 /**
@@ -102,7 +151,10 @@ export function buildChangePasswordPath(returnTo: string): string {
  */
 export function assignIfPortal(path: string): boolean {
   const pathname = path.split(/[?#]/, 1)[0];
-  if (typeof window === 'undefined' || !(isPortalPagePath(pathname) || pathname.startsWith('/api/'))) return false;
+  // (a canvas's neutral link answers with a redirect, often to the portal's own address: a full page load too)
+  if (typeof window === 'undefined' || !(isPortalPagePath(pathname) || isCanvasLinkPagePath(pathname) || pathname.startsWith('/api/'))) {
+    return false;
+  }
   window.location.assign(path);
   return true;
 }

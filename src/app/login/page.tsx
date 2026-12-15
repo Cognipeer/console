@@ -10,27 +10,34 @@ import {
   Divider,
   Loader,
   PasswordInput,
+  Text,
   TextInput,
 } from '@mantine/core';
 import { useForm } from '@mantine/form';
 import { notifications } from '@mantine/notifications';
 import {
   IconBolt,
+  IconBuilding,
   IconLogin,
   IconShieldLock,
   IconUsers,
 } from '@tabler/icons-react';
 import LoadingState from '@/components/common/LoadingState';
+import LoginSupportLink from '@/components/auth/LoginSupportLink';
 import AuthShell from '@/components/layout/AuthShell';
 import { ssoErrorMessageKey, ssoErrorNeedsAdmin } from '@/lib/auth/ssoLoginErrors';
 import { useTranslations } from '@/lib/i18n';
-import { assignIfPortal, buildChangePasswordPath, buildLoginPath, safeReturnTo } from '@/lib/security/returnTo';
+import {
+  assignIfPortal,
+  buildChangePasswordPath,
+  buildLoginPath,
+  safeReturnTo,
+  safeWorkspaceHint,
+  ssoStartQuery,
+} from '@/lib/security/returnTo';
 
-/** A workspace slug as a link may carry it (`?workspace=`), or '' for anything else. */
-function workspaceHint(value: string | null): string {
-  const slug = (value ?? '').trim().toLowerCase();
-  return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(slug) ? slug : '';
-}
+/** A workspace the typed password opens, as /api/auth/login lists them when the person has to choose. */
+type WorkspaceChoice = { slug: string; name: string };
 
 type SsoDiscovery =
   | { available: false }
@@ -45,6 +52,10 @@ function LoginPageContent() {
   const [sso, setSso] = useState<SsoDiscovery>({ available: false });
   const [ssoStep, setSsoStep] = useState(false);
   const [ssoEmail, setSsoEmail] = useState('');
+  // The workspaces the password opens, when it opens more than one or not the one the sign-in was for.
+  const [workspaceChoices, setWorkspaceChoices] = useState<WorkspaceChoice[] | null>(null);
+  // The browser has a session of a workspace other than the one this sign-in is for.
+  const [signedInElsewhere, setSignedInElsewhere] = useState(false);
   const t = useTranslations('login');
   const tValidation = useTranslations('validation');
   const tNotifications = useTranslations('notifications');
@@ -55,11 +66,12 @@ function LoginPageContent() {
   const returnTo = safeReturnTo(searchParams.get('returnTo'));
   const afterLoginPath = (mustChangePassword?: boolean) =>
     mustChangePassword ? buildChangePasswordPath(returnTo) : returnTo;
-  // The sign-in of a portal's own address names the workspace the portal belongs to: a password
-  // sign-in tries the account there first (only an order, never a choice of authenticator).
+  // The workspace the sign-in is for (a portal's own address, a single sign-on that failed): a
+  // password sign-in opens it when the password is the one there, and never silently opens another
+  // workspace instead (never a choice of authenticator).
   // `prompt=login`: the person is signed in to another workspace, so the form is shown instead
   // of passing straight on with the session they have.
-  const workspace = workspaceHint(searchParams.get('workspace'));
+  const workspace = safeWorkspaceHint(searchParams.get('workspace'));
   const promptLogin = searchParams.get('prompt') === 'login';
 
   const form = useForm({
@@ -85,7 +97,13 @@ function LoginPageContent() {
           cache: 'no-store',
         });
         if (response.ok) {
-          const data = (await response.json()) as { mustChangePassword?: boolean };
+          const data = (await response.json()) as { mustChangePassword?: boolean; tenantSlug?: string };
+          // A session of another workspace never stands in for the one this sign-in is for (a single
+          // sign-on that failed, a portal's own address): the form is shown for that one instead.
+          if (workspace && workspace !== safeWorkspaceHint(data.tenantSlug)) {
+            setSignedInElsewhere(true);
+            return;
+          }
           const dest = data.mustChangePassword ? buildChangePasswordPath(returnTo) : returnTo;
           if (!assignIfPortal(dest)) router.push(dest);
           return;
@@ -97,7 +115,7 @@ function LoginPageContent() {
       }
     };
     void checkAuth();
-  }, [router, returnTo, promptLogin]);
+  }, [router, returnTo, promptLogin, workspace]);
 
   useEffect(() => {
     const discover = async () => {
@@ -126,14 +144,22 @@ function LoginPageContent() {
       color: 'red',
       ...(ssoErrorNeedsAdmin(errorCode) ? { autoClose: false } : {}),
     });
-    // Keep the return trip: the person still has to sign in another way.
-    router.replace(buildLoginPath(searchParams.get('returnTo')));
+    // Keep the return trip, the workspace and "show the form": the person still has to sign in another
+    // way, to that workspace, and a session of another one must not stand in for it.
+    router.replace(buildLoginPath(searchParams.get('returnTo'), {
+      workspace: searchParams.get('workspace'),
+      prompt: searchParams.get('prompt') === 'login' ? 'login' : null,
+    }));
   }, [searchParams, router, t, tNotifications]);
+
+  // The way back, the workspace and `prompt=login` ride through single sign-on so that a failed one
+  // comes back to the same form.
+  const ssoQuery = ssoStartQuery(returnTo, { workspace, prompt: promptLogin ? 'login' : null });
 
   const handleSsoButtonClick = () => {
     if (sso.available && sso.mode === 'direct') {
       const joiner = sso.startUrl.includes('?') ? '&' : '?';
-      window.location.href = `${sso.startUrl}${joiner}returnTo=${encodeURIComponent(returnTo)}`;
+      window.location.href = `${sso.startUrl}${joiner}${ssoQuery}`;
       return;
     }
     setSsoStep(true);
@@ -149,22 +175,28 @@ function LoginPageContent() {
       });
       return;
     }
-    window.location.href = `/api/auth/sso/start?email=${encodeURIComponent(email)}&returnTo=${encodeURIComponent(returnTo)}`;
+    window.location.href = `/api/auth/sso/start?email=${encodeURIComponent(email)}&${ssoQuery}`;
   };
 
-  const handleSubmit = async (values: typeof form.values) => {
+  /** Signs in with the form's email and password, to `chosen` when the person picked a workspace. */
+  const signIn = async (values: typeof form.values, chosen?: string) => {
     setLoading(true);
     try {
+      const target = chosen ?? workspace;
       const response = await fetch('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           email: values.email.trim().toLowerCase(),
           password: values.password,
-          ...(workspace ? { workspace } : {}),
+          ...(target ? { workspace: target } : {}),
         }),
       });
       const data = await response.json();
+      if (response.status === 409 && data.code === 'workspace_choice_required' && Array.isArray(data.workspaces)) {
+        setWorkspaceChoices(data.workspaces as WorkspaceChoice[]);
+        return;
+      }
       if (!response.ok) {
         notifications.show({
           title: tNotifications('loginFailedTitle'),
@@ -203,7 +235,7 @@ function LoginPageContent() {
       highlights={[
         {
           icon: <IconBolt size={13} stroke={1.7} />,
-          label: 'Inference, agents, tracing — one console.',
+          label: 'Inference, agents, tracing — one platform.',
         },
         {
           icon: <IconShieldLock size={13} stroke={1.7} />,
@@ -227,6 +259,7 @@ function LoginPageContent() {
           >
             {t('footer.link')}
           </Link>
+          <LoginSupportLink />
         </>
       }
     >
@@ -263,12 +296,51 @@ function LoginPageContent() {
             {t('sso.emailStep.back')}
           </Button>
         </div>
+      ) : workspaceChoices ? (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div>
+            <Text fw={600} size="md">
+              {t('workspaceChoice.title')}
+            </Text>
+            {workspaceChoices.length > 1 ? (
+              <Text size="sm" c="dimmed">
+                {t('workspaceChoice.description')}
+              </Text>
+            ) : null}
+          </div>
+          {workspace && !workspaceChoices.some((choice) => choice.slug === workspace) ? (
+            <Alert color="yellow" variant="light">
+              {t('workspaceChoice.hintNotOpened', { workspace })}
+            </Alert>
+          ) : null}
+          {workspaceChoices.map((choice) => (
+            <Button
+              key={choice.slug}
+              variant="default"
+              size="md"
+              fullWidth
+              justify="flex-start"
+              disabled={loading}
+              leftSection={<IconBuilding size={16} stroke={1.7} />}
+              onClick={() => void signIn(form.values, choice.slug)}
+            >
+              {choice.name}
+            </Button>
+          ))}
+          <Button variant="subtle" color="gray" size="sm" onClick={() => setWorkspaceChoices(null)}>
+            {t('workspaceChoice.back')}
+          </Button>
+        </div>
       ) : (
-        <form onSubmit={form.onSubmit(handleSubmit)}>
+        <form onSubmit={form.onSubmit((values) => signIn(values))}>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
             {promptLogin ? (
               <Alert color="blue" variant="light">
                 {t('otherWorkspace')}
+              </Alert>
+            ) : signedInElsewhere ? (
+              <Alert color="blue" variant="light">
+                {t('otherWorkspaceHint', { workspace })}
               </Alert>
             ) : null}
             <TextInput
