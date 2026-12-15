@@ -48,7 +48,7 @@ docker run -d \
   cognipeer-console:latest
 ```
 
-The image runs with `NODE_ENV=production`, so it refuses to start unless both secrets are valid. Generate each value once, for example with `openssl rand -hex 32`, and keep them: credentials stored under the old `PROVIDER_ENCRYPTION_SECRET` cannot be read with a new one, and a different `JWT_SECRET` signs everyone out.
+The image runs with `NODE_ENV=production`, so it refuses to start unless both secrets are valid. Generate each value once, for example with `openssl rand -hex 32`, and keep them: credentials stored under the old `PROVIDER_ENCRYPTION_SECRET` cannot be read with a new one, and MCP connector secrets stop verifying, and a different `JWT_SECRET` signs everyone out.
 
 ### Docker Compose
 
@@ -92,6 +92,7 @@ What the image gives your manifests:
 - Node is the container's main process, so `SIGTERM` reaches it and starts a [graceful shutdown](#graceful-shutdown).
 - SQLite databases and local files are written under `/app/data`. Mount a persistent volume there, or use MongoDB (`DB_PROVIDER=mongodb`).
 - Settings are environment variables; see the [Configuration Reference](../guide/configuration.md). `JWT_SECRET` and `PROVIDER_ENCRYPTION_SECRET` are required.
+- `kubectl exec deploy/<console-deployment> -- node scripts/doctor.mjs` prints the installation's diagnostics report, and `--json > file` saves the support bundle; see [Diagnostics](/guide/monitoring#diagnostics).
 
 ### Health Probes
 
@@ -186,11 +187,19 @@ See the [Configuration Reference](../guide/configuration.md) for all available v
 The gateway handles `SIGTERM` and `SIGINT` for graceful shutdown:
 
 1. Stop accepting new requests
-2. Drain pending async tasks
-3. Close cache connections
-4. Clear runtime pool
-5. Disconnect database
-6. Exit
+2. Stop taking queued jobs; other nodes take them
+3. Hand running crawls back to the queue: each stops at its next page, and another node starts it again
+4. Hand running flow runs (Enterprise) to other nodes: each stops before its next step, and another node continues it from there
+5. Drain pending async tasks
+6. Close the queue workers, together; their jobs in progress get up to 3 s, and a job still running after that runs again on another node
+7. Close cache connections
+8. Clear runtime pool
+9. Disconnect database
+10. Exit
+
+A crawl whose process stopped without handing it back (a crash, a kill) is started again by another node once nothing has written it for 90 seconds. A node that starts leaves the crawls other nodes are running alone.
+
+A flow run with secret inputs is not handed over, since its secrets are kept only in the process that started it: it goes on until that process exits. A flow step still running when the node stops is decided on by the node that continues the run, as after a crash: an agent step finds the agent run it started and waits for it; a step that can have side effects, such as an HTTP request or an email, is not repeated and the run fails as interrupted.
 
 Configure the timeout with `SHUTDOWN_TIMEOUT_MS` (default: 15s).
 

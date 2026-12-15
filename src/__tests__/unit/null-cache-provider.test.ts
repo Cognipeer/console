@@ -26,4 +26,14 @@ describe('NullCacheProvider', () => {
     expect(await cache.acquireLock('sweep', 60)).toBeTypeOf('string');
     await cache.destroy();
   });
+
+  it('renews a lock for its holder only', async () => {
+    const cache = new NullCacheProvider();
+    const token = await cache.acquireLock('sweep', 60);
+    expect(await cache.extendLock('sweep', token as string, 60)).toBe(true);
+    expect(await cache.extendLock('sweep', 'someone-else', 60)).toBe(false);
+    await cache.releaseLock('sweep', token as string);
+    expect(await cache.extendLock('sweep', token as string, 60)).toBe(false);
+    await cache.destroy();
+  });
 });

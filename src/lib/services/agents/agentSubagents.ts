@@ -13,6 +13,7 @@ import { type KbCaller, kbCallerFromRuntime } from '@/lib/services/rag/access';
 import { type AgentSpendScope, agentSpendSettler } from './agentSpendLimits';
 import { type SessionImagesOptions, withSessionImages } from './sessionImages';
 import { type ToolMediaContext, withToolMedia } from './toolMedia';
+import { withoutReservedToolNames } from './sessionFilesConfig';
 import type { NormalizedReasoning } from '@/lib/services/models/reasoning';
 import { type ResolvedPromptVariables, shouldRenderInlinePrompt, renderPromptTemplate, buildPromptVariables } from './promptVariables';
 import {
@@ -40,28 +41,38 @@ import { agentReasoningForModel, agentShowsReasoning } from './agentReasoning';
 import { buildGatewayChatModel } from './gatewayChatModel';
 import { resolveModelCapabilities } from '@/lib/services/models/modelCapabilities';
 import { createLogger } from '@/lib/core/logger';
+import type { ToolConversationFiles } from '@/enterprise/tool-actions';
 
 const logger = createLogger('agents');
 
 /**
  * A hidden agent a flow owns runs only for the flow that owns it (`source: 'flow'`) and for the editor's playground
  * (`source: 'playground'`): the client API, A2A, portals, channels and every other surface see it as missing.
- * `source` is stamped by the server, never taken from a caller.
+ * An agent a person made for themselves in a portal runs only in that portal, for that person (`source: 'portal'`,
+ * the run's `userId` and the portal the server stamped into its metadata). `source`, `userId` and the portal are
+ * stamped by the server, never taken from a caller.
  */
 export function assertOwnedAgentReachable(agent: Pick<IAgent, 'key' | 'owner'>, runtimeContext: AgentRuntimeContext | undefined): void {
-    if (!agent.owner) return;
+    const owner = agent.owner;
+    if (!owner) return;
+    if (owner.kind === 'person') {
+        const portalId = runtimeContext?.metadata?.portalId;
+        if (runtimeContext?.source === 'portal' && runtimeContext.userId === owner.userId && portalId === owner.portalId) return;
+        throw new Error(`Agent "${agent.key}" not found`);
+    }
     if (runtimeContext?.source === 'flow' || runtimeContext?.source === 'playground') return;
     throw new Error(`Agent "${agent.key}" not found`);
 }
 
 /** The `flowId` / `flowKey` / `flowName` trace tags of an agent a flow owns (the flow row is read; missing = no tags). */
 export async function ownedAgentFlowTags(tenantDbName: string, agent: Pick<IAgent, 'owner' | 'tenantId' | 'projectId'>): Promise<Record<string, string> | undefined> {
-    if (!agent.owner) return undefined;
+    const owner = agent.owner;
+    if (owner?.kind !== 'flow') return undefined;
     const flow = await getFlowsHost()
-        ?.describeFlow({ tenantDbName, tenantId: agent.tenantId, projectId: agent.projectId }, { id: agent.owner.flowId })
+        ?.describeFlow({ tenantDbName, tenantId: agent.tenantId, projectId: agent.projectId }, { id: owner.flowId })
         .catch(() => null);
     return {
-        flowId: agent.owner.flowId,
+        flowId: owner.flowId,
         ...(flow ? { flowKey: flow.key, flowName: flow.name } : {}),
     };
 }
@@ -88,6 +99,18 @@ type BuildSubagentsInput = {
     projectId: string;
     /** The parent agent: an inline child's bindings may use its own MCP servers (`IAgentResourceOwner`). */
     agentId?: string;
+    /**
+     * Background sub-agents (agentBackgroundSubagents.ts): the `dispatch` of an entry, which starts its delegated tasks
+     * as background runs. An entry without one always runs in the turn.
+     */
+    dispatch?: (entry: IAgentSubagent) => AgentSdkSubagentDef['dispatch'] | undefined;
+    /**
+     * A child's MCP call that needs the person's own OAuth account pauses the run for "Connect your account" (the SDK
+     * hands the child's pending entry up to the parent run). Only on a run with a person and a session to keep the pause in.
+     */
+    mcpOAuthPause?: boolean;
+    /** The parent's conversation files: a child's connector actions store into, and read from, the same conversation. */
+    conversationFiles?: ToolConversationFiles;
     /** The entries that can run (`activeSubagentEntries`): a roster switched off is never built. */
     subagents: IAgentSubagent[];
     createToolFn: typeof import('@cognipeer/agent-sdk').createTool;
@@ -253,10 +276,16 @@ export async function buildAgentSubagents(
                 undefined,
                 // Whose own MCP servers the child's bindings may use: the referenced agent's, or (inline) its parent's.
                 entry.kind === 'ref' ? childAgentId : input.agentId,
+                { mcpOAuthPause: input.mcpOAuthPause === true, ...(input.conversationFiles ? { conversationFiles: input.conversationFiles } : {}) },
             );
             childTools.push(...bound.tools);
             cleanupTasks.push(...bound.cleanupTasks);
         }
+
+        // A child never gets the built-in read tool: a tool with a name only the platform's own tools carry is left out.
+        childTools.splice(0, childTools.length, ...withoutReservedToolNames(childTools, [], (name) => {
+            logger.warn('A sub-agent tool was left out: its name is reserved for the platform\'s own tools', { name, subagent: entry.name });
+        }));
 
         if (input.approvals && childTools.length > 0) {
             const { hitl, mode, run, allowedTools, log } = input.approvals;
@@ -282,6 +311,7 @@ export async function buildAgentSubagents(
         // Taken only now that the entry will be built: a reference that could not run must not
         // make a later, working one of the same name look like the duplicate.
         seen.add(entry.name);
+        const dispatch = input.dispatch?.(entry);
         subagents.push({
             name: entry.name,
             ...(entry.title ? { title: entry.title } : {}),
@@ -297,6 +327,7 @@ export async function buildAgentSubagents(
                 ? { outputSchema: jsonSchemaToZod(entry.outputSchema) }
                 : {}),
             metadata: { kind: entry.kind, ...(entry.agentKey ? { agentKey: entry.agentKey } : {}) },
+            ...(dispatch ? { dispatch } : {}),
         });
     }
 

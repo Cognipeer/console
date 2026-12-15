@@ -16,8 +16,17 @@ import type {
     IToolActionAnnotations,
 } from '@/lib/database/provider/types.domain';
 import type { McpSourceType } from '@/lib/database/provider/types.extended';
-import { classifyTool, clientApprovalConfig, resolveHitlConfig, toolApprovalPolicy, toolApprovalPolicySource } from '@/lib/services/agents/agentHumanInTheLoop';
-import { effectiveActionAnnotations, mcpToolMarkings, type ToolKind } from '@/lib/services/tools/actionAnnotations';
+import {
+    classifyTool,
+    clientApprovalConfig,
+    mcpToolPolicyKey,
+    resolveHitlConfig,
+    toolApprovalPolicy,
+    toolApprovalPolicySource,
+    toolSettingsFor,
+    type ToolSettingsScope,
+} from '@/lib/services/agents/agentHumanInTheLoop';
+import { effectiveActionAnnotations, mcpToolMarkings, toolHintsTrusted, type ToolKind } from '@/lib/services/tools/actionAnnotations';
 import { defaultAnnotationsForSource } from '@/lib/services/mcp/toolAnnotations';
 import {
     decideToolCall,
@@ -32,6 +41,20 @@ export type ToolPolicyChoice = 'default' | AgentToolApprovalPolicy;
 
 export interface HitlToolRow {
     name: string;
+    /**
+     * The key a setting of this tool is saved under: `<serverKey>/<tool>` for a tool of an MCP server (a bare name is
+     * shared by every source that has a tool of that name), the name for any other tool.
+     */
+    policyKey: string;
+    /** Which saved settings reach the tool (what the runtime reads it by): the preview of an exception uses it too. */
+    scope: ToolSettingsScope;
+    /**
+     * The name is shared by tools of more than one source and this tool has no key of its own to save a setting under
+     * (it is not a tool of an MCP server): a "never ask" cannot be set for it, the default decides.
+     */
+    settingsLocked?: boolean;
+    /** A leftover entry saved under a name that tools of this agent share: the runtime no longer reads it (`ignoredBare`). */
+    sharedName?: boolean;
     origin: ToolOrigin | 'client' | 'unknown';
     sourceKey?: string;
     /** What the tool does, as far as approval is concerned: reads, writes, destructive or no hints (a bound tool whose source says nothing). */
@@ -87,23 +110,45 @@ export function hitlToolRows(
     const exceptionsOf = (name: string) => (Array.isArray(storedExceptions[name]) ? storedExceptions[name] : []);
     const rows: HitlToolRow[] = [];
     const seen = new Set<string>();
+    // The stored keys a row reads: what is left over is shown as a stale entry.
+    const consumed = new Set<string>();
 
-    for (const tool of collectConfiguredTools(toolConfig)) {
-        if (seen.has(tool.name)) continue;
-        seen.add(tool.name);
-        const entry = stored[tool.name];
-        const { kind, bound } = rowKind(tool.origin, tool.name, toolKinds);
+    const configured = collectConfiguredTools(toolConfig);
+    // Which sources have a tool of each name, as the run counts them (`toolGates`): a tool Console builds itself is one.
+    const sourcesOfName = new Map<string, Set<string>>();
+    for (const tool of configured) {
+        const source = tool.origin === 'mcp' ? `mcp:${tool.sourceKey ?? ''}` : tool.origin === 'tool' ? `tool:${tool.sourceKey ?? ''}` : '';
+        const known = sourcesOfName.get(tool.name) ?? new Set<string>();
+        known.add(source);
+        sourcesOfName.set(tool.name, known);
+    }
+
+    for (const tool of configured) {
+        const mcpKey = tool.origin === 'mcp' && tool.sourceKey ? tool.sourceKey : undefined;
+        const policyKey = mcpKey ? mcpToolPolicyKey(mcpKey, tool.name) : tool.name;
+        if (seen.has(policyKey)) continue;
+        seen.add(policyKey);
+        const bound = tool.origin === 'tool' || tool.origin === 'mcp';
+        const ambiguous = bound && (sourcesOfName.get(tool.name)?.size ?? 0) > 1;
+        const scope: ToolSettingsScope = bound ? { ...(mcpKey ? { serverKey: mcpKey } : {}), ambiguous } : {};
+        const { kind, bound: boundKind } = rowKind(tool.origin, tool.name, toolKinds);
+        const settings = toolSettingsFor(resolved, tool.name, scope);
+        consumed.add(policyKey);
+        if (!settings.ignoredBare) consumed.add(tool.name);
         rows.push({
             name: tool.name,
+            policyKey,
+            scope,
+            ...(ambiguous && !mcpKey ? { settingsLocked: true } : {}),
             origin: tool.origin,
             sourceKey: tool.sourceKey,
             kind,
             readOnly: kind === 'reads',
-            ...(bound ? { boundKind: bound } : {}),
-            choice: entry === 'always' || entry === 'never' ? entry : 'default',
-            effective: toolApprovalPolicy(resolved, tool.name, bound),
+            ...(boundKind ? { boundKind } : {}),
+            choice: settings.explicit ?? 'default',
+            effective: toolApprovalPolicy(resolved, tool.name, boundKind, scope),
             askChoice: askChoiceOf(resolved.defaultPolicy),
-            exceptions: exceptionsOf(tool.name),
+            exceptions: settings.exceptions,
         });
     }
 
@@ -112,9 +157,12 @@ export function hitlToolRows(
         const name = tool.name.trim();
         if (!name || seen.has(name)) continue;
         seen.add(name);
+        consumed.add(name);
         const entry = stored[name];
         rows.push({
             name,
+            policyKey: name,
+            scope: {},
             origin: 'client',
             kind: 'writes',
             readOnly: false,
@@ -126,20 +174,25 @@ export function hitlToolRows(
         });
     }
 
-    // Settings left for tools the agent no longer has: kept visible so they can be removed.
+    // Settings no tool of this agent reads: kept visible so they can be removed. One saved under a name that several
+    // sources share (and so is not applied to any of them) says so.
     for (const name of new Set([...Object.keys(stored), ...Object.keys(storedExceptions)])) {
-        if (seen.has(name)) continue;
+        if (consumed.has(name)) continue;
         const entry = stored[name];
+        const shared = (sourcesOfName.get(name)?.size ?? 0) > 0;
         rows.push({
             name,
+            policyKey: name,
+            scope: shared ? { ambiguous: true } : {},
             origin: 'unknown',
             kind: classifyTool(name),
             readOnly: classifyTool(name) === 'reads',
             choice: entry === 'always' || entry === 'never' ? entry : 'default',
-            effective: toolApprovalPolicy(resolved, name),
+            effective: toolApprovalPolicy(resolved, name, undefined, shared ? { ambiguous: true } : undefined),
             askChoice: askChoiceOf(resolved.defaultPolicy),
             exceptions: exceptionsOf(name),
             stale: true,
+            ...(shared ? { sharedName: true } : {}),
         });
     }
     return rows;
@@ -185,11 +238,12 @@ export function previewToolCall(
     exceptions: readonly AgentToolApprovalException[],
     args: unknown,
     kind?: ToolKind,
+    scope?: ToolSettingsScope,
 ): { decision: HitlCallDecision; index: number | null } {
     const resolved = resolveHitlConfig(hitl);
     const usable = normalizeToolExceptions({ [tool]: exceptions.map(cleanException) })[tool] ?? [];
     const decision = decideToolCall(
-        { policy: toolApprovalPolicy(resolved, tool, kind), source: toolApprovalPolicySource(resolved, tool, kind) },
+        { policy: toolApprovalPolicy(resolved, tool, kind, scope), source: toolApprovalPolicySource(resolved, tool, kind, scope) },
         usable,
         args,
     );
@@ -239,6 +293,36 @@ export function setToolChoice(
     };
 }
 
+/**
+ * Sets what one row of the table is set to. A tool of an MCP server is saved under its qualified key; the setting it
+ * was reading under the bare name (an older one) is moved, not left to disagree, unless another tool of that name
+ * still reads it.
+ */
+export function setRowChoice(
+    hitl: IAgentHumanInTheLoopConfig | undefined,
+    row: Pick<HitlToolRow, 'name' | 'policyKey' | 'scope'>,
+    choice: ToolPolicyChoice,
+): IAgentHumanInTheLoopConfig {
+    const next = setToolChoice(hitl, row.policyKey, choice);
+    if (row.policyKey !== row.name && row.scope.ambiguous !== true && next.toolApproval?.tools?.[row.name] !== undefined) {
+        return setToolChoice(next, row.name, 'default');
+    }
+    return next;
+}
+
+/** Replaces one row's exceptions, saved the way {@link setRowChoice} saves its setting. */
+export function setRowExceptions(
+    hitl: IAgentHumanInTheLoopConfig | undefined,
+    row: Pick<HitlToolRow, 'name' | 'policyKey' | 'scope'>,
+    exceptions: AgentToolApprovalException[],
+): IAgentHumanInTheLoopConfig {
+    const next = setToolExceptions(hitl, row.policyKey, exceptions);
+    if (row.policyKey !== row.name && row.scope.ambiguous !== true && next.toolApproval?.exceptions?.[row.name] !== undefined) {
+        return setToolExceptions(next, row.name, []);
+    }
+    return next;
+}
+
 /** Merges a change into the stored object; a key set to `undefined` is dropped so the runtime default applies again. */
 export function patchHitl(
     hitl: IAgentHumanInTheLoopConfig | undefined,
@@ -254,11 +338,18 @@ export function patchHitl(
 /** The part of a tool record (`/api/tools`) or MCP server (`/api/mcp`) the kinds are read from. */
 export interface KindSourceRecord {
     key: string;
+    /** Tools service record: its type and metadata (`trustServerHints`) say whether an MCP tool's own hints are trusted. */
+    type?: string;
+    metadata?: Record<string, unknown>;
     actions?: ReadonlyArray<Pick<IToolAction, 'key' | 'name' | 'executionType' | 'httpMethod' | 'annotations'>>;
     tools?: ReadonlyArray<{ name: string; annotations?: IToolActionAnnotations; httpMethod?: string }>;
     /** MCP server: the operator's annotation overrides by tool name, and the server's source type. */
     toolAnnotations?: Record<string, unknown>;
     sourceType?: string;
+    /** MCP server: effective trust in its own hints (`serverHintsTrusted`, served by `/api/mcp`); absent reads as not trusted. */
+    hintsTrusted?: boolean;
+    /** MCP server: the tools switched off on it (an "All tools" binding leaves them out). */
+    disabledTools?: readonly string[];
 }
 
 /**
@@ -283,6 +374,7 @@ export function boundToolKinds(
                         def,
                         Object.hasOwn(overrides, name) ? overrides[name] : undefined,
                         defaultAnnotationsForSource(server.sourceType as McpSourceType | undefined),
+                        { trustServerHints: server.hintsTrusted ?? false },
                     ));
                 }
             }
@@ -290,7 +382,7 @@ export function boundToolKinds(
             const record = tools?.find((candidate) => candidate.key === binding.sourceKey);
             for (const name of binding.toolNames ?? []) {
                 const action = record?.actions?.find((candidate) => candidate.key === name || candidate.name === name);
-                if (action) kinds[name] = classifyTool(action.name, effectiveActionAnnotations(action));
+                if (action) kinds[name] = classifyTool(action.name, effectiveActionAnnotations(action, { trustServerHints: record ? toolHintsTrusted(record) : false }));
             }
         }
     }

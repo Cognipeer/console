@@ -24,9 +24,11 @@ import { join } from 'node:path';
 const STAMP = `${Date.now().toString(36)}${Math.floor(Math.random() * 1e6).toString(36)}`;
 const dataDir = mkdtempSync(join(tmpdir(), 'cognipeer-smoke-'));
 
-process.env.DB_PROVIDER = 'sqlite';
+// SMOKE_DB_PROVIDER=postgres runs against the database of DATABASE_URL / DATABASE_MIGRATION_URL / PG_APP_ROLE instead
+// (a database of its own: the run registers tenants there). SQLite otherwise.
+process.env.DB_PROVIDER = process.env.SMOKE_DB_PROVIDER === 'postgres' ? 'postgres' : 'sqlite';
 process.env.SQLITE_DATA_DIR = dataDir;
-process.env.MAIN_DB_NAME = 'smoke_main';
+process.env.MAIN_DB_NAME = process.env.SMOKE_MAIN_DB_NAME || 'smoke_main';
 process.env.CACHE_PROVIDER = 'memory';
 process.env.RATE_LIMIT_PROVIDER = 'memory';
 process.env.JWT_SECRET =

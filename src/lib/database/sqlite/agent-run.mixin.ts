@@ -8,10 +8,60 @@
  * irreversible tool side effects that crawl jobs do not.
  */
 
-import type { AgentRunClass, IAgentRun } from '../provider.interface';
+import type { AgentRunCheckpointWrite, AgentRunClass, AgentRunExecutionGuard, IAgentRun, IAgentRunCheckpoint } from '../provider.interface';
 import { AgentRunConflictError, AgentRunIdempotencyKeyTakenError } from '../provider/errors';
+import {
+  assertAgentRunMetadataKeys,
+  planAgentRunMetadataChange,
+  type AgentRunMetadataChangeOptions,
+  type AgentRunMetadataCondition,
+} from '../provider/agentRunMetadataChange';
+import {
+  AGENT_REMINDER_SERIES_SLOT_TAKEN,
+  clampAgentReminderSeriesLimit,
+  type AgentReminderSeriesFilter,
+  type AgentReminderSeriesInsert,
+  type AgentReminderSeriesPatch,
+  type AgentReminderSeriesSlotTaken,
+  type IAgentReminderSeries,
+} from '../provider/agentReminderSeriesRow';
 import type { Constructor, SqliteRow } from './types';
 import { SQLiteProviderBase, TABLES } from './base';
+
+/** Repeating reminders (provider/agentReminderSeriesRow.ts): a tenant table created on first use. */
+export const AGENT_REMINDER_SERIES = 'agent_reminder_series';
+
+const seriesTableReady = new WeakSet<object>();
+
+function ensureSeriesTable(db: { exec: (sql: string) => unknown }): void {
+  if (seriesTableReady.has(db)) return;
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS ${AGENT_REMINDER_SERIES} (
+      id TEXT PRIMARY KEY,
+      tenantId TEXT NOT NULL,
+      projectId TEXT NOT NULL,
+      userId TEXT NOT NULL,
+      agentKey TEXT NOT NULL,
+      conversationId TEXT NOT NULL,
+      state TEXT NOT NULL,
+      version INTEGER NOT NULL,
+      capSlot INTEGER,
+      pendingAt TEXT,
+      expiresAt TEXT,
+      data TEXT NOT NULL,
+      createdAt TEXT NOT NULL,
+      updatedAt TEXT NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_${AGENT_REMINDER_SERIES}_cap
+      ON ${AGENT_REMINDER_SERIES}(tenantId, projectId, userId, agentKey, capSlot) WHERE capSlot IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_${AGENT_REMINDER_SERIES}_user ON ${AGENT_REMINDER_SERIES}(tenantId, projectId, userId, updatedAt);
+    CREATE INDEX IF NOT EXISTS idx_${AGENT_REMINDER_SERIES}_pending ON ${AGENT_REMINDER_SERIES}(tenantId, pendingAt) WHERE pendingAt IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_${AGENT_REMINDER_SERIES}_expires ON ${AGENT_REMINDER_SERIES}(tenantId, expiresAt) WHERE expiresAt IS NOT NULL;
+  `);
+  seriesTableReady.add(db);
+}
+
+const isoOrNull = (value: Date | null | undefined): string | null => (value ? new Date(value).toISOString() : null);
 
 /** better-sqlite3's error code for any unique-constraint violation. */
 const SQLITE_UNIQUE_CONSTRAINT_CODE = 'SQLITE_CONSTRAINT_UNIQUE';
@@ -140,25 +190,31 @@ export function AgentRunMixin<TBase extends Constructor<SQLiteProviderBase>>(Bas
       tenantId: string,
       workerId: string,
       startedAt: Date,
+      options?: { durable?: boolean },
     ): Promise<IAgentRun | null> {
       return this.updateAgentRunIf(id, `
         UPDATE ${TABLES.agentRuns}
         SET status = 'running', workerId = @workerId, startedAt = @startedAt,
-            heartbeatAt = @startedAt, updatedAt = @updatedAt
+            heartbeatAt = @startedAt, durable = @durable, updatedAt = @updatedAt
         WHERE id = @id AND tenantId = @tenantId AND status = 'queued'
-      `, { id, tenantId, workerId, startedAt: startedAt.toISOString(), updatedAt: this.now() });
+      `, { id, tenantId, workerId, startedAt: startedAt.toISOString(), durable: options?.durable ? 1 : 0, updatedAt: this.now() });
     }
 
     async updateAgentRunHeartbeat(
       id: string,
       workerId: string,
       heartbeatAt: Date,
+      guard?: AgentRunExecutionGuard,
     ): Promise<IAgentRun | null> {
+      const generation = guard?.generation;
       return this.updateAgentRunIf(id, `
         UPDATE ${TABLES.agentRuns}
         SET heartbeatAt = @heartbeatAt, updatedAt = @updatedAt
-        WHERE id = @id AND workerId = @workerId AND status = 'running'
-      `, { id, workerId, heartbeatAt: heartbeatAt.toISOString(), updatedAt: this.now() });
+        WHERE id = @id AND workerId = @workerId AND status = 'running'${generation === undefined ? '' : ' AND COALESCE(queueGeneration, 1) = @generation'}
+      `, {
+        id, workerId, heartbeatAt: heartbeatAt.toISOString(), updatedAt: this.now(),
+        ...(generation === undefined ? {} : { generation }),
+      });
     }
 
     async requestAgentRunCancel(
@@ -189,14 +245,124 @@ export function AgentRunMixin<TBase extends Constructor<SQLiteProviderBase>>(Bas
       id: string,
       tenantId: string,
       data: Partial<Omit<IAgentRun, '_id' | 'tenantId' | 'createdAt'>>,
+      guard?: AgentRunExecutionGuard,
     ): Promise<IAgentRun | null> {
       const { sets, params } = this.buildAgentRunSetClause(data, id, this.now());
       params.tenantId = tenantId;
-      return this.updateAgentRunIf(
-        id,
-        `UPDATE ${TABLES.agentRuns} SET ${sets.join(', ')} WHERE id = @id AND tenantId = @tenantId AND status IN ('running', 'requires_action')`,
-        params,
-      );
+      let where = "id = @id AND tenantId = @tenantId AND status IN ('running', 'requires_action')";
+      if (guard?.generation !== undefined) {
+        where += ' AND COALESCE(queueGeneration, 1) = @guardGeneration';
+        params.guardGeneration = guard.generation;
+      }
+      return this.updateAgentRunIf(id, `UPDATE ${TABLES.agentRuns} SET ${sets.join(', ')} WHERE ${where}`, params);
+    }
+
+    async requeueAgentRunForRecovery(
+      id: string,
+      tenantId: string,
+      guard: { fromWorkerId?: string; staleBefore?: Date },
+      recovery: { reason: 'handoff' | 'orphaned'; deadlineAt: Date },
+    ): Promise<IAgentRun | null> {
+      const now = this.now();
+      const conditions = ["id = @id", "tenantId = @tenantId", "status = 'running'"];
+      // Only an orphan counts toward the limit: a run that keeps killing its node.
+      const params: Record<string, unknown> = {
+        id, tenantId, now, reason: recovery.reason, orphaned: recovery.reason === 'orphaned' ? 1 : 0,
+        deadlineAt: recovery.deadlineAt.toISOString(),
+      };
+      if (guard.fromWorkerId !== undefined) {
+        conditions.push('workerId = @fromWorkerId');
+        params.fromWorkerId = guard.fromWorkerId;
+      }
+      if (guard.staleBefore) {
+        conditions.push('heartbeatAt < @staleBefore');
+        params.staleBefore = guard.staleBefore.toISOString();
+      }
+      // The row stays active (queued), so it keeps the conversation's slot.
+      return this.updateAgentRunIf(id, `
+        UPDATE ${TABLES.agentRuns}
+        SET status = 'queued', workerId = NULL, notBefore = @now, updatedAt = @now,
+            queueGeneration = COALESCE(queueGeneration, 1) + 1,
+            recoveryCount = COALESCE(recoveryCount, 0) + @orphaned,
+            lastRecoveredAt = @now, lastRecoveryReason = @reason, recoveryDeadlineAt = @deadlineAt
+        WHERE ${conditions.join(' AND ')}
+      `, params);
+    }
+
+    async writeAgentRunCheckpoint(write: AgentRunCheckpointWrite): Promise<boolean> {
+      const db = this.getTenantDb();
+      const now = this.now();
+      const row = db.prepare(`SELECT generation, messageChunks, toolHistoryChunks FROM ${TABLES.agentRunCheckpoints} WHERE id = ? AND tenantId = ?`)
+        .get(write.runId, write.tenantId) as { generation: number; messageChunks: string; toolHistoryChunks: string } | undefined;
+      if (write.mode === 'append') {
+        if (!row || Number(row.generation) !== write.generation) return false;
+        const messages = [...this.parseJson(row.messageChunks, [] as string[]), ...write.messageChunks];
+        const tools = [...this.parseJson(row.toolHistoryChunks, [] as string[]), ...write.toolHistoryChunks];
+        db.prepare(`
+          UPDATE ${TABLES.agentRunCheckpoints}
+          SET head = COALESCE(@head, head), messageChunks = @messageChunks, toolHistoryChunks = @toolHistoryChunks,
+              messageCount = @messageCount, toolHistoryCount = @toolHistoryCount, sizeBytes = @sizeBytes,
+              schema = @schema, sealed = @sealed, updatedAt = @now, expiresAt = @expiresAt
+          WHERE id = @id AND tenantId = @tenantId AND generation = @generation
+        `).run({
+          id: write.runId, tenantId: write.tenantId, generation: write.generation, head: write.head ?? null,
+          messageChunks: JSON.stringify(messages), toolHistoryChunks: JSON.stringify(tools),
+          messageCount: write.messageCount, toolHistoryCount: write.toolHistoryCount, sizeBytes: write.sizeBytes,
+          schema: write.schema, sealed: write.sealed ?? null, now, expiresAt: write.expiresAt.toISOString(),
+        });
+        return true;
+      }
+      // A newer execution's checkpoint is not overwritten.
+      if (row && Number(row.generation) > write.generation) return false;
+      db.prepare(`
+        INSERT INTO ${TABLES.agentRunCheckpoints}
+        (id, tenantId, conversationId, generation, schema, head, messageChunks, toolHistoryChunks,
+         messageCount, toolHistoryCount, sizeBytes, sealed, createdAt, updatedAt, expiresAt)
+        VALUES (@id, @tenantId, @conversationId, @generation, @schema, @head, @messageChunks, @toolHistoryChunks,
+         @messageCount, @toolHistoryCount, @sizeBytes, @sealed, @now, @now, @expiresAt)
+        ON CONFLICT(id) DO UPDATE SET
+          conversationId = excluded.conversationId, generation = excluded.generation, schema = excluded.schema,
+          head = excluded.head, messageChunks = excluded.messageChunks, toolHistoryChunks = excluded.toolHistoryChunks,
+          messageCount = excluded.messageCount, toolHistoryCount = excluded.toolHistoryCount,
+          sizeBytes = excluded.sizeBytes, sealed = excluded.sealed, updatedAt = excluded.updatedAt,
+          expiresAt = excluded.expiresAt
+      `).run({
+        id: write.runId, tenantId: write.tenantId, conversationId: write.conversationId, generation: write.generation,
+        schema: write.schema, head: write.head ?? '',
+        messageChunks: JSON.stringify(write.messageChunks), toolHistoryChunks: JSON.stringify(write.toolHistoryChunks),
+        messageCount: write.messageCount, toolHistoryCount: write.toolHistoryCount, sizeBytes: write.sizeBytes,
+        sealed: write.sealed ?? null, now, expiresAt: write.expiresAt.toISOString(),
+      });
+      return true;
+    }
+
+    async findAgentRunCheckpoint(runId: string, tenantId: string): Promise<IAgentRunCheckpoint | null> {
+      const row = this.getTenantDb()
+        .prepare(`SELECT * FROM ${TABLES.agentRunCheckpoints} WHERE id = ? AND tenantId = ?`)
+        .get(runId, tenantId) as Record<string, unknown> | undefined;
+      if (!row) return null;
+      return {
+        _id: String(row.id),
+        runId: String(row.id),
+        tenantId: String(row.tenantId),
+        conversationId: String(row.conversationId),
+        generation: Number(row.generation),
+        schema: Number(row.schema),
+        head: String(row.head),
+        messageChunks: this.parseJson(row.messageChunks, [] as string[]),
+        toolHistoryChunks: this.parseJson(row.toolHistoryChunks, [] as string[]),
+        messageCount: Number(row.messageCount),
+        toolHistoryCount: Number(row.toolHistoryCount),
+        sizeBytes: Number(row.sizeBytes),
+        sealed: (row.sealed as IAgentRunCheckpoint['sealed']) ?? null,
+        createdAt: this.toDate(row.createdAt),
+        updatedAt: this.toDate(row.updatedAt),
+        expiresAt: this.toDate(row.expiresAt) ?? new Date(),
+      };
+    }
+
+    async deleteAgentRunCheckpoint(runId: string, tenantId: string): Promise<void> {
+      this.getTenantDb().prepare(`DELETE FROM ${TABLES.agentRunCheckpoints} WHERE id = ? AND tenantId = ?`).run(runId, tenantId);
     }
 
     async requeueAgentRunForResume(
@@ -212,7 +378,8 @@ export function AgentRunMixin<TBase extends Constructor<SQLiteProviderBase>>(Bas
               errorReason = NULL, errorMessage = NULL, workerId = NULL, cancelRequestedAt = NULL,
               completedAt = NULL, updatedAt = @updatedAt,
               queueGeneration = COALESCE(queueGeneration, 1) + 1, notBefore = @updatedAt,
-              resumeTrigger = @resumeTrigger, resumeUserId = @resumeUserId, resumeApiTokenId = @resumeApiTokenId
+              resumeTrigger = @resumeTrigger, resumeUserId = @resumeUserId, resumeApiTokenId = @resumeApiTokenId,
+              lastRecoveredAt = NULL, lastRecoveryReason = NULL, recoveryDeadlineAt = NULL
           WHERE id = @id AND tenantId = @tenantId AND status = 'requires_action'
         `, {
           id,
@@ -487,6 +654,174 @@ export function AgentRunMixin<TBase extends Constructor<SQLiteProviderBase>>(Bas
       return rows.map((r) => this.mapAgentRun(r));
     }
 
+    async updateAgentRunMetadataIf(
+      runId: string,
+      tenantId: string,
+      projectId: string,
+      when: AgentRunMetadataCondition,
+      set: Record<string, string | null>,
+      options: AgentRunMetadataChangeOptions = {},
+    ): Promise<IAgentRun | null> {
+      assertAgentRunMetadataKeys(when.metadata, set);
+      const db = this.getTenantDb();
+      // Read, decide, then write only while status and metadata are still what was read (a lost race reads again).
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const row = db.prepare(`SELECT status, metadata FROM ${TABLES.agentRuns} WHERE id = @id AND tenantId = @tenantId AND projectId = @projectId`)
+          .get({ id: runId, tenantId, projectId }) as { status: IAgentRun['status']; metadata: string | null } | undefined;
+        if (!row) return null;
+        const metadata = planAgentRunMetadataChange(
+          { status: row.status, metadata: row.metadata ? this.parseJson(row.metadata, null as Record<string, string> | null) : null },
+          when,
+          set,
+          options,
+        );
+        if (!metadata) return null;
+        const now = this.now();
+        const updated = await this.updateAgentRunIf(runId, `
+          UPDATE ${TABLES.agentRuns}
+          SET metadata = @metadata, updatedAt = @now${options.cancel ? ", status = 'canceled', errorReason = 'canceled_by_caller', completedAt = @now" : ''}
+          WHERE id = @id AND tenantId = @tenantId AND projectId = @projectId AND status = @status AND metadata IS @previous
+        `, { id: runId, tenantId, projectId, status: row.status, previous: row.metadata, metadata: this.toJson(metadata), now });
+        if (updated) return updated;
+      }
+      return null;
+    }
+
+    // ── Repeating reminders ──
+
+    private seriesFromRow(row: SqliteRow | undefined): IAgentReminderSeries | null {
+      if (!row) return null;
+      return {
+        _id: String(row.id),
+        tenantId: String(row.tenantId),
+        projectId: String(row.projectId),
+        userId: String(row.userId),
+        agentKey: String(row.agentKey),
+        conversationId: String(row.conversationId),
+        state: String(row.state) as IAgentReminderSeries['state'],
+        version: Number(row.version),
+        capSlot: row.capSlot === null || row.capSlot === undefined ? null : Number(row.capSlot),
+        pendingAt: row.pendingAt ? new Date(String(row.pendingAt)) : null,
+        expiresAt: row.expiresAt ? new Date(String(row.expiresAt)) : null,
+        data: this.parseJson(row.data, {} as Record<string, unknown>),
+        createdAt: new Date(String(row.createdAt)),
+        updatedAt: new Date(String(row.updatedAt)),
+      };
+    }
+
+    async createAgentReminderSeries(row: AgentReminderSeriesInsert): Promise<IAgentReminderSeries | AgentReminderSeriesSlotTaken> {
+      const db = this.getTenantDb();
+      ensureSeriesTable(db);
+      const now = this.now();
+      try {
+        db.prepare(`
+          INSERT INTO ${AGENT_REMINDER_SERIES}
+            (id, tenantId, projectId, userId, agentKey, conversationId, state, version, capSlot, pendingAt, expiresAt, data, createdAt, updatedAt)
+          VALUES (@id, @tenantId, @projectId, @userId, @agentKey, @conversationId, @state, 1, @capSlot, @pendingAt, @expiresAt, @data, @now, @now)
+        `).run({
+          id: row._id,
+          tenantId: row.tenantId,
+          projectId: row.projectId,
+          userId: row.userId,
+          agentKey: row.agentKey,
+          conversationId: row.conversationId,
+          state: row.state,
+          capSlot: row.capSlot,
+          pendingAt: isoOrNull(row.pendingAt),
+          expiresAt: isoOrNull(row.expiresAt),
+          data: this.toJson(row.data),
+          now,
+        });
+      } catch (error) {
+        if (isSqliteUniqueConstraintError(error)) return AGENT_REMINDER_SERIES_SLOT_TAKEN;
+        throw error;
+      }
+      return { ...row, version: 1, createdAt: new Date(now), updatedAt: new Date(now) };
+    }
+
+    async getAgentReminderSeries(id: string, tenantId: string, projectId: string): Promise<IAgentReminderSeries | null> {
+      const db = this.getTenantDb();
+      ensureSeriesTable(db);
+      return this.seriesFromRow(db.prepare(`SELECT * FROM ${AGENT_REMINDER_SERIES} WHERE id = ? AND tenantId = ? AND projectId = ?`)
+        .get(id, tenantId, projectId) as SqliteRow | undefined);
+    }
+
+    async listAgentReminderSeries(filter: AgentReminderSeriesFilter): Promise<IAgentReminderSeries[]> {
+      const db = this.getTenantDb();
+      ensureSeriesTable(db);
+      const where = ['tenantId = @tenantId'];
+      const params: Record<string, unknown> = { tenantId: filter.tenantId, limit: clampAgentReminderSeriesLimit(filter.limit) };
+      for (const key of ['projectId', 'userId', 'agentKey', 'conversationId'] as const) {
+        if (filter[key] !== undefined) {
+          where.push(`${key} = @${key}`);
+          params[key] = filter[key];
+        }
+      }
+      if (filter.states) {
+        if (filter.states.length === 0) return [];
+        where.push(`state IN (${filter.states.map((_, i) => `@state${i}`).join(', ')})`);
+        filter.states.forEach((state, i) => { params[`state${i}`] = state; });
+      }
+      if (filter.holdingCapSlot) where.push('capSlot IS NOT NULL');
+      if (filter.pendingBefore) {
+        where.push('pendingAt IS NOT NULL AND pendingAt < @pendingBefore');
+        params.pendingBefore = filter.pendingBefore.toISOString();
+      }
+      if (filter.namingRun) where.push("(json_extract(data, '$.lastFired') IS NOT NULL OR json_extract(data, '$.lastStarted') IS NOT NULL)");
+      if (filter.afterId !== undefined) {
+        where.push('id > @afterId');
+        params.afterId = filter.afterId;
+      }
+      const order = filter.afterId !== undefined ? 'id ASC' : 'updatedAt DESC, rowid DESC';
+      const rows = db.prepare(`SELECT * FROM ${AGENT_REMINDER_SERIES} WHERE ${where.join(' AND ')} ORDER BY ${order} LIMIT @limit`)
+        .all(params) as SqliteRow[];
+      return rows.map((row) => this.seriesFromRow(row)!);
+    }
+
+    async updateAgentReminderSeriesIf(
+      id: string,
+      tenantId: string,
+      projectId: string,
+      version: number,
+      patch: AgentReminderSeriesPatch,
+    ): Promise<IAgentReminderSeries | null | AgentReminderSeriesSlotTaken> {
+      const db = this.getTenantDb();
+      ensureSeriesTable(db);
+      const sets = ['version = version + 1', 'updatedAt = @now'];
+      const params: Record<string, unknown> = { id, tenantId, projectId, version, now: this.now() };
+      if (patch.state !== undefined) { sets.push('state = @state'); params.state = patch.state; }
+      if (patch.capSlot !== undefined) { sets.push('capSlot = @capSlot'); params.capSlot = patch.capSlot; }
+      if (patch.pendingAt !== undefined) { sets.push('pendingAt = @pendingAt'); params.pendingAt = isoOrNull(patch.pendingAt); }
+      if (patch.expiresAt !== undefined) { sets.push('expiresAt = @expiresAt'); params.expiresAt = isoOrNull(patch.expiresAt); }
+      if (patch.data !== undefined) { sets.push('data = @data'); params.data = this.toJson(patch.data); }
+      let changes: number;
+      try {
+        changes = db.prepare(`
+          UPDATE ${AGENT_REMINDER_SERIES} SET ${sets.join(', ')}
+          WHERE id = @id AND tenantId = @tenantId AND projectId = @projectId AND version = @version
+        `).run(params).changes;
+      } catch (error) {
+        if (isSqliteUniqueConstraintError(error)) return AGENT_REMINDER_SERIES_SLOT_TAKEN;
+        throw error;
+      }
+      if (changes === 0) return null;
+      // Read in the same synchronous step: the row as this write left it.
+      return this.seriesFromRow(db.prepare(`SELECT * FROM ${AGENT_REMINDER_SERIES} WHERE id = ? AND tenantId = ? AND projectId = ?`)
+        .get(id, tenantId, projectId) as SqliteRow | undefined);
+    }
+
+    async deleteExpiredAgentReminderSeries(tenantId: string, before: Date, limit: number): Promise<number> {
+      const db = this.getTenantDb();
+      ensureSeriesTable(db);
+      // The state and the expiry are part of the delete itself, not only of the selection (as in the other providers).
+      const expired = `tenantId = ? AND state <> 'active' AND expiresAt IS NOT NULL AND expiresAt < ?`;
+      return db.prepare(`
+        DELETE FROM ${AGENT_REMINDER_SERIES} WHERE ${expired} AND id IN (
+          SELECT id FROM ${AGENT_REMINDER_SERIES} WHERE ${expired} LIMIT ?
+        )
+      `).run(tenantId, before.toISOString(), tenantId, before.toISOString(), Math.max(1, Math.floor(limit))).changes;
+    }
+
     async promoteScheduledAgentRun(runId: string, tenantId: string, options: { notBefore?: Date } = {}): Promise<IAgentRun | null> {
       try {
         // The partial unique index takes the conversation's slot as the row turns active.
@@ -679,6 +1014,11 @@ export function AgentRunMixin<TBase extends Constructor<SQLiteProviderBase>>(Bas
         resumeApiTokenId: (row.resumeApiTokenId as string) ?? null,
         accountableUserId: (row.accountableUserId as string) ?? null,
         accountableTokenId: (row.accountableTokenId as string) ?? null,
+        ...(row.recoveryCount !== null && row.recoveryCount !== undefined ? { recoveryCount: Number(row.recoveryCount) } : {}),
+        lastRecoveredAt: this.toDate(row.lastRecoveredAt) ?? null,
+        ...(row.durable !== null && row.durable !== undefined ? { durable: Boolean(row.durable) } : {}),
+        lastRecoveryReason: (row.lastRecoveryReason as IAgentRun['lastRecoveryReason']) ?? null,
+        recoveryDeadlineAt: this.toDate(row.recoveryDeadlineAt) ?? null,
         createdAt: this.toDate(row.createdAt),
         startedAt: this.toDate(row.startedAt) ?? null,
         completedAt: this.toDate(row.completedAt) ?? null,

@@ -85,9 +85,9 @@ describe('POST /api/users/invite', () => {
     }));
   });
 
-  it('charges the user quota for the number of people, read as a count - not by reading the table', async () => {
+  it('charges the user quota for the number of people, read as a count - not by reading the table - and leaves external people out of it', async () => {
     await invite(person);
-    expect(db.iamCountUsers).toHaveBeenCalledWith({ tenantId: 'tenant-1' });
+    expect(db.iamCountUsers).toHaveBeenCalledWith({ tenantId: 'tenant-1', external: false });
     expect(db.listUsers).not.toHaveBeenCalled();
     expect((checkResourceQuota as ReturnType<typeof vi.fn>).mock.calls[0][1]).toBe('users');
     expect((checkResourceQuota as ReturnType<typeof vi.fn>).mock.calls[0][2]).toBe(42);

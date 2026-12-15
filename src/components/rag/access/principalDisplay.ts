@@ -54,10 +54,10 @@ export function peopleText(value: number): string {
   return value === 1 ? '1 person' : `${formatCount(value)} people`;
 }
 
-/** "no console person yet", "1 console person", "14 console people". */
+/** "no Cognipeer person yet", "1 Cognipeer person", "14 Cognipeer people". */
 export function consolePeopleText(value: number): string {
-  if (value === 0) return 'no console person yet';
-  return value === 1 ? '1 console person' : `${formatCount(value)} console people`;
+  if (value === 0) return 'no Cognipeer person yet';
+  return value === 1 ? '1 Cognipeer person' : `${formatCount(value)} Cognipeer people`;
 }
 
 /** "23 documents keep their source permissions", "1 document keeps its source permissions", "3 documents and 1 folder keep ...". */
@@ -139,7 +139,7 @@ export function entryDetail(principal: string, audience?: RagAccessAudienceItem)
       if (gone) return { text: 'API token · no longer exists', warn: true };
       return { text: 'API token · for calls without a person' };
     case 'email':
-      if (audience?.people === 0) return { text: 'E-mail · no console person with this address yet' };
+      if (audience?.people === 0) return { text: 'E-mail · no Cognipeer person with this address yet' };
       return { text: audience?.people != null ? `E-mail · ${peopleText(audience.people)}` : 'E-mail' };
     default: {
       const directory = directoryName(principal, audience);
@@ -305,9 +305,9 @@ export function externalSideText(side: IRagIdentityUserMatchRule['external']): s
   return side.startsWith('attr:') ? `attribute "${side.slice(5)}"` : side;
 }
 
-/** "console e-mail = directory e-mail" */
+/** "Cognipeer e-mail = directory e-mail" */
 export function ruleText(rule: IRagIdentityUserMatchRule): string {
-  return `console ${consoleSideText(rule.console)} = directory ${externalSideText(rule.external)}`;
+  return `Cognipeer ${consoleSideText(rule.console)} = directory ${externalSideText(rule.external)}`;
 }
 
 /** How a directory matched a person: "HR SharePoint, rule 1: console e-mail = directory e-mail", "HR SharePoint: manual link", ... */

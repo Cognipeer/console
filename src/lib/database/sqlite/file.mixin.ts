@@ -245,13 +245,18 @@ export function FileMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: T
       return rows.map((r) => this.mapFileRow(r));
     }
 
-    async listExpiredConversationFiles(before: Date, limit: number): Promise<IFileRecord[]> {
+    async listExpiredConversationFiles(before: Date, limit: number, createdBefore?: Date): Promise<IFileRecord[]> {
       const db = this.getTenantDb();
+      const created = createdBefore ? ' OR createdAt < @createdBefore' : '';
       const rows = db.prepare(`
         SELECT * FROM ${TABLES.files}
-        WHERE purpose = 'conversation' AND expiresAt IS NOT NULL AND expiresAt < @before
+        WHERE purpose = 'conversation' AND ((expiresAt IS NOT NULL AND expiresAt < @before)${created})
         ORDER BY expiresAt ASC, createdAt ASC, rowid ASC LIMIT @limit
-      `).all({ before: before.toISOString(), limit }) as SqliteRow[];
+      `).all({
+        before: before.toISOString(),
+        limit,
+        ...(createdBefore ? { createdBefore: createdBefore.toISOString() } : {}),
+      }) as SqliteRow[];
       return rows.map((r) => this.mapFileRow(r));
     }
 

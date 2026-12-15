@@ -9,8 +9,39 @@ import type { IInferenceServer, IInferenceServerMetrics } from '../provider.inte
 import type { Constructor } from './types';
 import { MongoDBProviderBase, COLLECTIONS } from './base';
 
+import type { InferenceServerMetricAverages, InferenceServerMetricAveragesQuery } from '../provider/alertMetrics';
+
 export function InferenceMixin<TBase extends Constructor<MongoDBProviderBase>>(Base: TBase) {
   return class InferenceOps extends Base {
+    /**
+     * Average GPU cache usage and queue depth over the window (alert metrics).
+     * `count` is every sample in the window, as the collector always counted on
+     * MongoDB (the SQLite twin counts only rows carrying the value).
+     */
+    async getInferenceServerMetricAverages(query: InferenceServerMetricAveragesQuery): Promise<InferenceServerMetricAverages> {
+      const filter: Record<string, unknown> = {
+        tenantId: query.tenantId,
+        timestamp: { $gte: query.from, $lte: query.to },
+      };
+      if (query.serverKey) filter.serverKey = query.serverKey;
+      const [result] = await this.getTenantDb().collection(COLLECTIONS.inferenceServerMetrics).aggregate([
+        { $match: filter },
+        {
+          $group: {
+            _id: null,
+            avgGpu: { $avg: '$gpuCacheUsagePercent' },
+            gpuCount: { $sum: 1 },
+            avgQueue: { $avg: '$numRequestsWaiting' },
+            queueCount: { $sum: 1 },
+          },
+        },
+      ]).toArray();
+      return {
+        gpuCacheUsage: { avg: (result?.avgGpu as number | null) ?? null, count: (result?.gpuCount as number) ?? 0 },
+        requestsWaiting: { avg: (result?.avgQueue as number | null) ?? null, count: (result?.queueCount as number) ?? 0 },
+      };
+    }
+
     // ── Inference server CRUD ────────────────────────────────────────
 
     async createInferenceServer(

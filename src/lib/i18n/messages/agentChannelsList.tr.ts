@@ -11,11 +11,11 @@ export const agentChannelsListTr: typeof agentChannelsListEn = {
     },
     enable: {
       title: '{name} etkinleştirilsin mi?',
-      message: 'Console önce kayıtlı kimlik bilgileriyle bağlantıyı kontrol eder.',
+      message: 'Cognipeer önce kayıtlı kimlik bilgileriyle bağlantıyı kontrol eder.',
       confirm: 'Etkinleştir',
     },
     delete: {
-      warning: "Kanal kaydı silinir. Oturum geçmişi Console'da kalır.",
+      warning: "Kanal kaydı silinir. Oturum geçmişi Cognipeer'de kalır.",
     },
     notify: {
       enabled: 'Kanal etkinleştirildi',
@@ -55,7 +55,7 @@ export const agentChannelsListTr: typeof agentChannelsListEn = {
       },
       waiting: {
         title: 'Henüz hiç mesaj gelmedi',
-        text: "Console, Teams'ten henüz bir şey almadı. Şu üç şeyi kontrol edin:",
+        text: "Cognipeer, Teams'ten henüz bir şey almadı. Şu üç şeyi kontrol edin:",
         endpoint: "Mesajlaşma uç noktası Azure Bot'unuzda tanımlı.",
         channel: 'Bot için Microsoft Teams kanalı açık.',
         package: "Uygulama paketi Teams'e yüklenmiş.",
@@ -75,7 +75,7 @@ export const agentChannelsListTr: typeof agentChannelsListEn = {
       title: 'Kişi eşleştirme',
       emailMatch: {
         label: 'E-posta ile otomatik eşleştir',
-        hint: 'E-postası {platform} tarafından doğrulanmış kişi, aynı e-postaya sahip Console kullanıcısıyla otomatik eşleşir.',
+        hint: 'E-postası {platform} tarafından doğrulanmış kişi, aynı e-postaya sahip Cognipeer kullanıcısıyla otomatik eşleşir.',
       },
       domains: {
         label: 'İzin verilen e-posta alan adları',
@@ -85,7 +85,7 @@ export const agentChannelsListTr: typeof agentChannelsListEn = {
         invalid: '“{value}” bir alan adı değil. example.com gibi yazın.',
       },
       notes: {
-        noAccount: 'Bir Console kullanıcısıyla eşleşemeyen kişiye yöneticisine başvurması söylenir.',
+        noAccount: 'Bir Cognipeer kullanıcısıyla eşleşemeyen kişiye yöneticisine başvurması söylenir.',
       },
       saved: 'Kişi eşleştirme güncellendi',
     },
@@ -129,9 +129,9 @@ export const agentChannelsListTr: typeof agentChannelsListEn = {
       title: 'Kanalı düzenle',
       subtitle: 'Ad, açıklama ve botun kendi mesajlarının dili.',
       sectionDetails: 'Ayrıntılar',
-      sectionDetailsHint: "Bu kanalın Console'da nasıl adlandırıldığı.",
+      sectionDetailsHint: "Bu kanalın Cognipeer'de nasıl adlandırıldığı.",
       name: 'Ad',
-      nameHint: "Yalnızca Console'daki ad değişir. {platform} tarafındaki uygulama kendi adını korur.",
+      nameHint: "Yalnızca Cognipeer'deki ad değişir. {platform} tarafındaki uygulama kendi adını korur.",
       nameRequired: 'Bir ad girin.',
       nameTooLong: 'En fazla {max} karakter.',
       nameAria: 'Kanal adı',

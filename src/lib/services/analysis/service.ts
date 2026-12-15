@@ -23,6 +23,7 @@ import { getConfig } from '@/lib/core/config';
 import { assertServiceEnabled } from '@/lib/services/availability/serviceAvailability';
 import slugify from 'slugify';
 import { runWithTenantScope, type getDatabase } from '@/lib/database';
+import { jobInFlight, settleStoppedJobs, startJobHeartbeat } from '@/lib/core/jobLiveness';
 import type {
   IAnalysisDefinition,
   IAnalysisFieldDef,
@@ -307,14 +308,36 @@ export async function listRuns(
   filters?: { projectId?: string; definitionKey?: string; limit?: number; skip?: number },
 ): Promise<WithId<IAnalysisRun>[]> {
   return runWithTenantScope(tenantDbName, async (db) => {
-    return (await db.listAnalysisRuns(filters)).map(toView);
+    return (await settleStoppedRuns(db, await db.listAnalysisRuns(filters))).map(toView);
   });
 }
 
-export async function getRun(tenantDbName: string, id: string): Promise<WithId<IAnalysisRun> | null> {
+/**
+ * A run by id. With `projectId` (the caller's project), a run of another project is not found, and nothing about it
+ * is written; a run without a project (older rows) is found from any project, as before.
+ */
+export async function getRun(
+  tenantDbName: string,
+  id: string,
+  opts: { projectId?: string } = {},
+): Promise<WithId<IAnalysisRun> | null> {
   return runWithTenantScope(tenantDbName, async (db) => {
     const record = await db.findAnalysisRunById(id);
-    return record ? toView(record) : null;
+    if (!record) return null;
+    if (opts.projectId !== undefined && record.projectId && record.projectId !== opts.projectId) return null;
+    return toView((await settleStoppedRuns(db, [record]))[0]);
+  });
+}
+
+/**
+ * A run whose job stopped (see jobLiveness.ts) is stored and shown as failed, but only if nothing wrote it since it
+ * was read: a job that finished or beat meanwhile keeps what it wrote, and the run is shown as it is now stored.
+ */
+function settleStoppedRuns(db: Awaited<ReturnType<typeof getDatabase>>, runs: IAnalysisRun[]): Promise<IAnalysisRun[]> {
+  return settleStoppedJobs(runs, async (run, expected, failure) => {
+    if (!run._id) return null;
+    const id = String(run._id);
+    return (await db.failStoppedAnalysisRun(id, expected, failure)) ?? db.findAnalysisRunById(id);
   });
 }
 
@@ -606,29 +629,24 @@ async function createPendingRun(
           ? 'No dataset items to label with this selection.'
           : target?.kind === 'agent_sessions'
             ? (params.selection?.strategy ?? 'changed') === 'changed'
-              ? 'No conversations to analyze: no agent session is new or changed since its last analysis.'
+              ? 'No conversations to analyze: no agent session is new or changed since its last analysis. '
+                + 'This definition reads agent sessions; to analyze imported conversations, use a definition whose source '
+                + 'is Imported conversations, or run with target {"kind":"conversations"}.'
               : 'No conversations to analyze with this selection.'
             : 'No conversations to analyze — ingest conversations first (Conversations tab → Ingest).',
       );
     }
 
     // Guard against duplicate/concurrent runs OF THE SAME TARGET. Both 'pending'
-    // (enqueued, not yet started) and recently-'running' rows count — a pending
-    // run with no startedAt is treated as fresh so two near-simultaneous triggers
-    // can't both pass the guard. Runs of one definition over different datasets
-    // are independent and must not block each other, hence the target check.
+    // (enqueued, not yet started) and 'running' rows count, unless their job has
+    // stopped (see jobLiveness.ts), so a crashed run cannot lock the target. Runs
+    // of one definition over different datasets are independent and must not
+    // block each other, hence the target check.
     const [running, pending] = await Promise.all([
       db.listAnalysisRuns({ projectId, definitionKey: definition.key, status: 'running', limit: 10 }),
       db.listAnalysisRuns({ projectId, definitionKey: definition.key, status: 'pending', limit: 10 }),
     ]);
-    const hourAgo = Date.now() - 60 * 60 * 1000;
-    const runningInFlight = running.some(
-      (r) => sameTarget(r.target, target) && new Date(r.startedAt ?? 0).getTime() > hourAgo,
-    );
-    const pendingInFlight = pending.some(
-      (r) => sameTarget(r.target, target) && new Date(r.createdAt ?? Date.now()).getTime() > hourAgo,
-    );
-    if (runningInFlight || pendingInFlight) {
+    if ([...running, ...pending].some((r) => sameTarget(r.target, target) && jobInFlight(r))) {
       throw new Error(`A run for definition "${definition.key}" is already in progress`);
     }
 
@@ -877,6 +895,8 @@ async function executeAgentSessionRun(
     aggregate,
     items: runItems,
     finishedAt: new Date(),
+    // A reader may have settled the run as stopped while this job was paused: its error no longer applies.
+    error: null,
   });
   return toView(updated ?? (await db.findAnalysisRunById(runId))!);
 }
@@ -889,6 +909,8 @@ export async function executeRun(
   const { tenantDbName, tenantId, projectId, createdBy, definitionKey, runId } = params;
   void createdBy;
   return runWithTenantScope(tenantDbName, async (db) => {
+    // While the job works it writes its run, so a run nobody writes is known to have stopped.
+    const stopHeartbeat = startJobHeartbeat(() => db.updateAnalysisRun(runId, {}));
     try {
       // Inside the try so the run is recorded as failed rather than left pending
       // when the service has been switched off since it was queued.
@@ -964,6 +986,8 @@ export async function executeRun(
         aggregate,
         items: result.items.map((item) => toRunItem(item, written.get(item.conversationId))),
         finishedAt: new Date(),
+        // A reader may have settled the run as stopped while this job was paused: its error no longer applies.
+        error: null,
       });
 
       if (isDatasetTarget(target)) {
@@ -1004,6 +1028,8 @@ export async function executeRun(
         finishedAt: new Date(),
       });
       throw err;
+    } finally {
+      await stopHeartbeat();
     }
   });
 }

@@ -8,6 +8,55 @@ import type { Constructor } from './types';
 import { MongoDBProviderBase, COLLECTIONS } from './base';
 import { normalizeServicePermissions } from '@/lib/security/rbac';
 
+/**
+ * One record per membership key (user + project, group + project). A write updates the key's oldest record
+ * (`OLDEST_FIRST`) and then removes the other records it read for that key (`keepOldestRecord`); removing a
+ * membership removes every record of its key.
+ */
+const OLDEST_FIRST = { sort: { _id: 1 } } as const;
+
+/** Records per reply of the read (ids only). */
+const READ_BATCH_SIZE = 1_000;
+
+/** Ids per delete: the records read are deleted in as many deletes as it takes. */
+const DELETE_BATCH_SIZE = 1_000;
+
+/**
+ * Read all of the key's records (their ids, oldest first), keep the first one read (the anchor) and delete every
+ * other one read, by `_id`, in batches. A record written after the read is never deleted: only ids read are.
+ *
+ * The read takes several replies on a large key (and the server may refresh its view within one), and a membership
+ * can be removed and granted again in between, so the read can return a record created during it. The anchor tells:
+ * these collections get records only from the upserts above, which insert only when they find no record of the key.
+ * A record created during the read was therefore created when the key had no record, so the anchor, which existed
+ * before the read, had been deleted by then (unless the two were inserted by grants racing each other, which this
+ * keeps to the anchor). Ids are never reused, so the anchor is still missing when the read ends. If it is missing,
+ * nothing is deleted: the key was removed meanwhile, and what was written after that is left to its own write. If it
+ * exists, the key keeps it and loses only records read.
+ *
+ * Each write keeps the oldest record it read, so writes running at once never delete every record of a key between
+ * them.
+ */
+async function keepOldestRecord(
+  collection: {
+    find(filter: object, options: object): { toArray(): Promise<Array<{ _id?: unknown }>> };
+    findOne(filter: object, options: object): Promise<{ _id?: unknown } | null>;
+    deleteMany(filter: object): Promise<unknown>;
+  },
+  key: Record<string, unknown>,
+): Promise<void> {
+  const read = await collection
+    .find(key, { ...OLDEST_FIRST, projection: { _id: 1 }, batchSize: READ_BATCH_SIZE })
+    .toArray();
+  const ids = read.map((record) => record._id).filter((id) => id !== undefined && id !== null);
+  if (ids.length < 2) return;
+  const [anchor, ...others] = ids;
+  if (!(await collection.findOne({ ...key, _id: anchor }, { projection: { _id: 1 } }))) return;
+  for (let start = 0; start < others.length; start += DELETE_BATCH_SIZE) {
+    await collection.deleteMany({ ...key, _id: { $in: others.slice(start, start + DELETE_BATCH_SIZE) } });
+  }
+}
+
 export function UserProjectMixin<TBase extends Constructor<MongoDBProviderBase>>(Base: TBase) {
   return class UserProjectOps extends Base {
 
@@ -53,17 +102,20 @@ export function UserProjectMixin<TBase extends Constructor<MongoDBProviderBase>>
       const now = new Date();
       const servicePermissions = normalizeServicePermissions(data.servicePermissions);
 
-      const result = await db.collection<IUserProject>(COLLECTIONS.userProjects).findOneAndUpdate(
-        { tenantId: data.tenantId, userId: data.userId, projectId: data.projectId },
+      const key = { tenantId: data.tenantId, userId: data.userId, projectId: data.projectId };
+      // `source` is only written when the caller states it, so a role edit
+      // that does not care keeps whatever origin the row already has.
+      const fields = {
+        role: data.role,
+        servicePermissions,
+        updatedAt: now,
+        ...(data.source ? { source: data.source } : {}),
+      };
+      const collection = db.collection<IUserProject>(COLLECTIONS.userProjects);
+      const result = await collection.findOneAndUpdate(
+        key,
         {
-          // `source` is only written when the caller states it, so a role edit
-          // that does not care keeps whatever origin the row already has.
-          $set: {
-            role: data.role,
-            servicePermissions,
-            updatedAt: now,
-            ...(data.source ? { source: data.source } : {}),
-          },
+          $set: fields,
           $setOnInsert: {
             tenantId: data.tenantId,
             userId: data.userId,
@@ -72,15 +124,17 @@ export function UserProjectMixin<TBase extends Constructor<MongoDBProviderBase>>
             createdAt: now,
           },
         },
-        { upsert: true, returnDocument: 'after' },
+        { upsert: true, returnDocument: 'after', ...OLDEST_FIRST },
       );
+      await keepOldestRecord(collection, key);
 
       return this.mapUserProject(result!);
     }
 
     async deleteUserProject(userId: string, projectId: string): Promise<boolean> {
       const db = this.getTenantDb();
-      const result = await db.collection(COLLECTIONS.userProjects).deleteOne({ userId, projectId });
+      // Every record of the key (see keepOldestRecord).
+      const result = await db.collection(COLLECTIONS.userProjects).deleteMany({ userId, projectId });
       return result.deletedCount > 0;
     }
 
@@ -203,7 +257,8 @@ export function UserProjectMixin<TBase extends Constructor<MongoDBProviderBase>>
 
     async removeGroupMember(groupId: string, userId: string): Promise<boolean> {
       const db = this.getTenantDb();
-      const result = await db.collection(COLLECTIONS.groupMembers).deleteOne({ groupId, userId });
+      // Every record of the key.
+      const result = await db.collection(COLLECTIONS.groupMembers).deleteMany({ groupId, userId });
       return result.deletedCount > 0;
     }
 
@@ -232,21 +287,25 @@ export function UserProjectMixin<TBase extends Constructor<MongoDBProviderBase>>
       const now = new Date();
       const servicePermissions = normalizeServicePermissions(data.servicePermissions);
 
-      const result = await db.collection<IGroupProject>(COLLECTIONS.groupProjects).findOneAndUpdate(
-        { tenantId: data.tenantId, groupId: data.groupId, projectId: data.projectId },
+      const key = { tenantId: data.tenantId, groupId: data.groupId, projectId: data.projectId };
+      const collection = db.collection<IGroupProject>(COLLECTIONS.groupProjects);
+      const result = await collection.findOneAndUpdate(
+        key,
         {
           $set: { role: data.role, servicePermissions, updatedAt: now },
           $setOnInsert: { tenantId: data.tenantId, groupId: data.groupId, projectId: data.projectId, createdAt: now },
         },
-        { upsert: true, returnDocument: 'after' },
+        { upsert: true, returnDocument: 'after', ...OLDEST_FIRST },
       );
+      await keepOldestRecord(collection, key);
 
       return { ...result!, _id: result!._id?.toString(), servicePermissions };
     }
 
     async removeGroupProject(groupId: string, projectId: string): Promise<boolean> {
       const db = this.getTenantDb();
-      const result = await db.collection(COLLECTIONS.groupProjects).deleteOne({ groupId, projectId });
+      // Every record of the key (see keepOldestRecord).
+      const result = await db.collection(COLLECTIONS.groupProjects).deleteMany({ groupId, projectId });
       return result.deletedCount > 0;
     }
 

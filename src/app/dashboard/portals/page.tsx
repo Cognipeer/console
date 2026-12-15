@@ -1,5 +1,5 @@
-import { EnterpriseUpsell } from '@/components/enterprise/EnterpriseUpsell';
+import { PackageUpgradeNotice } from '@/components/license/PackageUpgradeNotice';
 
 export default function Page() {
-  return <EnterpriseUpsell module="portals" />;
+  return <PackageUpgradeNotice feature="portals" reason="installation" />;
 }

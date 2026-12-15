@@ -29,7 +29,7 @@ let tmpDir = '';
 let db: SQLiteProvider;
 
 beforeAll(async () => {
-  tmpDir = mkdtempSync(path.join(tmpdir(), 'cognipeer-platform-websearch-'));
+  tmpDir = mkdtempSync(path.join(tmpdir(), 'cognipeer-websearch-'));
   db = new SQLiteProvider(tmpDir, 'platform_websearch_main');
   await db.connect();
   await db.switchToTenant('platform_websearch_tenant');

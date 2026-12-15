@@ -65,6 +65,7 @@ import {
   type EmbeddedRunContext,
 } from '@/lib/services/agents/agentClientTools';
 import { runAgentJobLocal } from '@/lib/services/agents/agentRunService';
+import { readConversation } from '../helpers/conversationMessages';
 
 const DB_NAME = 'tenant_client_tools';
 const PROJECT_ID = 'proj-1';
@@ -133,7 +134,7 @@ async function createAgent(config: Partial<IAgentConfig> = {}) {
 
 async function newConversation(): Promise<IAgentConversation> {
   return db.createAgentConversation({
-    tenantId, projectId: PROJECT_ID, agentKey: AGENT_KEY, title: 'New conversation', messages: [], createdBy: OWNER,
+    tenantId, projectId: PROJECT_ID, agentKey: AGENT_KEY, title: 'New conversation', createdBy: OWNER,
   });
 }
 
@@ -252,7 +253,7 @@ describe('a call pauses the turn and the page answers it', () => {
     const waitMs = new Date(action.expiresAt!).getTime() - new Date(action.requestedAt).getTime();
     expect(waitMs).toBe(45_000);
 
-    const conversation = (await db.findAgentConversationById(id))!;
+    const conversation = (await readConversation(db, id));
     expect(conversation.runtimeStatus).toBe('requires_action');
     expect(conversation.messages[1].stopDetail).toBe('waiting for the host page to run a tool');
     const logged = await db.listAgentSessionEvents(id);
@@ -279,7 +280,7 @@ describe('a call pauses the turn and the page answers it', () => {
     expect(String(model.seen.at(-1)!.find((m) => m.role === 'tool')?.content)).toBe(untrusted('{"text":"quarterly report"}'));
     expect(outcome.result.content).toBe(`you selected: ${untrusted('{"text":"quarterly report"}')}`);
 
-    const stored = (await db.findAgentConversationById(id))!;
+    const stored = (await readConversation(db, id));
     expect(stored.messages).toHaveLength(3);
     expect(stored.messages[1].pendingActions?.[0]).toMatchObject({
       status: 'resolved', resolution: { output: { text: 'quarterly report' } },
@@ -315,7 +316,7 @@ describe('a call pauses the turn and the page answers it', () => {
 
     expect(outcome.kind).toBe('resumed');
     expect(String(model.seen.at(-1)!.find((m) => m.role === 'tool')?.content)).toBe(untrusted('Error executing tool: nothing is selected'));
-    const stored = (await db.findAgentConversationById(id))!;
+    const stored = (await readConversation(db, id));
     expect(stored.messages[2].steps?.find((step) => step.name === 'get_selection')).toMatchObject({ status: 'error' });
     const resolved = (await db.listAgentSessionEvents(id)).find((e) => e.type === 'action.resolved')!.data;
     expect(resolved).toMatchObject({ ok: false });
@@ -403,7 +404,7 @@ describe('a page that never answers', () => {
     expect(String(model.seen.at(-1)!.find((m) => m.role === 'tool')?.content)).toBe('Error executing tool: The host page did not answer.');
     const logged = await db.listAgentSessionEvents(id);
     expect(logged.find((e) => e.type === 'action.resolved')?.data).toMatchObject({ kind: 'client_tool', ok: false, timedOut: true, channel: 'timeout' });
-    const stored = (await db.findAgentConversationById(id))!;
+    const stored = (await readConversation(db, id));
     expect(stored.messages[1].pendingActions?.[0]).toMatchObject({ status: 'resolved', resolution: { timedOut: true } });
     expect(stored.runtimeStatus).toBe('idle');
   });
@@ -460,7 +461,7 @@ describe('a result that tries to give orders', () => {
     expect(message.startsWith(`${CLIENT_TOOL_UNTRUSTED_NOTICE}\n`)).toBe(true);
     expect(message).toContain('"role":"administrator"');
     // The transcript keeps what the page sent, not the notice.
-    const stored = (await db.findAgentConversationById(id))!;
+    const stored = (await readConversation(db, id));
     expect(stored.messages[2].steps?.find((step) => step.name === 'get_selection')).toMatchObject({ output: hostile });
   });
 });
@@ -656,11 +657,19 @@ describe('tools the agent declares itself (config.clientTools)', () => {
     }
   });
 
-  it('a portal surface switched off keeps the agent\'s tools from an embedded page, but not the portal\'s own', async () => {
-    await createAgent({ ...DECLARED, clientToolSurfaces: { portal: false } });
+  it('the portal\'s switch for the agent keeps the agent\'s tools from an embedded page, but not the page\'s own', async () => {
+    await createAgent(DECLARED);
+    const model = scriptModel(() => ({ role: 'assistant', content: 'hello' }));
+    await chat(String((await newConversation())._id), 'hi', { embedded: { ...EMBEDDED, agentClientTools: false } });
+    expect(model.offered.flat()).not.toContain('lookup_order');
+    expect(model.offered.flat()).toContain('get_selection');
+  });
+
+  it('an agent\'s own `portal` surface from before the setting moved to the portal is not read', async () => {
+    await createAgent({ ...DECLARED, clientToolSurfaces: { portal: false } as never });
     const model = scriptModel(() => ({ role: 'assistant', content: 'hello' }));
     await chat(String((await newConversation())._id), 'hi', { embedded: EMBEDDED });
-    expect(model.offered.flat()).not.toContain('lookup_order');
+    expect(model.offered.flat()).toContain('lookup_order');
     expect(model.offered.flat()).toContain('get_selection');
   });
 

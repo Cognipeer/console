@@ -11,13 +11,14 @@
  * (stored without a projectId) — never to a different project's.
  *
  * An MCP server created inside an agent (`owner`) resolves for that agent only: for any other agent it does not
- * exist, so another agent can neither save a binding to it nor run it.
+ * exist, so another agent can neither save a binding to it nor run it. A server a person added in a portal resolves
+ * for that person's own agents only.
  */
 
 import { getMcpServerByKey } from '@/lib/services/mcp';
 import { getRagModule } from '@/lib/services/rag/ragService';
 import { getToolByKey } from '@/lib/services/tools';
-import { isUsableByAgent } from './agentOwnedResources';
+import { isRecordUsableByAgent } from './agentOwnedResources';
 
 export async function resolveAgentBindingTool(tenantDbName: string, key: string, projectId: string | undefined) {
     const scoped = projectId ? await getToolByKey(tenantDbName, key, projectId) : null;
@@ -32,9 +33,9 @@ export async function resolveAgentBindingMcpServer(
     agentId?: string,
 ) {
     const scoped = projectId ? await getMcpServerByKey(tenantDbName, key, projectId) : null;
-    if (isUsableByAgent(scoped, agentId)) return scoped;
+    if (await isRecordUsableByAgent(tenantDbName, scoped, agentId)) return scoped;
     const tenantWide = await getMcpServerByKey(tenantDbName, key, null);
-    return isUsableByAgent(tenantWide, agentId) ? tenantWide : null;
+    return (await isRecordUsableByAgent(tenantDbName, tenantWide, agentId)) ? tenantWide : null;
 }
 
 export async function resolveAgentKnowledgeModule(tenantDbName: string, key: string, projectId: string | undefined) {

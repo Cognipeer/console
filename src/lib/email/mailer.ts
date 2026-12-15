@@ -25,6 +25,26 @@ export interface EmailTemplate {
   html: string;
 }
 
+/** Optional parts of a message beside the template's HTML. */
+export interface EmailSendOptions {
+  /** A plain-text alternative of the HTML. */
+  text?: string;
+  /** Extra headers (e.g. List-Unsubscribe). Values must not carry line breaks. */
+  headers?: Record<string, string>;
+}
+
+const HEADER_NAME = /^[A-Za-z0-9-]{1,64}$/;
+
+/** Headers whose name is a plain token and whose value has no line break (no header injection). */
+function safeHeaders(headers: Record<string, string> | undefined): Record<string, string> | undefined {
+  if (!headers) return undefined;
+  const out: Record<string, string> = {};
+  for (const [name, value] of Object.entries(headers)) {
+    if (HEADER_NAME.test(name) && typeof value === 'string' && !/[\r\n]/.test(value)) out[name] = value;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 class EmailService {
   private transporter: nodemailer.Transporter | null = null;
 
@@ -93,7 +113,7 @@ class EmailService {
       );
       const rawSubject = subjectMatch
         ? subjectMatch[1]
-        : 'Notification from Cognipeer Console';
+        : 'Notification from Cognipeer';
       const subject = handlebars
         .compile(rawSubject, compileOpts)(data, runtimeOpts);
 
@@ -108,6 +128,7 @@ class EmailService {
     to: string,
     templateName: string,
     data: Record<string, unknown>,
+    options: EmailSendOptions = {},
   ): Promise<boolean> {
     try {
       const transporter = await this.getTransporter();
@@ -119,12 +140,15 @@ class EmailService {
 
       const { subject, html } = await this.loadTemplate(templateName, data);
       const cfg = getConfig();
+      const headers = safeHeaders(options.headers);
 
       await transporter.sendMail({
         from: cfg.smtp.from,
         to,
         subject,
         html,
+        ...(options.text ? { text: options.text } : {}),
+        ...(headers ? { headers } : {}),
       });
 
       log.info(`Email sent to ${to}`, { template: templateName });
@@ -142,6 +166,15 @@ export async function sendEmail(
   to: string,
   templateName: string,
   data: Record<string, unknown>,
+  options?: EmailSendOptions,
 ): Promise<boolean> {
-  return emailService.send(to, templateName, data);
+  return emailService.send(to, templateName, data, options);
+}
+
+/** Render a template without sending it (previews and tests). */
+export async function renderEmailTemplate(
+  templateName: string,
+  data: Record<string, unknown>,
+): Promise<EmailTemplate> {
+  return emailService.loadTemplate(templateName, data);
 }

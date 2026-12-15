@@ -11,9 +11,12 @@ import { domainFallsBackToGlobal } from '@/lib/quota/domains';
 import { addressMatchesRanges, parseClientIp, quotaAddressKey, type ParsedIp } from '@/lib/quota/ipScope';
 
 const logger = createLogger('quota-guard');
+import { calendarPeriod, DEFAULT_BUDGET_TIME_ZONE } from '@/lib/quota/budgetPeriod';
 import {
   isTenantWideKind,
   quotaIpMode,
+  type QuotaBudget,
+  type QuotaBudgetPeriod,
   type QuotaDomain,
   type QuotaLimits,
   type QuotaRateLimit,
@@ -176,7 +179,23 @@ function mergeLimits(base: QuotaLimits, override: QuotaLimits): QuotaLimits {
   }
 
   if (override.budget) {
-    merged.budget = { ...merged.budget, ...override.budget };
+    // The period travels with the limit it was written for, so `window` and
+    // `timeZone` are not merged as plain fields.
+    const { window, timeZone, periods: overridePeriods, ...limits } = override.budget;
+    const periods = { ...merged.budget?.periods };
+    for (const [limitKey, windowName] of [['dailySpendLimit', 'perDay'], ['monthlySpendLimit', 'perMonth']] as const) {
+      if (limits[limitKey] === undefined) continue;
+      // Only calendar periods are recorded: no entry means rolling, which keeps
+      // the effective budget of every policy that predates `window` unchanged.
+      const own: QuotaBudgetPeriod | undefined = overridePeriods
+        ? overridePeriods[windowName]
+        : window === 'calendar' ? { window, timeZone: timeZone || DEFAULT_BUDGET_TIME_ZONE } : undefined;
+      if (own) periods[windowName] = own;
+      else delete periods[windowName];
+    }
+    merged.budget = { ...merged.budget, ...limits };
+    if (periods.perDay || periods.perMonth) merged.budget.periods = periods;
+    else delete merged.budget.periods;
   }
 
   return merged;
@@ -282,6 +301,53 @@ function applyTenantCeilings(
     if (value === -1 || value > ceiling) writePath(clamped, path, ceiling);
   }
   return clamped as unknown as QuotaLimits;
+}
+
+const BUDGET_LIMIT_WINDOWS = [['dailySpendLimit', 'perDay'], ['monthlySpendLimit', 'perMonth']] as const;
+
+/** Whether two spend limits are counted in the same period; no spec means rolling. */
+function samePeriod(a: QuotaBudgetPeriod | undefined, b: QuotaBudgetPeriod | undefined): boolean {
+  const aCalendar = a?.window === 'calendar';
+  const bCalendar = b?.window === 'calendar';
+  if (!aCalendar || !bCalendar) return aCalendar === bCalendar;
+  return (a.timeZone || DEFAULT_BUDGET_TIME_ZONE) === (b.timeZone || DEFAULT_BUDGET_TIME_ZONE);
+}
+
+/**
+ * The tenant spend limits that a group moved into ANOTHER period, to be counted on their own.
+ *
+ * `applyTenantCeilings` holds the amount a group hands out to the tenant's, but that
+ * amount is then counted in the group's period. Under a $20 calendar-day group budget a
+ * $10 rolling-day tenant limit would become $10 per calendar day, and $9 at 23:59 plus $9
+ * at 00:01 would pass although the tenant's window never ended. So where a group changed
+ * a spend limit (its amount or its period) and the result is counted in a different
+ * period than the tenant's limit, the tenant's limit is checked as well, in its own
+ * period. `merged` is the merge BEFORE the ceilings are applied.
+ */
+function tenantCeilingBudget(
+  merged: QuotaLimits,
+  withoutGroups: QuotaLimits,
+  ceilings: QuotaLimits,
+): QuotaBudget | undefined {
+  const ceiling = ceilings.budget;
+  if (!ceiling) return undefined;
+  const budget: QuotaBudget = {};
+  const periods: NonNullable<QuotaBudget['periods']> = {};
+  for (const [limitKey, windowName] of BUDGET_LIMIT_WINDOWS) {
+    const limit = ceiling[limitKey];
+    if (typeof limit !== 'number' || limit === -1) continue;
+    const period = merged.budget?.periods?.[windowName];
+    const groupChanged = merged.budget?.[limitKey] !== withoutGroups.budget?.[limitKey]
+      || !samePeriod(period, withoutGroups.budget?.periods?.[windowName]);
+    if (!groupChanged || samePeriod(period, ceiling.periods?.[windowName])) continue;
+    budget[limitKey] = limit;
+    const own = ceiling.periods?.[windowName];
+    if (own) periods[windowName] = own;
+  }
+  if (budget.dailySpendLimit === undefined && budget.monthlySpendLimit === undefined) return undefined;
+  if (periods.perDay || periods.perMonth) budget.periods = periods;
+  if (ceiling.alertThresholds) budget.alertThresholds = ceiling.alertThresholds;
+  return budget;
 }
 
 /**
@@ -572,15 +638,20 @@ async function resolveLimits(context: QuotaContext): Promise<ResolvedLimits> {
   const wide = agentDomain ? applicable.filter((p) => p.scope !== 'resource') : applicable;
 
   let wideLimits = mergePolicies(base, wide);
+  let ceilingBudget: QuotaBudget | undefined;
   if (wide.some((p) => p.scope === 'group')) {
-    wideLimits = applyTenantCeilings(
-      wideLimits,
-      mergePolicies(base, wide.filter((p) => p.scope !== 'group')),
-      mergePolicies({}, wide.filter((p) => p.scope === 'tenant')),
-    );
+    const withoutGroups = mergePolicies(base, wide.filter((p) => p.scope !== 'group'));
+    const ceilings = mergePolicies({}, wide.filter((p) => p.scope === 'tenant'));
+    ceilingBudget = tenantCeilingBudget(wideLimits, withoutGroups, ceilings);
+    wideLimits = applyTenantCeilings(wideLimits, withoutGroups, ceilings);
   }
 
   const buckets: LimitBucket[] = [subjectBucket(context, wideLimits)];
+  if (ceilingBudget) {
+    // The caller's own counters, in the tenant limit's period: the counter that
+    // limit is counted on when no group is involved.
+    buckets.push({ ...subjectBucket(context, { budget: ceilingBudget }), id: 'tenant-ceiling' });
+  }
   let effective = wideLimits;
 
   if (narrowed.length > 0) {
@@ -1035,6 +1106,133 @@ function usdToMicros(usd: number): number {
   return Math.max(0, Math.round(usd * MICROS_PER_USD));
 }
 
+// ── Budget periods and notifications ───────────────────────────────────────
+
+const ROLLING_WINDOW_SECONDS = { perDay: 86400, perMonth: 2592000 } as const;
+/** A calendar counter row outlives its period by this long; the key changes at the boundary anyway. */
+const CALENDAR_ROW_GRACE_SECONDS = 3600;
+
+export interface BudgetPeriodInfo {
+  window: 'rolling' | 'calendar';
+  timeZone?: string;
+  periodId?: string;
+  start?: Date;
+  end?: Date;
+}
+
+/** The period a budget limit is counted in at `now`; no spec means rolling. */
+export function budgetPeriodOf(
+  spec: QuotaBudgetPeriod | undefined,
+  windowName: 'perDay' | 'perMonth',
+  now: Date,
+): BudgetPeriodInfo {
+  if (spec?.window !== 'calendar') return { window: 'rolling' };
+  const timeZone = spec.timeZone || DEFAULT_BUDGET_TIME_ZONE;
+  const period = calendarPeriod(now, windowName, timeZone);
+  return { window: 'calendar', timeZone, periodId: period.periodId, start: period.start, end: period.end };
+}
+
+function budgetWindowSeconds(windowName: 'perDay' | 'perMonth', period: BudgetPeriodInfo, now: Date): number {
+  if (period.window !== 'calendar' || !period.end) return ROLLING_WINDOW_SECONDS[windowName];
+  return Math.ceil((period.end.getTime() - now.getTime()) / 1000) + CALENDAR_ROW_GRACE_SECONDS;
+}
+
+/** Valid thresholds only (fractions in (0, 1]); stored policies are validated, but older rows may hold anything. */
+function budgetThresholds(budget: QuotaBudget): number[] {
+  if (!Array.isArray(budget.alertThresholds)) return [];
+  return [...new Set(budget.alertThresholds.filter((t) => typeof t === 'number' && Number.isFinite(t) && t > 0 && t <= 1))]
+    .sort((a, b) => a - b);
+}
+
+interface BudgetNotice {
+  kind: 'threshold_crossed' | 'limit_reached';
+  context: QuotaContext;
+  bucket: LimitBucket;
+  windowName: 'perDay' | 'perMonth';
+  period: BudgetPeriodInfo;
+  budget: QuotaBudget;
+  limitMicros: number;
+  usedMicros: number;
+  /** `threshold_crossed` only: the fraction of the limit. */
+  threshold?: number;
+  /** The counter's own reset time; a rolling marker lives exactly as long. */
+  resetAt?: Date;
+}
+
+function noticeSubject(notice: BudgetNotice): { type: string; id: string } {
+  if (notice.bucket.id === 'resource') return { type: 'resource', id: notice.context.resourceKey ?? '' };
+  const separator = notice.bucket.identity.indexOf(':');
+  return { type: notice.bucket.identity.slice(0, separator), id: notice.bucket.identity.slice(separator + 1) };
+}
+
+/** One lazy import shared by concurrent notices (keeps the webhook stack off the request path until needed). */
+let webhookServiceModule: Promise<typeof import('@/lib/services/webhooks/webhookService')> | undefined;
+function loadWebhookService() {
+  webhookServiceModule ??= import('@/lib/services/webhooks/webhookService').catch((error) => {
+    webhookServiceModule = undefined;
+    throw error;
+  });
+  return webhookServiceModule;
+}
+
+async function publishBudgetNotice(notice: BudgetNotice): Promise<void> {
+  const { context, bucket, windowName, period } = notice;
+  const now = new Date();
+  const rollingLeft = notice.resetAt ? Math.ceil((notice.resetAt.getTime() - now.getTime()) / 1000) : NaN;
+  const markerSeconds = period.window === 'calendar'
+    ? budgetWindowSeconds(windowName, period, now)
+    : Number.isFinite(rollingLeft) && rollingLeft > 0 ? rollingLeft : ROLLING_WINDOW_SECONDS[windowName];
+  const markerKey = [
+    'budget_notice',
+    context.domain,
+    windowName,
+    ...calendarKeyParts(period),
+    // The threshold as written: 0.5 and 0.50001 are two thresholds, so two markers.
+    notice.kind === 'limit_reached' ? 'limit' : `t${String(notice.threshold ?? 0)}`,
+    ...counterScope(context, bucket),
+  ].join(':');
+
+  // One atomic increment decides who announces: only the call that makes the
+  // marker 1 publishes, so concurrent debits cannot both send the same event.
+  const marker = await runWithTenantScope(context.tenantDbName, (db) => db.incrementRateLimit(markerKey, markerSeconds, 1));
+  if (marker.count !== 1) return;
+
+  const { publishWebhookEvent } = await loadWebhookService();
+  await publishWebhookEvent({
+    tenantDbName: context.tenantDbName,
+    tenantId: context.tenantId,
+    projectId: context.projectId,
+    type: notice.kind === 'limit_reached' ? 'spend_budget.limit_reached' : 'spend_budget.threshold_crossed',
+    data: {
+      domain: context.domain,
+      window: windowName,
+      period: period.window,
+      ...(period.periodId ? { periodId: period.periodId } : {}),
+      ...(period.timeZone ? { timeZone: period.timeZone } : {}),
+      ...(notice.kind === 'threshold_crossed' ? { threshold: notice.threshold } : {}),
+      limitUsd: notice.limitMicros / MICROS_PER_USD,
+      usedUsd: notice.usedMicros / MICROS_PER_USD,
+      subject: noticeSubject(notice),
+      ...(bucket.scoped.provider && context.providerKey ? { providerKey: context.providerKey } : {}),
+      ...(bucket.scoped.resource && context.resourceKey ? { resourceKey: context.resourceKey } : {}),
+    },
+  });
+}
+
+/**
+ * Fire and forget: a notification is best effort and must never delay or change
+ * the decision a budget check returns.
+ */
+function announceBudgetNotice(notice: BudgetNotice): void {
+  try {
+    void publishBudgetNotice(notice).catch((error) => {
+      logger.warn('Budget notification failed', { error: error instanceof Error ? error.message : String(error) });
+    });
+  } catch (error) {
+    logger.warn('Budget notification failed', { error: error instanceof Error ? error.message : String(error) });
+  }
+}
+
 /**
  * Debit a budget window with a call's REALIZED cost, once it is known.
  *
@@ -1075,24 +1273,29 @@ export async function checkBudget(
   return runWithTenantScope(context.tenantDbName, async (db) => {
     const costMicros = usdToMicros(cost.usd ?? 0);
     const errors: string[] = [];
+    const now = new Date();
 
     const checkWindow = async (
       bucket: LimitBucket,
       windowName: 'perDay' | 'perMonth',
-      limitUsd: number | undefined,
+      budget: QuotaBudget,
       incrementByMicros: number,
     ) => {
+      const limitUsd = windowName === 'perDay' ? budget.dailySpendLimit : budget.monthlySpendLimit;
       if (limitUsd === undefined || limitUsd === -1) return;
 
       const limitMicros = usdToMicros(limitUsd);
-      const windowSeconds = windowName === 'perDay' ? 86400 : 2592000;
-      const key = budgetCounterKey(context, windowName, bucket);
+      const period = budgetPeriodOf(budget.periods?.[windowName], windowName, now);
+      const windowSeconds = budgetWindowSeconds(windowName, period, now);
+      const key = budgetCounterKey(context, windowName, bucket, period);
+      const notice = { context, bucket, windowName, period, budget, limitMicros };
 
       try {
         // Read current value without incrementing.
         const current = await db.incrementRateLimit(key, windowSeconds, 0);
         if (current.count >= limitMicros) {
           errors.push(budgetExceededMessage(windowName, current.count, limitMicros));
+          announceBudgetNotice({ ...notice, kind: 'limit_reached', usedMicros: current.count, resetAt: current.resetAt });
           return;
         }
 
@@ -1104,6 +1307,16 @@ export async function checkBudget(
           );
           if (updated.count > limitMicros) {
             errors.push(budgetExceededMessage(windowName, updated.count, limitMicros));
+          }
+          const before = updated.count - incrementByMicros;
+          for (const threshold of budgetThresholds(budget)) {
+            const crossingAt = threshold * limitMicros;
+            if (before < crossingAt && crossingAt <= updated.count) {
+              announceBudgetNotice({ ...notice, kind: 'threshold_crossed', threshold, usedMicros: updated.count, resetAt: updated.resetAt });
+            }
+          }
+          if (updated.count >= limitMicros) {
+            announceBudgetNotice({ ...notice, kind: 'limit_reached', usedMicros: updated.count, resetAt: updated.resetAt });
           }
         }
       } catch (error) {
@@ -1124,8 +1337,8 @@ export async function checkBudget(
         const budget = bucket.limits.budget;
         if (!budget) return [];
         return [
-          checkWindow(bucket, 'perDay', budget.dailySpendLimit, costMicros),
-          checkWindow(bucket, 'perMonth', budget.monthlySpendLimit, costMicros),
+          checkWindow(bucket, 'perDay', budget, costMicros),
+          checkWindow(bucket, 'perMonth', budget, costMicros),
         ];
       }),
     );
@@ -1147,6 +1360,14 @@ export interface BudgetWindowUsage {
   usedUsd: number;
   /** Remaining headroom in USD, or null when unlimited. */
   remainingUsd: number | null;
+  window: 'rolling' | 'calendar';
+  timeZone?: string;
+  /** Calendar windows: `YYYY-MM-DD` (day) or `YYYY-MM` (month) in `timeZone`. */
+  periodId?: string;
+  /** Calendar windows: ISO start of the current period. */
+  periodStart?: string;
+  /** When the counter next starts from zero (ISO); a rolling window only has one once it has been debited. */
+  resetsAt?: string;
 }
 
 export interface BudgetUsage {
@@ -1165,8 +1386,41 @@ function budgetCounterKey(
   context: QuotaContext,
   windowName: 'perDay' | 'perMonth',
   bucket: LimitBucket = subjectBucket(context, {}),
+  period?: BudgetPeriodInfo,
 ): string {
-  return ['budget', context.domain, 'usd_micros', windowName, ...counterScope(context, bucket)].join(':');
+  return [
+    budgetCounterPrefix(context.domain, windowName, period),
+    ...counterScope(context, bucket),
+  ].join(':');
+}
+
+/**
+ * The period part of a counter or marker key: nothing for a rolling window; for a
+ * calendar one the zone, then the period. The zone is part of it because two zones
+ * share period ids ('2027-07-10' in UTC and in Istanbul) for different hours, and
+ * one caller can be counted in both (a tenant limit under a group budget).
+ */
+function calendarKeyParts(period: BudgetPeriodInfo | undefined): string[] {
+  if (period?.window !== 'calendar') return [];
+  return ['cal', period.timeZone || DEFAULT_BUDGET_TIME_ZONE, period.periodId ?? ''];
+}
+
+/**
+ * Everything of a budget counter key before the scope tail. A calendar key has
+ * its zone and period right after the window name, so one prefix lists one period.
+ */
+export function budgetCounterPrefix(
+  domain: QuotaContext['domain'],
+  windowName: 'perDay' | 'perMonth',
+  period?: BudgetPeriodInfo,
+): string {
+  return [
+    'budget',
+    domain,
+    'usd_micros',
+    windowName,
+    ...calendarKeyParts(period),
+  ].join(':');
 }
 
 /**
@@ -1179,27 +1433,39 @@ export async function getBudgetUsage(context: QuotaContext): Promise<BudgetUsage
   return runWithTenantScope(context.tenantDbName, async (db) => {
     const budget = effectiveLimits.budget;
 
+    const now = new Date();
     const readWindow = async (
       windowName: 'perDay' | 'perMonth',
       limitUsd: number | undefined,
     ): Promise<BudgetWindowUsage> => {
-      const windowSeconds = windowName === 'perDay' ? 86400 : 2592000;
+      const period = budgetPeriodOf(budget?.periods?.[windowName], windowName, now);
+      const windowSeconds = budgetWindowSeconds(windowName, period, now);
       let usedUsd = 0;
+      let counterResetAt: Date | undefined;
       try {
         const current = await db.incrementRateLimit(
-          budgetCounterKey(context, windowName),
+          budgetCounterKey(context, windowName, undefined, period),
           windowSeconds,
           0,
         );
         usedUsd = current.count / MICROS_PER_USD;
+        // A zero counter is a row this very read may have just created: its
+        // reset time says nothing about when spend started counting.
+        if (current.count > 0 && current.resetAt) counterResetAt = new Date(current.resetAt);
       } catch (error) {
         logger.error('Budget usage read failed', { error });
       }
       const hasLimit = limitUsd !== undefined && limitUsd !== -1;
+      const resetsAt = period.window === 'calendar' ? period.end : counterResetAt;
       return {
         limitUsd: hasLimit ? limitUsd : null,
         usedUsd,
         remainingUsd: hasLimit ? Math.max(0, limitUsd - usedUsd) : null,
+        window: period.window,
+        ...(period.timeZone ? { timeZone: period.timeZone } : {}),
+        ...(period.periodId ? { periodId: period.periodId } : {}),
+        ...(period.start ? { periodStart: period.start.toISOString() } : {}),
+        ...(resetsAt && !Number.isNaN(resetsAt.getTime()) ? { resetsAt: resetsAt.toISOString() } : {}),
       };
     };
 

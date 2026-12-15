@@ -222,6 +222,10 @@ describe('resolveSdkProviderConfig — driver mapping table', () => {
       provider: 'openai',
       apiKey: 'sk-test',
       organization: 'org-1',
+      // OpenAI itself defaults to Responses; a saved choice would win.
+      api: 'responses',
+    });
+    await expect(resolveSdkProviderConfig('tenant_db', makeModel({ settings: { upstreamApi: 'chat' } }))).resolves.toMatchObject({
       api: 'chat',
     });
   });
@@ -246,7 +250,7 @@ describe('resolveSdkProviderConfig — driver mapping table', () => {
     });
   });
 
-  it('maps azure (endpoint derived from instanceName + deployment/apiVersion)', async () => {
+  it('maps azure (endpoint derived from instanceName; the deployment the model names, else the provider default)', async () => {
     h.loadProviderRuntimeData.mockResolvedValue(
       providerRecord('azure', { instanceName: 'my-res', deploymentName: 'gpt4o-dep', apiVersion: '2024-08-01-preview' }),
     );
@@ -254,9 +258,13 @@ describe('resolveSdkProviderConfig — driver mapping table', () => {
       provider: 'azure',
       apiKey: 'sk-test',
       endpoint: 'https://my-res.openai.azure.com',
-      deploymentName: 'gpt4o-dep',
+      // The gateway calls the deployment the model names (`deploymentFor`); an evaluation calls the same one.
+      deploymentName: 'gpt-4o',
       apiVersion: '2024-08-01-preview',
       api: 'chat',
+    });
+    await expect(resolveSdkProviderConfig('tenant_db', makeModel({ modelId: '' }))).resolves.toMatchObject({
+      deploymentName: 'gpt4o-dep',
     });
   });
 
@@ -373,6 +381,86 @@ describe('invokeChatViaSdk', () => {
       expect.objectContaining({ extra: { top_k: 40, repetition_penalty: 1.1 } }),
     );
   });
+
+  it('asks OpenAI not to store a Responses call, and sends no store at all when the model lists it as unsupported', async () => {
+    const ctx = { tenantDbName: 'tenant_db', projectId: 'p1' };
+    const messages = [{ role: 'user' as const, content: 'hi' }];
+    const config = { provider: 'openai' as const, apiKey: 'sk-test', api: 'responses' as const };
+    const lastRequest = () => h.complete.mock.lastCall?.[0] as Record<string, unknown>;
+
+    await invokeChatViaSdk(ctx, makeModel(), messages, { config });
+    expect(lastRequest().extra).toEqual({ store: false });
+
+    // The operator's own value wins.
+    await invokeChatViaSdk(ctx, makeModel({ settings: { extraBody: { store: true } } }), messages, { config });
+    expect(lastRequest().extra).toEqual({ store: true });
+
+    // Unsupported: neither the automatic value nor the operator's is sent, as the native client strips it.
+    await invokeChatViaSdk(ctx, makeModel({ settings: { unsupportedParams: ['store'] } }), messages, { config });
+    expect(lastRequest()).not.toHaveProperty('extra');
+    await invokeChatViaSdk(
+      ctx,
+      makeModel({ settings: { unsupportedParams: ['Store'], extraBody: { store: true, top_k: 1 } } }),
+      messages,
+      { config },
+    );
+    expect(lastRequest().extra).toEqual({ top_k: 1 });
+
+    // Chat Completions and Azure never get it.
+    await invokeChatViaSdk(ctx, makeModel(), messages, { config: { ...config, api: 'chat' as const } });
+    expect(lastRequest()).not.toHaveProperty('extra');
+    await invokeChatViaSdk(ctx, makeModel(), messages, {
+      config: {
+        provider: 'azure' as const,
+        apiKey: 'sk-test',
+        endpoint: 'https://my-res.openai.azure.com',
+        deploymentName: 'gpt-4o',
+        apiVersion: '2025-04-01-preview',
+        api: 'responses' as const,
+      },
+    });
+    expect(lastRequest()).not.toHaveProperty('extra');
+  });
+});
+
+describe('invokeChatViaSdk — target-pinned sampling params (R9)', () => {
+  it('sends params and the abort signal; a param temperature beats the model record', async () => {
+    const controller = new AbortController();
+    await invokeChatViaSdk(
+      { tenantDbName: 'tenant_db', projectId: 'p1' },
+      makeModel({ settings: { temperature: 0.9 } }),
+      [{ role: 'user', content: 'hi' }],
+      {
+        config: { provider: 'openai', apiKey: 'sk-test' },
+        params: { temperature: 0, topP: 0.5, seed: 4, stop: ['X'], presencePenalty: 0.1, frequencyPenalty: 0.2 },
+        signal: controller.signal,
+      },
+    );
+    expect(h.complete).toHaveBeenCalledWith(
+      expect.objectContaining({
+        temperature: 0,
+        topP: 0.5,
+        seed: 4,
+        stop: ['X'],
+        presencePenalty: 0.1,
+        frequencyPenalty: 0.2,
+        signal: controller.signal,
+      }),
+    );
+  });
+
+  it('leaves the request unchanged without params', async () => {
+    await invokeChatViaSdk(
+      { tenantDbName: 'tenant_db', projectId: 'p1' },
+      makeModel({ settings: { temperature: 0.3 } }),
+      [{ role: 'user', content: 'hi' }],
+      { config: { provider: 'openai', apiKey: 'sk-test' } },
+    );
+    const request = h.complete.mock.calls.at(-1)![0] as Record<string, unknown>;
+    expect(request.temperature).toBe(0.3);
+    expect(request).not.toHaveProperty('topP');
+    expect(request).not.toHaveProperty('signal');
+  });
 });
 
 describe('adapter wiring — buildTargetInvoker (model targets)', () => {
@@ -465,7 +553,8 @@ describe('adapter wiring — buildJudgeInvoker', () => {
 
     const text = await buildJudgeInvoker('judge', CTX)(judgeMessages);
 
-    expect(text).toBe('verdict: pass');
+    // The judge returns { text, usage } so the scorer can account for its spend.
+    expect(typeof text === 'string' ? text : text.text).toBe('verdict: pass');
     expect(h.handleChatCompletion).not.toHaveBeenCalled();
     const request = h.complete.mock.calls[0][0];
     expect(request.tools).toBeUndefined();
@@ -484,7 +573,7 @@ describe('adapter wiring — buildJudgeInvoker', () => {
 
     const text = await buildJudgeInvoker('judge', CTX)(judgeMessages);
 
-    expect(text).toBe('gateway-verdict');
+    expect(typeof text === 'string' ? text : text.text).toBe('gateway-verdict');
     expect(h.createProvider).not.toHaveBeenCalled();
   });
 });

@@ -9,6 +9,9 @@ import type {
 import type { SpecFormatHint } from '@/lib/services/specImport';
 import { getConfig } from '@/lib/core/config';
 import { createLogger } from '@/lib/core/logger';
+import { ApiTokenAuthError, type ApiTokenContext } from '@/lib/services/apiTokenAuth';
+import { getRequiredPermissionLevel } from '@/lib/security/rbac';
+import { headerAuthAccepts, resolveHeaderAuth } from '@/lib/services/mcp/headerAuth';
 import {
   consoleIdentityCallerOf,
   isConsoleIdentityRefusal,
@@ -19,11 +22,17 @@ import {
   deleteMcpServer,
   executeMcpTool,
   getMcpServerByKey,
+  isMcpOAuthRequiredError,
+  isMcpServerChangedError,
   isMcpServerConfigError,
   isMcpToolInputError,
   isMcpUnknownToolError,
   listEnabledMcpTools,
   mcpInstructionsInputError,
+  mcpOAuthConnectUrl,
+  mcpOAuthConnectUrlFor,
+  mcpOAuthRequiredOfMessage,
+  mcpRateLimitRetryAfter,
   resolveMcpInstructions,
   listMcpToolDescriptors,
   logMcpRequest,
@@ -34,7 +43,8 @@ import {
   serializeMcpServer,
   updateMcpServer,
 } from '@/lib/services/mcp';
-import type { UpdateMcpServerInput } from '@/lib/services/mcp';
+import type { McpOAuthRequiredReason, UpdateMcpServerInput } from '@/lib/services/mcp';
+import { withCurrentKnowledgeFilters } from '@/lib/services/mcp/servedKnowledgeTools';
 import { sendSseResponse, tokenSsePrincipal } from '@/lib/services/mcp/sseSessionManager';
 import {
   buildRuntimeContextFromRequest,
@@ -45,13 +55,28 @@ import {
 } from '@/lib/services/runtimeContext';
 import { mcpSandboxRunner } from '@/enterprise/registry';
 import { isQuotaExceededError, quotaExceededBody } from '@/lib/quota/serviceQuota';
-import { isEnterpriseLicenseType } from '@/lib/license/license-manager';
+import { isTenantModuleLicensed } from '@/lib/license/tenantLicense';
+import { notInInstallationMessage, packageUpgradeMessage, PERSISTENT_SANDBOX } from '@/lib/license/packageMessages';
 import {
-  authorizeServiceForRequest,
   getApiTokenContextForRequest,
+  RbacAuthorizationError,
   readJsonBody,
+  serviceActionAllowedForRequest,
   withClientApiRequestContext,
 } from '../fastify-utils';
+import {
+  isMcpStoredSecretsMoveForbiddenError,
+  mcpStoredSecretsMoveForbiddenBody,
+} from '@/lib/services/mcp/storedSecretsGuard';
+import { isMcpCapabilityForbiddenError } from '@/lib/services/mcp/capabilityGate';
+import {
+  MCP_HEADER_TOKEN_NOT_SCOPED_CODE,
+  MCP_HEADER_TOKEN_NOT_SCOPED_MESSAGE,
+  isMcpOnlyScope,
+  mcpHeaderAuthRouteConfig,
+  mcpHeaderLogCredential,
+  noteMcpHeaderRefusal,
+} from '../mcpHeaderCredential';
 import {
   lookupMessageSession,
   mcpOriginGuard,
@@ -64,11 +89,17 @@ import {
   MCP_PROTOCOL_VERSION,
   PUBLIC_EXPOSURE_FORBIDDEN_ERROR,
   SERVER_VERSION,
+  INVALID_AUTH_TYPE_ERROR,
   VALID_AUTH_TYPES,
   auditContextFor,
+  connectorSecretAdminRequiredBody,
+  connectorSecretRevivedBy,
   jsonRpcError,
   jsonRpcOk,
-  parseAegis,
+  mcpCapabilityForbiddenBody,
+  mcpLaunchCapabilities,
+  maskedLocatorBody,
+  maskedLocatorFieldOf,
   parseExposure,
   parseGuardrail,
   parseRemoteConfig,
@@ -77,10 +108,16 @@ import {
   readMcpCommonCreateFields,
   readMcpCreateHead,
   readMcpSecurityUpdate,
+  TOOL_ANNOTATIONS_ADMIN_REQUIRED_BODY,
+  toolAnnotationPatchLowersCaution,
+  TRUST_SERVER_HINTS_FORBIDDEN_ERROR,
   readMcpUpstreamBody,
+  requestHasMcpAdmin,
+  requestHasMcpWrite,
+  reviewAdminRefusalFor,
 } from './mcp-shared';
-
-import { mayUseSharedResource } from '@/lib/services/agents/sharedResourceAccess';
+import { mayUseServer, tokenServerLimit } from '../utils/mcpServerAccess';
+import { isMcpMemberAccessDenial } from '@/lib/services/mcp/serverAccess';
 
 const logger = createLogger('api:client-mcp');
 
@@ -95,18 +132,85 @@ async function sharedServerByKey(tenantDbName: string, serverKey: string, projec
 
 type TokenContext = Awaited<ReturnType<typeof getApiTokenContextForRequest>>;
 
-/** The servers a token is limited to, or null when it may reach every server of its project. */
-function tokenServerLimit(ctx: TokenContext): string[] | null {
-  const allowedIds = ctx.tokenRecord.allowedMcpServerIds;
-  return Array.isArray(allowedIds) && allowedIds.length > 0 ? allowedIds : null;
+/** The server record the header-credential gate vetted for a request, served again by the handler (no second read). */
+const vettedServers = new WeakMap<FastifyRequest, IMcpServer>();
+
+/**
+ * Gate of a call whose API token arrived in a custom header (see `mcpHeaderCredential.ts`); runs right after the token
+ * was verified, for every request of the channel (ping and notifications too). The server of the URL, in the token's
+ * project, must have header authentication switched on under exactly the name the token came in. A credential pasted
+ * into a third-party connector is a shared, long-lived secret, so the token must also be limited to this one server
+ * and to the MCP service (service permissions that grant nothing on any other service).
+ *
+ * Every refusal but the last answers like a bad token (401 `Invalid API token`): which of "off", "another name", "no
+ * such server" and "this token cannot reach it" it was stays in the audit row and one throttled log line. Whether the
+ * token can reach the server is decided BEFORE its breadth: only a caller that proved a valid token, the right server,
+ * the right header name and access to that server is told its token is too broad (403), so the answer says nothing
+ * about a server the token has no business with. A token that is exactly as narrow as required needs no further
+ * question here: its access to the server is decided by the handler, as for a Bearer call.
+ */
+async function headerCredentialGate(
+  request: FastifyRequest,
+  auth: ApiTokenContext,
+  via: { headerName: string },
+): Promise<void> {
+  const { serverKey } = request.params as { serverKey: string };
+  const refuse = (reason: 'server_not_found' | 'not_enabled' | 'name_mismatch' | 'server_not_reachable'): never => {
+    noteMcpHeaderRefusal(request, reason, { tenantId: auth.tenantId, serverKey });
+    throw new ApiTokenAuthError('Invalid API token', 401);
+  };
+
+  let server: IMcpServer | null;
+  try {
+    server = await sharedServerByKey(auth.tenantDbName, serverKey, auth.projectId);
+  } catch (error) {
+    logger.warn('Unable to read the MCP server for a header credential', { error });
+    throw new ApiTokenAuthError('Unable to verify API token', 503);
+  }
+  if (!server) return refuse('server_not_found');
+  if (!headerAuthAccepts(server, via.headerName)) {
+    return refuse(resolveHeaderAuth(server.exposure) ? 'name_mismatch' : 'not_enabled');
+  }
+
+  // A token limited to other servers does not reach this one.
+  const serverId = String(server._id);
+  const limit = tokenServerLimit(auth)?.map(String) ?? null;
+  if (limit && !limit.includes(serverId)) return refuse('server_not_reachable');
+
+  // Limited to THIS server (a list that also names other servers reaches more than this one) and to the MCP service.
+  const limitedToThisServer = limit !== null && new Set(limit).size === 1;
+  if (!limitedToThisServer || !isMcpOnlyScope(auth.tokenRecord.servicePermissions)) {
+    // Too broad. Whether it may use the MCP service and this server at all is the question a Bearer call would be
+    // refused or answered "not found" on: no (the service level, the server's access list), no hint either.
+    if (!(await tokenMayReachServer(request, auth, server))) return refuse('server_not_reachable');
+    noteMcpHeaderRefusal(request, 'token_not_scoped', { tenantId: auth.tenantId, serverKey });
+    throw new ApiTokenAuthError(MCP_HEADER_TOKEN_NOT_SCOPED_MESSAGE, 403, MCP_HEADER_TOKEN_NOT_SCOPED_CODE);
+  }
+  vettedServers.set(request, server);
+}
+
+/**
+ * Whether the token's owner may use the MCP service for this request and this server: the level a call of this method
+ * needs (the policy engine, asked quietly: no refusal is recorded for a question that only shapes an answer) and the
+ * server's access list.
+ */
+async function tokenMayReachServer(request: FastifyRequest, auth: ApiTokenContext, server: IMcpServer): Promise<boolean> {
+  const needed = getRequiredPermissionLevel(request.method, 'mcp');
+  if (!(await serviceActionAllowedForRequest(request, 'mcp', needed === 'none' ? 'read' : needed))) return false;
+  return mayUseServer(auth, server);
 }
 
 /**
  * A server the token may CHANGE, DELETE or refresh: a token limited to some servers reaches only those, for these
  * routes as for a call. A server outside the limit answers like an unknown key.
  */
-async function manageableServerByKey(ctx: TokenContext, serverKey: string): Promise<IMcpServer | null> {
-  const server = await sharedServerByKey(ctx.tenantDbName, serverKey, ctx.projectId);
+async function manageableServerByKey(
+  ctx: TokenContext,
+  serverKey: string,
+  /** The record the header-credential gate already read and vetted for this request (see `callableServerByKey`). */
+  vetted?: IMcpServer,
+): Promise<IMcpServer | null> {
+  const server = vetted ?? await sharedServerByKey(ctx.tenantDbName, serverKey, ctx.projectId);
   if (!server) return null;
   const limit = tokenServerLimit(ctx);
   return !limit || limit.includes(String(server._id)) ? server : null;
@@ -120,42 +224,23 @@ async function manageableServerByKey(ctx: TokenContext, serverKey: string): Prom
 async function callableServerByKey(
   ctx: TokenContext,
   serverKey: string,
+  /** The request, for a call that came through the header channel: its gate's vetted record is served, not a second read. */
+  request?: FastifyRequest,
 ): Promise<IMcpServer | null> {
-  const server = await manageableServerByKey(ctx, serverKey);
+  const server = await manageableServerByKey(ctx, serverKey, request ? vettedServers.get(request) : undefined);
   if (!server) return null;
-  const mayUse = await mayUseSharedResource(
-    {
-      tenantDbName: ctx.tenantDbName,
-      tenantId: ctx.tenantId,
-      caller: { userId: ctx.user?._id?.toString(), tokenId: ctx.tokenRecord._id?.toString(), source: 'mcp' },
-      source: 'mcp',
-    },
-    { type: 'mcp-server', id: String(server._id ?? ''), key: server.key, projectId: server.projectId, access: server.access },
-  );
-  return mayUse ? server : null;
+  return (await mayUseServer(ctx, server)) ? server : null;
 }
 
 const VALID_SOURCE_TYPES = ['openapi', 'remote', 'stdio'] as const;
 
 const SERVER_LIMITED_TOKEN_CREATE_ERROR = 'This token is limited to specific MCP servers and cannot create new ones';
 
-/**
- * Mirrors `requireStdioSubprocessPermission` in the dashboard `mcp.ts` plugin:
- * a stdio 'subprocess' server makes the shared backend spawn npx/uvx with a
- * caller-supplied package name/args, so — unlike every other MCP source type
- * default-'write'-permitted here — it additionally requires 'admin'-level
- * 'mcp' permission on the token owner, capped by the token's own scope (an
- * unscoped token inherits the owner's permission unchanged; a token explicitly
- * scoped down to 'mcp: write' stays capped at 'write' even for an admin owner).
- *
- * Decided by `authorizeServiceForRequest`, so the policy engine decides exactly
- * like the dashboard path (custom forbid policies, the owner's group grants,
- * the token's project narrowing, and the token scope as a cap). It reads the token
- * from `request.apiTokenContext`, which `withClientApiRequestContext` has set by
- * the time any authoring handler runs.
- */
-async function hasStdioSubprocessPermission(request: FastifyRequest): Promise<boolean> {
-  return (await authorizeServiceForRequest(request, 'mcp', { level: 'admin' })).allowed;
+/** The 402 text of a stdio server set to run in a sandbox when the build or the license package has no sandbox. */
+function sandboxExecutionUnavailableMessage(): string {
+  return mcpSandboxRunner.current
+    ? packageUpgradeMessage(PERSISTENT_SANDBOX)
+    : notInInstallationMessage(PERSISTENT_SANDBOX);
 }
 
 const STDIO_SUBPROCESS_FORBIDDEN_ERROR =
@@ -178,6 +263,13 @@ function resolveMcpRuntimeHeaders(
 
 /** The MCP transport routes: browser pages may call them only from an allowed origin. */
 const TRANSPORT_ROUTE = { onRequest: mcpOriginGuard };
+
+/**
+ * The three MCP PROTOCOL routes (message, POST sse, GET sse): the only routes that accept an API token in a custom
+ * header (`config.mcpHeaderAuth`, read by the global hook). Separate from `TRANSPORT_ROUTE`, which the console server
+ * and the execute routes share and which must stay without the flag. A fresh config object per route.
+ */
+const headerAuthRoute = () => ({ ...TRANSPORT_ROUTE, config: mcpHeaderAuthRouteConfig() });
 
 function protocolEnabled(server: IMcpServer, protocol: 'streamable-http' | 'sse'): boolean {
   return resolveExposure(server).protocols.includes(protocol);
@@ -202,15 +294,29 @@ async function runToolCall(
     runtimeContext?: AgentRuntimeContext;
     /** The JSON-RPC `params._meta` of a `tools/call`, raw; the log write bounds and scrubs it. */
     clientMeta?: unknown;
+    /** Set when the API token came through a custom header: the channel and the header NAME, recorded as `_credential`. */
+    credential?: { channel: 'header'; header: string };
   },
 ): Promise<
   | { ok: true; result: unknown; latencyMs: number }
   /**
    * `inputError`: the call itself was wrong (unknown tool, bad argument), as opposed to failing.
    * `unknownTool`: the input error is a tool name the server does not advertise.
-   * `refused`: the server takes Console identity and there was no person to mint a token for.
+   * `refused`: the server takes Console identity and there was no person to mint a token for, or a member of the
+   * composite server refused the person the call is made for (its access list, `serverAccess.ts`).
    */
-  | { ok: false; error: string; inputError: boolean; unknownTool: boolean; refused: boolean; quotaExceeded?: boolean }
+  | {
+    ok: false;
+    error: string;
+    inputError: boolean;
+    unknownTool: boolean;
+    refused: boolean;
+    quotaExceeded?: boolean;
+    /** A rate limit set on the server or the tool refused the call: seconds until it may be tried again. */
+    rateLimited?: { retryAfterSeconds: number };
+    /** An OAuth upstream has no usable connection for this call (see `authRequiredOf`). */
+    authRequired?: AuthRequiredInfo;
+  }
 > {
   const runtimeHeaders = resolveMcpRuntimeHeaders(server, log.runtimeContext);
   // Header names only — values never reach the log payload.
@@ -241,6 +347,7 @@ async function runToolCall(
         tool: toolName,
         arguments: args,
         ...(runtimeAuth ? { _runtimeAuth: runtimeAuth } : {}),
+        ...(log.credential ? { _credential: log.credential } : {}),
       },
       responsePayload: typeof result === 'object' && result !== null
         ? result as Record<string, unknown>
@@ -267,6 +374,7 @@ async function runToolCall(
         tool: toolName,
         arguments: args,
         ...(runtimeAuth ? { _runtimeAuth: runtimeAuth } : {}),
+        ...(log.credential ? { _credential: log.credential } : {}),
       },
       errorMessage,
       callerTokenId: log.caller.tokenId,
@@ -276,6 +384,17 @@ async function runToolCall(
       sourceType: resolveSourceType(server),
       sessionId: log.sessionId,
     }, secretValues, logOptions);
+    const rateLimitRetryAfter = mcpRateLimitRetryAfter(error);
+    const authRequired = authRequiredOf(error, server);
+    // Where THIS person connects their account: their portal when they have one (a portal user never sees the Console).
+    if (authRequired?.connectUrl) {
+      authRequired.connectUrl = await mcpOAuthConnectUrlFor({
+        tenantId: log.tenantId,
+        tenantDbName: log.tenantDbName,
+        ...(log.caller.userId ? { userId: log.caller.userId } : {}),
+        serverId: String(server._id),
+      });
+    }
     return {
       ok: false,
       // The executors mask what they throw; this is the same scrub once more on
@@ -283,10 +402,61 @@ async function runToolCall(
       error: maskSecretValues(errorMessage, secretValues, { maxChars: getConfig().mcp.errorMessageMaxChars }),
       inputError: isMcpToolInputError(error),
       unknownTool: isMcpUnknownToolError(error),
-      refused: isConsoleIdentityRefusal(error),
+      refused: isConsoleIdentityRefusal(error) || isMcpMemberAccessDenial(error),
       ...(isQuotaExceededError(error) ? { quotaExceeded: true } : {}),
+      ...(rateLimitRetryAfter !== null ? { rateLimited: { retryAfterSeconds: rateLimitRetryAfter } } : {}),
+      ...(authRequired ? { authRequired } : {}),
     };
   }
+}
+
+/** What an MCP client is told when an OAuth upstream has no usable connection for the call. */
+interface AuthRequiredInfo {
+  reason: McpOAuthRequiredReason;
+  ownerType: 'tenant' | 'user';
+  serverKey: string;
+  /**
+   * Where the person connects their own account, signed in as themselves: a portal of theirs that uses the server
+   * ("Connected accounts" there), else the Console's "My connections". Only for a person's own connection that a
+   * sign-in fixes. It carries no state: the sign-in is started from that session.
+   */
+  connectUrl?: string;
+}
+
+/** The `_meta` key of the structured `auth_required` outcome in a `tools/call` result. */
+const AUTH_REQUIRED_META = 'io.cognipeer/auth_required';
+
+function authRequiredOf(error: unknown, server: IMcpServer): AuthRequiredInfo | null {
+  const detail = isMcpOAuthRequiredError(error)
+    ? error.detail
+    // A call routed to another node comes back as its message only.
+    : error instanceof Error ? mcpOAuthRequiredOfMessage(error.message) : null;
+  if (!detail) return null;
+  const fixedBySignIn = detail.ownerType === 'user' && (detail.reason === 'not_connected' || detail.reason === 'needs_reauth');
+  return {
+    reason: detail.reason,
+    ownerType: detail.ownerType,
+    serverKey: server.key,
+    ...(fixedBySignIn && server._id ? { connectUrl: mcpOAuthConnectUrl(String(server._id)) } : {}),
+  };
+}
+
+/**
+ * The `auth_required` outcome for the caller: without the link when the person cannot sign in to Cognipeer (an
+ * external account of a host application acts through delegation only), and the text the model reads with it.
+ */
+function authRequiredFor(ctx: TokenContext, info: AuthRequiredInfo, message: string): { info: AuthRequiredInfo; text: string } {
+  const external = ctx.delegation?.state === 'active' && ctx.delegation.kind === 'external';
+  if (external || !info.connectUrl) {
+    const text = external && info.ownerType === 'user'
+      ? `${message} The person this call is made for cannot connect an account here.`
+      : message;
+    return { info: { reason: info.reason, ownerType: info.ownerType, serverKey: info.serverKey }, text };
+  }
+  return {
+    info,
+    text: `${message} Open ${info.connectUrl}, sign in as yourself, connect your account there, then call the tool again.`,
+  };
 }
 
 /**
@@ -320,7 +490,7 @@ async function handleClientMcpMessage(request: FastifyRequest, reply: FastifyRep
     tenantId: ctx.tenantId,
     projectId: ctx.projectId,
     serverKey,
-    principal: tokenSsePrincipal(ctx.tokenRecord._id?.toString()),
+    principal: tokenSsePrincipal(ctx.tokenRecord._id?.toString(), ctx.tokenRecord.userId),
   });
   if (lookup.kind === 'unknown') return sendSessionNotFound(reply);
   const session = lookup.kind === 'session' ? lookup.session : null;
@@ -360,7 +530,7 @@ async function handleClientMcpMessage(request: FastifyRequest, reply: FastifyRep
   const requiredProtocol = session && sessionId ? 'sse' : 'streamable-http';
 
   if (method === 'initialize') {
-    const server = await callableServerByKey(ctx, serverKey);
+    const server = await callableServerByKey(ctx, serverKey, request);
     if (!server) {
       return respond(jsonRpcError(id, -32001, 'MCP server not found'));
     }
@@ -387,7 +557,7 @@ async function handleClientMcpMessage(request: FastifyRequest, reply: FastifyRep
   }
 
   if (method === 'tools/list') {
-    const server = await callableServerByKey(ctx, serverKey);
+    const server = await callableServerByKey(ctx, serverKey, request);
     if (!server) {
       return respond(jsonRpcError(id, -32001, 'MCP server not found'));
     }
@@ -396,7 +566,7 @@ async function handleClientMcpMessage(request: FastifyRequest, reply: FastifyRep
     }
 
     return respond(jsonRpcOk(id, {
-      tools: listMcpToolDescriptors(server),
+      tools: listMcpToolDescriptors(await withCurrentKnowledgeFilters(ctx.tenantDbName, server)),
     }));
   }
 
@@ -410,7 +580,7 @@ async function handleClientMcpMessage(request: FastifyRequest, reply: FastifyRep
       return respond(jsonRpcError(id, -32602, 'Invalid params: "name" is required'));
     }
 
-    const server = await callableServerByKey(ctx, serverKey);
+    const server = await callableServerByKey(ctx, serverKey, request);
     if (!server) {
       return respond(jsonRpcError(id, -32001, 'MCP server not found'));
     }
@@ -434,6 +604,7 @@ async function handleClientMcpMessage(request: FastifyRequest, reply: FastifyRep
       },
       sessionId: sessionId ?? undefined,
       clientMeta: loggableClientMeta(meta),
+      credential: mcpHeaderLogCredential(request),
       runtimeContext: buildRuntimeContextFromRequest(meta?.runtime_context, request.headers, {
         userId: ctx.user?._id?.toString(),
         tokenId: ctx.tokenRecord._id?.toString(),
@@ -462,6 +633,16 @@ async function handleClientMcpMessage(request: FastifyRequest, reply: FastifyRep
     // included — is a failed call whose message the model reads and can act on.
     if (outcome.unknownTool) {
       return respond(jsonRpcError(id, -32602, outcome.error));
+    }
+    // No usable OAuth connection upstream: a failed call the model can explain, with where to connect and a
+    // structured outcome for a client that wants to open the link itself (`_meta`).
+    if (outcome.authRequired) {
+      const { info, text } = authRequiredFor(ctx, outcome.authRequired, outcome.error);
+      return respond(jsonRpcOk(id, {
+        content: [{ text, type: 'text' }],
+        isError: true,
+        _meta: { [AUTH_REQUIRED_META]: info },
+      }));
     }
     return respond(jsonRpcOk(id, {
       content: [
@@ -526,6 +707,13 @@ export const clientMcpApiPlugin: FastifyPluginAsync = async (app) => {
 
       if (!outcome.ok) {
         if (outcome.quotaExceeded) return reply.code(429).send(quotaExceededBody({ message: outcome.error }));
+        if (outcome.rateLimited) {
+          return reply.code(429).header('Retry-After', String(outcome.rateLimited.retryAfterSeconds)).send({ error: outcome.error });
+        }
+        if (outcome.authRequired) {
+          const { info, text } = authRequiredFor(ctx, outcome.authRequired, outcome.error);
+          return reply.code(409).send({ error: text, code: 'auth_required', authRequired: info });
+        }
         return reply.code(outcome.refused ? 403 : outcome.inputError ? 400 : 502).send({ error: outcome.error });
       }
 
@@ -555,11 +743,17 @@ export const clientMcpApiPlugin: FastifyPluginAsync = async (app) => {
         return reply.code(404).send({ error: 'MCP server not found' });
       }
 
+      // `server` carries the tool definitions too, so both come from the same record.
+      const served = await withCurrentKnowledgeFilters(ctx.tenantDbName, server);
+      // A token that may only read sees the server's URL and launch arguments masked; one that may edit sees them as stored.
+      const canEdit = await requestHasMcpWrite(request, ctx.projectId);
       return reply.code(200).send({
-        server: serializeMcpServer(server),
-        tools: listEnabledMcpTools(server),
+        server: serializeMcpServer(served, { locators: canEdit ? 'full' : 'masked' }),
+        tools: listEnabledMcpTools(served),
       });
     } catch (error) {
+      // The question could not be decided (503): answered as the gate answers it.
+      if (error instanceof RbacAuthorizationError) throw error;
       logger.error('Client MCP list tools error', { error });
       return reply.code(500).send({
         error: error instanceof Error ? error.message : 'Internal error',
@@ -567,35 +761,35 @@ export const clientMcpApiPlugin: FastifyPluginAsync = async (app) => {
     }
   }));
 
-  app.post('/client/v1/mcp/:serverKey/message', TRANSPORT_ROUTE, withClientApiRequestContext(async (request, reply) => {
+  app.post('/client/v1/mcp/:serverKey/message', headerAuthRoute(), withClientApiRequestContext(async (request, reply) => {
     try {
       return await handleClientMcpMessage(request, reply);
     } catch (error) {
       logger.error('Client MCP message handler error', { error });
       return reply.code(500).send(jsonRpcError(null, -32603, 'Internal error'));
     }
-  }));
+  }, { headerCredentialGate }));
 
   // Streamable HTTP transport: modern MCP clients POST JSON-RPC to the same URL
   // they open the SSE stream on (the advertised `/sse` URL). Without this POST
   // handler such a client's streamable-HTTP attempt 404s (falling through to
   // the Next.js app) before it can fall back to the GET SSE transport below.
-  app.post('/client/v1/mcp/:serverKey/sse', TRANSPORT_ROUTE, withClientApiRequestContext(async (request, reply) => {
+  app.post('/client/v1/mcp/:serverKey/sse', headerAuthRoute(), withClientApiRequestContext(async (request, reply) => {
     try {
       return await handleClientMcpMessage(request, reply);
     } catch (error) {
       logger.error('Client MCP streamable-http handler error', { error });
       return reply.code(500).send(jsonRpcError(null, -32603, 'Internal error'));
     }
-  }));
+  }, { headerCredentialGate }));
 
   // `exposeHeadRoute: false`: a HEAD request must not open a stream (and so a
   // session) it would never read.
-  app.get('/client/v1/mcp/:serverKey/sse', { ...TRANSPORT_ROUTE, exposeHeadRoute: false }, withClientApiRequestContext(async (request, reply) => {
+  app.get('/client/v1/mcp/:serverKey/sse', { ...headerAuthRoute(), exposeHeadRoute: false }, withClientApiRequestContext(async (request, reply) => {
     try {
       const ctx = await getApiTokenContextForRequest(request);
       const { serverKey } = request.params as { serverKey: string };
-      const server = await callableServerByKey(ctx, serverKey);
+      const server = await callableServerByKey(ctx, serverKey, request);
 
       if (!server) {
         return reply.code(404).send({ error: 'MCP server not found' });
@@ -611,7 +805,7 @@ export const clientMcpApiPlugin: FastifyPluginAsync = async (app) => {
       return startMcpSseResponse(request, reply, {
         messagePath: `/api/client/v1/mcp/${encodeURIComponent(serverKey)}/message`,
         session: {
-          principal: tokenSsePrincipal(tokenId),
+          principal: tokenSsePrincipal(tokenId, ctx.tokenRecord.userId),
           projectId: ctx.projectId,
           serverKey,
           tenantDbName: ctx.tenantDbName,
@@ -624,7 +818,7 @@ export const clientMcpApiPlugin: FastifyPluginAsync = async (app) => {
       logger.error('Client MCP SSE error', { error });
       return reply.code(500).send({ error: 'Internal error' });
     }
-  }));
+  }, { headerCredentialGate }));
 
   // ── Authoring: create an MCP server definition ──
   // Collection-level path — distinct from the deeper `:serverKey/execute`
@@ -643,24 +837,24 @@ export const clientMcpApiPlugin: FastifyPluginAsync = async (app) => {
         return reply.code(head.status).send({ error: head.error });
       }
       const { sourceType, stdioConfig } = head.value;
+      const maskedField = maskedLocatorFieldOf(body);
+      if (maskedField) return reply.code(400).send(maskedLocatorBody(maskedField));
 
-      // Enterprise sub-feature: persistent sandbox execution needs the runtime
-      // seam (enterprise build) AND an active ENTERPRISE license. Reject up-front
-      // with the same 402 the dashboard uses — it literally cannot run otherwise.
-      const licenseEnterprise = isEnterpriseLicenseType(ctx.tenant.licenseType);
-      if (stdioConfig?.executionMode === 'sandbox' && !(licenseEnterprise && mcpSandboxRunner.current)) {
+      // Package-module sub-feature: persistent sandbox execution needs the
+      // runtime seam (enterprise build) AND `sandbox` in the license package.
+      // Reject up-front with the same 402 the dashboard uses — it literally
+      // cannot run otherwise.
+      if (stdioConfig?.executionMode === 'sandbox'
+        && !(mcpSandboxRunner.current && await isTenantModuleLicensed(ctx.tenantId, 'sandbox'))) {
         return reply.code(402).send({
-          error: 'Persistent sandbox execution requires an active Enterprise license.',
+          error: sandboxExecutionUnavailableMessage(),
           module: 'sandbox',
           requiresEnterprise: true,
         });
       }
 
-      if (stdioConfig?.executionMode === 'subprocess' && !(await hasStdioSubprocessPermission(request))) {
-        return reply.code(403).send({ error: STDIO_SUBPROCESS_FORBIDDEN_ERROR });
-      }
       // Publishing at the public URL is admin-level, like a stdio subprocess.
-      if (publishesPublicly(body) && !(await hasStdioSubprocessPermission(request))) {
+      if (publishesPublicly(body) && !(await requestHasMcpAdmin(request))) {
         return reply.code(403).send({ error: PUBLIC_EXPOSURE_FORBIDDEN_ERROR });
       }
 
@@ -683,10 +877,21 @@ export const clientMcpApiPlugin: FastifyPluginAsync = async (app) => {
           ...(access?.ok ? { access: access.access } : {}),
         },
         auditContextFor(request, ctx.tokenRecord.userId),
+        {
+          capabilities: mcpLaunchCapabilities(request, ctx.projectId),
+          canUseWorkloadGrant: () => serviceActionAllowedForRequest(request, 'mcp', 'admin', { projectId: ctx.projectId }),
+        },
       );
 
-      return reply.code(201).send({ server: serializeMcpServer(server) });
+      // The route's own gate asks for write: the values are shown as stored.
+      return reply.code(201).send({ server: serializeMcpServer(server, { locators: 'full' }) });
     } catch (error) {
+      if (isMcpCapabilityForbiddenError(error)) {
+        return reply.code(403).send(mcpCapabilityForbiddenBody(error, STDIO_SUBPROCESS_FORBIDDEN_ERROR));
+      }
+      if (isMcpStoredSecretsMoveForbiddenError(error)) return reply.code(403).send(mcpStoredSecretsMoveForbiddenBody(error));
+      // The MCP admin or Sandbox question could not be decided (503): answered as the gate answers it.
+      if (error instanceof RbacAuthorizationError) throw error;
       if (isMcpServerConfigError(error)) return reply.code(400).send({ error: error.message });
       logger.error('Create client MCP server error', { error });
       return reply.code(500).send({
@@ -706,14 +911,15 @@ export const clientMcpApiPlugin: FastifyPluginAsync = async (app) => {
       }
 
       const body = readJsonBody<Record<string, unknown>>(request);
+      // What a reader was shown is never written back as the value.
+      const maskedField = maskedLocatorFieldOf(body);
+      if (maskedField) return reply.code(400).send(maskedLocatorBody(maskedField));
 
       const authType = body.upstreamAuth && typeof body.upstreamAuth === 'object'
         ? (body.upstreamAuth as { type?: unknown }).type
         : undefined;
       if (authType !== undefined && !VALID_AUTH_TYPES.includes(authType as McpAuthType)) {
-        return reply.code(400).send({
-          error: 'upstreamAuth.type must be "none", "token", "header", "basic", or "console_identity"',
-        });
+        return reply.code(400).send({ error: INVALID_AUTH_TYPE_ERROR });
       }
 
       if (body.status !== undefined && body.status !== 'active' && body.status !== 'disabled') {
@@ -737,23 +943,19 @@ export const clientMcpApiPlugin: FastifyPluginAsync = async (app) => {
         return reply.code(400).send({ error: 'toolDescriptions must be an object keyed by tool name' });
       }
 
-      // Same enterprise-sandbox gate as create (mirrors the dashboard PATCH).
-      const licenseEnterprise = isEnterpriseLicenseType(ctx.tenant.licenseType);
+      // Same sandbox gate as create (mirrors the dashboard PATCH).
       const nextStdioConfig = body.stdioConfig !== undefined ? parseStdioConfig(body.stdioConfig) : undefined;
-      const nextAegis = body.aegis !== undefined ? parseAegis(body.aegis) : undefined;
       const nextGuardrail = body.guardrail !== undefined ? parseGuardrail(body.guardrail) : undefined;
-      if (nextStdioConfig?.executionMode === 'sandbox' && !(licenseEnterprise && mcpSandboxRunner.current)) {
+      if (nextStdioConfig?.executionMode === 'sandbox'
+        && !(mcpSandboxRunner.current && await isTenantModuleLicensed(ctx.tenantId, 'sandbox'))) {
         return reply.code(402).send({
-          error: 'Persistent sandbox execution requires an active Enterprise license.',
+          error: sandboxExecutionUnavailableMessage(),
           module: 'sandbox',
           requiresEnterprise: true,
         });
       }
 
-      if (nextStdioConfig?.executionMode === 'subprocess' && !(await hasStdioSubprocessPermission(request))) {
-        return reply.code(403).send({ error: STDIO_SUBPROCESS_FORBIDDEN_ERROR });
-      }
-      if (publishesPublicly(body, existing) && !(await hasStdioSubprocessPermission(request))) {
+      if (publishesPublicly(body, existing) && !(await requestHasMcpAdmin(request))) {
         return reply.code(403).send({ error: PUBLIC_EXPOSURE_FORBIDDEN_ERROR });
       }
 
@@ -762,6 +964,29 @@ export const clientMcpApiPlugin: FastifyPluginAsync = async (app) => {
         projectId: existing.projectId ?? ctx.projectId,
       });
       if ('error' in security) return reply.code(400).send({ error: security.error });
+      // Trusting the server's own hints lets its tools skip approval: admin. Turning it off is a plain write.
+      if (security.fields.trustServerHints === true && !(await requestHasMcpAdmin(request))) {
+        return reply.code(403).send({ error: TRUST_SERVER_HINTS_FORBIDDEN_ERROR });
+      }
+      // A marking that asks for less caution lets a tool skip approval, as trusting the hints does: admin. Marking a tool
+      // with more caution is a plain write.
+      if (toolAnnotationPatchLowersCaution(existing, body.toolAnnotations, { trustServerHints: security.fields.trustServerHints })
+        && !(await requestHasMcpAdmin(request))) {
+        return reply.code(403).send({ ...TOOL_ANNOTATIONS_ADMIN_REQUIRED_BODY });
+      }
+      // An edit that makes header authentication effective while a connector secret is kept (switching it on, or leaving
+      // public access with it on) revives that secret: admin. Off, or with no stored secret, is a plain write.
+      const revived = await connectorSecretRevivedBy(body, existing, ctx.tenantDbName);
+      if (revived && !(await requestHasMcpAdmin(request))) {
+        return reply.code(403).send(connectorSecretAdminRequiredBody(revived));
+      }
+      // Two review decisions take away a safeguard, so they are admin's: switching the change policy to `notify`, and
+      // approving a definition or instructions text the scan flagged (also in the same request as an edit that
+      // re-discovers the tools). Rejecting and approving a new or changed one on its own stay a plain write.
+      const reviewRefusal = reviewAdminRefusalFor(body, security.fields, existing);
+      if (reviewRefusal && !(await requestHasMcpAdmin(request))) {
+        return reply.code(403).send(reviewRefusal);
+      }
 
       const instructionsError = mcpInstructionsInputError(body.instructions);
       if (instructionsError) return reply.code(400).send({ error: instructionsError });
@@ -781,7 +1006,6 @@ export const clientMcpApiPlugin: FastifyPluginAsync = async (app) => {
         remoteConfig: body.remoteConfig !== undefined ? parseRemoteConfig(body.remoteConfig) : undefined,
         stdioConfig: nextStdioConfig,
         exposure: body.exposure !== undefined ? parseExposure(body.exposure) : undefined,
-        aegis: nextAegis,
         guardrail: nextGuardrail,
         ...(nextAccess?.ok ? { access: nextAccess.access } : {}),
         ...security.fields,
@@ -789,14 +1013,29 @@ export const clientMcpApiPlugin: FastifyPluginAsync = async (app) => {
         toolAnnotations: body.toolAnnotations as UpdateMcpServerInput['toolAnnotations'],
         toolDescriptions: body.toolDescriptions as UpdateMcpServerInput['toolDescriptions'],
         instructions: body.instructions as string | null | undefined,
-      }, auditContextFor(request, ctx.tokenRecord.userId));
+      }, auditContextFor(request, ctx.tokenRecord.userId), {
+        canMoveStoredSecrets: () => serviceActionAllowedForRequest(request, 'mcp', 'admin', { projectId: ctx.projectId }),
+        capabilities: mcpLaunchCapabilities(request, ctx.projectId),
+        // The service is the second line behind the review gate above: it asks again, on the entry as it finds it, for a
+        // decision that approves a flagged definition or text or that names what this request itself put there.
+        canApproveFlagged: () => requestHasMcpAdmin(request),
+        canUseWorkloadGrant: () => serviceActionAllowedForRequest(request, 'mcp', 'admin', { projectId: ctx.projectId }),
+      });
 
       if (!updated) {
         return reply.code(404).send({ error: 'MCP server not found' });
       }
 
-      return reply.code(200).send({ server: serializeMcpServer(updated) });
+      // The route's own gate asks for write: the values are shown as stored.
+      return reply.code(200).send({ server: serializeMcpServer(updated, { locators: 'full' }) });
     } catch (error) {
+      if (isMcpCapabilityForbiddenError(error)) {
+        return reply.code(403).send(mcpCapabilityForbiddenBody(error, STDIO_SUBPROCESS_FORBIDDEN_ERROR));
+      }
+      if (isMcpStoredSecretsMoveForbiddenError(error)) return reply.code(403).send(mcpStoredSecretsMoveForbiddenBody(error));
+      // The MCP admin question could not be decided (503): answered as the gate answers it.
+      if (error instanceof RbacAuthorizationError) throw error;
+      if (isMcpServerChangedError(error)) return reply.code(409).send({ error: error.message, code: error.code });
       if (isMcpServerConfigError(error)) return reply.code(400).send({ error: error.message });
       logger.error('Update client MCP server error', { error });
       return reply.code(500).send({
@@ -853,8 +1092,10 @@ export const clientMcpApiPlugin: FastifyPluginAsync = async (app) => {
         return reply.code(404).send({ error: 'MCP server not found' });
       }
 
-      return reply.code(200).send({ server: serializeMcpServer(updated) });
+      // The route's own gate asks for write: the values are shown as stored.
+      return reply.code(200).send({ server: serializeMcpServer(updated, { locators: 'full' }) });
     } catch (error) {
+      if (isMcpServerChangedError(error)) return reply.code(409).send({ error: error.message, code: error.code });
       logger.error('Refresh client MCP tools error', { error });
       return reply.code(500).send({
         error: error instanceof Error ? error.message : 'Tool discovery failed',

@@ -160,6 +160,9 @@ describe('what a request may ask for', () => {
     expect(readAgentIdInput('', 'ownerAgentId')).toEqual({ ok: true });
     expect(readAgentIdInput(' ag-1 ', 'ownerAgentId')).toEqual({ ok: true, agentId: 'ag-1' });
     expect(readAgentIdInput(42, 'ownerAgentId')).toEqual({ ok: false, error: 'ownerAgentId must be an agent id' });
+    // Never another kind of owner key: a person's records are not reached through an agent id.
+    expect(readAgentIdInput('person:u1', 'agentId')).toEqual({ ok: false, error: 'agentId must be an agent id' });
+    expect(ownedListFilterOf({ agentId: 'person:u1', owned: 'only' }).ok).toBe(false);
   });
 
   it('lets a record belong only to an agent of the same project', async () => {

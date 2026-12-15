@@ -630,6 +630,36 @@ describe('a Dynamic LLM as the agent model', () => {
     ]);
   });
 
+  it('tells onModelCall the CHILD that answers each call of the agent\'s loop; a side pass that names its purpose is not told', async () => {
+    const calls: unknown[] = [];
+    const model = await build('router', { route: 'agent.chat', onModelCall: (call) => calls.push(call) });
+    await runWithRoutingCaller({ channel: 'portal' }, () => model.invoke(USER));
+    await runWithRoutingCaller({ channel: 'api' }, () => model.invoke(USER));
+    expect(calls).toEqual([{ modelKey: 'big', providerKey: 'prov-big' }, { modelKey: 'small', providerKey: 'prov-small' }]);
+
+    const titles = await build('router', { route: 'agent.chat', purpose: 'title', onModelCall: (call) => calls.push(call) });
+    await runWithRoutingCaller({ channel: 'portal' }, () => titles.invoke(USER));
+    expect(calls).toHaveLength(2);
+  });
+
+  it('a model call report hook that throws never fails the call', async () => {
+    const model = await build('router', { onModelCall: () => { throw new Error('caller bug'); } });
+    const answer = await runWithRoutingCaller({ channel: 'portal' }, () => model.invoke(USER)) as any;
+    expect(answer.content).toBe('answered by prov-big');
+  });
+
+  it('the report of a call the personal-device router made carries who served it', async () => {
+    const { executeModelCall } = await import('@/lib/services/models/gatewayCore');
+    const calls: unknown[] = [];
+    const served = { route: 'fallback' as const, forModelKey: 'on-device', reason: 'offline' };
+    await executeModelCall({
+      tenantDbName: 'tenant_x', tenantId: 't', projectId: 'p', modelKey: 'small',
+      request: { messages: [{ role: 'user', content: 'hi' }] } as never,
+      context: { served, onModelCall: (call) => calls.push(call) },
+    });
+    expect(calls).toEqual([{ modelKey: 'small', providerKey: 'prov-small', served }]);
+  });
+
   it('a call made while another is in flight keeps its own routing', async () => {
     const seenByCall: string[] = [];
     const model = await build('router', { onRouted: (key) => seenByCall.push(key) });

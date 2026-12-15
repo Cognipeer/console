@@ -27,6 +27,30 @@ describe('the SSO error messages on /login', () => {
     expect(ssoErrorNeedsAdmin('expired')).toBe(false);
   });
 
+  it('tells a refused administrator exactly what to fix, both ways, in English and Turkish, and keeps it on screen', () => {
+    const key = ssoErrorMessageKey('account-link-refused');
+    const english = messages(en)[key];
+    const turkish = messages(tr)[key];
+    // The person should be an administrator: the identity provider has to say so (the admin claim mapping).
+    expect(english).toMatch(/administrator/i);
+    expect(english).toMatch(/Admin claim name.*Admin claim values.*Single Sign-On settings/);
+    expect(turkish).toMatch(/Admin claim name.*Admin claim values/);
+    expect(turkish).toMatch(/yönetici/i);
+    // The person should not be: an administrator changes the existing account's role (or removes the unused
+    // account), then the person signs in with single sign-on again. Nothing is downgraded automatically.
+    expect(english).toMatch(/role.*\(for example User\).*IAM center → People/);
+    expect(english).toMatch(/remove.*unused account/i);
+    expect(english).toMatch(/sign in with single sign-on again/i);
+    expect(turkish).toMatch(/IAM merkezi → Kişiler.*rol.*\(örneğin Kullanıcı\)/);
+    expect(turkish).toMatch(/kullanılmayan hesabı kaldır/i);
+    expect(turkish).toMatch(/tek oturum açma ile yeniden/i);
+    // Until then, the password.
+    expect(english).toMatch(/password/i);
+    expect(turkish).toMatch(/şifre/i);
+    expect(turkish).not.toBe(english);
+    expect(ssoErrorNeedsAdmin('account-link-refused')).toBe(true);
+  });
+
   it('gives any other value of the URL parameter the generic message', () => {
     for (const code of [null, undefined, '', 'unknown', 'constructor', '__proto__', 'toString', 'sso.errors.x']) {
       expect(ssoErrorMessageKey(code)).toBe(SSO_ERROR_FALLBACK_KEY);

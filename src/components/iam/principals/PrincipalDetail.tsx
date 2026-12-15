@@ -154,6 +154,8 @@ const NO_EXTRAS: PrincipalExtras = {
   disabledBy: null,
   disabledReason: null,
   managed: null,
+  department: null,
+  costCenter: null,
   servicePermissions: null,
   projectId: null,
   projectName: null,
@@ -828,6 +830,9 @@ export function PrincipalDetailContent({ target, canManage, context, onOpen, onB
               canLogin: extras?.canLogin !== false,
               managed: extras?.managed?.directory === true,
               provider,
+              department: extras?.department ?? '',
+              costCenter: extras?.costCenter ?? '',
+              lockedAttributes: extras?.managed?.lockedAttributes ?? [],
             }}
             onClose={() => onEdit(null)}
             onSaved={refresh}

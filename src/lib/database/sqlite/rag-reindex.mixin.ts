@@ -8,6 +8,7 @@
 
 import type { IRagReindexRun } from '../provider/types.domain';
 import type { Constructor, SqliteRow } from './types';
+import { sqlLimit } from '../provider/paging';
 import { SQLiteProviderBase, TABLES } from './base';
 
 export function RagReindexMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: TBase) {
@@ -121,7 +122,8 @@ export function RagReindexMixin<TBase extends Constructor<SQLiteProviderBase>>(B
       }
 
       const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-      const limit = filters?.limit ? `LIMIT ${filters.limit}` : '';
+      const pageLimit = sqlLimit(filters?.limit, 0);
+      const limit = pageLimit ? `LIMIT ${pageLimit}` : '';
       const rows = db.prepare(
         `SELECT * FROM ${TABLES.ragReindexRuns} ${where} ORDER BY createdAt DESC ${limit}`,
       ).all(params) as SqliteRow[];

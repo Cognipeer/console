@@ -8,10 +8,11 @@ import { isApplicationReady } from '@/server/bootstrap';
 import { getConfig } from '@/lib/core/config';
 import { createLogger } from '@/lib/core/logger';
 import { LicenseManager } from '@/lib/license/license-manager';
-import { resolveLiveLicenseForTenant } from '@/lib/license/tenantLicense';
+import { isTenantModuleLicensed } from '@/lib/license/tenantLicense';
 import { checkEnterpriseApiAccess, getEnterpriseModuleForPath } from '@/lib/license/enterprise-access';
 import { TokenManager, type JWTPayload } from '@/lib/license/token-manager';
 import { criticalFireAndForget } from '@/lib/core/asyncTask';
+import { isTenantSuspended, TENANT_SUSPENDED_STATUS, tenantSuspendedBody } from '@/enterprise/tenant-access';
 import { getRequiredPermissionLevel } from '@/lib/security/rbac';
 import { serviceForRequest } from '@/lib/iam/routeAuthz';
 import { assertRouteDeclared, recordRegisteredRoute } from '@/lib/iam/routeRegistry';
@@ -21,7 +22,10 @@ import { USER_TOKEN_HEADER } from '@/lib/iam/delegationGate';
 import { canonicalizeRequestPathname } from '@/lib/security/requestPath';
 import { recordAuditLog } from '@/lib/services/audit';
 import { anthropicErrorBody } from '@/lib/services/models/anthropicWire';
+import { apiErrorHandler } from './apiErrorHandler';
 import { applyCorsHeaders } from './cors';
+import { refuseCrossSiteCookieRequest } from './crossSiteGuard';
+import { admitMcpHeaderCredential, mcpHeaderAuditMetadata } from './mcpHeaderCredential';
 import { getAuthzClientIp, getClientIp, rejectInactiveSessionAccount } from './fastify-utils';
 import { checkPlatformIpLimit, isPlatformIpLimitedPath, platformIpLimitBody } from './platformIpLimit';
 import { authApiPlugin } from './plugins/auth';
@@ -56,6 +60,9 @@ import { clientMcpApiPlugin } from './plugins/client-mcp';
 import { clientMcpConsoleApiPlugin } from './plugins/client-mcp-console';
 import { publicA2aApiPlugin } from './plugins/public-a2a';
 import { publicIdentityApiPlugin } from './plugins/public-identity';
+import { publicOAuthApiPlugin } from './plugins/public-oauth';
+import { workloadBearerChallenge } from '@/lib/iam/workloadAuthorizationServer';
+import { tenantQualifiedPathOf } from '../tenantQualifiedUrl';
 import { publicHooksApiPlugin } from './plugins/public-hooks';
 import { publicMcpApiPlugin } from './plugins/public-mcp';
 import { clientPiiApiPlugin } from './plugins/client-pii';
@@ -94,8 +101,11 @@ import { piiApiPlugin } from './plugins/pii';
 import { healthApiPlugin } from './plugins/health';
 import { inferenceMonitoringApiPlugin } from './plugins/inference-monitoring';
 import { licenseApiPlugin } from './plugins/license';
+import { diagnosticsApiPlugin } from './plugins/diagnostics';
 import { usageApiPlugin } from './plugins/usage';
 import { mcpApiPlugin } from './plugins/mcp';
+import { mcpOAuthApiPlugin } from './plugins/mcp-oauth';
+import { oauthAppsApiPlugin } from './plugins/oauth-apps';
 import { memoryApiPlugin } from './plugins/memory';
 import { metricsApiPlugin } from './plugins/metrics';
 import { modelsApiPlugin } from './plugins/models';
@@ -109,6 +119,7 @@ import { resourcesApiPlugin } from './plugins/resources';
 import { quotaApiPlugin } from './plugins/quota';
 import { ragApiPlugin } from './plugins/rag';
 import { ragAccessApiPlugin } from './plugins/rag-access';
+import { ragTablesApiPlugin } from './plugins/rag-tables';
 import { rerankerApiPlugin } from './plugins/reranker';
 import { specsApiPlugin } from './plugins/specs';
 import { supportApiPlugin } from './plugins/support';
@@ -133,7 +144,9 @@ const PUBLIC_API_PATHS = [
   '/api/auth/reset-password',
   '/api/health/live',
   '/api/health/ready',
-  // Enterprise overlay contributes its own public paths (e.g. the gpu-fleet
+  // Where an MCP sign-in started at a portal ends: a fixed page with the outcome only.
+  '/api/mcp/oauth/done',
+  // Enterprise overlay contributes its own public paths (e.g. the device-center
   // installer.sh). Empty in the community edition.
   ...enterprisePublicApiPaths,
 ];
@@ -154,17 +167,29 @@ const PUBLIC_API_PREFIXES = [
   '/api/public/hooks/',
   // Public signing keys of each workspace's Console identity issuer (public data only).
   '/api/public/identity/',
+  // Each workspace's authorization server for workload authorization grants (the grant is the credential).
+  '/api/public/oauth/',
   ...enterprisePublicApiPrefixes,
 ];
 
 const CLIENT_API_PREFIXES = ['/api/client/', '/api/metrics', '/api/internal/gpu-pool/'];
 
 /**
+ * Exact paths whose Console session is read when the request carries one, and not required when it does not (an
+ * invalid one is dropped, not refused). The handler authenticates the request itself (`authz.self`): the OAuth
+ * callback needs the session for a sign-in started in the Console (Settings, MCP Hub, a person's own connections;
+ * its absence is answered with a redirect to the page the sign-in came from), and only the browser binding cookie for
+ * one started at a portal, where the person may have no Console session on this host.
+ */
+const OPTIONAL_SESSION_API_PATHS: ReadonlySet<string> = new Set(['/api/oauth/callback']);
+
+/**
  * Endpoints under these prefixes manage their own auth (Bearer agent tokens)
  * and must bypass the cookie-session check below. Each handler MUST call into
  * `authenticateAgent` itself; the global hook only short-circuits.
  */
-const SELF_AUTH_API_PREFIXES = ['/api/gpu/agent/', '/api/sandbox/agent/'];
+// `/api/gpu/agent/` is the pre-rename address of the Device Center agents; machines that run an agent still use it.
+const SELF_AUTH_API_PREFIXES = ['/api/device-center/agent/', '/api/gpu/agent/', '/api/sandbox/agent/'];
 
 /** Exported for the route-declaration CI guard. */
 export function isSelfAuthApiPath(pathname: string): boolean {
@@ -286,6 +311,19 @@ export function stampDecisionHeader(request: FastifyRequest, reply: FastifyReply
   }
 }
 
+/**
+ * A 401 on a workspace-qualified client API URL (`/api/t/<tenantId>/client/v1/...`) tells an OAuth client where to get
+ * a token (RFC 6750 3, RFC 9728 5.1): the URL's protected resource metadata names the workspace's authorization server
+ * for workload authorization grants. Other URLs carry no workspace, so they are left as they are.
+ */
+export function stampWorkloadChallenge(request: FastifyRequest, reply: FastifyReply): void {
+  if (reply.statusCode !== 401 || reply.hasHeader('www-authenticate')) return;
+  const originalPath = tenantQualifiedPathOf(request.raw);
+  if (!originalPath) return;
+  const challenge = workloadBearerChallenge(originalPath, request.headers.authorization ? 'invalid_token' : undefined);
+  if (challenge) reply.header('WWW-Authenticate', challenge);
+}
+
 /** The API audit trail writer (the onResponse hook of fastifyApiPlugin); exported for the gate tests. */
 export function enqueueAuditLog(request: FastifyRequest, reply: FastifyReply): void {
   const pathname = getPathname(request.raw.url);
@@ -333,7 +371,18 @@ export function enqueueAuditLog(request: FastifyRequest, reply: FastifyReply): v
   // (apiTokenId), and the issuer who vouched for the person says how the call came to act for them.
   const delegatedIssuer = delegation?.issuer;
   const metadata: Record<string, unknown> = {
+    ...mcpHeaderAuditMetadata(request),
     ...(delegatedIssuer ? { via: { kind: 'delegated', issuer: delegatedIssuer } } : {}),
+    // An agent of a trusted platform made the call with a workload access token: which agent, of which platform.
+    ...(apiToken?.workload
+      ? {
+          workload: {
+            issuer: apiToken.workload.issuer,
+            subject: apiToken.workload.subject,
+            ...(apiToken.workload.nickname ? { nickname: apiToken.workload.nickname } : {}),
+          },
+        }
+      : {}),
     ...(delegation?.state === 'refused' && delegation.subject ? { delegationSubject: delegation.subject } : {}),
     ...(denial
       ? {
@@ -379,6 +428,9 @@ export function enqueueAuditLog(request: FastifyRequest, reply: FastifyReply): v
 }
 
 export const fastifyApiPlugin: FastifyPluginAsync = async (app) => {
+  // Encapsulated to /api: a plugin that sets its own handler keeps it.
+  app.setErrorHandler(apiErrorHandler);
+
   // Remember how every route is authorized (diagnostics for the authorization
   // settings: "does any route lack a declaration?").
   const reportedUndeclared = new Set<string>();
@@ -420,6 +472,7 @@ export const fastifyApiPlugin: FastifyPluginAsync = async (app) => {
       return reply.code(503).send({
         error: 'ServiceUnavailable',
         message: 'Server is still starting up. Retry shortly.',
+        code: 'server_starting',
       });
     }
 
@@ -452,6 +505,10 @@ export const fastifyApiPlugin: FastifyPluginAsync = async (app) => {
     }
 
     if (clientApiRequest) {
+      // The MCP protocol routes accept the API token in a custom header the server names: the token is moved into
+      // `Authorization` here, once, so every later step reads the one credential it already knows (and the route's
+      // gate checks the server's setting). Any other route, and any request that carries `Authorization`, is untouched.
+      admitMcpHeaderCredential(request);
       // `Authorization: Bearer <api token>~<user token>`: the one header an SDK lets its caller set, carrying both the
       // application token and the statement about the person. Split it here, once, into the two headers every later
       // step already reads, so nothing downstream knows the combined form exists.
@@ -478,25 +535,35 @@ export const fastifyApiPlugin: FastifyPluginAsync = async (app) => {
         if (pathname === '/api/client/v1/messages') {
           return unauthorized(reply, anthropicErrorBody(message, 'authentication_error'));
         }
-        return unauthorized(reply, { error: 'Unauthorized', message });
+        return unauthorized(reply, { error: 'Unauthorized', message, code: 'unauthenticated' });
       }
       return;
     }
 
+    const optionalSession = OPTIONAL_SESSION_API_PATHS.has(pathname);
     const token = request.cookies.token;
     if (!token) {
+      if (optionalSession) return;
       return unauthorized(reply, {
         error: 'Unauthorized',
         message: 'Authentication required',
+        code: 'unauthenticated',
       });
     }
+
+    // A state-changing request that only the session cookie vouches for has to come from the console itself
+    // (CSRF; public, self-authenticated and client API routes returned above and never get here).
+    const crossSite = refuseCrossSiteCookieRequest(request, reply);
+    if (crossSite) return crossSite;
 
     const payload = await TokenManager.verifyToken(token);
     if (!payload) {
       reply.clearCookie('token', { path: '/' });
+      if (optionalSession) return;
       return unauthorized(reply, {
         error: 'Unauthorized',
         message: 'Invalid or expired token',
+        code: 'session_expired',
       });
     }
 
@@ -505,11 +572,18 @@ export const fastifyApiPlugin: FastifyPluginAsync = async (app) => {
       return unauthorized(reply, {
         error: 'Unauthorized',
         message: 'Tenant context is missing',
+        code: 'tenant_context_missing',
       });
     }
 
     request.apiSession = payload;
     request.apiContextHeaders = sessionHeaders;
+
+    // A suspended tenant (hosted: the vendor switched it off) answers every console call with 403; logging out still
+    // works, so the browser can drop the session.
+    if (isTenantSuspended(payload.tenantId) && pathname !== '/api/auth/logout') {
+      return reply.code(TENANT_SUSPENDED_STATUS).send(tenantSuspendedBody());
+    }
 
     // Stateless JWTs outlive the account: re-check the user row (briefly
     // cached) before ANY cookie-authenticated route runs, so disabling or
@@ -523,22 +597,20 @@ export const fastifyApiPlugin: FastifyPluginAsync = async (app) => {
       return reply;
     }
 
-    // ── Enterprise license guard (runtime gate, layer 2) ───────────────────
-    // No-op in the community edition (enterprise routes don't exist). In the
-    // enterprise edition this turns a FREE tenant hitting an enterprise route
-    // into a clean 402.
+    // ── Package module guard (runtime gate, layer 2) ───────────────────────
+    // No-op in the community edition (the module routes don't exist). In the
+    // enterprise edition this turns a tenant whose license package leaves the
+    // module out into a clean 402.
     //
-    // The license type/expiry used here is re-resolved from the tenant's
-    // CURRENT record (via a short-lived cache), never taken from the
-    // session JWT: the JWT can be days old, and a license downgrade must
-    // apply to every already-logged-in user of the tenant, not just the
-    // acting admin whose cookie gets re-issued.
-    if (getEnterpriseModuleForPath(pathname)) {
-      const liveLicense = await resolveLiveLicenseForTenant(payload.tenantId);
+    // The package is re-resolved from the tenant's CURRENT license (via a
+    // short-lived cache), never taken from the session JWT: the JWT can be
+    // days old, and a package change must apply to every already-logged-in
+    // user of the tenant, not just the acting admin whose cookie gets re-issued.
+    const packageModule = getEnterpriseModuleForPath(pathname);
+    if (packageModule) {
       const enterpriseDenial = checkEnterpriseApiAccess(
         pathname,
-        liveLicense.licenseType,
-        liveLicense.licenseExpiresAt,
+        await isTenantModuleLicensed(payload.tenantId, packageModule),
         getConfig().deployment.isOnPrem,
       );
       if (enterpriseDenial) {
@@ -549,6 +621,7 @@ export const fastifyApiPlugin: FastifyPluginAsync = async (app) => {
 
   app.addHook('onSend', async (request, reply, payload) => {
     stampDecisionHeader(request, reply);
+    stampWorkloadChallenge(request, reply);
     return payload;
   });
 
@@ -601,6 +674,8 @@ export const fastifyApiPlugin: FastifyPluginAsync = async (app) => {
   await app.register(publicA2aApiPlugin);
   // Public key sets of each workspace's Console identity issuer.
   await app.register(publicIdentityApiPlugin);
+  // Workload authorization grants: each workspace's token endpoint and metadata (own form-body parser, encapsulated).
+  await app.register(publicOAuthApiPlugin);
   // Incoming trigger webhooks: own body parsers and error handler (encapsulated, not fastify-plugin).
   await app.register(publicHooksApiPlugin);
   await app.register(clientPiiApiPlugin);
@@ -636,8 +711,11 @@ export const fastifyApiPlugin: FastifyPluginAsync = async (app) => {
   await app.register(healthApiPlugin);
   await app.register(inferenceMonitoringApiPlugin);
   await app.register(licenseApiPlugin);
+  await app.register(diagnosticsApiPlugin);
   await app.register(usageApiPlugin);
   await app.register(mcpApiPlugin);
+  await app.register(mcpOAuthApiPlugin);
+  await app.register(oauthAppsApiPlugin);
   await app.register(memoryApiPlugin);
   await app.register(metricsApiPlugin);
   await app.register(modelsApiPlugin);
@@ -651,6 +729,7 @@ export const fastifyApiPlugin: FastifyPluginAsync = async (app) => {
   await app.register(quotaApiPlugin);
   await app.register(ragApiPlugin);
   await app.register(ragAccessApiPlugin);
+  await app.register(ragTablesApiPlugin);
   await app.register(rerankerApiPlugin);
   await app.register(specsApiPlugin);
   await app.register(supportApiPlugin);
@@ -663,7 +742,7 @@ export const fastifyApiPlugin: FastifyPluginAsync = async (app) => {
   await app.register(webhooksApiPlugin);
 
   // ── Enterprise overlay seam ──────────────────────────────────────────────
-  // Registers the enterprise Fastify plugins (gpu-fleet, sandbox runtime,
+  // Registers the enterprise Fastify plugins (device-center, sandbox runtime,
   // cluster admin, ...). No-op in the community edition (registry is empty).
   await registerEnterpriseApiPlugins(app);
 };

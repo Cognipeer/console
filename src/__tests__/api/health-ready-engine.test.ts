@@ -7,8 +7,9 @@
  *             or some custom policy statements could not be loaded
  *   down      the managed rules no longer evaluate (the readiness answer is 503)
  *
- * The endpoint is public, so the check carries a few facts about the process and
- * no counters, tenant names or error detail.
+ * The endpoint is public, so its body carries each check's status and latency only: no message,
+ * no details (the facts about the process are in the authorized diagnostics report, and
+ * `engineHealth()` itself is covered by iam-self-test.test.ts), no counters, tenant names or error text.
  */
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -43,7 +44,9 @@ import { createFastifyApiTestApp, parseJsonBody } from '../helpers/fastify-api';
 
 interface Report {
   status: string;
-  checks: Record<string, { status: string; message?: string; details?: Record<string, unknown> }>;
+  uptime: number;
+  timestamp: string;
+  checks: Record<string, { status: string; latencyMs?: number; message?: string; details?: Record<string, unknown> }>;
 }
 
 let app: FastifyInstance;
@@ -70,12 +73,14 @@ const ready = async () => {
 };
 
 describe('GET /api/health/ready: authorization-engine', () => {
-  it('is ok on a working engine, with facts about the process only', async () => {
+  it('is ok on a working engine; the public body has the status and latency, not the engine facts', async () => {
     const { status, body } = await ready();
     expect(status).toBe(200);
-    expect(body.checks['authorization-engine']).toMatchObject({ status: 'ok' });
-    expect(Object.keys(body.checks['authorization-engine'].details ?? {}).sort()).toEqual(['cedar', 'skippedStatements', 'unavailableRecently']);
-    expect(body.checks['authorization-engine'].details).toMatchObject({ unavailableRecently: false, skippedStatements: 0 });
+    expect(Object.keys(body).sort()).toEqual(['checks', 'status', 'timestamp', 'uptime']);
+    expect(body.checks['authorization-engine']).toEqual({ status: 'ok', latencyMs: expect.any(Number) });
+    // the facts exist in-process (the authorized view reads them) but are not answered anonymously
+    expect(Object.keys(engineHealth().details).sort()).toEqual(['cedar', 'skippedStatements', 'unavailableRecently']);
+    expect(JSON.stringify(body)).not.toContain('cedar');
   });
 
   it('is degraded (still ready) while requests were refused recently because authorization was unavailable', async () => {
@@ -83,10 +88,10 @@ describe('GET /api/health/ready: authorization-engine', () => {
     const { status, body } = await ready();
     expect(status).toBe(200);
     expect(body.status).toBe('degraded');
-    expect(body.checks['authorization-engine']).toMatchObject({ status: 'degraded', details: { unavailableRecently: true } });
-    // no tenant name, no counter, no error detail on a public endpoint
-    const text = JSON.stringify(body.checks['authorization-engine']);
-    for (const leaked of ['tenant_health', 'ECONNREFUSED', '10.1.2.3', 'engine_unavailable', 'lastUnavailable']) expect(text).not.toContain(leaked);
+    expect(body.checks['authorization-engine']).toEqual({ status: 'degraded', latencyMs: expect.any(Number) });
+    // no tenant name, no counter, no error detail, no message on a public endpoint
+    const text = JSON.stringify(body);
+    for (const leaked of ['tenant_health', 'ECONNREFUSED', '10.1.2.3', 'engine_unavailable', 'lastUnavailable', 'refused recently', 'unavailableRecently']) expect(text).not.toContain(leaked);
   });
 
   it('is down, and the server not ready (503), when the managed rules no longer evaluate', async () => {
@@ -94,6 +99,7 @@ describe('GET /api/health/ready: authorization-engine', () => {
     const { status, body } = await ready();
     expect(status).toBe(503);
     expect(body.status).toBe('down');
-    expect(body.checks['authorization-engine']).toMatchObject({ status: 'down', message: 'the managed policy set failed to load' });
+    expect(body.checks['authorization-engine']).toEqual({ status: 'down', latencyMs: expect.any(Number) });
+    expect(JSON.stringify(body)).not.toContain('managed policy set');
   });
 });

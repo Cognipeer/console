@@ -1,3 +1,4 @@
+import { csvCell } from '@/lib/utils/csvCell';
 import type { FastifyPluginAsync } from 'fastify';
 import { createLogger } from '@/lib/core/logger';
 import type { IAuditLog } from '@/lib/database';
@@ -7,6 +8,7 @@ import {
   requireSessionContext,
   withApiRequestContext,
 } from '../fastify-utils';
+import { queryLimit, querySkip } from '../utils/pagingQuery';
 
 const logger = createLogger('api:audit');
 
@@ -74,17 +76,13 @@ const EXPORT_COLUMNS: Array<{ header: string; value: (log: IAuditLog) => unknown
   { header: 'id', value: (log) => typeof log._id === 'string' ? log._id : log._id?.toString() },
 ];
 
-function csvEscape(value: string): string {
-  return /[",\n]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
-}
-
 function logsToCsv(logs: IAuditLog[]): string {
   const header = EXPORT_COLUMNS.map((c) => c.header).join(',');
   const rows = logs.map((log) =>
     EXPORT_COLUMNS
       .map((c) => {
         const value = c.value(log);
-        return csvEscape(value === null || value === undefined ? '' : String(value));
+        return csvCell(value);
       })
       .join(','));
   return [header, ...rows].join('\n');
@@ -96,8 +94,8 @@ export const auditApiPlugin: FastifyPluginAsync = async (app) => {
       const session = requireSessionContext(request);
       const query = (request.query ?? {}) as AuditQuery;
 
-      const limit = query.limit ? Number(query.limit) : 100;
-      const skip = query.skip ? Number(query.skip) : 0;
+      const limit = queryLimit(query.limit, 100);
+      const skip = querySkip(query.skip);
       const context = { tenantDbName: session.tenantDbName, tenantId: session.tenantId };
       const filters = parseFilters(query);
       const [logs, total] = await Promise.all([

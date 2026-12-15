@@ -1,20 +1,34 @@
 'use client';
 
-import { useMemo, useState } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
 import { Button, Select, Textarea, TextInput } from '@mantine/core';
 import { useForm } from '@mantine/form';
 import { notifications } from '@mantine/notifications';
-import { IconPlus, IconRobot } from '@tabler/icons-react';
-import FormShell, { FormField, FormSection } from '@/components/common/ui/FormShell';
+import { IconBolt, IconClockPlay, IconListCheck, IconMessageCircle, IconPlus, IconRobot, IconWorldSearch } from '@tabler/icons-react';
+import FormShell, { FormField, FormSection, SourceCard, SourceToggle } from '@/components/common/ui/FormShell';
 import { useTranslations } from '@/lib/i18n';
 import { useFlowAgentCreate } from '@/components/enterprise/EnterpriseFlowAgentUi';
 import InlineModelCreate from '@/components/models/InlineModelCreate';
 import { useCanWriteService } from '@/components/layout/launcher/LauncherContext';
+import { serverErrorOr, useSaveAgent } from '@/lib/api/queries/agents';
+import { resolveModelCapabilities } from '@/lib/services/models/modelCapabilities';
+import { AGENT_PURPOSES, DEFAULT_CONTEXT_TOKENS, keepsDefaultContext, purposeRuntime, type AgentPurpose } from './agentPurposes';
+import LongRunningNote from './LongRunningNote';
+
+const PURPOSE_ICONS: Record<AgentPurpose, ReactNode> = {
+  assistant: <IconMessageCircle size={14} />,
+  quickTask: <IconBolt size={14} />,
+  multiStep: <IconListCheck size={14} />,
+  research: <IconWorldSearch size={14} />,
+  longRunning: <IconClockPlay size={14} />,
+};
 
 interface ModelOption {
   key: string;
   name: string;
   modelId: string;
+  /** As `GET /api/models` resolves them; no `contextWindow` = Model Hub does not know it. */
+  capabilities?: { contextWindow?: number };
 }
 
 interface CreateAgentModalProps {
@@ -34,6 +48,7 @@ export default function CreateAgentModal({
   const t = useTranslations('agents');
   // The FlowBase choice, where Flows are available (Enterprise): null otherwise.
   const flowCreate = useFlowAgentCreate();
+  const saveAgent = useSaveAgent();
   const [submitting, setSubmitting] = useState(false);
   // "+ Add model": Model Hub's create form over this one, for someone who can add models.
   const canAddModel = useCanWriteService('models');
@@ -44,11 +59,12 @@ export default function CreateAgentModal({
     [models, addedModels],
   );
   const form = useForm({
-    initialValues: { name: '', description: '', modelKey: '' },
+    initialValues: { name: '', description: '', purpose: 'assistant' as AgentPurpose, modelKey: '' },
     validate: {
       name: (v) => (!v.trim() ? t('validation.nameRequired') : null),
     },
   });
+  const contextWindow = modelOptions.find((m) => m.key === form.values.modelKey)?.capabilities?.contextWindow;
 
   const handleClose = () => {
     form.reset();
@@ -72,20 +88,19 @@ export default function CreateAgentModal({
         agentId = created.agentId;
         flowId = created.flowId;
       } else {
-        const res = await fetch('/api/agents', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            name: values.name,
-            description: values.description || undefined,
-            config: { kind: 'native', modelKey: values.modelKey, temperature: 0.7 },
-          }),
-        });
-        if (!res.ok) {
-          const err = await res.json().catch(() => ({}));
-          throw new Error(err.error || t('notifications.createFailed'));
+        let data: { agent: { _id: string } };
+        const runtime = purposeRuntime(values.purpose, contextWindow);
+        try {
+          data = await saveAgent.mutateAsync({
+            body: {
+              name: values.name,
+              description: values.description || undefined,
+              config: { kind: 'native', modelKey: values.modelKey, temperature: 0.7, ...(runtime ? { runtime } : {}) },
+            },
+          });
+        } catch (error) {
+          throw new Error(serverErrorOr(error, t('notifications.createFailed')));
         }
-        const data = await res.json();
         agentId = data.agent._id;
       }
       notifications.show({
@@ -149,11 +164,34 @@ export default function CreateAgentModal({
         </FormField>
       </FormSection>
 
+      {flowBase ? null : (
+        <FormSection
+          number={flowCreate ? 3 : 2}
+          title={t('createModal.purposeSection')}
+          description={t('createModal.purposeDesc')}
+          done
+        >
+          <SourceToggle>
+            {AGENT_PURPOSES.map((purpose) => (
+              <SourceCard
+                key={purpose}
+                selected={form.values.purpose === purpose}
+                onClick={() => form.setFieldValue('purpose', purpose)}
+                icon={PURPOSE_ICONS[purpose]}
+                title={t(`purpose.${purpose}.title`)}
+                description={t(`purpose.${purpose}.description`)}
+              />
+            ))}
+          </SourceToggle>
+          {form.values.purpose === 'longRunning' ? <LongRunningNote /> : null}
+        </FormSection>
+      )}
+
       {flowBase && flowCreate ? (
         flowCreate.startSection
       ) : (
         <FormSection
-          number={flowCreate ? 3 : 2}
+          number={flowCreate ? 4 : 3}
           title={t('createModal.modelSection')}
           description={t('createModal.modelDesc')}
           done={Boolean(form.values.modelKey)}
@@ -177,7 +215,9 @@ export default function CreateAgentModal({
             hint={
               modelOptions.length === 0
                 ? t(canAddModel ? 'createModal.noModels' : 'createModal.noModelsReadOnly')
-                : undefined
+                : form.values.modelKey && keepsDefaultContext(form.values.purpose, contextWindow)
+                  ? t('purpose.windowUnknown', { tokens: DEFAULT_CONTEXT_TOKENS.toLocaleString('en-US') })
+                  : undefined
             }
           >
             <Select
@@ -198,7 +238,7 @@ export default function CreateAgentModal({
           if (model.category && model.category !== 'llm') return;
           setAddedModels((current) => [
             ...current.filter((m) => m.key !== model.key),
-            { key: model.key, name: model.name, modelId: model.modelId },
+            { key: model.key, name: model.name, modelId: model.modelId, capabilities: resolveModelCapabilities(model) },
           ]);
           form.setFieldValue('modelKey', model.key);
         }}

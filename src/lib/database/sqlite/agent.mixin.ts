@@ -11,9 +11,13 @@ import type {
   IAgentConversation,
   IAgentConversationActivityRow,
   IAgentConversationListItem,
+  IAgentConversationMessage,
   IAgentConversationMessageTally,
   IAgentConversationSearchHit,
+  IAgentConversationMessageHit,
   IAgentConversationState,
+  IAgentConversationStoredMessage,
+  IAgentConversationWithMessages,
   IAgentPendingAction,
   IAgentMessageFeedback,
   AgentMessageFeedbackFilter,
@@ -24,24 +28,46 @@ import type {
   NewAgentSessionEvent,
 } from '../provider.interface';
 import { AgentSessionEventSeqConflictError } from '../provider/errors';
-import { findConversationSearchMatch, normalizeConversationSearch, toLikePattern } from '../provider/conversationSearch';
+import { boundMessageSearch, findConversationSearchMatch, normalizeConversationSearch, toLikePattern } from '../provider/conversationSearch';
+import type Database from 'better-sqlite3';
+import {
+  ConversationMergingError, inlineTranscriptCost, MESSAGE_COLUMNS, MESSAGE_VALUES, MessageStoreAlreadyPresentError, messageFromRow, messageIso,
+  messageRow, prependedMessageIds, storedMessage, transcriptHeadComplete, transcriptHeadTaken,
+} from '../provider/messageRows';
+import { isPersonOwnerKey, ownerKeyOfAgent, personOwnerKey } from '../provider/ownerKeys';
 import type { Constructor, SqliteRow } from './types';
+import { clampLimit, clampSkip, sqlLimit, sqlLimitOffset } from '../provider/paging';
 import { SQLiteProviderBase, TABLES } from './base';
 
-/** A message cut down to what a summary counts, with the same shape the Mongo list pipeline produces (absent fields omitted). */
-function tallyMessage(message: IAgentConversation['messages'][number]): IAgentConversationMessageTally {
-  return {
-    role: message.role,
-    ...(message.usage !== undefined ? { usage: message.usage } : {}),
-    ...(message.latencyMs !== undefined ? { latencyMs: message.latencyMs } : {}),
-    ...(message.stopReason !== undefined ? { stopReason: message.stopReason } : {}),
-    ...(message.outputError !== undefined ? { outputError: message.outputError } : {}),
-    steps: (Array.isArray(message.steps) ? message.steps : []).map((step) => ({
-      ...(step.status !== undefined ? { status: step.status } : {}),
-      ...(step.error !== undefined ? { error: step.error } : {}),
-    })),
-  };
+
+/** The SET list and parameters of an agent write (`updateAgent`, `updateAgentIfRevision`): the fields `data` names and `updatedAt`. */
+function agentWriteSets(
+  data: Partial<Omit<IAgent, 'tenantId' | 'key' | 'createdBy'>>,
+  now: string,
+  toJson: (value: unknown) => string,
+): { sets: string[]; params: Record<string, unknown> } {
+  const sets: string[] = ['updatedAt = @updatedAt'];
+  const params: Record<string, unknown> = { updatedAt: now };
+
+  if (data.name !== undefined) { sets.push('name = @name'); params.name = data.name; }
+  if (data.description !== undefined) { sets.push('description = @description'); params.description = data.description; }
+  if (data.config !== undefined) { sets.push('config = @config'); params.config = toJson(data.config); }
+  if (data.status !== undefined) { sets.push('status = @status'); params.status = data.status; }
+  if (data.publishedVersion !== undefined) { sets.push('publishedVersion = @publishedVersion'); params.publishedVersion = data.publishedVersion; }
+  if (data.latestVersion !== undefined) { sets.push('latestVersion = @latestVersion'); params.latestVersion = data.latestVersion; }
+  if (data.metadata !== undefined) { sets.push('metadata = @metadata'); params.metadata = toJson(data.metadata); }
+  if (data.updatedBy !== undefined) { sets.push('updatedBy = @updatedBy'); params.updatedBy = data.updatedBy; }
+  if (data.projectId !== undefined) { sets.push('projectId = @projectId'); params.projectId = data.projectId; }
+  if (data.owner !== undefined) {
+    sets.push('owner = @owner', 'ownerFlowId = @ownerFlowId');
+    params.owner = data.owner ? toJson(data.owner) : null;
+    params.ownerFlowId = ownerKeyOfAgent(data.owner);
+  }
+  return { sets, params };
 }
+
+/** Candidate rows `hasAgentRoomRotationFields` parses at a time. */
+const ROTATION_SCAN_PAGE = 100;
 
 export function AgentMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: TBase) {
   return class AgentOps extends Base {
@@ -72,7 +98,7 @@ export function AgentMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: 
         publishedVersion: agent.publishedVersion ?? null,
         latestVersion: agent.latestVersion ?? null,
         metadata: this.toJson(agent.metadata ?? {}),
-        ownerFlowId: agent.owner?.flowId ?? null,
+        ownerFlowId: ownerKeyOfAgent(agent.owner),
         owner: agent.owner ? this.toJson(agent.owner) : null,
         createdBy: agent.createdBy,
         updatedBy: agent.updatedBy ?? null,
@@ -88,27 +114,22 @@ export function AgentMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: 
       data: Partial<Omit<IAgent, 'tenantId' | 'key' | 'createdBy'>>,
     ): Promise<IAgent | null> {
       const db = this.getTenantDb();
-      const now = this.now();
-      const sets: string[] = ['updatedAt = @updatedAt'];
-      const params: Record<string, unknown> = { id, updatedAt: now };
-
-      if (data.name !== undefined) { sets.push('name = @name'); params.name = data.name; }
-      if (data.description !== undefined) { sets.push('description = @description'); params.description = data.description; }
-      if (data.config !== undefined) { sets.push('config = @config'); params.config = this.toJson(data.config); }
-      if (data.status !== undefined) { sets.push('status = @status'); params.status = data.status; }
-      if (data.publishedVersion !== undefined) { sets.push('publishedVersion = @publishedVersion'); params.publishedVersion = data.publishedVersion; }
-      if (data.latestVersion !== undefined) { sets.push('latestVersion = @latestVersion'); params.latestVersion = data.latestVersion; }
-      if (data.metadata !== undefined) { sets.push('metadata = @metadata'); params.metadata = this.toJson(data.metadata); }
-      if (data.updatedBy !== undefined) { sets.push('updatedBy = @updatedBy'); params.updatedBy = data.updatedBy; }
-      if (data.projectId !== undefined) { sets.push('projectId = @projectId'); params.projectId = data.projectId; }
-      if (data.owner !== undefined) {
-        sets.push('owner = @owner', 'ownerFlowId = @ownerFlowId');
-        params.owner = data.owner ? this.toJson(data.owner) : null;
-        params.ownerFlowId = data.owner?.flowId ?? null;
-      }
-
-      db.prepare(`UPDATE ${TABLES.agents} SET ${sets.join(', ')} WHERE id = @id`).run(params);
+      const { sets, params } = agentWriteSets(data, this.now(), (value) => this.toJson(value));
+      db.prepare(`UPDATE ${TABLES.agents} SET ${sets.join(', ')} WHERE id = @id`).run({ ...params, id });
       return this.findAgentById(id);
+    }
+
+    async updateAgentIfRevision(
+      id: string,
+      expectedRevision: string | null,
+      data: Partial<Omit<IAgent, 'tenantId' | 'key' | 'createdBy'>>,
+    ): Promise<boolean> {
+      const db = this.getTenantDb();
+      const { sets, params } = agentWriteSets(data, this.now(), (value) => this.toJson(value));
+      // One statement: the revision is compared and the fields written with nothing in between.
+      return db.prepare(
+        `UPDATE ${TABLES.agents} SET ${sets.join(', ')} WHERE id = @id AND json_extract(metadata, '$.revision') IS @expectedRevision`,
+      ).run({ ...params, id, expectedRevision }).changes === 1;
     }
 
     async deleteAgent(id: string): Promise<boolean> {
@@ -137,16 +158,21 @@ export function AgentMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: 
       search?: string;
       owned?: 'include' | 'only';
       ownerFlowId?: string;
+      ownerUserId?: string;
     }): Promise<IAgent[]> {
       const db = this.getTenantDb();
       const conditions: string[] = [];
       const params: Record<string, unknown> = {};
 
-      // Hidden agents owned by a flow node are not part of the agents users manage unless asked for.
-      const owned = filters?.ownerFlowId !== undefined ? 'only' : filters?.owned;
+      // Hidden agents owned by a flow node or a person are not part of the agents users manage unless asked for.
+      // `ownerFlowId` holds the owner key (provider/ownerKeys.ts): a flow id, or `person:<userId>`.
+      const ownerKey = filters?.ownerFlowId ?? (filters?.ownerUserId !== undefined ? personOwnerKey(filters.ownerUserId) : undefined);
+      const owned = ownerKey !== undefined ? 'only' : filters?.owned;
       if (owned === 'only') conditions.push('ownerFlowId IS NOT NULL');
       else if (owned !== 'include') conditions.push('ownerFlowId IS NULL');
-      if (filters?.ownerFlowId !== undefined) { conditions.push('ownerFlowId = @ownerFlowId'); params.ownerFlowId = filters.ownerFlowId; }
+      if (ownerKey !== undefined) { conditions.push('ownerFlowId = @ownerFlowId'); params.ownerFlowId = ownerKey; }
+      // A person's key given as a flow id matches nothing (a person's agents are asked for with `ownerUserId`).
+      if (filters?.ownerFlowId !== undefined && isPersonOwnerKey(filters.ownerFlowId)) conditions.push('1 = 0');
 
       if (filters?.projectId !== undefined) { conditions.push('projectId = @projectId'); params.projectId = filters.projectId; }
       if (filters?.status) { conditions.push('status = @status'); params.status = filters.status; }
@@ -241,9 +267,8 @@ export function AgentMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: 
       ).get({ agentId }) as SqliteRow;
       const total = Number(countRow.cnt) || 0;
 
-      let sql = `SELECT * FROM ${TABLES.agentVersions} WHERE agentId = @agentId ORDER BY version DESC`;
-      if (options?.limit) sql += ` LIMIT ${options.limit}`;
-      if (options?.skip) sql += ` OFFSET ${options.skip}`;
+      const sql = `SELECT * FROM ${TABLES.agentVersions} WHERE agentId = @agentId ORDER BY version DESC`
+        + sqlLimitOffset(sqlLimit(options?.limit, 0), clampSkip(options?.skip));
 
       const rows = db.prepare(sql).all({ agentId }) as SqliteRow[];
       const versions = rows.map((r) => this.mapAgentVersion(r));
@@ -261,17 +286,18 @@ export function AgentMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: 
 
       db.prepare(`
         INSERT INTO ${TABLES.agentConversations}
-        (id, tenantId, projectId, agentKey, title, messages, metadata, createdBy, createdAt, updatedAt,
-         runtimeStatus, stopReason, pendingActionIds, lastEventSeq, budget, spentUsd)
-        VALUES (@id, @tenantId, @projectId, @agentKey, @title, @messages, @metadata, @createdBy, @createdAt, @updatedAt,
-         @runtimeStatus, @stopReason, @pendingActionIds, @lastEventSeq, @budget, @spentUsd)
+        (id, tenantId, projectId, agentKey, title, messageCount, metadata, createdBy, createdAt, updatedAt,
+         runtimeStatus, stopReason, pendingActionIds, lastEventSeq, budget, spentUsd,
+         scopeKind, scopeSubject, ownerUserId)
+        VALUES (@id, @tenantId, @projectId, @agentKey, @title, 0, @metadata, @createdBy, @createdAt, @updatedAt,
+         @runtimeStatus, @stopReason, @pendingActionIds, @lastEventSeq, @budget, @spentUsd,
+         @scopeKind, @scopeSubject, @ownerUserId)
       `).run({
         id,
         tenantId: conversation.tenantId,
         projectId: conversation.projectId,
         agentKey: conversation.agentKey,
         title: conversation.title ?? null,
-        messages: this.toJson(conversation.messages),
         metadata: this.toJson(conversation.metadata ?? {}),
         createdBy: conversation.createdBy,
         createdAt: now,
@@ -282,9 +308,14 @@ export function AgentMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: 
         lastEventSeq: conversation.lastEventSeq ?? null,
         budget: conversation.budget ? this.toJson(conversation.budget) : null,
         spentUsd: conversation.spentUsd ?? null,
+        scopeKind: conversation.scopeKind ?? null,
+        scopeSubject: conversation.scopeSubject ?? null,
+        ownerUserId: conversation.ownerUserId ?? null,
       });
 
-      return { ...conversation, _id: id, createdAt: new Date(now), updatedAt: new Date(now) };
+      const { lastMessageAt: _last, ...fields } = conversation;
+      void _last;
+      return { ...fields, _id: id, messageCount: 0, createdAt: new Date(now), updatedAt: new Date(now) };
     }
 
     async updateAgentConversation(
@@ -297,7 +328,6 @@ export function AgentMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: 
       const params: Record<string, unknown> = { id, updatedAt: now };
 
       if (data.title !== undefined) { sets.push('title = @title'); params.title = data.title; }
-      if (data.messages !== undefined) { sets.push('messages = @messages'); params.messages = this.toJson(data.messages); }
       if (data.metadata !== undefined) { sets.push('metadata = @metadata'); params.metadata = this.toJson(data.metadata); }
       if (data.runtimeStatus !== undefined) { sets.push('runtimeStatus = @runtimeStatus'); params.runtimeStatus = data.runtimeStatus; }
       if (data.stopReason !== undefined) { sets.push('stopReason = @stopReason'); params.stopReason = data.stopReason; }
@@ -305,9 +335,20 @@ export function AgentMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: 
       if (data.lastEventSeq !== undefined) { sets.push('lastEventSeq = @lastEventSeq'); params.lastEventSeq = data.lastEventSeq; }
       if (data.budget !== undefined) { sets.push('budget = @budget'); params.budget = data.budget ? this.toJson(data.budget) : null; }
       if (data.spentUsd !== undefined) { sets.push('spentUsd = @spentUsd'); params.spentUsd = data.spentUsd; }
+      for (const key of ['scopeKind', 'scopeSubject', 'ownerUserId'] as const) {
+        if (data[key] !== undefined) { sets.push(`${key} = @${key}`); params[key] = data[key] ?? null; }
+      }
 
       db.prepare(`UPDATE ${TABLES.agentConversations} SET ${sets.join(', ')} WHERE id = @id`).run(params);
       return this.findAgentConversationById(id);
+    }
+
+    async setAgentConversationTitleIf(id: string, title: string, expected: string | null): Promise<boolean> {
+      // One statement: the check and the write cannot be separated by another writer (`IS` also matches NULL).
+      const result = this.getTenantDb()
+        .prepare(`UPDATE ${TABLES.agentConversations} SET title = @title, updatedAt = @updatedAt WHERE id = @id AND title IS @expected`)
+        .run({ id, title, expected, updatedAt: this.now() });
+      return result.changes > 0;
     }
 
     async updateAgentConversationRuntime(
@@ -326,8 +367,9 @@ export function AgentMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: 
       if (patch.runtimeTurnId !== undefined) { sets.push('runtimeTurnId = @runtimeTurnId'); params.runtimeTurnId = patch.runtimeTurnId; }
       if (patch.transcriptHash !== undefined) { sets.push('transcriptHash = @transcriptHash'); params.transcriptHash = patch.transcriptHash; }
       if (sets.length === 0) return true;
-      // One statement, so "is it still my turn?" and the write cannot be separated by another writer.
-      let where = 'id = @id';
+      // One statement, so "is it still my turn?" and the write cannot be separated by another writer. A room the merge
+      // has fenced takes no runtime write: no turn starts or settles there (`false`).
+      let where = 'id = @id AND mergingInto IS NULL';
       if (options?.onlyIfTurn !== undefined) {
         where += ' AND (runtimeTurnId IS NULL OR runtimeTurnId = @onlyIfTurn)';
         params.onlyIfTurn = options.onlyIfTurn;
@@ -336,14 +378,27 @@ export function AgentMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: 
       return result.changes > 0;
     }
 
+    async findAgentConversationTurnOwner(id: string): Promise<string | null> {
+      const row = this.getTenantDb()
+        .prepare(`SELECT runtimeTurnId FROM ${TABLES.agentConversations} WHERE id = @id`)
+        .get({ id }) as { runtimeTurnId?: string | null } | undefined;
+      return row?.runtimeTurnId ? String(row.runtimeTurnId) : null;
+    }
+
     async addAgentConversationSpend(id: string, change: { addUsd?: number; atLeastUsd?: number }): Promise<void> {
       const addUsd = typeof change.addUsd === 'number' && Number.isFinite(change.addUsd) ? Math.max(0, change.addUsd) : 0;
       const atLeastUsd = typeof change.atLeastUsd === 'number' && Number.isFinite(change.atLeastUsd) ? Math.max(0, change.atLeastUsd) : 0;
       if (addUsd === 0 && atLeastUsd === 0) return;
-      // One statement: SQLite serializes it, so concurrent spends cannot interleave a read and a write.
-      this.getTenantDb().prepare(
-        `UPDATE ${TABLES.agentConversations} SET spentUsd = MAX(COALESCE(spentUsd, 0), @atLeastUsd) + @addUsd WHERE id = @id`,
-      ).run({ id, addUsd, atLeastUsd });
+      const db = this.getTenantDb();
+      // One transaction: SQLite serializes it, so concurrent spends cannot interleave a read and a write. An inline
+      // transcript (until the migration has run) is part of the floor.
+      db.transaction(() => {
+        const row = db.prepare(`SELECT messages FROM ${TABLES.agentConversations} WHERE id = @id`).get({ id }) as SqliteRow | undefined;
+        if (!row) return;
+        const floor = Math.max(atLeastUsd, inlineTranscriptCost(this.parseJson<unknown>(row.messages, [])));
+        db.prepare(`UPDATE ${TABLES.agentConversations} SET spentUsd = MAX(COALESCE(spentUsd, 0), @floor) + @addUsd WHERE id = @id`)
+          .run({ id, addUsd, floor });
+      })();
     }
 
     async addAgentConversationRestriction(id: string, tags: string[]): Promise<void> {
@@ -384,7 +439,407 @@ export function AgentMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: 
       db.prepare(`DELETE FROM ${TABLES.agentSessionEvents} WHERE conversationId = @id`).run({ id });
       db.prepare(`DELETE FROM ${TABLES.agentPendingActions} WHERE conversationId = @id`).run({ id });
       db.prepare(`DELETE FROM ${TABLES.agentMessageFeedback} WHERE conversationId = @id`).run({ id });
+      db.prepare(`DELETE FROM ${TABLES.agentConversationMessages} WHERE conversationId = @id`).run({ id });
       return db.prepare(`DELETE FROM ${TABLES.agentConversations} WHERE id = @id`).run({ id }).changes === 1;
+    }
+
+    // ── Agent conversation messages ──────────────────────────────
+    //
+    // Every write of a conversation's message rows is one transaction that writes the conversation's row first, and
+    // refuses a room the merge has fenced (`mergingInto`, ConversationMergingError).
+
+    /** Whether the conversation takes message-store writes: false for no such conversation; throws for a fenced one. */
+    private openForMessages(db: Database.Database, conversationId: string): boolean {
+      const row = db.prepare(`SELECT mergingInto FROM ${TABLES.agentConversations} WHERE id = @id`).get({ id: conversationId }) as SqliteRow | undefined;
+      if (!row) return false;
+      if (row.mergingInto) throw new ConversationMergingError(conversationId);
+      return true;
+    }
+
+    async appendAgentConversationMessages(
+      conversationId: string,
+      messages: IAgentConversationMessage[],
+    ): Promise<IAgentConversationStoredMessage[]> {
+      if (messages.length === 0) return [];
+      const db = this.getTenantDb();
+      const now = this.now();
+      const count = messages.length;
+      // One transaction: the places are taken on the conversation (the UPDATE locks its row) and the rows written
+      // together, or neither. An inline transcript (until the migration has run) holds the first places: the
+      // migration writes it there.
+      const run = db.transaction(() => {
+        const parent = db.prepare(`
+          UPDATE ${TABLES.agentConversations}
+          SET messageCount = MAX(
+                COALESCE(messageCount, 0),
+                CASE WHEN json_valid(messages) = 1 THEN json_array_length(messages) ELSE 0 END
+              ) + @count,
+              lastMessageAt = @lastMessageAt, updatedAt = @now
+          WHERE id = @id AND mergingInto IS NULL
+          RETURNING messageCount, tenantId, projectId
+        `).get({ id: conversationId, count, lastMessageAt: messageIso(messages[count - 1].timestamp, now), now }) as SqliteRow | undefined;
+        if (!parent) {
+          this.openForMessages(db, conversationId);
+          return [];
+        }
+        const start = Number(parent.messageCount) - count;
+        const stored = messages.map((message, index) => storedMessage(conversationId, start + index, message, now));
+        const insert = db.prepare(`INSERT INTO ${TABLES.agentConversationMessages} (${MESSAGE_COLUMNS}) VALUES (${MESSAGE_VALUES})`);
+        for (const message of stored) {
+          insert.run({ id: this.newId(), ...messageRow(conversationId, parent.tenantId, parent.projectId, message, now, (value) => this.toJson(value)) });
+        }
+        return stored;
+      });
+      return run();
+    }
+
+    async listAgentConversationMessages(
+      conversationId: string,
+      options: { fromSeq?: number; toSeq?: number; limit?: number; latest?: boolean } = {},
+    ): Promise<IAgentConversationStoredMessage[]> {
+      const conditions = ['conversationId = @conversationId'];
+      const params: Record<string, unknown> = { conversationId };
+      if (options.fromSeq !== undefined) { conditions.push('seq >= @fromSeq'); params.fromSeq = Math.max(0, Math.trunc(options.fromSeq)); }
+      if (options.toSeq !== undefined) { conditions.push('seq < @toSeq'); params.toSeq = Math.trunc(options.toSeq); }
+      let limit = '';
+      if (options.limit !== undefined) { limit = 'LIMIT @limit'; params.limit = Math.max(1, Math.trunc(options.limit)); }
+      const rows = this.getTenantDb().prepare(`
+        SELECT * FROM ${TABLES.agentConversationMessages}
+        WHERE ${conditions.join(' AND ')}
+        ORDER BY seq ${options.latest ? 'DESC' : 'ASC'}
+        ${limit}
+      `).all(params) as SqliteRow[];
+      if (options.latest) rows.reverse();
+      return rows.map((row) => this.mapStoredMessage(row));
+    }
+
+    async findAgentConversationMessage(
+      conversationId: string,
+      ref: { seq: number } | { id: string },
+    ): Promise<IAgentConversationStoredMessage | null> {
+      const row = ('seq' in ref
+        ? this.getTenantDb().prepare(`SELECT * FROM ${TABLES.agentConversationMessages} WHERE conversationId = @conversationId AND seq = @seq`)
+          .get({ conversationId, seq: ref.seq })
+        : this.getTenantDb().prepare(`SELECT * FROM ${TABLES.agentConversationMessages} WHERE conversationId = @conversationId AND messageId = @messageId`)
+          .get({ conversationId, messageId: ref.id })) as SqliteRow | undefined;
+      return row ? this.mapStoredMessage(row) : null;
+    }
+
+    async replaceAgentConversationMessage(
+      conversationId: string,
+      seq: number,
+      message: IAgentConversationMessage,
+    ): Promise<boolean> {
+      const db = this.getTenantDb();
+      const now = this.now();
+      const run = db.transaction(() => {
+        if (!this.openForMessages(db, conversationId)) return false;
+        const current = db.prepare(`SELECT id, tenantId, projectId, createdAt, messageId FROM ${TABLES.agentConversationMessages} WHERE conversationId = @conversationId AND seq = @seq`)
+          .get({ conversationId, seq }) as SqliteRow | undefined;
+        if (!current) return false;
+        // The message moved since it was read (a room merge put earlier messages before it): the one in its old place
+        // is another message, which must not be overwritten.
+        const ownId = (message as { id?: unknown }).id;
+        if (typeof ownId === 'string' && ownId && ownId !== current.messageId
+          && db.prepare(`SELECT 1 FROM ${TABLES.agentConversationMessages} WHERE conversationId = @conversationId AND messageId = @messageId`)
+            .get({ conversationId, messageId: ownId })) return false;
+        const row = messageRow(conversationId, current.tenantId, current.projectId, storedMessage(conversationId, seq, message, now), String(current.createdAt), (value) => this.toJson(value));
+        const changed = db.prepare(`
+          UPDATE ${TABLES.agentConversationMessages}
+          SET messageId = @messageId, role = @role, content = @content, timestamp = @timestamp, tally = @tally, data = @data
+          WHERE id = @id
+        `).run({ ...row, id: current.id }).changes === 1;
+        db.prepare(`UPDATE ${TABLES.agentConversations} SET updatedAt = @now WHERE id = @id`).run({ id: conversationId, now });
+        return changed;
+      });
+      return run();
+    }
+
+    async truncateAgentConversationMessages(conversationId: string, fromSeq: number): Promise<number> {
+      const db = this.getTenantDb();
+      const from = Math.max(0, Math.trunc(fromSeq));
+      const run = db.transaction(() => {
+        if (!this.openForMessages(db, conversationId)) return 0;
+        const removed = db.prepare(`DELETE FROM ${TABLES.agentConversationMessages} WHERE conversationId = @conversationId AND seq >= @from`)
+          .run({ conversationId, from }).changes;
+        const last = from > 0
+          ? db.prepare(`SELECT timestamp FROM ${TABLES.agentConversationMessages} WHERE conversationId = @conversationId AND seq = @seq`)
+            .get({ conversationId, seq: from - 1 }) as SqliteRow | undefined
+          : undefined;
+        db.prepare(`
+          UPDATE ${TABLES.agentConversations}
+          SET messageCount = MIN(COALESCE(messageCount, 0), @from), lastMessageAt = @lastMessageAt, updatedAt = @now
+          WHERE id = @id
+        `).run({ id: conversationId, from, lastMessageAt: last?.timestamp ?? null, now: this.now() });
+        return removed;
+      });
+      return run();
+    }
+
+    async listAgentConversationMessageTallies(conversationIds: string[]): Promise<Record<string, IAgentConversationMessageTally[]>> {
+      const ids = [...new Set(conversationIds.filter((id) => typeof id === 'string' && id.length > 0))];
+      const out: Record<string, IAgentConversationMessageTally[]> = Object.fromEntries(ids.map((id) => [id, []]));
+      if (ids.length === 0) return out;
+      const params: Record<string, unknown> = {};
+      const names = ids.map((id, i) => { params[`c${i}`] = id; return `@c${i}`; });
+      const rows = this.getTenantDb().prepare(`
+        SELECT conversationId, tally FROM ${TABLES.agentConversationMessages}
+        WHERE conversationId IN (${names.join(', ')})
+        ORDER BY conversationId, seq
+      `).all(params) as SqliteRow[];
+      for (const row of rows) {
+        out[String(row.conversationId)]?.push(this.parseJson<IAgentConversationMessageTally>(row.tally, { role: '' }));
+      }
+      return out;
+    }
+
+    async prependAgentConversationMessages(
+      conversationId: string,
+      messages: Array<IAgentConversationMessage & { id?: string }>,
+    ): Promise<number> {
+      if (messages.length === 0) return 0;
+      const db = this.getTenantDb();
+      const now = this.now();
+      const count = messages.length;
+      const run = db.transaction(() => {
+        if (!this.openForMessages(db, conversationId)) return 0;
+        // Another run moved these messages already (two room merges at once, the other one first): none is written twice.
+        const [first, last = first] = prependedMessageIds(messages);
+        if (first && db.prepare(`SELECT 1 FROM ${TABLES.agentConversationMessages} WHERE conversationId = @conversationId AND (messageId = @first OR messageId = @last) LIMIT 1`)
+          .get({ conversationId, first, last })) {
+          throw new MessageStoreAlreadyPresentError(conversationId);
+        }
+        const parent = db.prepare(`SELECT tenantId, projectId, lastMessageAt FROM ${TABLES.agentConversations} WHERE id = @id`)
+          .get({ id: conversationId }) as SqliteRow;
+        const held = Number((db.prepare(`SELECT COUNT(*) AS n FROM ${TABLES.agentConversationMessages} WHERE conversationId = @conversationId`)
+          .get({ conversationId }) as SqliteRow).n);
+        // Up by `count` in two steps (to negative places, then to their new ones), so no step meets a place in use.
+        db.prepare(`UPDATE ${TABLES.agentConversationMessages} SET seq = -seq - 1 WHERE conversationId = @conversationId AND seq >= 0`)
+          .run({ conversationId });
+        db.prepare(`UPDATE ${TABLES.agentConversationMessages} SET seq = -seq - 1 + @count WHERE conversationId = @conversationId AND seq < 0`)
+          .run({ conversationId, count });
+        const insert = db.prepare(`INSERT INTO ${TABLES.agentConversationMessages} (${MESSAGE_COLUMNS}) VALUES (${MESSAGE_VALUES})`);
+        messages.forEach((message, seq) => {
+          const stored = storedMessage(conversationId, seq, message, now);
+          insert.run({ id: this.newId(), ...messageRow(conversationId, parent.tenantId, parent.projectId, stored, now, (value) => this.toJson(value)) });
+        });
+        const lastMessageAt = held > 0 && parent.lastMessageAt ? parent.lastMessageAt : messageIso(messages[count - 1].timestamp, now);
+        db.prepare(`UPDATE ${TABLES.agentConversations} SET messageCount = @messageCount, lastMessageAt = @lastMessageAt WHERE id = @id`)
+          .run({ id: conversationId, messageCount: held + count, lastMessageAt });
+        return count;
+      });
+      return run();
+    }
+
+    async listInlineAgentConversationTranscripts(options: { afterId?: string; limit: number }): Promise<Array<{
+      conversationId: string;
+      messages: IAgentConversationMessage[];
+    }>> {
+      const rows = this.getTenantDb().prepare(`
+        SELECT id, messages FROM ${TABLES.agentConversations}
+        WHERE messages IS NOT NULL AND messages NOT IN ('', '[]', 'null') AND id > @after
+        ORDER BY id
+        LIMIT @limit
+      `).all({ after: options.afterId ?? '', limit: Math.max(1, Math.trunc(options.limit)) }) as SqliteRow[];
+      return rows.map((row) => ({
+        conversationId: String(row.id),
+        messages: this.parseJson<IAgentConversationMessage[]>(row.messages, []),
+      }));
+    }
+
+    async placeAgentConversationTranscriptHead(
+      conversationId: string,
+      messages: Array<IAgentConversationMessage & { id: string }>,
+      options: { dropInline?: { spentAtLeastUsd: number } } = {},
+    ): Promise<{ written: number; complete: boolean; spendRaised: boolean }> {
+      const db = this.getTenantDb();
+      const now = this.now();
+      const none = { written: 0, complete: false, spendRaised: false };
+      const run = db.transaction(() => {
+        if (!this.openForMessages(db, conversationId)) return none;
+        const parent = db.prepare(`SELECT tenantId, projectId FROM ${TABLES.agentConversations} WHERE id = @id`)
+          .get({ id: conversationId }) as SqliteRow;
+        const readPlaces = () => db.prepare(`
+          SELECT seq, messageId FROM ${TABLES.agentConversationMessages}
+          WHERE conversationId = @conversationId AND seq >= 0 AND seq < @count
+        `).all({ conversationId, count: messages.length }) as SqliteRow[];
+        // A place that holds another message: the transcript is not this conversation's head; nothing is written.
+        if (transcriptHeadTaken(messages, readPlaces())) return none;
+        // A place that holds its message already (a run that stopped half way) keeps it; the rest go in.
+        const insert = db.prepare(`INSERT INTO ${TABLES.agentConversationMessages} (${MESSAGE_COLUMNS}) VALUES (${MESSAGE_VALUES}) ON CONFLICT DO NOTHING`);
+        let written = 0;
+        messages.forEach((message, seq) => {
+          const stored = storedMessage(conversationId, seq, message, now);
+          written += insert.run({ id: this.newId(), ...messageRow(conversationId, parent.tenantId, parent.projectId, stored, now, (value) => this.toJson(value)) }).changes;
+        });
+        const complete = transcriptHeadComplete(messages, readPlaces());
+        if (!complete || !options.dropInline || messages.length === 0) return { written, complete, spendRaised: false };
+        // The inline copy goes in the same transaction: no edit or truncation of the transcript comes in between. An
+        // append reads the places the inline transcript held either from it or from `messageCount`, and a turn's spend
+        // reads its floor from it or from the total raised here.
+        const floor = Number.isFinite(options.dropInline.spentAtLeastUsd) ? Math.max(0, options.dropInline.spentAtLeastUsd) : 0;
+        const before = db.prepare(`SELECT spentUsd FROM ${TABLES.agentConversations} WHERE id = @id`).get({ id: conversationId }) as SqliteRow;
+        db.prepare(`
+          UPDATE ${TABLES.agentConversations}
+          SET messages = '[]', messageCount = MAX(COALESCE(messageCount, 0), @messageCount),
+              lastMessageAt = COALESCE(lastMessageAt, @lastMessageAt), spentUsd = MAX(COALESCE(spentUsd, 0), @floor)
+          WHERE id = @id
+        `).run({ id: conversationId, messageCount: messages.length, lastMessageAt: messageIso(messages[messages.length - 1].timestamp, now), floor });
+        const prior = Number(before.spentUsd ?? 0);
+        return { written, complete, spendRaised: floor > (Number.isFinite(prior) ? prior : 0) + 1e-9 };
+      });
+      return run();
+    }
+
+    async listScopedAgentRoomConversations(): Promise<Array<IAgentConversation & { rotatedFrom?: string | null; closedAt?: Date | null }>> {
+      const rows = this.getTenantDb().prepare(`
+        SELECT * FROM ${TABLES.agentConversations}
+        WHERE scopeKind IS NOT NULL AND scopeKind <> 'adhoc'
+        ORDER BY createdAt, id
+      `).all() as SqliteRow[];
+      return rows.map((row) => ({
+        ...this.mapConversation(row),
+        rotatedFrom: row.rotatedFrom ? String(row.rotatedFrom) : null,
+        closedAt: row.closedAt ? this.toDate(row.closedAt) : null,
+      }));
+    }
+
+    async moveAgentConversationBelongings(fromId: string, toId: string): Promise<number> {
+      const db = this.getTenantDb();
+      const run = db.transaction(() => {
+        let changed = 0;
+        for (const table of [TABLES.agentMessageFeedback, TABLES.files, TABLES.agentRuns, TABLES.agentPendingActions]) {
+          changed += db.prepare(`UPDATE ${table} SET conversationId = @toId WHERE conversationId = @fromId`).run({ fromId, toId }).changes;
+        }
+        return changed;
+      });
+      return run();
+    }
+
+    async fenceAgentConversationForMerge(
+      conversationId: string,
+      targetId: string,
+      options: { turnQuietSince: Date },
+    ): Promise<'fenced' | 'busy' | 'missing'> {
+      const db = this.getTenantDb();
+      // One transaction (SQLite runs one writer at a time): a message-store write of the room is a transaction too, so
+      // none is half done here, and no turn takes the room over between the read and the write.
+      const run = db.transaction((): 'fenced' | 'busy' | 'missing' => {
+        const room = db.prepare(`SELECT mergingInto, runtimeStatus, updatedAt FROM ${TABLES.agentConversations} WHERE id = @id`)
+          .get({ id: conversationId }) as SqliteRow | undefined;
+        if (!room) return 'missing';
+        if (room.mergingInto) return room.mergingInto === targetId ? 'fenced' : 'busy';
+        if (room.runtimeStatus === 'running') {
+          const event = db.prepare(`SELECT createdAt FROM ${TABLES.agentSessionEvents} WHERE conversationId = @id ORDER BY seq DESC LIMIT 1`)
+            .get({ id: conversationId }) as SqliteRow | undefined;
+          const active = Math.max(this.toDate(room.updatedAt)?.getTime() ?? 0, event ? this.toDate(event.createdAt)?.getTime() ?? 0 : 0);
+          if (active >= options.turnQuietSince.getTime()) return 'busy';
+        }
+        db.prepare(`UPDATE ${TABLES.agentConversations} SET mergingInto = @targetId WHERE id = @id`).run({ id: conversationId, targetId });
+        return 'fenced';
+      });
+      return run();
+    }
+
+    async unfenceAgentConversationForMerge(conversationId: string, targetId: string): Promise<void> {
+      this.getTenantDb()
+        .prepare(`UPDATE ${TABLES.agentConversations} SET mergingInto = NULL WHERE id = @id AND mergingInto = @targetId`)
+        .run({ id: conversationId, targetId });
+    }
+
+    async removeMergedAgentConversation(conversationId: string): Promise<boolean> {
+      const db = this.getTenantDb();
+      const run = db.transaction(() => {
+        // The conversation first: from then on nothing finds it.
+        const removed = db.prepare(`DELETE FROM ${TABLES.agentConversations} WHERE id = @id AND mergingInto IS NOT NULL`).run({ id: conversationId }).changes === 1;
+        if (!removed) return false;
+        db.prepare(`DELETE FROM ${TABLES.agentConversationStates} WHERE conversationId = @id`).run({ id: conversationId });
+        db.prepare(`DELETE FROM ${TABLES.agentSessionEvents} WHERE conversationId = @id`).run({ id: conversationId });
+        db.prepare(`DELETE FROM ${TABLES.agentConversationMessages} WHERE conversationId = @id`).run({ id: conversationId });
+        return true;
+      });
+      return run();
+    }
+
+    async clearAgentRoomRotationFields(): Promise<{ conversations: number; agents: number; versions: number }> {
+      const db = this.getTenantDb();
+      const run = db.transaction(() => {
+        let conversations = 0;
+        const rows = db.prepare(`
+          SELECT id, metadata FROM ${TABLES.agentConversations}
+          WHERE rotatedFrom IS NOT NULL OR closedAt IS NOT NULL OR metadata LIKE @pattern
+        `).all({ pattern: '%"roomCarry"%' }) as SqliteRow[];
+        const update = db.prepare(`UPDATE ${TABLES.agentConversations} SET rotatedFrom = NULL, closedAt = NULL, metadata = @metadata WHERE id = @id`);
+        for (const row of rows) {
+          const metadata = this.parseJson<Record<string, unknown>>(row.metadata, {});
+          delete metadata.roomCarry;
+          conversations += update.run({ id: row.id, metadata: this.toJson(metadata) }).changes;
+        }
+        const withoutRotate = (table: string, column: 'config' | 'snapshot'): number => {
+          let changed = 0;
+          const found = db.prepare(`SELECT id, ${column} AS value FROM ${table} WHERE ${column} LIKE @pattern`).all({ pattern: '%"rotate"%' }) as SqliteRow[];
+          const write = db.prepare(`UPDATE ${table} SET ${column} = @value WHERE id = @id`);
+          for (const row of found) {
+            const value = this.parseJson<Record<string, unknown>>(row.value, {});
+            const config = (column === 'config' ? value : value.config) as { session?: Record<string, unknown> } | undefined;
+            if (!config?.session || !('rotate' in config.session)) continue;
+            delete config.session.rotate;
+            changed += write.run({ id: row.id, value: this.toJson(value) }).changes;
+          }
+          return changed;
+        };
+        return { conversations, agents: withoutRotate(TABLES.agents, 'config'), versions: withoutRotate(TABLES.agentVersions, 'snapshot') };
+      });
+      return run();
+    }
+
+    async hasAgentRoomRotationFields(): Promise<boolean> {
+      const db = this.getTenantDb();
+      if (db.prepare(`SELECT 1 FROM ${TABLES.agentConversations} WHERE rotatedFrom IS NOT NULL OR closedAt IS NOT NULL LIMIT 1`).get()) {
+        return true;
+      }
+      // The LIKE only finds candidates (a nested key, another setting's `rotate` match it too): they are parsed a page at
+      // a time, and the first real field ends the search.
+      const anyParsed = (table: string, column: string, pattern: string, holds: (value: Record<string, unknown>) => boolean): boolean => {
+        const page = db.prepare(`SELECT id, ${column} AS value FROM ${table} WHERE ${column} LIKE @pattern AND id > @after ORDER BY id LIMIT @limit`);
+        for (let after = ''; ;) {
+          const rows = page.all({ pattern, after, limit: ROTATION_SCAN_PAGE }) as SqliteRow[];
+          if (rows.some((row) => holds(this.parseJson<Record<string, unknown>>(row.value, {})))) return true;
+          if (rows.length < ROTATION_SCAN_PAGE) return false;
+          after = String(rows[rows.length - 1].id);
+        }
+      };
+      const rotates = (config: unknown) => {
+        const session = (config as { session?: Record<string, unknown> } | undefined)?.session;
+        return Boolean(session && 'rotate' in session);
+      };
+      return anyParsed(TABLES.agentConversations, 'metadata', '%"roomCarry"%', (metadata) => 'roomCarry' in metadata)
+        || anyParsed(TABLES.agents, 'config', '%"rotate"%', (config) => rotates(config))
+        || anyParsed(TABLES.agentVersions, 'snapshot', '%"rotate"%', (snapshot) => rotates(snapshot.config));
+    }
+
+    /** The transcripts of `conversations` attached to them: whole, or (`meta`) each message as role and time only. */
+    async withConversationMessages(
+      conversations: IAgentConversation[],
+      fields: 'meta' | 'full',
+    ): Promise<IAgentConversationWithMessages[]> {
+      const ids = conversations.map((conversation) => String(conversation._id));
+      const byConversation = new Map<string, IAgentConversationStoredMessage[]>(ids.map((id) => [id, []]));
+      if (ids.length > 0) {
+        const params: Record<string, unknown> = {};
+        const names = ids.map((id, i) => { params[`c${i}`] = id; return `@c${i}`; });
+        const columns = fields === 'meta' ? 'conversationId, seq, messageId, role, timestamp' : '*';
+        const rows = this.getTenantDb().prepare(`
+          SELECT ${columns} FROM ${TABLES.agentConversationMessages}
+          WHERE conversationId IN (${names.join(', ')})
+          ORDER BY conversationId, seq
+        `).all(params) as SqliteRow[];
+        for (const row of rows) {
+          const message = this.mapStoredMessage(row);
+          byConversation.get(String(row.conversationId))?.push(fields === 'meta' ? { ...message, content: '' } : message);
+        }
+      }
+      return conversations.map((conversation) => ({ ...conversation, messages: byConversation.get(String(conversation._id)) ?? [] }));
     }
 
     async findAgentConversationState(conversationId: string): Promise<IAgentConversationState | null> {
@@ -447,7 +902,8 @@ export function AgentMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: 
 
     async findAgentConversationById(id: string): Promise<IAgentConversation | null> {
       const db = this.getTenantDb();
-      const row = db.prepare(`SELECT * FROM ${TABLES.agentConversations} WHERE id = @id`).get({ id }) as SqliteRow | undefined;
+      // A room the merge has fenced is not found (`fenceAgentConversationForMerge`).
+      const row = db.prepare(`SELECT * FROM ${TABLES.agentConversations} WHERE id = @id AND mergingInto IS NULL`).get({ id }) as SqliteRow | undefined;
       return row ? this.mapConversation(row) : null;
     }
 
@@ -476,9 +932,8 @@ export function AgentMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: 
       if (filters?.projectId !== undefined) { conditions.push('projectId = @projectId'); params.projectId = filters.projectId; }
       if (filters?.createdBy !== undefined) { conditions.push('createdBy = @createdBy'); params.createdBy = filters.createdBy; }
 
-      let sql = `SELECT * FROM ${TABLES.agentConversations} WHERE ${conditions.join(' AND ')} ORDER BY updatedAt DESC`;
-      if (filters?.limit) sql += ` LIMIT ${filters.limit}`;
-      if (filters?.skip) sql += ` OFFSET ${filters.skip}`;
+      const sql = `SELECT * FROM ${TABLES.agentConversations} WHERE ${conditions.join(' AND ')} ORDER BY updatedAt DESC`
+        + sqlLimitOffset(sqlLimit(filters?.limit, 0), clampSkip(filters?.skip));
 
       const rows = db.prepare(sql).all(params) as SqliteRow[];
       return rows.map((r) => this.mapConversation(r));
@@ -525,21 +980,16 @@ export function AgentMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: 
         params.afterCreatedAt = filters.after.createdAt.toISOString();
         params.afterId = filters.after.id;
       }
-      // No `messages` column: the transcript is the heavy part, and a list only needs how many there are.
       const rows = db.prepare(`
         SELECT id, tenantId, projectId, agentKey, title, metadata, createdBy, createdAt, updatedAt,
                runtimeStatus, stopReason, pendingActionIds, lastEventSeq, budget, spentUsd, kbRestricted,
-               json_array_length(messages) AS messageCount
+               messageCount, lastMessageAt
         FROM ${TABLES.agentConversations}
         WHERE ${conditions.join(' AND ')}
         ORDER BY createdAt DESC, id DESC
         LIMIT @limit
       `).all(params) as SqliteRow[];
-      return rows.map((row) => {
-        const { messages: _messages, ...conversation } = this.mapConversation(row);
-        void _messages;
-        return { ...conversation, messageCount: Number(row.messageCount ?? 0) };
-      });
+      return rows.map((row) => ({ ...this.mapConversation(row), messageCount: Number(row.messageCount ?? 0) }));
     }
 
     async listProjectAgentConversations(filters: {
@@ -591,11 +1041,9 @@ export function AgentMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: 
          ORDER BY updatedAt DESC, id DESC
          LIMIT @limit`,
       ).all(params) as SqliteRow[];
-      // Messages are stored as one JSON column, so they are parsed whole and cut down here.
-      return rows.map((row) => {
-        const conversation = this.mapConversation(row);
-        return { ...conversation, messages: conversation.messages.map(tallyMessage) };
-      });
+      // The page first; then what a summary counts of its messages, never their bodies.
+      const tallies = await this.listAgentConversationMessageTallies(rows.map((row) => String(row.id)));
+      return rows.map((row) => ({ ...this.mapConversation(row), messages: tallies[String(row.id)] ?? [] }));
     }
 
     async listAgentConversationsForAnalysis(filters: {
@@ -608,7 +1056,7 @@ export function AgentMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: 
       before?: { updatedAt: Date; id: string };
       limit: number;
       fields: 'meta' | 'full';
-    }): Promise<IAgentConversation[]> {
+    }): Promise<IAgentConversationWithMessages[]> {
       // An empty narrowing list matches nothing.
       if (filters.agentKeys?.length === 0 || filters.ids?.length === 0) return [];
       const conditions: string[] = ['projectId = @projectId'];
@@ -648,15 +1096,8 @@ export function AgentMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: 
          ORDER BY updatedAt DESC, id DESC
          LIMIT @limit`,
       ).all(params) as SqliteRow[];
-      return rows.map((row) => {
-        const conversation = this.mapConversation(row);
-        if (filters.fields === 'full') return conversation;
-        // Messages live in one JSON column, so meta parses them whole and drops the text here.
-        return {
-          ...conversation,
-          messages: conversation.messages.map((m) => ({ role: m.role, content: '', timestamp: m.timestamp })),
-        };
-      });
+      // The page first, then its transcripts ('meta': each message's role and time only).
+      return this.withConversationMessages(rows.map((row) => this.mapConversation(row)), filters.fields);
     }
 
     async searchAgentConversations(filters: {
@@ -682,22 +1123,70 @@ export function AgentMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: 
         conditions.push(`agentKey IN (${names.join(', ')})`);
       }
       if (filters.createdBy !== undefined) { conditions.push('createdBy = @createdBy'); params.createdBy = filters.createdBy; }
-      // The needle is only ever a bound LIKE pattern (its % _ \ escaped); message text is read out of the JSON
-      // transcript, so keys and escape sequences of the JSON itself never match.
+      // The needle is only ever a bound LIKE pattern (its % _ \ escaped), matched against the title and the text of
+      // the conversation's user and assistant messages.
+      const inText = `role IN ('user', 'assistant') AND content LIKE @pattern ESCAPE '\\'`;
       conditions.push(`(title LIKE @pattern ESCAPE '\\' OR EXISTS (
-        SELECT 1 FROM json_each(${TABLES.agentConversations}.messages)
-        WHERE json_extract(json_each.value, '$.content') LIKE @pattern ESCAPE '\\'))`);
+        SELECT 1 FROM ${TABLES.agentConversationMessages} m
+        WHERE m.conversationId = ${TABLES.agentConversations}.id AND ${inText}))`);
       const rows = db.prepare(`
         SELECT * FROM ${TABLES.agentConversations}
         WHERE ${conditions.join(' AND ')}
         ORDER BY updatedAt DESC, id DESC
         LIMIT @limit OFFSET @offset
       `).all(params) as SqliteRow[];
-      return rows.map((row) => {
-        const { messages, ...conversation } = this.mapConversation(row);
-        const searchMatch = findConversationSearchMatch(conversation.title, messages, needle);
-        return { ...conversation, messageCount: messages.length, ...(searchMatch ? { searchMatch } : {}) };
-      });
+      const firstMatch = db.prepare(`
+        SELECT * FROM ${TABLES.agentConversationMessages}
+        WHERE conversationId = @conversationId AND ${inText}
+        ORDER BY seq LIMIT 1
+      `);
+      const hits: IAgentConversationSearchHit[] = [];
+      for (const row of rows) {
+        const conversation = this.mapConversation(row);
+        const titleMatch = findConversationSearchMatch(conversation.title, [], needle);
+        const first = titleMatch ? undefined : firstMatch.get({ conversationId: String(row.id), pattern: params.pattern }) as SqliteRow | undefined;
+        const searchMatch = titleMatch ?? findConversationSearchMatch(undefined, first ? [this.mapStoredMessage(first)] : [], needle);
+        hits.push({ ...conversation, messageCount: conversation.messageCount ?? 0, ...(searchMatch ? { searchMatch } : {}) });
+      }
+      return hits;
+    }
+
+    async searchAgentConversationMessages(filter: {
+      projectId: string;
+      conversationIds: string[];
+      patterns: string[];
+      after?: Date;
+      before?: Date;
+      limit: number;
+    }): Promise<IAgentConversationMessageHit[]> {
+      const bounded = boundMessageSearch(filter);
+      if (!bounded) return [];
+      const params: Record<string, unknown> = { projectId: filter.projectId, limit: bounded.limit };
+      const ids = bounded.conversationIds.map((id, i) => { params[`c${i}`] = id; return `@c${i}`; });
+      // Each pattern is only ever a bound LIKE pattern (its % _ \ escaped).
+      const texts = bounded.patterns.map((pattern, i) => { params[`p${i}`] = toLikePattern(pattern); return `content LIKE @p${i} ESCAPE '\\'`; });
+      const conditions = [
+        'projectId = @projectId',
+        `conversationId IN (${ids.join(', ')})`,
+        `role IN ('user', 'assistant')`,
+        `(${texts.join(' OR ')})`,
+      ];
+      if (filter.after) { conditions.push('timestamp >= @after'); params.after = filter.after.toISOString(); }
+      if (filter.before) { conditions.push('timestamp < @before'); params.before = filter.before.toISOString(); }
+      const rows = this.getTenantDb().prepare(`
+        SELECT conversationId, messageId, seq, role, content, timestamp FROM ${TABLES.agentConversationMessages}
+        WHERE ${conditions.join(' AND ')}
+        ORDER BY timestamp DESC, seq DESC
+        LIMIT @limit
+      `).all(params) as SqliteRow[];
+      return rows.map((row) => ({
+        conversationId: String(row.conversationId),
+        id: String(row.messageId),
+        seq: Number(row.seq),
+        role: String(row.role),
+        content: row.content === null || row.content === undefined ? '' : String(row.content),
+        timestamp: new Date(String(row.timestamp)),
+      }));
     }
 
     // ── Agent session event log ──────────────────────────────────
@@ -760,7 +1249,7 @@ export function AgentMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: 
         conditions.push(`type IN (${names.join(', ')})`);
       }
       let sql = `SELECT * FROM ${TABLES.agentSessionEvents} WHERE ${conditions.join(' AND ')} ORDER BY seq ASC`;
-      if (options?.limit) sql += ` LIMIT ${Math.max(1, Math.floor(options.limit))}`;
+      if (options?.limit) sql += ` LIMIT ${clampLimit(options.limit, 1, Number.MAX_SAFE_INTEGER)}`;
       const rows = db.prepare(sql).all(params) as SqliteRow[];
       return rows.map((row) => ({
         _id: String(row.id),
@@ -913,6 +1402,14 @@ export function AgentMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: 
          WHERE status = 'pending' AND expiresAt IS NOT NULL AND expiresAt < @now
          ORDER BY expiresAt ASC LIMIT @limit`,
       ).all({ now: now.toISOString(), limit }) as SqliteRow[];
+      return rows.map((row) => this.mapPendingAction(row));
+    }
+
+    async listPendingAgentActions(limit = 100): Promise<IAgentPendingAction[]> {
+      const db = this.getTenantDb();
+      const rows = db.prepare(
+        `SELECT * FROM ${TABLES.agentPendingActions} WHERE status = 'pending' ORDER BY requestedAt ASC LIMIT @limit`,
+      ).all({ limit }) as SqliteRow[];
       return rows.map((row) => this.mapPendingAction(row));
     }
 
@@ -1143,7 +1640,8 @@ export function AgentMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: 
         projectId: String(row.projectId),
         agentKey: String(row.agentKey),
         title: row.title ? String(row.title) : undefined,
-        messages: this.parseJson(row.messages, []),
+        messageCount: row.messageCount !== null && row.messageCount !== undefined ? Number(row.messageCount) : 0,
+        ...(row.lastMessageAt ? { lastMessageAt: new Date(row.lastMessageAt as string) } : {}),
         metadata: row.metadata ? this.parseJson(row.metadata, {}) : undefined,
         ...(row.runtimeStatus ? { runtimeStatus: String(row.runtimeStatus) as IAgentConversation['runtimeStatus'] } : {}),
         ...(row.stopReason ? { stopReason: String(row.stopReason) as IAgentConversation['stopReason'] } : {}),
@@ -1152,6 +1650,9 @@ export function AgentMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: 
         ...(row.budget ? { budget: this.parseJson<IAgentConversation['budget']>(row.budget, null) } : {}),
         ...(row.spentUsd !== null && row.spentUsd !== undefined ? { spentUsd: Number(row.spentUsd) } : {}),
         ...(row.transcriptHash ? { transcriptHash: String(row.transcriptHash) } : {}),
+        ...(row.scopeKind ? { scopeKind: String(row.scopeKind) as IAgentConversation['scopeKind'] } : {}),
+        ...(row.scopeSubject ? { scopeSubject: String(row.scopeSubject) } : {}),
+        ...(row.ownerUserId ? { ownerUserId: String(row.ownerUserId) } : {}),
         ...(() => {
           const kbRestricted = row.kbRestricted ? this.parseJson<string[]>(row.kbRestricted, []) : [];
           return kbRestricted.length > 0 ? { kbRestricted } : {};
@@ -1160,6 +1661,10 @@ export function AgentMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: 
         createdAt: row.createdAt ? new Date(row.createdAt as string) : undefined,
         updatedAt: row.updatedAt ? new Date(row.updatedAt as string) : undefined,
       };
+    }
+
+    private mapStoredMessage(row: SqliteRow): IAgentConversationStoredMessage {
+      return messageFromRow(row, row.data ? this.parseJson<Record<string, unknown>>(row.data, {}) : {});
     }
 
     private mapAgentVersion(row: SqliteRow): IAgentVersion {

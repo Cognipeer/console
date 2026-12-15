@@ -24,7 +24,7 @@ export const iamDirectoryEn = {
       admin: 'Full access except ownership. Manages people, groups, tokens and every project.',
       project_admin: 'Works like a user across the workspace and manages the projects they belong to.',
       user: 'Uses the services their role allows. Cannot manage people or settings.',
-      portal_user: 'Signs in only to open the portals shared with them. No access to the console itself.',
+      portal_user: 'Signs in only to open the portals shared with them. No access to Cognipeer itself.',
     },
   },
   badges: {
@@ -236,6 +236,7 @@ export const iamDirectoryEn = {
     identity_taken: 'An account with this identity already exists.',
     already_has_access: 'You already have access to a project.',
     implicit_access: 'Owners and admins already have access to every project.',
+    user_changed: 'Someone else changed this person meanwhile. Reload and try again.',
     unauthorized: 'Your session has expired. Sign in again.',
     notFound: 'This record no longer exists.',
     generic: 'Something went wrong. Try again.',
@@ -249,6 +250,8 @@ export const iamDirectoryEn = {
     fieldHint: 'Managed by {provider}. Change it in your directory.',
     personFieldsRole:
       'Its name, email, password and role are kept in the directory, so they are read-only here. The role is set again from the directory at every sign-in. You can still change its access, or disable it.',
+    attributesHint:
+      'A department or cost centre marked with a lock is filled in from the directory at every sign-in. The other one can still be changed here.',
     roleHint: 'Managed by your directory. The role is set from the directory at every sign-in.',
     groupHint: 'Managed by your directory ({source})',
   },
@@ -378,6 +381,15 @@ export const iamDirectoryEn = {
     fileHint:
       'One account per line. A header is optional; comma, semicolon or tab all work. Rows that cannot be read are reported back.',
     chooseFile: 'Choose a file',
+    columnsHint:
+      'To set a department and cost centre, start the file with a header row. Example: name,email,department,cost_center',
+    updateExisting: 'Also update department and cost centre of existing people',
+    updateExistingHint:
+      'People are matched by email address. Only filled cells are written; names, roles and every other field stay as they are. Fields filled in by your directory are skipped.',
+    updated: 'Updated',
+    lockedSkipped: 'Skipped (managed by the directory)',
+    updatedBody: 'The department or cost centre of {count} people was updated.',
+    lockedSkippedBody: '{count} fields were skipped because your directory manages them.',
     roleSection: 'Role',
     roleHint: 'Applied to everyone in the file.',
     submit: 'Import',
@@ -407,6 +419,11 @@ export const iamDirectoryEn = {
     email: 'Email address',
     nameInvalid: 'Use 2 to 120 characters.',
     emailInvalid: 'Enter a valid email address',
+    allocationSection: 'Cost allocation',
+    allocationHint: 'Used to group AI spend by department and cost centre. Leave a field empty to clear it.',
+    department: 'Department',
+    costCenter: 'Cost centre',
+    attributeInvalid: 'Use at most 120 characters.',
     save: 'Save changes',
     saved: 'Profile saved',
     summary: 'Profile',

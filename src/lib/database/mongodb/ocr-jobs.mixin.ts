@@ -5,7 +5,7 @@
 import type { IOcrJob, IOcrJobItem, OcrJobAggregateDelta } from '../provider.interface';
 import type { Constructor } from './types';
 import { MongoDBProviderBase, COLLECTIONS } from './base';
-import { toIdString, toObjectIdOrThrow } from './docIds';
+import { idMatch, toIdString, toObjectIdOrThrow } from './docIds';
 
 const toId = toIdString;
 const objectId = toObjectIdOrThrow;
@@ -47,15 +47,12 @@ export function OcrJobMixin<TBase extends Constructor<MongoDBProviderBase>>(Base
 
     async findOcrJobById(id: string): Promise<IOcrJob | null> {
       const db = this.getTenantDb();
-      try {
-        const record = await db
-          .collection<IOcrJob>(COLLECTIONS.ocrJobs)
-          .findOne({ _id: objectId(id) });
-        if (!record) return null;
-        return { ...record, _id: toId(record._id) } as IOcrJob;
-      } catch {
-        return null;
-      }
+      // A malformed id finds nothing (as on SQLite); a database failure is not "no such job" and goes to the caller.
+      const record = await db
+        .collection<IOcrJob>(COLLECTIONS.ocrJobs)
+        .findOne({ _id: idMatch(id) } as never) as IOcrJob | null;
+      if (!record) return null;
+      return { ...record, _id: toId(record._id) } as IOcrJob;
     }
 
     async listOcrJobs(

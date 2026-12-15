@@ -95,25 +95,17 @@ export function activeSessionBudget(conversation: Pick<IAgentConversation, 'budg
 }
 
 /**
- * What the session has spent: the stored running total, or — for a session that
- * never kept one (no budget so far) — the sum of its turns' priced usage. The
- * larger of the two, so a total that fell behind (a budget switched off and on
- * again between turns) cannot hide spend the transcript still shows.
+ * What the session has spent: its stored running total. Every turn adds its spend to it, with a budget or without
+ * one (`addSessionTurnSpend`); the night migration that moved the transcripts out of the conversation record raised
+ * every total to at least the sum of its turns' priced usage, so the transcript need not be read for it.
  */
-export function sessionSpentUsd(conversation: Pick<IAgentConversation, 'spentUsd' | 'messages'>): number {
-  let summed = 0;
-  for (const message of conversation.messages ?? []) {
-    if (message.role === 'assistant') summed += message.usage?.costUsd ?? 0;
-  }
+export function sessionSpentUsd(conversation: Pick<IAgentConversation, 'spentUsd'>): number {
   const stored = typeof conversation.spentUsd === 'number' && Number.isFinite(conversation.spentUsd) ? conversation.spentUsd : 0;
-  return roundUsd(Math.max(stored, summed));
+  return roundUsd(stored);
 }
 
-/**
- * The conversation as it is reported: a session with a budget always carries
- * its running total (backfilled from the transcript when none was stored yet).
- */
-export function withSessionSpend<T extends Pick<IAgentConversation, 'budget' | 'spentUsd' | 'messages'>>(conversation: T): T {
+/** The conversation as it is reported: a session with a budget always carries its running total. */
+export function withSessionSpend<T extends Pick<IAgentConversation, 'budget' | 'spentUsd'>>(conversation: T): T {
   if (!activeSessionBudget(conversation)) return conversation;
   return { ...conversation, spentUsd: sessionSpentUsd(conversation) };
 }
@@ -138,7 +130,7 @@ export interface SessionSpendAccount {
 
 /** The account for a turn that starts now on a session with no budget (a budgeted one has `planSessionBudget`). */
 export function startSessionSpendAccount(
-  conversation: Pick<IAgentConversation, 'spentUsd' | 'messages'>,
+  conversation: Pick<IAgentConversation, 'spentUsd'>,
 ): SessionSpendAccount {
   return { spentBefore: sessionSpentUsd(conversation), accountedUsd: 0 };
 }
@@ -160,7 +152,7 @@ export interface SessionBudgetPlan extends SessionSpendAccount {
  * called.
  */
 export function planSessionBudget(
-  conversation: Pick<IAgentConversation, 'budget' | 'spentUsd' | 'messages'> | null | undefined,
+  conversation: Pick<IAgentConversation, 'budget' | 'spentUsd'> | null | undefined,
   perTurnMaxCostUsd?: number,
 ): SessionBudgetPlan | null {
   const budget = activeSessionBudget(conversation);
@@ -182,7 +174,7 @@ export function planSessionBudget(
 
 /** Throws when the session's budget is used up — the cheap pre-check a route makes before it reserves the session. */
 export function assertSessionBudgetAvailable(
-  conversation: Pick<IAgentConversation, 'budget' | 'spentUsd' | 'messages'> | null | undefined,
+  conversation: Pick<IAgentConversation, 'budget' | 'spentUsd'> | null | undefined,
 ): void {
   planSessionBudget(conversation);
 }

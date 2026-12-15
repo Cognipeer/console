@@ -130,7 +130,7 @@ describe('the menu', () => {
     for (const group of sidebarGroups(owner)) {
       expect(html).toContain(`data-testid="sidebar-group-${group.category}"`);
     }
-    expect(html).toMatch(/data-testid="sidebar-group-build"[^>]*>.*?<span[^>]*>Build<\/span><span[^>]*>7<\/span>/);
+    expect(html).toMatch(/data-testid="sidebar-group-build"[^>]*>.*?<span[^>]*>Build<\/span><span[^>]*>8<\/span>/);
     expect(html).toContain('data-testid="sidebar-subitem-tools"');
     expect(html).toContain('data-testid="sidebar-subitem-webhooks"');
   });
@@ -273,7 +273,10 @@ describe('the menu on a phone', () => {
     const source = readFileSync(join(process.cwd(), 'src/components/layout/launcher/Sidebar.tsx'), 'utf8');
     const links = source.match(/<Link\b/g) ?? [];
     expect(links.length).toBeGreaterThan(0);
-    expect((source.match(/onNavigate=\{onNavigate\}/g) ?? []).length).toBe(links.length);
+    // Every <Link> is handed `onNavigate`, and so is the Help menu, whose Diagnostics item is a link too.
+    expect((source.match(/onNavigate=\{onNavigate\}/g) ?? []).length).toBe(links.length + 1);
+    const helpMenuSource = readFileSync(join(process.cwd(), 'src/components/layout/launcher/HelpMenu.tsx'), 'utf8');
+    expect(helpMenuSource).toMatch(/href=\{diagnosticsHref\}[\s\S]*?onClick=\{\(\) => onNavigate\?\.\(\)\}/);
     expect(source).toMatch(/const openHelp = \(\) => \{\s*onNavigate\?\.\(\);\s*onHelpClick\(\);/);
     expect(source).toContain('const collapsed = drawer ? false : prefs.collapsed;');
   });

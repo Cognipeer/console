@@ -19,6 +19,8 @@ import { buildAgentChatModel } from './agentService';
 import { titleReasoningForModel } from './agentReasoning';
 import { isDynamicModel } from './gatewayChatModel';
 import { getModelByKey } from '@/lib/services/models/modelService';
+import { normalizeInferenceError } from '@/lib/services/models/openaiErrors';
+import { isContentFilterError } from '@/lib/services/models/contentFilter';
 import { assertAgentSpendAllowed, agentSpendSettler, resolveAgentSpendScope } from './agentSpendLimits';
 import { runWithTenantDb } from './agentRunService';
 
@@ -113,11 +115,7 @@ export async function generateConversationTitle(input: GenerateTitleInput): Prom
                 // that reasons is told not to (forced above every other rung); one that does not is left alone.
                 const record = await getModelByKey(input.tenantDbName, input.modelKey, input.projectId);
                 const titleThinking = record ? titleReasoningForModel(record, { dynamic: isDynamicModel(record) }) : undefined;
-                const { chatModel } = await buildAgentChatModel(input.tenantDbName, input.tenantId, input.projectId, input.modelKey, {
-                    // A title is a few words: no room for a long answer, and nothing creative about it.
-                    max_tokens: 40,
-                    temperature: 0.2,
-                }, titleThinking, undefined, {
+                const call = {
                     route: 'agent.title',
                     purpose: 'title',
                     ...(input.agentKey ? { agentKey: input.agentKey } : {}),
@@ -125,10 +123,26 @@ export async function generateConversationTitle(input: GenerateTitleInput): Prom
                     ...(input.sessionId ? { sessionId: input.sessionId } : {}),
                     ...(input.piiProtection ? { piiProtection: input.piiProtection } : {}),
                     onCost: agentSpendSettler(spend, input.modelKey),
-                });
-                const tapped = chatModel as { invoke: (messages: unknown, options?: { signal?: AbortSignal }) => Promise<unknown> };
-                // A title that is late is dropped, and its request with it.
+                };
+                const messages = [
+                    { role: 'system', content: SYSTEM_PROMPT(maxWords) },
+                    // (a title asked for as the turn starts has no answer yet: the message alone)
+                    { role: 'user', content: assistantText ? `User: ${userText}\n\nAssistant: ${assistantText}` : `User: ${userText}` },
+                ];
+                // A title that is late is dropped, and its request with it (both requests, when there are two).
                 const abort = new AbortController();
+                const ask = async (tuned: boolean) => {
+                    const { chatModel } = await buildAgentChatModel(
+                        input.tenantDbName, input.tenantId, input.projectId, input.modelKey,
+                        // A title is a few words: no room for a long answer, and nothing creative about it.
+                        tuned ? { max_tokens: 40, temperature: 0.2 } : {},
+                        tuned ? titleThinking : undefined,
+                        undefined,
+                        call,
+                    );
+                    const tapped = chatModel as { invoke: (messages: unknown, options?: { signal?: AbortSignal }) => Promise<unknown> };
+                    return tapped.invoke(messages, { signal: abort.signal });
+                };
 
                 let timer: ReturnType<typeof setTimeout> | undefined;
                 const timeout = new Promise<never>((_, reject) => {
@@ -140,10 +154,15 @@ export async function generateConversationTitle(input: GenerateTitleInput): Prom
                 });
                 try {
                     const reply = await Promise.race([
-                        tapped.invoke([
-                            { role: 'system', content: SYSTEM_PROMPT(maxWords) },
-                            { role: 'user', content: `User: ${userText}\n\nAssistant: ${assistantText}` },
-                        ], { signal: abort.signal }),
+                        ask(true).catch((error: unknown) => {
+                            // An upstream can refuse the tuning itself (a cap, a temperature or a reasoning effort it does
+                            // not take for this model, behind a route that may hide why): the request is sent once more
+                            // the way the agent's own turns reach the model. An outage, a limit or a filter is not.
+                            const status = refusedRequestStatus(error);
+                            if (status === undefined || abort.signal.aborted) throw error;
+                            logger.info('Title request refused, asked again without the title settings', { modelKey: input.modelKey, status });
+                            return ask(false);
+                        }),
                         timeout,
                     ]);
                     return cleanGeneratedTitle(replyText(reply), maxWords);
@@ -153,12 +172,20 @@ export async function generateConversationTitle(input: GenerateTitleInput): Prom
             },
         );
     } catch (error) {
-        logger.info('No generated title', {
-            modelKey: input.modelKey,
-            reason: error instanceof Error ? error.message : String(error),
-        });
+        // The model and the status only: an upstream's text can name the operator's endpoint, and the message is the person's.
+        logger.info('No generated title', { modelKey: input.modelKey, status: normalizeInferenceError(error).status });
         return null;
     }
+}
+
+/**
+ * The status of an upstream that refused the request itself (400/422: a parameter, a value or a cap it does not take
+ * for this model), or undefined for any other failure: an outage, a limit, a timeout, a filtered message.
+ */
+function refusedRequestStatus(error: unknown): number | undefined {
+    const { status } = normalizeInferenceError(error);
+    if (status !== 400 && status !== 422) return undefined;
+    return isContentFilterError(error) ? undefined : status;
 }
 
 /** The text of a chat model's reply (a string, or content parts). */
@@ -182,6 +209,9 @@ export interface NameConversationInput extends Omit<GenerateTitleInput, 'exchang
     conversationId: string;
 }
 
+/** How many of a conversation's first messages are read to find its first exchange. */
+const TITLE_TRANSCRIPT_SCAN = 50;
+
 /**
  * Names a conversation after its first exchange, once. Does nothing when the
  * conversation is not at its first exchange, or when a person already chose its
@@ -196,7 +226,10 @@ export async function generateAndStoreConversationTitle(input: NameConversationI
     if (!conversation || conversation.projectId !== input.projectId) return null;
     const source = conversation.metadata?.titleSource;
     if (source === 'user' || source === 'generated') return null;
-    const messages = conversation.messages ?? [];
+    // A conversation longer than this is past its first exchange whatever its messages are.
+    if ((conversation.messageCount ?? 0) > TITLE_TRANSCRIPT_SCAN) return null;
+    const messages = await runWithTenantDb(input.tenantDbName, (db) =>
+        db.listAgentConversationMessages(input.conversationId, { limit: TITLE_TRANSCRIPT_SCAN }));
     const firstUser = messages.find((message) => message.role === 'user');
     const firstAnswer = messages.find((message) => message.role === 'assistant' && message.content.trim() !== '');
     if (!firstUser || !firstAnswer) return null;

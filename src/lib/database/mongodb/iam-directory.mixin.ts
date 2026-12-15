@@ -32,6 +32,7 @@ import { MongoDBProviderBase, COLLECTIONS } from './base';
 import { normalizeServicePermissions } from '@/lib/security/rbac';
 import { foldedRegexSource } from '@/lib/shared/searchFold';
 import { decodeUserDocExternalIds } from '../provider/externalIds';
+import { REMOVED_PERSON_NAME } from '../provider/userGuard';
 
 const MAX_PAGE = 200;
 const MAX_IDS = 500;
@@ -123,10 +124,29 @@ export function IamDirectoryMixin<TBase extends Constructor<MongoDBProviderBase>
       else if (query.invited === false) and.push({ $nor: [PENDING_INVITE] });
       if (query.accessRequested === true) and.push({ accessRequest: { $exists: true, $ne: null } });
       else if (query.accessRequested === false) and.push({ $or: [{ accessRequest: { $exists: false } }, { accessRequest: null }] });
+      // an account that never signed in through its application was last seen when it was made
+      if (query.lastSeenBefore) {
+        and.push({ $or: [{ lastSeenAt: { $lt: query.lastSeenBefore } }, { lastSeenAt: null, createdAt: { $lt: query.lastSeenBefore } }] });
+      }
+      if (query.disabledBefore) and.push({ disabledAt: { $lt: query.disabledBefore } });
+      if (query.profileRemoved !== undefined) {
+        // ($in with null also matches an absent field)
+        const removed = { $and: [{ email: { $in: [null, ''] } }, { name: REMOVED_PERSON_NAME }] };
+        and.push(query.profileRemoved ? removed : { $nor: [removed] });
+      }
       if (query.groupId) {
         const members = await db
           .collection(COLLECTIONS.groupMembers)
           .find({ tenantId: query.tenantId, groupId: query.groupId }, { projection: { userId: 1 } })
+          .limit(MAX_MEMBER_IDS)
+          .toArray();
+        and.push({ _id: { $in: memberObjectIds(members.map((member) => String(member.userId))) } });
+      }
+      if (query.groupIds) {
+        if (query.groupIds.length === 0) return null;
+        const members = await db
+          .collection(COLLECTIONS.groupMembers)
+          .find({ tenantId: query.tenantId, groupId: { $in: query.groupIds.slice(0, MAX_IDS) } }, { projection: { userId: 1 } })
           .limit(MAX_MEMBER_IDS)
           .toArray();
         and.push({ _id: { $in: memberObjectIds(members.map((member) => String(member.userId))) } });

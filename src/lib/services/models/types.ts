@@ -1,6 +1,7 @@
 import type { IModel, IModelPricing, IModelReplica, IPiiProtectionConfig, ISemanticCacheConfig, ModelCategory } from '@/lib/database';
 import type { IGuardrailBinding } from '@/lib/database/provider/types.domain';
 import type { ProviderCapabilityFlags } from '@/lib/providers';
+import type { DerivedProviderSettings } from '@/enterprise/provider-settings';
 import type {
   CreateProviderConfigInput,
   ProviderConfigView,
@@ -91,6 +92,11 @@ export interface ModelInvocationResult {
 
 export type ModelProviderView = ProviderConfigView & {
   driverCapabilities?: ProviderCapabilityFlags;
+  /**
+   * Settings the record leaves unset that the module which published it derives at call time (e.g. a GPU pool
+   * provider's server type), with who derived them. Dashboard lists only; never part of `settings`.
+   */
+  derivedSettings?: DerivedProviderSettings;
 };
 
 export type CreateModelProviderInput = Omit<CreateProviderConfigInput, 'type'>;

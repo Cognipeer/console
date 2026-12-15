@@ -59,7 +59,9 @@ export interface PortalApprovalInput {
  */
 export function portalApprovalAuthorizer(input: PortalApprovalInput): ApprovalAuthorizer {
     return async ({ conversation, action, approvers }) => {
-        if (action.kind === 'user_question') {
+        // A question, and a sign-in to the person's own account, are the session owner's to answer (not an approval:
+        // nobody else can connect someone's account; the resolve service also checks the connection is theirs).
+        if (action.kind === 'user_question' || action.kind === 'mcp_oauth') {
             const owns = [String(conversation.createdBy ?? ''), action.createdBy].some((id) => !!id && id === input.userId);
             return owns ? { allowed: true } : { allowed: false };
         }

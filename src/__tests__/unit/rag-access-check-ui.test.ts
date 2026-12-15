@@ -199,7 +199,7 @@ describe('the answer', () => {
     }
 
     // The connector rule, by its place among the directory's rules (none stored: the defaults, so rule 1).
-    await until(() => text().includes('HR SharePoint, rule 1: console e-mail = directory e-mail'), 'the rule');
+    await until(() => text().includes('HR SharePoint, rule 1: Cognipeer e-mail = directory e-mail'), 'the rule');
   });
 
   it('asks the audience route once for the keys it shows', async () => {
@@ -282,7 +282,7 @@ describe('the answer', () => {
       }),
     }));
     await check('Ada Example', 'parental-leave.docx');
-    await until(() => text().includes('HR SharePoint, rule 2: console e-mail = directory UPN'), 'the rules');
+    await until(() => text().includes('HR SharePoint, rule 2: Cognipeer e-mail = directory UPN'), 'the rules');
     expect(text()).toContain('HR SharePoint: manual link');
     expect(text()).toContain('the external ID (SSO / LDAP) of the person is taken as the directory user ID');
     expect(text()).toContain('the external ID of one of their groups is the ID of a directory group');

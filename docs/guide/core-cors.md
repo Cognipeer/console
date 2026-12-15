@@ -60,3 +60,5 @@ CORS_ALLOWED_ORIGINS=
 ## Scope
 
 CORS is applied only to `/api/client/*` paths (external API consumers). Dashboard API routes (`/api/*` without `/client/`) are not affected since they use same-origin cookies.
+
+The `Access-Control-Allow-Headers` list is fixed: the custom header name an admin chooses for an MCP server's [header authentication](/api/mcp#connecting-claude-and-other-single-header-clients) is not added to it, so browser clients keep using `Authorization: Bearer`.

@@ -135,13 +135,23 @@ function createProviderLogger(providerKey: string) {
   return createLogger(`vector:${providerKey}`);
 }
 
-interface VectorRuntimeContext {
+export interface VectorRuntimeContext {
   runtime: VectorProviderRuntime;
   record: IProviderRecord;
   /** A platform provider: served by the operator's backend, metered against the plan storage. */
   platform: boolean;
   /** The driver whose capabilities apply: the route's for a platform record, the record's otherwise. */
   driver: string;
+}
+
+/** A vector provider's runtime and record for removing indexes only (tenant offboarding): no service-switch check. */
+export function vectorRuntimeForCleanup(
+  tenantDbName: string,
+  tenantId: string,
+  providerKey: string,
+  projectId: string | undefined,
+): Promise<VectorRuntimeContext> {
+  return buildRuntimeContext(tenantDbName, tenantId, providerKey, projectId, { cleanup: true });
 }
 
 async function buildRuntimeContext(

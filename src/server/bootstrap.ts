@@ -1,9 +1,9 @@
-import { getConfig, validateConfig } from '@/lib/core/config';
+import { configRefusesToStart, describeDatabaseTarget, getConfig, validateConfig } from '@/lib/core/config';
 import { validateServiceSwitchConfig } from '@/lib/services/availability/serviceAvailability';
 import { createLogger } from '@/lib/core/logger';
 import { configureOutboundProxy } from '@/lib/core/outboundProxyBootstrap';
 import { logProviderPrivateNetworks } from '@/lib/security/providerPrivateNetworks';
-import { initLifecycle, registerShutdownHandler } from '@/lib/core/lifecycle';
+import { initLifecycle, onShutdownStart, registerShutdownHandler } from '@/lib/core/lifecycle';
 import { getCache, destroyCache } from '@/lib/core/cache';
 import { runtimePool } from '@/lib/core/runtimePool';
 import { drainPendingTasks } from '@/lib/core/asyncTask';
@@ -14,7 +14,7 @@ import {
   listClusterNodes,
   registerThisNode,
 } from '@/lib/core/cluster';
-import { destroyQueue, getQueue } from '@/lib/core/queue';
+import { destroyQueue, getQueue, pauseQueueConsumers } from '@/lib/core/queue';
 import { listAutomations } from '@/lib/services/automations';
 import { browserManager } from '@/lib/services/browser/browserManager';
 import { reconcileOrphanedBrowserSessions } from '@/lib/services/browser/browserOperationsService';
@@ -23,6 +23,7 @@ import {
   startCrawlerQueueConsumer,
   startCrawlerScheduler,
   reconcileOrphanedCrawlJobs,
+  startCrawlJobReconciler,
 } from '@/lib/services/crawler';
 import { startOcrJobQueueConsumer } from '@/lib/services/ocrJobs';
 import { startFilesQueueConsumer } from '@/lib/services/files/jobs/filesConsumer';
@@ -36,6 +37,8 @@ import { startAgentQueueConsumer } from '@/lib/services/agents/agentConsumer';
 import { startWebhookQueueConsumer } from '@/lib/services/webhooks/webhookConsumer';
 import { startAgentTriggerScheduler, stopAgentTriggerScheduler } from '@/lib/services/agents/agentTriggerScheduler';
 import { reconcileOrphanedAgentRuns, startAgentRunReconciler } from '@/lib/services/agents/agentRunReconciler';
+import { migrateConversationStoreOnBoot } from '@/lib/services/agents/conversationStoreBootMigration';
+import { reconcileOrphanedEvaluationRuns, startEvaluationRunReconciler } from '@/lib/services/evaluation/evaluationRunReconciler';
 import { startTracingSessionFinalizer } from '@/lib/services/tracing/sessionFinalizer';
 import { startMcpQueueConsumer } from '@/lib/services/mcp/mcpConsumer';
 import { startVectorMigrationQueueConsumer } from '@/lib/services/vector/vectorMigrationConsumer';
@@ -52,11 +55,14 @@ import {
   stopEntityMetricsRollup,
 } from '@/lib/services/entityMetrics/entityMetricsRollup';
 import { startRetentionScheduler } from '@/lib/retention/scheduler';
+import { armClosedTenantGuard, startClosedTenantGuard, startTenantOffboarding } from '@/lib/tenancy/offboardingJob';
+import { startExternalLifecycleScheduler } from '@/lib/iam/externalLifecycleScheduler';
 import { startAnalysisScheduler } from '@/lib/services/analysis/analysisScheduler';
 import { startRedTeamScheduler } from '@/lib/services/redteam/redTeamScheduler';
 import { enterpriseReconcilers , enterpriseQueueConsumers } from '@/enterprise/registry';
 import { ensureBootstrapOrganization } from '@/lib/services/auth/bootstrapOrganization';
 import { markBootstrapStarted } from './bootstrapMarker';
+import { markApplicationReady } from './readiness';
 import { ensureServerEnvLoaded } from './env';
 import { resumeDeletingFileBuckets } from './resumeDeletingFileBuckets';
 
@@ -71,10 +77,12 @@ let bootstrapPromise: Promise<void> | null = null;
 // The HTTP server now starts listening before this resolves (see app.ts) so
 // that boot latency isn't fully on the critical path for "server responds to
 // anything at all". Request-handling code that needs bootstrap to have
-// finished (the global API `onRequest` hook, `/health/ready`) checks this
-// flag instead and returns 503 rather than running against half-initialized
-// providers (cache/queue/cluster) or racing the tenant reconciliation pass.
-let applicationReady = false;
+// finished (the global API `onRequest` hook, `/health/ready`) checks
+// `isApplicationReady()` instead and returns 503 rather than running against
+// half-initialized providers (cache/queue/cluster) or racing the tenant
+// reconciliation pass. The flag lives in readiness.ts, which also holds the
+// process back while the tenant access check cannot answer yet.
+export { isApplicationReady } from './readiness';
 
 // Winston's console transport writes to a pipe in a container; exiting in the
 // same tick can truncate the very message that explains the exit. Same
@@ -148,15 +156,13 @@ export function bootstrapApplication(): Promise<void> {
   return bootstrapPromise;
 }
 
-export function isApplicationReady(): boolean {
-  return applicationReady;
-}
-
 async function runBootstrap(): Promise<void> {
   const cfg = getConfig();
   // As early as possible, and unconditionally before any provider/CRM call
   // has a chance to fire: those all use the plain `fetch()` this configures.
   configureOutboundProxy();
+  // Before anything binds a tenant database: no tenant work until the closed tenants have been read (fails closed).
+  armClosedTenantGuard();
   const errors = [...validateConfig(cfg), ...validateServiceSwitchConfig(cfg.services)];
 
   if (errors.length > 0) {
@@ -166,11 +172,15 @@ async function runBootstrap(): Promise<void> {
     // Production refuses to serve on an invalid config. These errors cover the
     // signing and at-rest encryption secrets, so booting anyway would run the
     // deployment on the shipped development defaults — a forgeable session
-    // token and credentials encrypted under a publicly known key.
-    if (cfg.nodeEnv === 'production') {
+    // token and credentials encrypted under a publicly known key. A setting
+    // that decides where data goes (DB_PROVIDER, ...) or how strict a security
+    // check is (REGISTRATION_MODE, ...) set to an unrecognised value is refused
+    // in every environment: running on would write the data somewhere else (an
+    // empty, ephemeral database) or relax the check the operator asked for.
+    if (configRefusesToStart(cfg, errors)) {
       const message = `${errors.length} config validation error(s): `
         + `${errors.map((e) => e.key).join(', ')}. `
-        + 'Refusing to start in production — fix the reported keys.';
+        + `Refusing to start${cfg.nodeEnv === 'production' ? ' in production' : ''} — fix the reported keys.`;
       // Both: the exit is what makes the failure fatal and visible to the
       // orchestrator, the throw is what stops the rest of this bootstrap from
       // running during the flush window.
@@ -181,6 +191,8 @@ async function runBootstrap(): Promise<void> {
       `${errors.length} config validation error(s). Some features may not work.`,
     );
   }
+  for (const notice of cfg.settings.notices) logger.warn(`Config: ${notice}`);
+  logger.info(describeDatabaseTarget(cfg));
 
   // The private networks the operator opened for provider endpoints: one line of counts, and what opens nothing.
   await bestEffort(() => logProviderPrivateNetworks(logger), 'Provider private networks could not be read during startup');
@@ -304,25 +316,36 @@ async function runBootstrap(): Promise<void> {
   })();
 
   const tenantReconciliation = (async () => {
+    // Tenants being purged or deleted refuse every binding; known before anything below touches a tenant database. The
+    // guard was armed at the start of the boot: if this first read fails, every tenant binding is refused as
+    // unavailable (503) until a retry, every few seconds, succeeds.
+    await bestEffort(startClosedTenantGuard, 'Closed tenants could not be loaded during startup', 'error');
+
     await bestEffort(reconcileOrphanedBrowserSessions, 'Browser session reconciliation failed during startup');
 
     // On-prem: seed the single organization + owner from BOOTSTRAP_* envs.
     // No-op when the envs are unset or a tenant already exists.
     await bestEffort(ensureBootstrapOrganization, 'Bootstrap organization creation failed during startup', 'error');
 
-    // Must complete BEFORE the crawler scheduler/consumers below start taking
-    // new work: it treats every `running`/`queued` job as orphaned (resets it
-    // and deletes its partial results), so a post-listen job must never be
-    // observable here.
-    await bestEffort(reconcileOrphanedCrawlJobs, 'Crawl job reconciliation failed during startup');
+    // Before the crawler scheduler/consumers below start taking new work. It
+    // restarts only crawls nothing has written for a while (another node's
+    // live crawls are left alone); with the in-memory queue, every `running`
+    // job (this process is the only runner) and every `queued` one.
+    await bestEffort(() => reconcileOrphanedCrawlJobs({ boot: true }), 'Crawl job reconciliation failed during startup');
 
     // Same "must complete before new work starts" requirement as the crawl
     // reconciler above, for the identical reason: a run created after this
     // point must never be observable as orphaned here.
     await bestEffort(reconcileOrphanedAgentRuns, 'Agent run reconciliation failed during startup');
+    await bestEffort(reconcileOrphanedEvaluationRuns, 'Evaluation run reconciliation failed during startup');
   })();
 
   await Promise.all([coreInfraInit, tenantReconciliation]);
+
+  // An installation upgraded from a release that kept each transcript on its conversation is migrated to the message
+  // store before this node takes work: closed tenants are known and runs requeued above, the schedulers and queue
+  // consumers below have not started, and the API answers 503 until the boot ends. A no-op once migrated.
+  await bestEffort(() => migrateConversationStoreOnBoot(), 'Message store migration failed during startup', 'error');
 
   // ── Enterprise overlay seam ──────────────────────────────────────────────
   // Runs enterprise bootstrap reconcilers (e.g. sandbox runtime reconcile).
@@ -358,12 +381,14 @@ async function runBootstrap(): Promise<void> {
   });
 
   startCrawlerScheduler();
+  startCrawlJobReconciler();
   // Every node ticks; the per-slot claim in the tenant DB decides who fires.
   startAgentTriggerScheduler();
   registerShutdownHandler('agent-trigger-scheduler', async () => {
     stopAgentTriggerScheduler();
   });
   startAgentRunReconciler();
+  startEvaluationRunReconciler();
   startTracingSessionFinalizer();
   startAnalysisScheduler();
   startRedTeamScheduler();
@@ -393,7 +418,18 @@ async function runBootstrap(): Promise<void> {
     startAnalysisRunQueueConsumer(),
     // Central log retention: the cluster-wide tick and the "clean now" purges.
     startRetentionScheduler(),
+    // Tenant offboarding: the hourly purge of workspaces whose deletion was requested.
+    startTenantOffboarding(),
+    // Hosted only: external accounts that stopped coming give their portal seat back.
+    startExternalLifecycleScheduler(),
   ]), 'Queue consumer registration failed; cluster routing limited');
+  // A shutdown stops this node taking queued jobs at once, before any handler:
+  // the time left goes to the work it already has.
+  onShutdownStart(() => {
+    void pauseQueueConsumers().catch((error) => {
+      logger.warn('Queue consumers could not be paused at shutdown', { error: error instanceof Error ? error.message : String(error) });
+    });
+  });
 
   // Index migrations interrupted by a restart resume from their persisted
   // cursor. Must run AFTER the consumer above is registered.
@@ -411,7 +447,7 @@ async function runBootstrap(): Promise<void> {
   // without this sweep the bucket would stay switched off and marked for good. After the files consumer above.
   await bestEffort(resumeDeletingFileBuckets, 'File bucket deletion resume failed during startup');
 
-  applicationReady = true;
+  markApplicationReady();
 
   logger.info('Application started', {
     appUrl: cfg.app.url,

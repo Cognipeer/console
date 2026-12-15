@@ -59,6 +59,7 @@ import { clientAgentSessionsApiPlugin } from '@/server/api/plugins/client-agent-
 import { modelsApiPlugin } from '@/server/api/plugins/models';
 import { tracingApiPlugin } from '@/server/api/plugins/tracing';
 import { createFastifyApiTestApp, parseJsonBody } from '../helpers/fastify-api';
+import { createConversationWithMessages } from '../helpers/conversationMessages';
 
 let db: SQLiteProvider;
 let tmpDir: string;
@@ -143,12 +144,12 @@ beforeEach(async () => {
   agentId = String(agent._id);
 
   const starter = String(users.starter._id);
-  sessions.restricted = await db.createAgentConversation({
+  sessions.restricted = await createConversationWithMessages(db, {
     tenantId, projectId: p1, agentKey: 'support', title: 'Salary bands 2026', messages: [{ role: 'user', content: 'secret salary bands' }],
     metadata: { source: 'console' }, createdBy: starter,
   } as never);
   await db.addAgentConversationRestriction(idOf('restricted'), [tag]);
-  sessions.open = await db.createAgentConversation({
+  sessions.open = await createConversationWithMessages(db, {
     tenantId, projectId: p1, agentKey: 'support', title: 'Holiday calendar', messages: [{ role: 'user', content: 'when is the holiday' }],
     metadata: { source: 'console' }, createdBy: starter,
   } as never);

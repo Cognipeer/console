@@ -58,7 +58,7 @@ vi.mock('@/lib/services/agents/agentFeedback', async (importOriginal) => {
     return { ...actual, listAgentFeedback: vi.fn(), listSessionFeedback: vi.fn(), summarizeAgentFeedback: vi.fn() };
 });
 
-vi.mock('@/server/api/plugins/agents-permission', () => ({ sessionHasAgentsPermission: vi.fn() }));
+vi.mock('@/server/api/plugins/agents-permission', () => ({ requestCanChangeAgents: vi.fn() }));
 
 import { requireProjectContextForRequest } from '@/server/api/fastify-utils';
 import { getAgentById, getConversationById } from '@/lib/services/agents';
@@ -68,7 +68,7 @@ import {
     listSessionFeedback,
     summarizeAgentFeedback,
 } from '@/lib/services/agents/agentFeedback';
-import { sessionHasAgentsPermission } from '@/server/api/plugins/agents-permission';
+import { requestCanChangeAgents } from '@/server/api/plugins/agents-permission';
 import { agentsApiPlugin } from '@/server/api/plugins/agents';
 import { createFastifyApiTestApp } from '../helpers/fastify-api';
 
@@ -96,7 +96,7 @@ beforeEach(() => {
     mockFn(requireProjectContextForRequest).mockResolvedValue(SESSION_CTX);
     mockFn(getAgentById).mockResolvedValue(AGENT);
     mockFn(getConversationById).mockResolvedValue(CONVERSATION);
-    mockFn(sessionHasAgentsPermission).mockResolvedValue(true);
+    mockFn(requestCanChangeAgents).mockResolvedValue(true);
 });
 
 const build = async () => createFastifyApiTestApp(agentsApiPlugin);
@@ -110,6 +110,8 @@ describe('GET /agents/:agentId/feedback', () => {
         expect(res.statusCode).toBe(200);
         const body = JSON.parse(res.body);
         expect(body.canReadComments).toBe(true);
+        // asked for the project the agent is read in
+        expect(requestCanChangeAgents).toHaveBeenCalledWith(expect.anything(), 'proj-1');
         expect(body.total).toBe(1);
         expect(body.items[0]).toMatchObject({
             conversationId: 'conv-1', messageIndex: 1, rating: 'down', reasons: ['inaccurate'],
@@ -125,7 +127,7 @@ describe('GET /agents/:agentId/feedback', () => {
     });
 
     it('hides the words and the people from someone who can only read the agent', async () => {
-        mockFn(sessionHasAgentsPermission).mockResolvedValue(false);
+        mockFn(requestCanChangeAgents).mockResolvedValue(false);
         mockFn(listAgentFeedback).mockResolvedValue({ items: [row()], total: 1 });
         const res = await get('/api/agents/agent-1/feedback');
         const body = JSON.parse(res.body);
@@ -167,7 +169,7 @@ describe('GET /agents/:agentId/feedback/summary', () => {
     });
 
     it('is available to anyone who can read the agent, comments or not', async () => {
-        mockFn(sessionHasAgentsPermission).mockResolvedValue(false);
+        mockFn(requestCanChangeAgents).mockResolvedValue(false);
         mockFn(summarizeAgentFeedback).mockResolvedValue({ up: 0, down: 0, withComment: 0, reasons: {}, total: 0, positiveRate: null });
         expect((await get('/api/agents/agent-1/feedback/summary')).statusCode).toBe(200);
     });
@@ -188,7 +190,7 @@ describe('GET /agents/:agentId/sessions/:sessionId/feedback', () => {
     });
 
     it('hides the words and the people from a read-only viewer', async () => {
-        mockFn(sessionHasAgentsPermission).mockResolvedValue(false);
+        mockFn(requestCanChangeAgents).mockResolvedValue(false);
         mockFn(listSessionFeedback).mockResolvedValue([row()]);
         const res = await get('/api/agents/agent-1/sessions/conv-1/feedback');
         expect(res.body).not.toContain('the date is wrong');

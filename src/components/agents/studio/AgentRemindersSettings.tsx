@@ -8,17 +8,20 @@
  * "Limit" hint is the environment's value); an empty field means the default.
  */
 
-import { useEffect, useState } from 'react';
-import { Anchor, Box, Group, NumberInput, Paper, Select, SimpleGrid, Stack, Switch, Text, Textarea } from '@mantine/core';
-import type { IAgentRemindersConfig } from '@/lib/database/provider/types.domain';
+import { Anchor, Box, Group, NumberInput, Paper, Select, SimpleGrid, Stack, Switch, Text, Textarea, TextInput } from '@mantine/core';
+import type { IAgentRecurringRemindersConfig, IAgentRemindersConfig } from '@/lib/database/provider/types.domain';
 import {
+    RECURRING_DEFAULTS,
+    RECURRING_MIN_INTERVAL_FLOOR_MINUTES,
+    RECURRING_PLATFORM_DEFAULTS,
     REMINDER_DEFAULTS,
     REMINDER_INSTRUCTIONS_MAX_CHARS,
     REMINDER_PLATFORM_DEFAULTS,
-    type ReminderPlatformLimits,
+    type RecurringPlatformLimits,
 } from '@/lib/services/agents/agentRemindersConfig';
 import { useTranslations } from '@/lib/i18n';
-import { patchReminders } from './reminderUi';
+import { useReminderLimits } from '@/lib/api/queries/agents';
+import { patchRecurring, patchReminders } from './reminderUi';
 
 export interface AgentRemindersSettingsProps {
     value: IAgentRemindersConfig | undefined;
@@ -30,22 +33,10 @@ export interface AgentRemindersSettingsProps {
 export default function AgentRemindersSettings({ value, onChange, onGoToSection }: AgentRemindersSettingsProps) {
     const t = useTranslations('agents.reminders');
     const th = useTranslations('agents.hitl');
-    const [limits, setLimits] = useState<ReminderPlatformLimits>(REMINDER_PLATFORM_DEFAULTS);
     const enabled = value?.enabled === true;
+    // The platform ceilings, for the hints; the defaults stand in until the call answers or when it fails.
+    const limits = useReminderLimits(enabled).data ?? REMINDER_PLATFORM_DEFAULTS;
     const set = (patch: Partial<IAgentRemindersConfig>) => onChange(patchReminders(value, patch));
-
-    // The platform ceilings, for the hints; the defaults stand in when the call fails.
-    useEffect(() => {
-        if (!enabled) return;
-        let cancelled = false;
-        void fetch('/api/agents/reminder-limits', { cache: 'no-store' })
-            .then((res) => (res.ok ? res.json() : null))
-            .then((data: { limits?: ReminderPlatformLimits } | null) => {
-                if (!cancelled && data?.limits) setLimits(data.limits);
-            })
-            .catch(() => undefined);
-        return () => { cancelled = true; };
-    }, [enabled]);
 
     const number = (
         key: 'minDelaySeconds' | 'maxHorizonHours' | 'maxActivePerSession' | 'maxFiresPerSession',
@@ -139,8 +130,109 @@ export default function AgentRemindersSettings({ value, onChange, onGoToSection 
                         value={value?.instructions ?? ''}
                         onChange={(event) => set({ instructions: event.currentTarget.value })}
                     />
+                    <RecurringRemindersSettings
+                        value={value?.recurring}
+                        limits={limits.recurring ?? RECURRING_PLATFORM_DEFAULTS}
+                        onChange={(recurring) => set({ recurring })}
+                    />
                 </Stack>
             ) : null}
         </Paper>
+    );
+}
+
+/** `reminders.recurring`: off by default; the limits show once it is on, each empty = the safe default. */
+function RecurringRemindersSettings({ value, limits, onChange }: {
+    value: IAgentRecurringRemindersConfig | undefined;
+    limits: RecurringPlatformLimits;
+    onChange: (next: IAgentRecurringRemindersConfig | undefined) => void;
+}) {
+    const t = useTranslations('agents.reminders');
+    const enabled = value?.enabled === true;
+    const set = (patch: Partial<IAgentRecurringRemindersConfig>) => onChange(patchRecurring(value, patch));
+    const number = (
+        key: 'maxActiveSeriesPerUser' | 'minIntervalMinutes' | 'maxDurationDays' | 'defaultDurationDays' | 'maxOccurrences' | 'maxPerMonth',
+        label: string,
+        min: number,
+        limit?: number,
+    ) => (
+        <NumberInput
+            label={label}
+            {...(limit !== undefined ? { description: t('limit', { value: limit }) } : {})}
+            placeholder={String(RECURRING_DEFAULTS[key])}
+            min={min}
+            allowDecimal={false}
+            value={value?.[key] ?? ''}
+            onChange={(next) => set({ [key]: typeof next === 'number' ? next : undefined })}
+        />
+    );
+    const quiet = value?.quietHours;
+    const quietOn = quiet?.enabled !== false;
+
+    return (
+        <Box pt="sm" style={{ borderTop: '1px solid var(--mantine-color-default-border)' }}>
+            <Group justify="space-between" wrap="nowrap" align="flex-start">
+                <Box>
+                    <Text size="sm" fw={600}>{t('recurringTitle')}</Text>
+                    <Text size="xs" c="dimmed">{t('recurringDescription')}</Text>
+                    {enabled && !limits.enabled ? <Text size="xs" c="orange">{t('recurringOffOnPlatform')}</Text> : null}
+                </Box>
+                <Group gap="xs" wrap="nowrap">
+                    <Text size="xs" c="dimmed">{enabled ? t('on') : t('off')}</Text>
+                    <Switch
+                        aria-label={t('recurringTitle')}
+                        checked={enabled}
+                        onChange={(event) => set({ enabled: event.currentTarget.checked })}
+                    />
+                </Group>
+            </Group>
+            {enabled ? (
+                <Stack gap="md" mt="md">
+                    <SimpleGrid cols={{ base: 1, sm: 2 }}>
+                        {number('maxActiveSeriesPerUser', t('recurringMaxActive'), 1, limits.maxActiveSeriesPerUser)}
+                        {number('minIntervalMinutes', t('recurringMinInterval'), RECURRING_MIN_INTERVAL_FLOOR_MINUTES)}
+                        {number('maxDurationDays', t('recurringMaxDays'), 1, limits.maxDurationDays)}
+                        {number('defaultDurationDays', t('recurringDefaultDays'), 1)}
+                        {number('maxOccurrences', t('recurringMaxOccurrences'), 1, limits.maxOccurrences)}
+                        {number('maxPerMonth', t('recurringMaxPerMonth'), 1, limits.maxPerMonth)}
+                    </SimpleGrid>
+                    <Group justify="space-between" wrap="nowrap" align="flex-start">
+                        <Box>
+                            <Text size="sm">{t('recurringQuietHours')}</Text>
+                            <Text size="xs" c="dimmed">{t('recurringQuietHoursHelp')}</Text>
+                        </Box>
+                        <Switch
+                            aria-label={t('recurringQuietHours')}
+                            checked={quietOn}
+                            onChange={(event) => set({ quietHours: { ...(quiet ?? {}), enabled: event.currentTarget.checked } })}
+                        />
+                    </Group>
+                    {quietOn ? (
+                        <SimpleGrid cols={{ base: 2 }}>
+                            <TextInput
+                                label={t('recurringQuietStart')}
+                                placeholder={RECURRING_DEFAULTS.quietStart}
+                                value={quiet?.start ?? ''}
+                                onChange={(event) => set({ quietHours: { ...(quiet ?? {}), start: event.currentTarget.value || undefined } })}
+                            />
+                            <TextInput
+                                label={t('recurringQuietEnd')}
+                                placeholder={RECURRING_DEFAULTS.quietEnd}
+                                value={quiet?.end ?? ''}
+                                onChange={(event) => set({ quietHours: { ...(quiet ?? {}), end: event.currentTarget.value || undefined } })}
+                            />
+                        </SimpleGrid>
+                    ) : null}
+                    <TextInput
+                        label={t('recurringTimezone')}
+                        description={t('recurringTimezoneHelp')}
+                        placeholder={RECURRING_DEFAULTS.defaultTimezone}
+                        value={value?.defaultTimezone ?? ''}
+                        onChange={(event) => set({ defaultTimezone: event.currentTarget.value || undefined })}
+                    />
+                    <Text size="xs" c="dimmed">{t('recurringSafety')}</Text>
+                </Stack>
+            ) : null}
+        </Box>
     );
 }

@@ -137,7 +137,7 @@ describe('client members lifecycle', () => {
     expect(res.statusCode).toBe(200);
     expect(db.updateUser).toHaveBeenCalledWith('off-1', {
       status: 'active', disabledAt: null, disabledBy: null, disabledReason: null,
-    });
+    }, expect.objectContaining({ status: 'disabled' })); // (only the disable that was read)
     expect(parseJsonBody<{ user: Record<string, unknown> }>(res.body).user).toMatchObject({ status: 'active', disabledReason: null });
   });
 

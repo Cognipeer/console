@@ -5,11 +5,14 @@ import {
 import {
   AgentImportError,
   applyAgentDocumentImport,
+  McpWriteRequiredForImportError,
   previewAgentDocumentImport,
   type ApplyAgentDocumentImportInput,
 } from '@/lib/services/agents/import/importService';
+import { isMcpCapabilityForbiddenError } from '@/lib/services/mcp/capabilityGate';
 import type {
   FastifyReply,
+  FastifyRequest,
 } from 'fastify';
 import type {
   AgentStatus,
@@ -62,8 +65,11 @@ import {
 import {
   readJsonBody,
   requireProjectContextForRequest,
+  serviceActionAllowedForRequest,
+  serviceOffRefusal,
   withApiRequestContext,
 } from '../../fastify-utils';
+import { queryLimit, querySkip } from '../../utils/pagingQuery';
 import {
   BucketNamingForbiddenError,
 } from '@/lib/services/agents/attachmentsBucketAccess';
@@ -77,6 +83,7 @@ import {
   applyConfigGuardrailBindings,
   bucketNamingForbiddenBody,
   connectedConfigForUpdate,
+  connectedCredentialRefusal,
   prepareConnectedAgentIdentity,
   invalidAgentStatusBody,
   normalizeA2aUpdate,
@@ -97,6 +104,16 @@ import {
 import {
   requestHasSandboxWrite,
 } from '../sandbox-permission';
+import { requestMayUseProviderCredentials } from '../providers-permission';
+import { mcpCapabilityForbiddenBody, mcpLaunchCapabilities } from '../mcp-shared';
+import { requestMayUseWorkloadGrant } from '../workload-grant-permission';
+import {
+  ProviderCredentialUseForbiddenError,
+  WorkloadGrantUseForbiddenError,
+  providerCredentialUseForbiddenBody,
+  workloadGrantUseForbiddenBody,
+} from '@/lib/services/agents/connectionCredentialUse';
+import { isMcpStoredSecretsMoveForbiddenError, mcpStoredSecretsMoveForbiddenBody } from '@/lib/services/mcp/storedSecretsGuard';
 import {
   requireScopedAgent,
   agentInProjectScope,
@@ -140,6 +157,8 @@ export function registerAgentsCrudRoutes(app: FastifyInstance): void {
         canNameBucket: (bucketKey) => requestCanNameBucket(request, { tenantDbName: session.tenantDbName, tenantId: session.tenantId, projectId }, bucketKey),
         canReferenceConfig: () => requestHasConfigRead(request, projectId),
         canUseSandbox: () => requestHasSandboxWrite(request, projectId),
+        canUseProviderCredentials: () => requestMayUseProviderCredentials(request, projectId),
+        canUseWorkloadGrant: () => requestMayUseWorkloadGrant(request, 'agents', projectId),
       });
       if ('forbidden' in prepared) return reply.code(403).send(prepared.forbidden);
       if ('badRequest' in prepared) return reply.code(400).send(prepared.badRequest);
@@ -219,6 +238,13 @@ export function registerAgentsCrudRoutes(app: FastifyInstance): void {
               error: validationError instanceof Error ? validationError.message : 'Invalid agent config',
             });
           }
+          const credentialRefusal = await connectedCredentialRefusal(
+            externalConfig,
+            existing.config,
+            () => requestMayUseProviderCredentials(request, projectId),
+            () => requestMayUseWorkloadGrant(request, 'agents', projectId),
+          );
+          if (credentialRefusal) return reply.code(403).send(credentialRefusal);
           const bindingError = await applyConfigGuardrailBindings(
             externalConfig,
             session.tenantDbName,
@@ -228,7 +254,8 @@ export function registerAgentsCrudRoutes(app: FastifyInstance): void {
           if (bindingError) {
             return reply.code(400).send({ error: bindingError });
           }
-          await prepareConnectedAgentIdentity(externalConfig, session.tenantDbName);
+          const identityError = await prepareConnectedAgentIdentity(externalConfig, session.tenantDbName);
+          if (identityError) return reply.code(400).send({ error: identityError });
           body.config = externalConfig;
         } else if (existing.config?.kind === 'external') {
           // Guard: never let a native-shaped config silently clobber a stored
@@ -307,8 +334,8 @@ export function registerAgentsCrudRoutes(app: FastifyInstance): void {
       }
 
       const result = await listAgentVersions(session.tenantDbName, agentId, {
-        limit: Number.parseInt(query.limit ?? '50', 10),
-        skip: Number.parseInt(query.skip ?? '0', 10),
+        limit: queryLimit(query.limit, 50),
+        skip: querySkip(query.skip),
       });
 
       return reply.code(200).send({
@@ -449,6 +476,8 @@ export function registerAgentsCrudRoutes(app: FastifyInstance): void {
           // Importing is a config write like any other: naming a bucket takes the right to name it.
           canNameBucket: (bucketKey) => requestCanNameBucket(request, { tenantDbName: session.tenantDbName, tenantId: session.tenantId, projectId }, bucketKey),
           canReferenceConfig: () => requestHasConfigRead(request, projectId),
+          canUseProviderCredentials: () => requestMayUseProviderCredentials(request, projectId),
+          canUseWorkloadGrant: () => requestMayUseWorkloadGrant(request, 'agents', projectId),
         },
       );
 
@@ -461,6 +490,12 @@ export function registerAgentsCrudRoutes(app: FastifyInstance): void {
     } catch (error) {
       if (error instanceof ConfigReferenceForbiddenError) {
         return reply.code(403).send(configReadRequiredBody(error.field));
+      }
+      if (error instanceof ProviderCredentialUseForbiddenError) {
+        return reply.code(403).send(providerCredentialUseForbiddenBody(error.field));
+      }
+      if (error instanceof WorkloadGrantUseForbiddenError) {
+        return reply.code(403).send(workloadGrantUseForbiddenBody(error.field));
       }
       if (error instanceof BucketNamingForbiddenError) {
         return reply.code(403).send(bucketNamingForbiddenBody(error));
@@ -484,12 +519,44 @@ export function registerAgentsCrudRoutes(app: FastifyInstance): void {
     if (error instanceof AgentDocumentParseError) return reply.code(400).send({ error: error.message });
     if (error instanceof BucketNamingForbiddenError) return reply.code(403).send(bucketNamingForbiddenBody(error));
     if (error instanceof ConfigReferenceForbiddenError) return reply.code(403).send(configReadRequiredBody(error.field));
+    if (error instanceof ProviderCredentialUseForbiddenError) return reply.code(403).send(providerCredentialUseForbiddenBody(error.field));
+    // An embedded MCP server the caller may not create (the MCP routes' own 403 bodies, so a client reads one refusal).
+    if (isMcpCapabilityForbiddenError(error)) return reply.code(403).send(mcpCapabilityForbiddenBody(error));
+    if (error instanceof McpWriteRequiredForImportError) {
+      return reply.code(403).send({ error: error.message, type: 'mcp_write_required', code: 'mcp_write_required', field: error.field });
+    }
+    if (error instanceof WorkloadGrantUseForbiddenError) return reply.code(403).send(workloadGrantUseForbiddenBody(error.field));
+    if (isMcpStoredSecretsMoveForbiddenError(error)) return reply.code(403).send(mcpStoredSecretsMoveForbiddenBody(error));
     if (error instanceof AgentImportError) {
       return reply.code(error.status).send({ error: error.message, ...(error.details ? { details: error.details } : {}) });
     }
     if (error instanceof AgentManifestError) return reply.code(manifestErrorStatus(error)).send({ error: error.message, issues: error.issues, ...(error.code ? { type: error.code, code: error.code } : {}) });
     return null;
   };
+
+  /**
+   * The Flows questions of a Copilot Studio import, asked exactly as the Flows routes' gates ask them: creating flows
+   * is `flows.write`, publishing one is `flows.admin` (`POST /flows/:idOrKey/publish`), and neither when Flows is
+   * switched off for the tenant (those gates refuse it then). Preview and import ask both.
+   */
+  const flowsAccess = (request: FastifyRequest, projectId: string) => ({
+    canWriteFlows: async () => !(await serviceOffRefusal(request, 'flows'))
+      && serviceActionAllowedForRequest(request, 'flows', 'write', { projectId }),
+    canPublishFlows: () => serviceActionAllowedForRequest(request, 'flows', 'admin', { projectId }),
+  });
+
+  /**
+   * The MCP questions of an import that embeds MCP servers, asked exactly as the MCP routes ask them: creating a
+   * server is `mcp.write`; a stdio server started as a process of this host takes MCP admin, one that runs in a
+   * sandbox takes Sandbox write in the project (`mcp-shared.ts` and the service's capability gate). Preview and
+   * import ask the same.
+   */
+  const mcpAccess = (request: FastifyRequest, projectId: string) => ({
+    canWriteMcp: async () => !(await serviceOffRefusal(request, 'mcp'))
+      && serviceActionAllowedForRequest(request, 'mcp', 'write', { projectId }),
+    // The quiet door: a refusal of an import is its own 403, with no decision id or log row.
+    mcpCapabilities: mcpLaunchCapabilities(request, projectId, { quiet: true }),
+  });
 
   app.post('/agents/import/document/preview', withApiRequestContext(async (request, reply) => {
     try {
@@ -498,8 +565,15 @@ export function registerAgentsCrudRoutes(app: FastifyInstance): void {
       if (typeof body?.content !== 'string' || !body.content.trim()) {
         return reply.code(400).send({ error: 'content is required' });
       }
+      const scope = { tenantDbName: session.tenantDbName, tenantId: session.tenantId, projectId };
       const preview = await previewAgentDocumentImport(
-        { tenantDbName: session.tenantDbName, tenantId: session.tenantId, projectId, userId: String(user._id) },
+        {
+          ...scope,
+          userId: String(user._id),
+          canNameBucket: (bucketKey) => requestCanNameBucket(request, scope, bucketKey, true),
+          ...flowsAccess(request, projectId),
+          ...mcpAccess(request, projectId),
+        },
         body.content,
         body.format,
       );
@@ -525,6 +599,10 @@ export function registerAgentsCrudRoutes(app: FastifyInstance): void {
           userId: String(user._id),
           canNameBucket: (bucketKey) => requestCanNameBucket(request, { tenantDbName: session.tenantDbName, tenantId: session.tenantId, projectId }, bucketKey),
           canReferenceConfig: () => requestHasConfigRead(request, projectId),
+          canUseProviderCredentials: () => requestMayUseProviderCredentials(request, projectId),
+          canUseWorkloadGrant: (service) => requestMayUseWorkloadGrant(request, service, projectId),
+          ...flowsAccess(request, projectId),
+          ...mcpAccess(request, projectId),
         },
         body,
       );
@@ -610,11 +688,9 @@ export function registerAgentsCrudRoutes(app: FastifyInstance): void {
       const { projectId, session } = await requireProjectContextForRequest(request);
       const { agentId } = request.params as { agentId: string };
       const scoped = await agentInProjectScope(session.tenantDbName, agentId, projectId);
-      if (!scoped) {
-        // Same failure an unknown id already raises inside publishAgent, so the
-        // route cannot confirm that another project's agent exists.
-        throw new Error(`Agent "${agentId}" not found`);
-      }
+      // An unknown id and another project's (or tenant's) agent answer the same 404,
+      // so the route cannot confirm that an agent outside the caller's scope exists.
+      if (!scoped) return reply.code(404).send({ error: 'Agent not found' });
       // An owned agent is published with its flow (flowService.publishFlow), never on its own.
       if (scoped.owner) return reply.code(409).send(OWNED_BY_FLOW_BODY);
       const published = await publishValidatedAgent(

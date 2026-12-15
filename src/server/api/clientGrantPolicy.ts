@@ -7,6 +7,8 @@
  */
 
 import {
+  RBAC_SERVICE_DEFINITIONS,
+  getRoleDefaultPermission,
   minPermission,
   normalizeServicePermissions,
   resolveCurrentServicePermission,
@@ -43,6 +45,33 @@ export function clampRequestedPermissions(auth: ApiTokenContext, raw: unknown): 
     clamped[service] = minPermission(level, callerLevel);
   }
   return clamped;
+}
+
+/**
+ * The service levels of an account a call creates. Every level, a requested one or the one the new
+ * account's role would give it, is capped at what the caller holds NOW (the token owner's current
+ * permission, further capped by the token's scope): the same calculation as `clampRequestedPermissions`.
+ * A scoped credential gets an explicit level for every service. An unscoped one gets the clamped request,
+ * plus an explicit level for each service whose role default would exceed what its owner holds now.
+ */
+export function permissionsForNewAccount(
+  auth: ApiTokenContext,
+  role: string,
+  raw: unknown,
+): UserServicePermissions {
+  const clamped = clampRequestedPermissions(auth, raw);
+  const scoped = !isUnscopedToken(auth);
+  const result: UserServicePermissions = scoped ? {} : { ...clamped };
+  for (const { id } of RBAC_SERVICE_DEFINITIONS) {
+    const callerLevel = auth.user
+      ? resolveCurrentServicePermission(auth.user, id, [], auth.tokenRecord.servicePermissions)
+      : 'none';
+    const roleDefault = getRoleDefaultPermission(role, id);
+    const wanted = clamped[id] ?? roleDefault;
+    const capped = minPermission(wanted, callerLevel);
+    if (scoped || clamped[id] !== undefined || capped !== roleDefault) result[id] = capped;
+  }
+  return result;
 }
 
 /** True when any requested level is higher than the caller's own effective level. */

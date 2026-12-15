@@ -13,7 +13,6 @@ import {
   installApiMock,
   installDomStubs,
   jsonResponse,
-  mount,
   q,
   qa,
   setInput,
@@ -22,6 +21,7 @@ import {
   type Mounted,
   type RouteHandler,
 } from '../helpers/iamCenterUi';
+import { renderWithQuery } from '../helpers/renderWithQuery';
 import { CAPS_ADMIN, CAPS_READ_ONLY, directoryRoutes, PEOPLE } from '../helpers/iamDirectoryFixtures';
 
 const nav = vi.hoisted(() => ({ search: '', cache: new Map<string, URLSearchParams>() }));
@@ -56,7 +56,7 @@ async function renderTab(search = 'tab=principals', extra: Route[] = [], caps: u
   nav.search = search;
   window.history.replaceState(null, '', `/dashboard/iam?${search}`);
   api = installApiMock([...directoryRoutes(caps), ...extra]);
-  mounted = await mount(createElement(PrincipalsTab, { canManage: true }));
+  mounted = await renderWithQuery(createElement(PrincipalsTab, { canManage: true }));
   await settle(150);
 }
 
@@ -64,7 +64,7 @@ const rowOf = (name: string) => qa<HTMLTableRowElement>('tbody tr').find((r) => 
 const select = async (...names: string[]) => {
   for (const name of names) await click(q('input[type="checkbox"]', rowOf(name)));
 };
-const bulkButton = (label: string) => qa<HTMLButtonElement>('.ds-toolbar button').find((b) => b.textContent?.trim() === label);
+const bulkButton = (label: string) => qa<HTMLButtonElement>('.ds-tbl-bulk button').find((b) => b.textContent?.trim() === label);
 const dialog = () => qa('[role="dialog"]').at(-1)!;
 const dialogButton = (label: string) => qa<HTMLButtonElement>('button', dialog()).find((b) => b.textContent?.trim() === label)!;
 const bulkCalls = () => api.to('POST', '/api/users/bulk');
@@ -91,14 +91,14 @@ describe('the bulk bar of the people segment', () => {
     await renderTab();
     expect(bulkButton('Disable')).toBeUndefined();
     await select('Ann Lee', 'Sam Sso');
-    expect(q('.ds-toolbar')?.textContent).toContain('2 selected');
+    expect(q('.ds-tbl-bulk')?.textContent).toContain('2 selected');
     for (const label of ['Disable', 'Enable', 'Add to group', 'Remove from group', 'Revoke tokens']) {
       expect(bulkButton(label), label).toBeDefined();
     }
     // a refresh (any list change) clears the selection
     await click(qa<HTMLButtonElement>('button[aria-label="Refresh"]')[0]);
     await settle(120);
-    expect(q('.ds-toolbar')?.textContent).not.toContain('selected');
+    expect(q('.ds-tbl-bulk')).toBeNull();
   });
 
   it('is not offered to a read-only viewer', async () => {
@@ -153,7 +153,7 @@ describe('the bulk bar of the people segment', () => {
       ['GET', '/api/iam/principals', (c) => ({ items: many, nextCursor: null, ...(c.query.count ? { total: many.length } : {}) })],
     ]);
     await click(q('thead input[type="checkbox"]'));
-    expect(q('.ds-toolbar')?.textContent).toContain('30 selected');
+    expect(q('.ds-tbl-bulk')?.textContent).toContain('30 selected');
     await click(bulkButton('Enable'));
     await settle(150);
     const run = () => dialogButton('Run');
@@ -192,7 +192,7 @@ describe('the bulk bar of the people segment', () => {
     await click(dialogButton('Close'));
     await settle(100);
     expect(bulkCalls()).toHaveLength(1);
-    expect(q('.ds-toolbar')?.textContent).toContain('1 selected');
+    expect(q('.ds-tbl-bulk')?.textContent).toContain('1 selected');
   });
 
   it('lists what failed in a result dialog after the run', async () => {

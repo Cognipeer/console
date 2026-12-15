@@ -1,4 +1,4 @@
-import { EnterpriseUpsell } from '@/components/enterprise/EnterpriseUpsell';
+import { PackageUpgradeNotice } from '@/components/license/PackageUpgradeNotice';
 export default function Page() {
-  return <EnterpriseUpsell module="cluster" />;
+  return <PackageUpgradeNotice feature="cluster" reason="installation" />;
 }

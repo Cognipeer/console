@@ -1,6 +1,7 @@
 import {
   IconAbacus,
   IconApi,
+  IconApps,
   IconArrowsSort,
   IconBell,
   IconBook2,
@@ -14,6 +15,7 @@ import {
   IconCoins,
   IconCpu,
   IconCube,
+  IconDeviceLaptop,
   IconFileText,
   IconFolder,
   IconHeadset,
@@ -60,6 +62,7 @@ import {
 const ICON_REGISTRY = {
   IconAbacus,
   IconApi,
+  IconApps,
   IconArrowsSort,
   IconBell,
   IconBook2,
@@ -72,6 +75,7 @@ const ICON_REGISTRY = {
   IconCode,
   IconCoins,
   IconCpu,
+  IconDeviceLaptop,
   IconFileText,
   IconFolder,
   IconHeadset,
@@ -109,7 +113,8 @@ export function resolveIcon(name: string): Icon {
 export type DashboardServiceCategory = 'build' | 'data' | 'operate' | 'admin';
 
 export type DashboardServiceDefinition = {
-  id: PermissionService | 'services-home' | 'usage';
+  /** `apps` is the Apps catalog: no permission service of its own, it is gated through `permission` (projects). */
+  id: PermissionService | 'services-home' | 'usage' | 'apps';
   href: string;
   navLabelKey: string;
   navDescriptionKey: string;
@@ -136,6 +141,8 @@ export type DashboardServiceDefinition = {
   requiresPlanUsage?: boolean;
   /** Closed-source overlay module that provides this service. */
   enterpriseModule?: string;
+  /** Left out of the menus until the license package names `enterpriseModule` (no upgrade page meanwhile). */
+  hiddenUntilLicensed?: boolean;
   /** Settings entry — shown in the Settings section of the left nav, not the services launcher. */
   isSettings?: boolean;
 };
@@ -166,6 +173,7 @@ interface RawPlatformServicesConfig {
     permission?: string;
     requiresPlanUsage?: boolean;
     enterpriseModule?: string;
+    hiddenUntilLicensed?: boolean;
     settings?: boolean;
   }>;
 }
@@ -203,6 +211,7 @@ const DASHBOARD_SERVICE_DEFINITIONS: DashboardServiceDefinition[] = RAW.services
     permission: entry.permission as PermissionService | undefined,
     requiresPlanUsage: entry.requiresPlanUsage,
     enterpriseModule: entry.enterpriseModule,
+    hiddenUntilLicensed: entry.hiddenUntilLicensed,
     isSettings: entry.settings,
   }),
 );
@@ -225,10 +234,11 @@ type DashboardServicesOptions = {
   /** Plan limits are active on this deployment. Services marked `requiresPlanUsage` are hidden unless true. */
   planUsageEnabled?: boolean;
   /**
-   * Service ids switched off for this tenant (`CONSOLE_DISABLED_SERVICES`, `CONSOLE_ENABLED_SERVICES` or the license
-   * `services` claim, dependents included: see `getDisabledServices`). An entry whose own id, permission gate or
-   * enterprise module is named here is not offered, and the service reads as 'none' for the pages that sit inside
-   * another service's menu. The Services home entry is never hidden.
+   * Service ids the menus leave out (`servicesLeftOutOfMenu` of `getDisabledServices`: the environment's switches
+   * `CONSOLE_DISABLED_SERVICES` / `CONSOLE_ENABLED_SERVICES`, and the license's `services` claim where no upsell page
+   * stands in for the service, dependents included). An entry whose own id, permission gate or enterprise module is
+   * named here is not offered, and the service reads as 'none' for the pages that sit inside another service's menu.
+   * The Services home entry is never hidden.
    */
   disabledServices?: readonly string[];
 };
@@ -327,7 +337,7 @@ export const SETTINGS_NAV_SECTION: DashboardServiceDefinition = {
   href: '/dashboard/projects',
   navLabelKey: 'settings',
   navDescriptionKey: 'settingsDescription',
-  docsPath: '/console/guide/govern/multi-tenancy',
+  docsPath: '/platform/guide/govern/multi-tenancy',
   icon: IconSettings,
   iconName: 'IconSettings',
   category: 'admin',
@@ -380,17 +390,6 @@ export const DASHBOARD_SUBPAGES: ReadonlyArray<DashboardSubpage> = [
     searchKeywords: ['connector catalog', 'add connector', 'integration', 'katalog', 'bağlayıcı ekle', 'entegrasyon'],
   },
   {
-    id: 'connectors-oauth-apps',
-    parent: 'connectors',
-    service: 'connectors',
-    href: '/dashboard/connectors/oauth-apps',
-    icon: IconKey,
-    navLabelKey: 'connectorsOauthApps',
-    navDescriptionKey: 'connectorsOauthAppsDescription',
-    tags: ['connectors', 'oauth', 'sign-in'],
-    searchKeywords: ['oauth app', 'client id', 'client secret', 'oauth uygulaması', 'istemci kimliği'],
-  },
-  {
     // Runs of the project's flows, next to sessions and threads in Agent Observability.
     id: 'flow-runs',
     parent: 'tracing',
@@ -421,9 +420,38 @@ const ENTERPRISE_PAGES_OUTSIDE_SERVICE: ReadonlyArray<readonly [string, string]>
 /** The enterprise module that owns a dashboard page, if any (the service with `enterpriseModule` it lives under). */
 export function enterpriseModuleForPath(pathname: string): string | undefined {
   const under = (prefix: string) => pathname === prefix || pathname.startsWith(`${prefix}/`);
-  const service = DASHBOARD_SERVICE_DEFINITIONS.find((s) => s.enterpriseModule && under(s.href));
-  if (service) return service.enterpriseModule;
-  return ENTERPRISE_PAGES_OUTSIDE_SERVICE.find(([prefix]) => under(prefix))?.[1];
+  // A page that sits outside its module's service href is checked before the service it sits in.
+  const own = ENTERPRISE_PAGES_OUTSIDE_SERVICE.find(([prefix]) => under(prefix))?.[1];
+  if (own) return own;
+  return DASHBOARD_SERVICE_DEFINITIONS.find((s) => s.enterpriseModule && under(s.href))?.enterpriseModule;
+}
+
+/**
+ * Whether the page of this module shows the package upsell when the license package leaves the module out
+ * (`enterpriseModuleForPath`), instead of loading into a row of 402s. A module without one (`hiddenUntilLicensed`)
+ * gates its own pages ("not found" until licensed).
+ */
+export function hasPackageUpsellPage(module: string): boolean {
+  // An entry marked `hiddenUntilLicensed` (a module sold separately, such as Apps) has no upsell: it appears once licensed.
+  return (
+    DASHBOARD_SERVICE_DEFINITIONS.some((s) => s.enterpriseModule === module && !s.hiddenUntilLicensed) ||
+    ENTERPRISE_PAGES_OUTSIDE_SERVICE.some(([, owner]) => owner === module)
+  );
+}
+
+/**
+ * The services the menus leave out, from `getDisabledServices` (what the API gate refuses). Everything the
+ * environment switched off goes, and so does a service off through a service it requires. A module the license
+ * package alone leaves out stays when its page is the package upsell (portals, connectors, sandbox, …): that is
+ * the way to learn the package could include it. Any other service the license leaves out goes, as the API
+ * answers it with a 402 only.
+ */
+export function servicesLeftOutOfMenu(
+  off: Iterable<{ service: string; source: 'env' | 'license'; via?: string }>,
+): string[] {
+  return [...off]
+    .filter((entry) => entry.source === 'env' || entry.via !== undefined || !hasPackageUpsellPage(entry.service))
+    .map((entry) => entry.service);
 }
 
 /** Lookup by service id. */

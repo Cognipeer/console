@@ -4,14 +4,25 @@ import { registerShutdownHandler } from '@/lib/core/lifecycle';
 import { drainAgentRunsBeforeHttpClose } from './httpShutdown';
 import { createLogger } from '@/lib/core/logger';
 import { isPortalHostApiPath, matchPortalHost, requestHostOf } from '@/lib/portalHost/host';
-import { canonicalizeRequestPathname } from '@/lib/security/requestPath';
+import { canonicalizeRequestPathname, hasAmbiguousPathSegment } from '@/lib/security/requestPath';
 import cookie from '@fastify/cookie';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import next from 'next';
 import { fastifyApiPlugin } from './api/plugin';
 import { bootstrapApplication } from './bootstrap';
+import { rewriteTenantQualifiedUrl } from './tenantQualifiedUrl';
+import { registerWellKnownRoutes } from './wellKnown';
 
 const logger = createLogger('server');
+
+/**
+ * Refuses a request whose path holds a dot segment or a backslash (see `hasAmbiguousPathSegment`) with 400, before
+ * any other hook: every gate then sees the path the router matched.
+ */
+export async function ambiguousPathGuard(request: FastifyRequest, reply: FastifyReply): Promise<FastifyReply | undefined> {
+  if (!hasAmbiguousPathSegment(request.raw.url)) return undefined;
+  return reply.code(400).send({ error: 'Invalid request path', type: 'bad_request', code: 'invalid_request_path' });
+}
 
 /**
  * A portal host (see `@/lib/portalHost/host`) serves the portal and nothing else. Of the API only the
@@ -57,9 +68,11 @@ export function startupSettingWarnings(config: AppConfig): string[] {
   const warnings: string[] = [];
   if (config.nodeEnv === 'production' && config.network.trustedProxies.length === 0) {
     warnings.push(
-      'TRUSTED_PROXIES is not set: every hop is trusted, so the client address used for rate limits and audit '
-      + 'logs is read from X-Forwarded-For as received. Set TRUSTED_PROXIES to the address of the reverse proxy '
-      + 'or load balancer in front of the console.',
+      'TRUSTED_PROXIES is not set: sign-in (including single sign-on and native app), registration, password reset '
+      + 'and session rate limits use the direct connection address, so behind a reverse proxy or load balancer every '
+      + 'client shares the proxy\'s limits, and the default per-address limit of the client and public APIs on a '
+      + 'hosted deployment stays off; other rate limits and audit logs read the client address from X-Forwarded-For '
+      + 'as received. Set TRUSTED_PROXIES to the address of the reverse proxy or load balancer in front of Cognipeer.',
     );
   }
   if (config.auth.passwordChangeEndsSessions === false) {
@@ -70,8 +83,8 @@ export function startupSettingWarnings(config: AppConfig): string[] {
   }
   if (config.auth.loginTenantScan) {
     warnings.push(
-      'Legacy sign-in lookup is on (AUTH_LOGIN_TENANT_SCAN): a sign-in for an address the user directory does '
-      + 'not know is also looked up in every tenant database, and found accounts are added to the directory. '
+      'Legacy sign-in lookup is on (AUTH_LOGIN_TENANT_SCAN): a sign-in is also looked up in every tenant '
+      + 'database the user directory does not list for the address, and found accounts are added to the directory. '
       + 'It will default to off in a later release once the directory is complete; set '
       + 'AUTH_LOGIN_TENANT_SCAN=false to turn it off now.',
     );
@@ -203,6 +216,8 @@ export function createFastifyInstance(config = getConfig()): FastifyInstance {
     logger: false,
     routerOptions: { maxParamLength: MAX_URL_PARAM_LENGTH },
     trustProxy: resolveTrustProxyOption(config.network.trustedProxies),
+    // `/api/t/<tenantId>/client/v1/...` is the client API with its workspace in the URL (tenantQualifiedUrl.ts).
+    rewriteUrl: rewriteTenantQualifiedUrl,
   });
 }
 
@@ -236,10 +251,13 @@ export async function createServer(dev: boolean): Promise<FastifyInstance> {
 
   const app = createFastifyInstance();
 
+  app.addHook('onRequest', ambiguousPathGuard);
   app.addHook('onRequest', portalHostApiGuard);
   await app.register(cookie);
   registerBodyParsers(app);
   await app.register(fastifyApiPlugin, { prefix: '/api' });
+  // OAuth discovery at the root of the host (RFC 8414 / RFC 9728): workload authorization grants.
+  await app.register(async (scope) => registerWellKnownRoutes(scope));
 
   await registerNextHandoff(app, nextApp.getRequestHandler());
 

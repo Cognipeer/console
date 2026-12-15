@@ -1,0 +1,21 @@
+{
+  "_comment": "The type check of `next build` (next.config.mjs typescript.tsconfigPath). Same options as tsconfig.json, which editors, tsc and vitest keep using. Tests and test support are never roots here, whatever their names. `exclude` only drops roots: production code must not import tests. Keep the other entries in step with tsconfig.json's exclude. Check: npx tsc -p tsconfig.build.json --listFilesOnly",
+  "extends": "./tsconfig.json",
+  "compilerOptions": {},
+  "include": ["next-env.d.ts", "**/*.ts", "**/*.tsx", ".next/types/**/*.ts"],
+  "exclude": [
+    "node_modules",
+    "ee",
+    "ops",
+    "**/__tests__/**",
+    "**/__mocks__/**",
+    "**/*.test.ts",
+    "**/*.test.tsx",
+    "**/*.spec.ts",
+    "**/*.spec.tsx",
+    "**/*.setup.ts",
+    "**/vitest.config.ts",
+    "**/vitest.*.config.ts",
+    "tests"
+  ]
+}

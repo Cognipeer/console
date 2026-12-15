@@ -224,6 +224,26 @@ export async function loadOriginalFile(
 }
 
 /**
+ * What a person gets when they open or save a document: the bytes as uploaded, or - for a document whose original was
+ * never stored (a module without a file bucket, text added directly, a synced page) - the Markdown text it was
+ * indexed from, named `<name>.md`. `derived` says which. `undefined` when neither exists.
+ */
+export async function loadDocumentFile(
+  tenantDbName: string,
+  tenantId: string,
+  projectId: string | undefined,
+  document: Pick<IRagDocument, 'fileKey' | 'fileBucketKey' | 'fileName' | 'contentType' | 'sourceText' | 'sourceTextKey'>,
+): Promise<{ data: Buffer; fileName: string; contentType?: string; derived: boolean } | undefined> {
+  const original = await loadOriginalFile(tenantDbName, tenantId, projectId, document);
+  if (original) return { ...original, derived: false };
+
+  const text = await loadSourceText(tenantDbName, tenantId, projectId, document);
+  if (text === undefined) return undefined;
+  const base = (document.fileName || 'document').replace(/\.(md|markdown)$/i, '');
+  return { data: Buffer.from(text, 'utf-8'), fileName: `${base}.md`, contentType: 'text/markdown', derived: true };
+}
+
+/**
  * Drop a document's stored objects. Deleting the row without this leaves the
  * tenant paying storage for text nothing can reach any more.
  */

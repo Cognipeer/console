@@ -51,6 +51,7 @@ describe('GET /api/auth/me', () => {
     'ldap-1': { _id: 'ldap-1', email: 'lena@acme.test', name: 'Lena Ldap', role: 'user', tenantId: 'tenant-1', password: 'x', authProvider: 'ldap' },
     'sso-1': { _id: 'sso-1', email: 'sam@acme.test', name: 'Sam Sso', role: 'user', tenantId: 'tenant-1', password: 'x', authProvider: 'oidc' },
     'saml-1': { _id: 'saml-1', email: 'sia@acme.test', name: 'Sia Saml', role: 'user', tenantId: 'tenant-1', password: 'x', authProvider: 'saml' },
+    'sso-owner': { _id: 'sso-owner', email: 'olga@acme.test', name: 'Olga Owner', role: 'owner', tenantId: 'tenant-1', password: 'x', authProvider: 'oidc' },
     'foreign-1': { _id: 'foreign-1', email: 'f@other.test', name: 'Foreign', role: 'user', tenantId: 'tenant-2', password: 'x' },
   };
 
@@ -89,6 +90,11 @@ describe('GET /api/auth/me', () => {
   it.each([['ldap-1', 'ldap'], ['sso-1', 'oidc'], ['saml-1', 'saml']])('describes %s: name, email and password belong to the directory (%s)', async (id, provider) => {
     const body = parseJsonBody<MeReply>((await me(id)).body);
     expect(body).toMatchObject({ authProvider: provider, canChangePassword: false, managedFields: ['name', 'email', 'password'] });
+  });
+
+  it('describes the workspace owner of a directory: name and email are the directory\'s, the password is theirs to change', async () => {
+    const body = parseJsonBody<MeReply>((await me('sso-owner', 'owner')).body);
+    expect(body).toMatchObject({ authProvider: 'oidc', role: 'owner', canChangePassword: true, managedFields: ['name', 'email'] });
   });
 
   it('reports the role the account has now, not the one the session was issued with', async () => {

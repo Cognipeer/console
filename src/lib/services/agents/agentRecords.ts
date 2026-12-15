@@ -3,8 +3,9 @@
  * agent run talks to and the model connection check.
  */
 
-import { getDatabase, type IAgent, runWithTenantScope, type IAgentVersion } from '@/lib/database';
+import { getDatabase, type DatabaseProvider, type IAgent, type IAgentConfig, runWithTenantScope, type IAgentVersion } from '@/lib/database';
 import { sealAgentConfigSecrets } from './agentSandboxSecrets';
+import { agentDraftVersionOf, agentRevisionOf } from './agentDraftRevision';
 import { migrateAgentReasoning } from './agentReasoning';
 import { stripLegacyExecutionConfig } from './agentCallbackConfig';
 import { detachConnectorTriggers } from './agentTriggerConnectorHost';
@@ -16,6 +17,8 @@ import { describeTurnOutcome, type AgentTurnOutcome } from './agentTurnState';
 import { type OutputLimitTap, markOutputLimitNotice } from './outputLimitNotice';
 import { annotateAgentRunError, classifyAgentRunError } from './agentErrors';
 import { createLogger } from '@/lib/core/logger';
+import { getAgentRoomsHost } from '@/enterprise/agent-rooms';
+import { getCoworkHost } from '@/enterprise/cowork';
 
 const logger = createLogger('agents');
 
@@ -31,7 +34,8 @@ export async function endRunsOfDroppedPause(
     try {
         // Loaded here: agentRunService imports this module.
         const { cancelPausedAgentRuns } = await import('./agentRunService');
-        await cancelPausedAgentRuns(db, scope);
+        // The message that dropped the pause starts its own turn, whose end answers what is waiting in a room.
+        await cancelPausedAgentRuns(db, scope, { dispatchRoomInbox: false });
     } catch (error) {
         logger.warn('Could not end the paused run of a dropped pause', {
             conversationId: scope.conversationId,
@@ -91,7 +95,7 @@ export async function createAgentRecord(
             description: data.description,
             // Sandbox secrets are sealed here, the one write path every creator
             // (dashboard, client API) goes through.
-            config: sealAgentConfigSecrets(migrateAgentReasoning(data.config), undefined),
+            config: sealAgentConfigSecrets(migrateAgentReasoning(withoutRoomSettings(data.config)), undefined),
             status: data.status || 'active',
             ...(data.metadata ? { metadata: data.metadata } : {}),
             ...(data.owner ? { owner: data.owner } : {}),
@@ -103,28 +107,64 @@ export async function createAgentRecord(
     });
 }
 
+/**
+ * Session settings (`config.session`) and what a busy agent does with a new message (`config.busy`) belong to the
+ * Session Rooms module. A build without it keeps neither: the keys are left off a config being saved, as they were
+ * before the settings existed.
+ */
+function withoutRoomSettings<T extends IAgentConfig>(config: T): T {
+    if (getAgentRoomsHost() || !config || !('session' in config || 'busy' in config)) return config;
+    const { session: _session, busy: _busy, ...rest } = config;
+    return rest as T;
+}
+
+type AgentRecordWrite = Partial<Omit<IAgent, 'tenantId' | 'key' | 'createdBy'>>;
+
+/** `data` as an agent write stores it: its config brought up to date and its secrets sealed (the rest as given). */
+async function storedAgentWrite(db: DatabaseProvider, agentId: string, data: AgentRecordWrite): Promise<AgentRecordWrite> {
+    // Old Advanced-tab reasoning moves next to the model on every save.
+    if (data.config) data = { ...data, config: migrateAgentReasoning(withoutRoomSettings(data.config)) };
+    if (data.config?.sandbox || data.config?.callback !== undefined) {
+        // `config` replaces the stored one wholesale; masked secret values
+        // must resolve against what is stored, not be saved as the mask —
+        // and a plaintext secret (sandbox secrets, the callback secret) must
+        // be sealed before it is written. A callback sent without a URL (or
+        // as `null`) is the way to remove it: the field is dropped here.
+        const current = await db.findAgentById(agentId);
+        data = { ...data, config: sealAgentConfigSecrets(data.config, current?.config) };
+    } else if (data.config) {
+        // The removed Execution settings a stored config may still carry go on save.
+        data = { ...data, config: stripLegacyExecutionConfig(data.config) };
+    }
+    return data;
+}
+
 export async function updateAgentRecord(
     tenantDbName: string,
     agentId: string,
-    data: Partial<Omit<IAgent, 'tenantId' | 'key' | 'createdBy'>>,
+    data: AgentRecordWrite,
     userId: string,
 ): Promise<IAgent | null> {
     return runWithTenantScope(tenantDbName, async (db) => {
-        // Old Advanced-tab reasoning moves next to the model on every save.
-        if (data.config) data = { ...data, config: migrateAgentReasoning(data.config) };
-        if (data.config?.sandbox || data.config?.callback !== undefined) {
-            // `config` replaces the stored one wholesale; masked secret values
-            // must resolve against what is stored, not be saved as the mask —
-            // and a plaintext secret (sandbox secrets, the callback secret) must
-            // be sealed before it is written. A callback sent without a URL (or
-            // as `null`) is the way to remove it: the field is dropped here.
-            const current = await db.findAgentById(agentId);
-            data = { ...data, config: sealAgentConfigSecrets(data.config, current?.config) };
-        } else if (data.config) {
-            // The removed Execution settings a stored config may still carry go on save.
-            data = { ...data, config: stripLegacyExecutionConfig(data.config) };
-        }
-        return db.updateAgent(agentId, { ...data, updatedBy: userId });
+        return db.updateAgent(agentId, { ...(await storedAgentWrite(db, agentId, data)), updatedBy: userId });
+    });
+}
+
+/**
+ * `updateAgentRecord` only while the agent's `metadata.revision` is still `expectedRevision` (`null`: none), in one
+ * atomic step (`DatabaseProvider.updateAgentIfRevision`): false when something else wrote the agent since it was read.
+ * `data.metadata` carries the new revision and the draft's version number (`agentDraftRevision.ts`).
+ */
+export async function updateAgentRecordIfRevision(
+    tenantDbName: string,
+    agentId: string,
+    expectedRevision: string | null,
+    data: AgentRecordWrite & { metadata: Record<string, unknown> },
+    userId: string,
+): Promise<boolean> {
+    return runWithTenantScope(tenantDbName, async (db) => {
+        const stored = await storedAgentWrite(db, agentId, data);
+        return db.updateAgentIfRevision(agentId, expectedRevision, { ...stored, metadata: data.metadata, updatedBy: userId });
     });
 }
 
@@ -132,7 +172,7 @@ export async function deleteAgentRecord(
     tenantDbName: string,
     agentId: string,
 ): Promise<boolean> {
-    return runWithTenantScope(tenantDbName, async (db) => {
+    const { deleted, agent } = await runWithTenantScope(tenantDbName, async (db) => {
         const agent = await db.findAgentById(agentId);
         const deleted = await db.deleteAgent(agentId);
         // Its triggers (and their webhook delivery logs) go with it: nothing could fire them any more.
@@ -143,12 +183,37 @@ export async function deleteAgentRecord(
             for (const trigger of triggers) await db.deleteAgentTriggerDeliveries(String(trigger._id));
             await db.deleteAgentTriggersForAgent(agent.tenantId, agent.projectId, agent.key);
         }
-        return deleted;
-    }).then(async (deleted) => {
-        // The MCP servers and skills created inside the agent were part of it, so they go too.
-        if (deleted) await deleteAgentOwnedResources(tenantDbName, agentId);
-        return deleted;
+        return { deleted, agent };
     });
+    if (!deleted) return false;
+    // The MCP servers and skills created inside the agent were part of it, so they go too.
+    await deleteAgentOwnedResources(tenantDbName, agentId);
+    if (agent) await deleteOwnedKnowledgeModule(tenantDbName, agent);
+    // Its Cowork rows in the portals (kept by its id): a new agent with the same key starts from the defaults.
+    await getCoworkHost()?.forgetAgent({ tenantDbName, agentId });
+    return true;
+}
+
+/**
+ * The knowledge module made for one agent alone (a person's own agent in a portal: `metadata.ownedKnowledgeModuleId`
+ * on the agent, `metadata.ownerAgentId` on the module) is part of that agent and goes with it, files and vectors
+ * included. Both marks must agree, so an agent never takes down a module it did not get made for. Never throws.
+ */
+async function deleteOwnedKnowledgeModule(tenantDbName: string, agent: IAgent): Promise<void> {
+    const moduleId = agent.metadata?.ownedKnowledgeModuleId;
+    if (typeof moduleId !== 'string' || !moduleId) return;
+    try {
+        // Loaded here: the knowledge stack is not needed by anything else in this module.
+        const { deleteRagModule, getRagModuleById } = await import('@/lib/services/rag/ragService');
+        const ragModule = await getRagModuleById(tenantDbName, moduleId);
+        if (!ragModule || ragModule.metadata?.ownerAgentId !== String(agent._id)) return;
+        await deleteRagModule(tenantDbName, agent.tenantId, agent.projectId, moduleId);
+    } catch (error) {
+        logger.warn('Could not delete the knowledge module of a deleted agent', {
+            agentKey: agent.key,
+            error: error instanceof Error ? error.message : String(error),
+        });
+    }
 }
 
 export async function getAgentById(
@@ -260,6 +325,55 @@ export async function publishAgent(
     });
 }
 
+/**
+ * `publishAgent` for an agent written by revision (`agentDraftRevision.ts`): publishes the agent as it is stored at
+ * `expectedRevision` (`null`: none) as the version its draft was written as, and makes that version the one that runs
+ * only while the agent is still at that revision, in one atomic step (`DatabaseProvider.updateAgentIfRevision`). A
+ * publisher whose agent was written since makes nothing run and answers false: the newer draft is published by its own
+ * writer. A record of that version made by another publisher of the same revision holds the same content and is used as
+ * it is (the version number belongs to that revision alone).
+ */
+export async function publishAgentRevision(
+    tenantDbName: string,
+    agentId: string,
+    userId: string,
+    changelog: string | undefined,
+    expectedRevision: string | null,
+): Promise<boolean> {
+    return runWithTenantScope(tenantDbName, async (db) => {
+        const agent = await db.findAgentById(agentId);
+        if (!agent || agentRevisionOf(agent) !== expectedRevision) return false;
+        const version = agentDraftVersionOf(agent);
+        if (version === null) throw new Error(`Agent "${agentId}" has no draft version to publish`);
+        const status = agent.status === 'draft' ? 'active' : agent.status;
+        if (!(await db.findAgentVersion(agentId, version))) {
+            try {
+                await db.createAgentVersion({
+                    tenantId: agent.tenantId,
+                    projectId: agent.projectId,
+                    agentId: String(agent._id),
+                    agentKey: agent.key,
+                    version,
+                    snapshot: { name: agent.name, description: agent.description, config: agent.config, status },
+                    changelog,
+                    publishedBy: userId,
+                });
+            } catch (error) {
+                // (made a moment ago by another publisher of this revision)
+                if (!(await db.findAgentVersion(agentId, version))) throw error;
+            }
+        }
+        const live = await db.updateAgentIfRevision(agentId, expectedRevision, {
+            publishedVersion: version,
+            latestVersion: version,
+            ...(status !== agent.status ? { status } : {}),
+            updatedBy: userId,
+        });
+        if (live) logger.info('Agent published', { agentId, agentKey: agent.key, version });
+        return live;
+    });
+}
+
 export async function getAgentVersion(
     tenantDbName: string,
     agentId: string,
@@ -362,7 +476,7 @@ export async function buildAgentChatModel(
 }
 
 /** The usage-row side of `buildAgentChatModel`. */
-export type AgentModelCall = AgentModelCaller & Pick<Parameters<typeof buildGatewayChatModel>[0], 'route' | 'purpose' | 'showReasoning' | 'onReasoning' | 'onCost' | 'onRouted' | 'maxTotalOutputTokens' | 'outputLimitTap'>;
+export type AgentModelCall = AgentModelCaller & Pick<Parameters<typeof buildGatewayChatModel>[0], 'route' | 'purpose' | 'showReasoning' | 'onReasoning' | 'onCost' | 'onRouted' | 'onModelCall' | 'maxTotalOutputTokens' | 'outputLimitTap'>;
 
 /**
  * `describeTurnOutcome` for a run of the agent's own model: it is told how the model's last call

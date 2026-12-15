@@ -7,6 +7,12 @@ For the full changelog, see [docs/changelog.md](docs/changelog.md). Released ver
 
 ### Incompatible changes
 
+- **The Aegis compatibility layer is removed.** `/client/v1/aegis/*` no longer answers `410` (it is a plain `404`),
+  and the `aegis` service, the `aegis` alert module and the `aegis_*` alert metrics (use `guardrail_*`) are gone, so a
+  stored rule or grant that still names them stops resolving. MCP servers no longer read or write an `aegis` binding:
+  set `guardrail` (`guardrailKey`, `mode`); a server bound only through `aegis` is unguarded until it is saved with a
+  `guardrail`. A blocked MCP tool call now says `Blocked by guardrail` / `Response blocked by guardrail`. The
+  `x-aegis-*` response headers stay for now (see `visibility.aegisCompatHeaders`).
 - **Plan limits have no shadow mode.** A hosted deployment (`DEPLOYMENT_MODE=saas`) always enforces the plan limits of
   every organization; a self-hosted one (`onprem`) never measures or refuses them. `PLAN_LIMITS_MODE` and
   `PLAN_LIMITS_DEFAULT_ENFORCEMENT` are no longer read, a license `plan.enforcement` is ignored, and limit events of
@@ -45,6 +51,13 @@ For the full changelog, see [docs/changelog.md](docs/changelog.md). Released ver
   self-hosted install (`DEPLOYMENT_MODE=onprem`) accepts private addresses unless `OUTBOUND_HTTP_BLOCK_PRIVATE_NETWORK`
   is set to `true` (`OUTBOUND_HTTP_ALLOWED_HOSTS` then lists the exceptions). See [Which endpoints a provider may
   use](docs/guide/files.md#which-endpoints-a-provider-may-use).
+- **Vector providers follow the same endpoint rules.** They apply to the server of an Elasticsearch, Milvus, Chroma,
+  PostgreSQL, MongoDB or Azure AI Search provider, whether it is named by a URL, a host field, a connection string or an
+  Elastic Cloud ID, and to the default (`localhost`) of the drivers that have one. They are checked when the provider is
+  saved or tested, when its client is built and when a connection is opened, so on the hosted service an existing
+  provider on a private address stops working until its network is opened with `PROVIDER_PRIVATE_NETWORKS`. A self-hosted
+  install (`DEPLOYMENT_MODE=onprem`) keeps accepting private addresses unless it blocks them. See [Private networks on
+  SaaS](docs/guide/providers.md#private-networks-on-saas).
 - **Self-hosted installs on MongoDB: set `DEPLOYMENT_MODE=onprem`.** The mode defaults to `onprem` on SQLite and to `saas`
   on MongoDB (`docker-compose.yml` sets `onprem`), and a value other than `saas` or `onprem` is ignored. A self-hosted
   MongoDB install that does not set it is treated as the hosted service, which now also decides the file-provider rules
@@ -138,6 +151,181 @@ For the full changelog, see [docs/changelog.md](docs/changelog.md). Released ver
     it where it was never created is refused like any other missing key.
   - An agent's tool guardrails also run on calls to MCP servers that have a guardrail of their own; they used to be
     skipped there.
+- **MCP servers are checked where they are saved, and what they store is shown by access level** (OWASP MCP Top 10, see
+  [MCP server security](#mcp-server-security) and [Security: MCP servers](docs/guide/security.md#mcp-servers)):
+  - **A server that starts something on the gateway needs the matching capability, whichever way it is created.** A
+    stdio server in subprocess mode and a server on the internal **browser** provider need admin-level `mcp` permission
+    (the browser provider took write before). A stdio server in sandbox mode and a server on one of the sandbox
+    providers need write access to Sandbox in the project (the `sandbox` admin level). The check is made by the
+    service every route calls, so it holds for the dashboard, the API-token routes, an agent import and attaching an
+    internal service to an MCP hub. An edit asks again only when it sends a launch setting (a stdio configuration, an
+    internal configuration for one of these providers; in sandbox mode only when the launch changes); the other
+    settings of an existing server ask nothing and existing servers keep running. The refusals are `403` (the
+    subprocess text as before; `{ error, type, code: "sandbox_write_required", field }` for Sandbox, with `field`
+    `stdioConfig` or `internalConfig`; `{ error, type, code: "mcp_admin_required", field: "internalConfig" }` for the
+    browser provider), and `503 authorization_unavailable` when the policy engine cannot decide (nothing is stored).
+    `POST /api/client/v1/mcp` answered `500` for that outage before.
+  - **An agent import that creates MCP servers needs `mcp` write, and the same capability per server.** This covers
+    manifests that embed servers and Claude-format documents (their servers are created unless the choice says `reuse`
+    or `skip`). Everything is checked before anything is created: `403` with `code: "mcp_write_required"` and
+    `field: "resources"`, or the bodies above. The preview lists what the caller could not create as warnings
+    (`mcp_write_required`, `mcp_stdio_subprocess_forbidden`, `mcp_sandbox_write_required`, `mcp_admin_required`).
+    A choice whose `action` is not one the import knows (`create`, `reuse`, `skip`; for skills `map`, `create`,
+    `skip`), a choice map that is not an object and embedded stdio arguments that are not a list of text values
+    are `400` (the last was `500`).
+  - **The outbound request guard fails closed.** Where the private-network guard applies, a request is refused when the
+    lookup made right before connecting fails or answers with no address (`dns_lookup_failed`, retryable); it used to
+    be sent without a pinned address. Literal addresses, allow-listed hosts and a deployment that turns the guard off
+    are unchanged.
+  - **Access lists apply to the playground, to composite servers and to the token hub catalog.** A server's access
+    list (`mcp-server.use`) is a boundary there as it is for agent runs and token calls: the dashboard playground
+    answers `403` to an administrator or owner the list does not admit (no request-log row is written for the
+    refused call); saving a composite needs use access to every member (a member the saver may not use is refused like
+    an id that does not exist, `400`); calling a composite checks the person behind the call against each member (a
+    signed-in person, the owner of an API token, also one admitted by the server's header, a delegated person, the
+    person an agent run is made for; an account that no longer exists is refused). A call made for no one (a public
+    endpoint, a connector, a system caller) is not checked against member lists. A token's hub catalog lists and describes only members the token may reach (its
+    server limit and the owner's access): others answer as if they were not in the hub, `serverCount` counts the
+    visible ones, and `503 authorization_unavailable` replaces a partial answer when access cannot be decided.
+  - **Readers see masked addresses.** A caller with MCP read access (not write) sees a server's remote URL, upstream
+    base URL, the server addresses of its OpenAPI document and its stdio arguments with credential parts replaced by
+    `••••••`, and the connector secret's status without `length`, `setBy` and `hint`; writers, admins and the owner see
+    what is stored. A masked value cannot be saved: `POST` and `PATCH` of the dashboard and token routes answer
+    `400` with `code: "masked_locator"` and `field`. The MCP monitor always shows masked values.
+  - **Exported agents mask the same values.** The agent manifest export hides credentials in MCP server and tool
+    addresses, stdio arguments and OpenAPI server addresses, with no option to export them in clear. A server or tool
+    whose address was masked cannot be created from a document (`422`, nothing is created): reuse an existing one or
+    skip it. The import screen offers only reuse or skip for such a row.
+  - **Some edits need admin-level `mcp` permission.** Marking a tool read-only, non-destructive or closed-world where
+    it was not (a per-tool annotation that asks for less caution); making header authentication effective while the
+    server keeps a connector secret (switching it on, or moving a public server back to token access with it on);
+    and making an MCP hub public (create, or switch to public). Marking a tool with more caution, switching header
+    authentication off, and saving an already public hub stay write level. The refusals are `403`
+    `{ error, type, code: "mcp_admin_required", field }` (`toolAnnotations`, `exposure.headerAuth`,
+    `exposure.accessMode`) and, for a hub, `{ error }`; `503` when the engine cannot decide.
+  - **Stdio servers.** Their environment values no longer appear in tool results, error texts or the stderr tail
+    (they read `[REDACTED]`; values under six characters are left alone). The sandbox bridge now forces
+    `UV_NO_BUILD=1` as the host runner does, so a Python package that can only be installed by building it from
+    source no longer starts in a sandbox. Both runners drop every other spelling of the forced names
+    (`npm_config_ignore_scripts`, `UV_NO_BUILD`, `npm_config_yes`, `NO_COLOR`) from the environments they read, so
+    a server's own `env` cannot switch an install guard off. `MCP_STDIO_TIMEOUT_MS` and `MCP_STDIO_MAX_OUTPUT_BYTES`
+    are validated (minimums `1000` and `65536`; a blank, zero or unreadable value takes the default).
+  - **Audit.** An update row now records every setting that changes what a server runs, reaches or lets through, and a
+    create row what the server will run or call, with addresses and arguments masked and environment values left out
+    (names only). Rows carry `actorType` (`user` or `api_token`) and, for a token, `apiTokenId` in `metadata`. Rows
+    written earlier are masked when they are read; nothing is migrated.
+  - **Dashboard agent transcripts no longer load remote images by themselves.** An image of this app is shown as
+    before; a remote one is a link that opens in a new tab.
+  - **Local installs.** `pnpm-lock.yaml`, `pnpm-workspace.yaml` and `.pnpm-store/` are ignored by git (the repository
+    installs with `npm ci`).
+- **MCP servers: a second round of hardening** (OWASP MCP Top 10; see [MCP server security](#mcp-server-security),
+  [Security: MCP servers](docs/guide/security.md#mcp-servers), [Configuration](docs/guide/configuration.md#mcp-gateway)
+  and the upgrade notes at the end of this item). What changes behaviour for an operator, a caller or an agent owner:
+  - **A default call rate.** A server with no rate-limit rules of its own is held to
+    `MCP_DEFAULT_CALL_RATE_LIMIT_PER_MINUTE` calls per minute for each caller and server (default 1200, which is 20
+    calls a second; `0` turns it off). A caller over the limit gets the usual `Rate limit reached` refusal (`429` with
+    `Retry-After` on the REST routes, a failed tool result on the MCP protocol routes) and the upstream is not called.
+    A server with rules of its own keeps exactly those rules; a composite counts at its member servers. With
+    `RATE_LIMIT_PROVIDER=redis` each call to a server without rules costs one counter operation more.
+  - **A stdio package must be an exact version when the server runs** (`MCP_STDIO_ENFORCE_PIN_AT_RUN`, on by default).
+    A server whose package is `pkg`, `pkg@latest`, a range or a partial version stops with an error that names the
+    edit that fixes it; set `false` to keep such servers running while you pin them.
+  - **Stdio processes get a home and package caches of their own per workspace** (`MCP_STDIO_ISOLATE_HOME`, on by
+    default): `HOME`, `USERPROFILE`, `NPM_CONFIG_CACHE` and `UV_CACHE_DIR` point into `DATA_DIR/mcp-stdio/<workspace>/`.
+    The first start of a package in each workspace downloads it again and uses disk that is not cleaned automatically,
+    and a registry credential in the gateway user's `~/.npmrc` no longer reaches the processes: give it through
+    `MCP_STDIO_NPM_REGISTRY` or the server's own environment. `false` restores the shared home.
+  - **Jobs sent to another node are sealed** (clusters that route MCP calls between nodes through a Redis queue). The
+    arguments, caller headers, person and results of a routed MCP call are encrypted with the platform's encryption
+    secret, expire after 10 minutes, and a node refuses a job that is not sealed. All nodes must run the same version
+    and share `PROVIDER_ENCRYPTION_SECRET` (and its previous list): during a rolling upgrade, MCP calls routed between
+    an old and a new node fail until every node is upgraded. A refused job is logged as `mcp.invoke_job_rejected` with a
+    reason and the job id. Completed jobs leave the queue store after 2 minutes, failed ones after 1 hour. The Redis
+    instance of the queue must be reachable only from the Console nodes, with AUTH and TLS. Single-node installs and
+    unassigned servers are not affected. See [Clustering](docs/guide/cluster.md#queue-layer).
+  - **The `instructions` an upstream sends are reviewed like tool definitions.** Clients may add them to the model's
+    system prompt, so a text that differs from the approved one is held and not served by `initialize`, on the token
+    route, the public route or a composite, until it is approved (policy `approve`, the default); the approved text keeps
+    being served. A text the scan rates high waits under `notify` too. Decisions are `toolReview.instructions: {
+    decision, hash }`; the server view gains `instructionsReview`. A server stored before this release keeps the text it
+    holds. After the upgrade a changed upstream text is not served until someone approves it, or the policy is `notify`.
+  - **More decisions need admin-level `mcp` permission**, on the dashboard and for an API token alike: switching the tool
+    change policy to `notify`, approving a tool definition or instructions text that the scan or a guardrail rated high,
+    and approving in the same request as an edit that changes what the server lists. Rejecting, and approving a new or
+    changed entry on its own, stay write level. `403 { error, type, code: "mcp_admin_required", field:
+    "toolChangePolicy" | "toolReview" }`. The service applies the rule again when it saves a decision.
+  - **The request log of a per-person server hides other people's calls.** On a server where each person connects with
+    their own account (OAuth, connection mode `user`, or a composite with such a member), the arguments and the result
+    of a call are shown only to the person who made it and to `mcp` admins; other readers see that the call happened,
+    with `restricted: true` and `personal: true`. This holds in the monitor, on the server's logs tab and in `includeLogs`.
+  - **An SSE session is bound to the person as well as to the token.** Two people who use one application token through
+    delegation cannot read each other's sessions. A session opened on an older node and continued on a newer one
+    during a rolling upgrade is answered `404` once; the client opens a new stream.
+  - **Error text from an upstream is labelled.** The text an upstream server supplies in a failed result or a JSON-RPC
+    error now follows the prefix `Upstream error: `, in results, the request log, the playground and to agents. A message
+    that merely starts like one of the gateway's own refusals (`Blocked by guardrail`, `Rate limit reached`, `OAuth
+    sign-in required`, a disabled, unreviewed or unknown tool) is logged as an `error` and counts in the server's health.
+    Anything that matched the earlier texts of stdio errors (`MCP tool error: ...`, `MCP initialize failed: ...`) or of
+    a remote JSON-RPC error (`MCP error <code>: ...`) must match `Upstream error: ...` now. The error of a stdio tool
+    call no longer carries the process's standard error: it is in the masked log, and shown to the person who saves,
+    refreshes or tests the server.
+  - **Tool lists are bounded.** A list keeps at most `MCP_MAX_TOOLS_PER_SERVER` tools (500) and
+    `MCP_MAX_DISCOVERY_BYTES` (8 MiB, as kept); a tool whose schema is above `MCP_MAX_TOOL_SCHEMA_BYTES` (64 KiB), or
+    nested beyond 64 levels, is kept without its parameters and waits for review; a description or title above 20,000
+    characters is cut; a definition larger than the scan reads is rated high. A server stored before may show tools as
+    "changed" on its next refresh when its stored definition exceeded a limit, and a server with more than 500 tools
+    loses the tools beyond the 500th. Raise the setting to keep a large schema whole.
+  - **Readers no longer see the last characters of a generated connector secret** (`headerSecret.hint`); people with
+    write access still do.
+  - **A custom public path needs at least 12 characters** when it is set or changed. A path saved earlier keeps working
+    and can be saved again unchanged; blank gives a random 16 character path.
+  - **Agents.** A per-tool "Never ask" saved under a bare tool name is no longer applied to tools that share that name
+    with a tool of another source (two MCP servers, a server and a Tools-service action, or a tool Console builds); they
+    follow the default until the setting is saved per server (`<server key>/<tool>`, which the Approvals screen now
+    does); "Always ask" entries and rules that block a call still apply. When two sources have a tool of the same name,
+    or a source's tool carries a name that Console's own tools use, the model sees `<source key>__<name>`. A memory
+    write that other people read (user, workspace and tenant scope) now waits for a person after the turn used a tool of
+    an outside source (remote or stdio MCP server, OpenAPI or Tools-service tool, web search or fetch, browser), and is
+    refused on a run nobody can answer. Operator overrides of a tool's description and name now reach agents too. A Tools-service
+    action that waits for review, or was rejected, is not bound to agents. Saving an agent with private data, outside
+    content and a way to send data out warns again (`lethal_trifecta_unguarded`) when approval is off or every sending
+    tool runs without approval. Flow agent cards list the tools that run without asking.
+  - **Tools service.** The actions an upstream server lists for a Tools-service MCP tool are reviewed like an MCP
+    server's tools: one that is new or changed after the tool was created waits for approval (`POST
+    /api/tools/{id}/review`; `409 tool_definition_changed`, `409 tool_action_awaiting_review`, `403
+    tools_admin_required`), and the tool view gains `definitionReview`. A tool that accepts caller headers forwards only
+    the header names it lists: one saved with "accept caller headers" and no names used to forward every header and now
+    forwards none (a warning is logged once per tool), and such a policy cannot be saved. OpenAPI tools refuse an
+    upstream answer above `MCP_UPSTREAM_MAX_RESPONSE_BYTES` and cut the text of a failed answer to 500 characters with
+    the credentials the call sent masked.
+  - **Governance and gateways.** A server seen on the AI App Gateway is matched to a hub server only when its name is the
+    hub server's or when it used at least three tools and all are that hub server's, so more `gateway.mcp_unapproved`
+    findings appear; a partial match is the new low finding `gateway.mcp_partial_match`. The MCP and tools screen states
+    what it does not count. New gateways start with MCP-server reporting (an empty allowlist at stage Flag: every
+    server is reported, nothing is blocked) and prompt-injection detection at Flag; existing gateways keep their policy.
+  - **Upgrading.** Before you roll out: pin stdio packages that use `latest` or a range (or set
+    `MCP_STDIO_ENFORCE_PIN_AT_RUN=false` during the transition); decide on `MCP_STDIO_PACKAGE_ALLOWLIST` and a registry
+    mirror; on a cluster, upgrade all nodes together and make sure they share the encryption secret; if you rotated
+    `PROVIDER_ENCRYPTION_SECRET`, list the old value in `PROVIDER_ENCRYPTION_SECRET_PREVIOUS`; look at callers that make
+    more than 20 calls a second to one server; tell the people who approve changed tool definitions that approving a
+    flagged one now takes `mcp` admin permission.
+- **Conversation messages are kept in their own store** (`agent_conversation_messages`, one row per message) instead of
+  on the conversation. An installation upgraded from an earlier release migrates on its first start: before the server
+  serves (the API answers `503` meanwhile), every conversation's earlier messages move into the store. Stop every
+  server of the earlier release before the new one starts (Kubernetes: `strategy: Recreate`, or scale to 0 first): a
+  turn the earlier release runs after the migration is not kept in the store. Take a backup first; going back to the
+  earlier release afterwards needs it. `AGENT_MESSAGE_STORE_BOOT_MIGRATION=false` turns the start-up migration off;
+  then run `npx tsx scripts/migrate-conversation-messages.ts --apply` by hand (without `--apply` it shows what is
+  left). Merging the rooms an earlier release rotated through needs a MongoDB replica set or mongos: on a standalone
+  MongoDB (what the bundled on-prem charts run) the messages are migrated and nothing is lost, but each rotated room
+  stays a separate conversation showing its own period, and the start logs one warning per tenant per start until the
+  database has transactions. The script reports such a tenant "with notice" and exits `1` only for a failure (an error,
+  or transcripts left inline whose earlier messages would stay hidden).
+- **The public readiness answer carries statuses only.** `GET /api/health/ready` keeps `status`, `uptime`,
+  `timestamp` and, per check, `status` and `latencyMs`, with the same HTTP codes (`503` when a check is `down`), so
+  probes are unaffected. The `message` and `details` of the checks are no longer in it: a monitor that parsed them
+  reads the **Dependencies** tab of the Diagnostics page (or `npm run doctor`) instead, and a check that stops being
+  `ok` is written to the server log once, when its state changes.
 
 ### Agent runs and run classes
 
@@ -264,6 +452,8 @@ For the full changelog, see [docs/changelog.md](docs/changelog.md). Released ver
   it only reads, because each call spends the provider's credentials; a provider outside the project answers `404`, a
   disabled one `409 provider_disabled`, and a listing the provider refused is a `200` with the reason in `error`. See
   [Add a model from the provider catalog](docs/guide/model-hub.md#add-a-model-from-the-provider-catalog).
+- The model page opens on the last 24 hours instead of all time, so a busy model's page no longer waits for its
+  all-time usage. **7d**, **30d** and **All** still show more, and a link with `?period=total` opens on all time.
 
 ### A2A
 
@@ -480,8 +670,9 @@ For the full changelog, see [docs/changelog.md](docs/changelog.md). Released ver
   `403 service_disabled` (or `402 service_not_licensed`), and realtime, schedulers and runtime paths skip it. Pages that
   read several services leave the off one out, and scheduled runs that fall due while agents are off stay scheduled.
   The License page lists each service as on or off, with the reason.
-- The dashboard menu, the Services home, the launcher and the command palette leave out a switched-off service (and
-  the pages that sit in another service's menu, such as Webhooks), instead of offering a page that answers 403.
+- The dashboard menu, the Services home, the launcher and the command palette leave out a service the environment
+  switched off (and the pages that sit in another service's menu, such as Webhooks), instead of offering a page that
+  answers 403. A module the license package leaves out stays in the menu, where its page is the upgrade notice.
 
 ### Browsers through the MCP module
 
@@ -539,6 +730,55 @@ For the full changelog, see [docs/changelog.md](docs/changelog.md). Released ver
   `MONGODB_SINGLE_DATABASE`, support entry points and the IAM engine statistics). `FILE_UPLOAD_MAX_MB` and
   `FILE_UPLOAD_ALLOWED_MIME_TYPES` have a *Files* table, and `PROVIDER_RUNTIME_DISPOSE_GRACE_SECONDS` is listed with the
   other provider-runtime settings. `PROVIDER_RUNTIME_CACHE_TTL_SECONDS=0` means entries never expire.
+- **Sign-in rate limits hold across replicas and use the connection address.** The per-address limits of sign-in,
+  sign-up, password reset and session issuance are now counted across replicas with `RATE_LIMIT_PROVIDER=redis`
+  (otherwise each replica counts on its own, as before). The single sign-on and native app sign-in limits use the
+  address resolved through `TRUSTED_PROXIES` (the direct connection when it is unset) instead of the forwarded-for
+  header as received, so behind a reverse proxy set `TRUSTED_PROXIES` first. Password-reset requests are also limited
+  per account (3 an hour; the answer stays the same and no mail is sent past it). On a hosted deployment
+  (`DEPLOYMENT_MODE=saas`) with `TRUSTED_PROXIES` set, `CLIENT_API_IP_RATE_LIMIT_PER_MINUTE` now defaults to `600`
+  (set `0` to turn it off); self-hosted installs keep `0`.
+- **Tokens signed with the deployment secret are verified with `HS256` only, and a session never carries a `purpose`.**
+  Session cookies, password-reset and invitation links and the SSO state cookie are all signed `HS256` already, so
+  none that exists stops working. A token signed with another algorithm (`HS384`, `HS512`) or a session token that
+  carries a `purpose` claim is refused.
+- **Cookie-authenticated WebSockets open only from the console's own origin or a configured one.** The realtime
+  playground socket (`/api/client/v1/realtime` with a session cookie), the live session monitor and the Device Center
+  browser terminal now apply the check the sandbox terminal already had: a browser page whose `Origin` is neither the
+  host the console is served from, the host of `APP_URL`, nor an entry of `CORS_ALLOWED_ORIGINS` is refused (`4403`
+  `forbidden-origin`; the live monitor answers `403` to the upgrade). If the console is reached under a second
+  hostname, add it to `APP_URL` or `CORS_ALLOWED_ORIGINS` (also when `CORS_ENABLED` is off). API-token clients
+  (`Authorization` header or `?api_key=`) and clients that send no `Origin` header (SDKs, servers, Twilio) are not
+  affected.
+- **The console API refuses cross-site writes that only the session cookie vouches for.** A `POST`, `PUT`, `PATCH` or
+  `DELETE` to a cookie-authenticated `/api/*` route is answered `403` (`cross_site_request`) when the browser sends
+  `Sec-Fetch-Site: cross-site` or an `Origin` that is neither the host the console is served from, the host of
+  `APP_URL`, nor an entry of `CORS_ALLOWED_ORIGINS`. Reads, requests with an `Authorization` header or API key,
+  requests without a session cookie, requests that send neither `Origin` nor `Sec-Fetch-Site` (curl, SDKs, servers),
+  and the routes that need no session (sign-in, single sign-on, webhooks, the public and client APIs) are not
+  affected. A console reached under a second hostname needs that hostname in `APP_URL` or `CORS_ALLOWED_ORIGINS`.
+  Bodies sent as `text/plain` are still accepted: file uploads send the file's own type.
+- **Public JSON routes have their own, lower body limit.** Sign-in (`POST /api/auth/login`), sign-up, forgot-password,
+  reset-password, the single sign-on ticket exchange (`/api/auth/sso/session`) and the portal embed token exchange
+  (`/api/portal/:portalKey/embed/session`) refuse a body over 64 KB with `413`, before it is read, instead of buffering up
+  to `NEXT_BODY_SIZE_LIMIT`. The public A2A endpoint (`POST /api/public/a2a/:tenantId/:endpointSlug`) refuses a body over
+  `MCP_PUBLIC_BODY_LIMIT_BYTES` (1 MB by default, the limit a public MCP POST already had); inline file bytes in a message
+  must fit, larger files travel as a `uri`. No other route changes, and `NEXT_BODY_SIZE_LIMIT` and `FILE_UPLOAD_MAX_MB`
+  keep their meaning and are not capped.
+
+- New MCP settings, all optional, in [Configuration](docs/guide/configuration.md#mcp-gateway) (the defaults are
+  described above where they change behaviour): `MCP_MAX_TOOLS_PER_SERVER`, `MCP_MAX_DISCOVERY_BYTES`,
+  `MCP_MAX_TOOL_SCHEMA_BYTES`, `MCP_DEFAULT_CALL_RATE_LIMIT_PER_MINUTE`, `MCP_STDIO_PACKAGE_ALLOWLIST` (empty: any
+  package; an exact name, `@scope/*` or `prefix*`; applies to the sandbox too), `MCP_STDIO_NPM_REGISTRY` and
+  `MCP_STDIO_PYTHON_INDEX_URL` (empty: not locked; the value is forced into every stdio process, a server's own registry
+  and index settings are dropped, and a sandbox bridge that already runs keeps its package until it restarts),
+  `MCP_STDIO_ENFORCE_PIN_AT_RUN`, `MCP_STDIO_ISOLATE_HOME`, `AUTHZ_SHARED_RESOURCE_ON_OUTAGE` (`open` or `closed`:
+  what an agent run does with a shared resource that has no access list while the access engine cannot answer; a
+  resource with a list is left out in both; any other value stops the start) and `PROVIDER_ENCRYPTION_SECRET_PREVIOUS`
+  (earlier encryption secrets, for reading only: stored credentials stay readable after the secret is rotated and the
+  next save seals them under the current one; in production one log warning per process says when a credential could
+  only be opened with `JWT_SECRET`). A malformed registry or index address refuses a production start. The dependencies
+  of a package a stdio server names are neither pinned nor verified: a registry mirror you curate is the control.
 
 ### Provider endpoints and private networks
 
@@ -717,7 +957,9 @@ For the full changelog, see [docs/changelog.md](docs/changelog.md). Released ver
   definition. A decision applies to the definition shown: one that changed in the meantime waits for another look.
 - **A guardrail of your own on the server.** The **Security** tab (and the create form) selects one of the
   workspace's guardrails for the server's tool calls, and the guardrail's own mode (enforce, monitor, disabled)
-  applies. No guardrail is selected by default. An agent's tool guardrails run around it: on the way in the agent's
+  applies. A new remote, stdio or OpenAPI server created without one starts with a monitor-only default result check
+  (see [MCP servers: a second round of hardening](#incompatible-changes)); an existing server is not changed. An
+  agent's tool guardrails run around it: on the way in the agent's
   first, then the server's; on the way out the server's first, then the agent's. A guardrail both name in the same
   project runs once.
 - **From a template** next to that picker creates a guardrail from one of the templates meant for MCP servers and
@@ -734,6 +976,124 @@ For the full changelog, see [docs/changelog.md](docs/changelog.md). Released ver
   every tool again; a tool refresh checks new and changed definitions, or every tool once the guardrail has changed.
 - API tokens can be limited to some MCP servers (`allowedMcpServerIds`; *MCP servers* on the token form).
 - MCP tool calls made by agent runs appear in the server's request log.
+- **Stdio (subprocess) servers are documented as what they are.** The self-hosted default (on) is unchanged. The
+  [Configuration guide](docs/guide/configuration.md#stdio-subprocess-servers) now says that a subprocess is a process
+  of the gateway's host under the gateway's user (not isolated), who may create one, which environment variables it
+  inherits (a proxy URL, a registry setting or `HOME` can hold credentials and are passed on as configured), how
+  packages are pinned and what the limits are, and the gateway writes one notice to its log per process when the runner
+  is on. A sandbox is the alternative that keeps the package off the host. (OWASP MCP05, MCP01, MCP04)
+- **A masked view keeps the shape and hides the credential.** Scheme, host, port, path, parameter names and flag names
+  stay. Replaced by `••••••`: the password of the user info, query values named like a secret or shaped like one, path
+  segments that follow a word such as `token` or `key` or look like a token, the value of a flag such as `--api-key`,
+  header-like arguments (`Authorization: …`), and the credentials inside a connection string. It prefers hiding too much
+  to showing too little. Keep credentials in a server's authentication settings or environment values (both stored
+  sealed); put them in an address or an argument only when the upstream gives no other way. See
+  [MCP Servers API](docs/api/mcp.md#addresses-and-who-sees-them). (OWASP MCP01)
+- **Workload-grant addresses are masked like other addresses.** For a reader, a read-only token and in exported agents,
+  the authorization server and the resource of a server that authenticates with a workload grant are masked the same
+  way as its remote URL; writers, admins and the owner see the stored values. (OWASP MCP01)
+- **The audit log of an MCP server answers "what changed and who did it".** An update row records changes to the tool
+  change policy, PII protection and its pass-through tools, the runtime-header policy, tool annotations, descriptions
+  (by length) and names, the public path, an internal service's settings (names; `configValuesChanged` names the
+  settings whose value changed), the members of a composite and, for a stdio server, the names of its environment
+  variables (`envValuesChanged` names those whose value changed; values are never written). A create row holds the
+  package, runtime and mode, masked arguments, environment variable names, masked addresses, provider and instance,
+  members, the credential type, the guardrail and the public path when one was chosen. Only `specFormat` is not
+  audited. The monitor's recent activity and the audit list apply the same masking to rows written earlier.
+  (OWASP MCP08)
+- **Access lists are a boundary on more surfaces.** See [Access lists on MCP servers](docs/guide/authorization.md#access-lists-on-mcp-servers).
+  (OWASP MCP02, MCP07)
+- `openapi.yaml` documents the new answers of the token MCP routes: `400` `masked_locator` and the `403` capability
+  bodies on `POST /mcp` and `PATCH /mcp/{serverKey}`, `503 authorization_unavailable` on them, on the tool list and on
+  the hub catalog, the member refusal of a composite on `POST /mcp/{serverKey}/execute`, and the masked addresses and
+  per-token `serverCount` it now describes. See [Errors on create and
+  edit](docs/api/mcp.md#errors-on-create-and-edit).
+
+- **The audit trail of an MCP server is written durably and says where a change came from.** A row of a configuration
+  change is written after the change is stored and awaited; a failed write is tried three times and then logged as
+  `mcp.audit.write_failed` (no row content), a retry that worked as `mcp.audit.write_retried`; the change itself is kept.
+  A row written in a request carries `requestId`, `gate` (`mcp.write` or `mcp.admin`) and `peerAddress` (the address the
+  authorization decisions used; `ipAddress` is the forwarded address a caller can choose). MCP hub rows carry a field
+  diff (name, description, status, exposure, members added and removed). The monitor's `recentAudit` and `GET
+  /mcp/audit` are readable at MCP read level with their values masked. (OWASP MCP08)
+- **New servers get a default result check.** A new remote, stdio or OpenAPI server created without a `guardrail` is bound
+  to a workspace guardrail made once from the *Injection in tool results* template (`mcp-result-check-default`) in
+  monitor mode: it records hidden instructions and credentials in results and never blocks or rewrites. Send
+  `guardrail: { "mode": "off" }` to create a server without it; existing servers are not changed. The monitor and the
+  server header show whether a guardrail checks a server (`guardrail.bound`, `guardrail.mode`, `guardrail.resolved`),
+  including a binding to a guardrail that no longer exists. (OWASP MCP06)
+- **The server detail answer carries `guardrailStatus`.** `GET /api/mcp/:id` returns `guardrailStatus` (`bound`, `mode`,
+  `key`, `resolved`), resolved the way the monitor resolves it, so the server page finds a workspace-wide default
+  result check. (OWASP MCP06)
+- **Stdio and sandbox packages.** The exact-version pin applies when the server runs, the allow-list and the registry lock
+  apply at save and at run, on the host and in a sandbox; a stopped run stops its whole process group; the sandbox bridge
+  refuses request bodies over 4 MiB with `413`; a sandbox bridge secret derived from the JWT secret logs one warning per
+  process. A stdio server in sandbox mode is one shared process for every caller of the server (stated in the create form
+  and the guides). (OWASP MCP04, MCP05, MCP10)
+- **Hub catalog and hub detail.** A change to a server shows in the public hub catalog on the same node at once (other
+  nodes keep their 30 second copy); the hub detail offers internal instances to add only to people who could add them.
+- **Authorization.** `GET /api/iam/catalog` marks each action with `enforced`: `false` for an action no runtime check asks
+  about yet (the policy editor labels it), `true` for the others and for the level groups. A drift test fails when an MCP
+  route reads tenant data through the process-global handle.
+- **Connectors.** The GitHub connector offers a second sign-in method on GitHub.com, "Sign in with GitHub (public
+  repositories only)", which asks for `public_repo` and `read:org` instead of `repo`; the existing method is unchanged.
+- **Screens.** A person without `mcp` admin permission can no longer pick the controls that need it (policy `notify`,
+  approving a flagged item, the browser provider, public access, a stateless subprocess); each disabled control says
+  why and the server decides on every write. Request logs show a withheld row with its reason, a notice on the API token
+  form says that an MCP token acts as its owner, and Markdown images from another host in connector guides and cost
+  prescriptions are shown as links.
+- `openapi.yaml` describes the review decisions (`toolChangePolicy`, `toolReview`, `instructionsReview`), the new
+  `mcp_admin_required` fields, the default result check, the stale-decision and package refusals, the per-person
+  session binding and the default call rate.
+
+### Header authentication for MCP servers
+
+- **A client that cannot send `Authorization: Bearer` can call an MCP server through one custom header** (Claude custom
+  connectors, Claude Code `--header`). Off by default and per server: `exposure.headerAuth` (`{ enabled, headerName }`, `null`
+  clears it) on create and update, the **Header authentication** switch on the create screen and card on the **Security**
+  tab, and a **Connect from Claude** card on the **Usage** tab. The admin names the header (letters, digits and hyphens;
+  `Authorization`, cookies and the headers HTTP or the platform uses are refused). The header carries the credential with
+  no `Bearer`. See [Connecting Claude and other single-header clients](docs/api/mcp.md#connecting-claude-and-other-single-header-clients).
+- **Two credentials.** An **API token** on the client MCP routes (`POST …/message`, `POST …/sse`, `GET …/sse` of
+  `/api/client/v1/mcp/{serverKey}`): the token must be limited to exactly that server **and to the MCP service**
+  (`allowedMcpServerIds` names only that server, and `servicePermissions` is set and grants nothing on any other service),
+  otherwise `403` with `mcp_header_token_not_scoped`. A token limited to another server, or one that cannot reach the
+  server, gets the usual `401` (never the `403`, so nothing says whether a server exists), as does every other refusal
+  (off, another header name, unknown server). `Authorization: Bearer` keeps working and wins when both are sent. Or a **connector secret** of the server's own, on
+  `/api/public/mcp/connect/{tenantId}/{serverId}/(message|sse)`, typed or generated (shown once), stored only as a keyed
+  hash derived from `PROVIDER_ENCRYPTION_SECRET` (keep it stable: changing it invalidates stored connector secrets).
+  It runs as a *connector* with no person behind it: no IAM evaluation, no access list, no user token (`400
+  user_token_not_supported`), and not for public servers or servers that run a browser or a sandbox. Every refusal is
+  the same `401`; more than 20 failed attempts a minute from an address, or 60 for a server, are answered `429`.
+- **A weak typed connector secret needs a confirmation.** A typed secret with a weak shape (very few different
+  characters, built from the server's or the workspace's name, a very common value or a plain pattern) is refused with
+  `400` and `code: "weak_header_secret"` (with the `warnings` codes) unless the request carries `"acceptWeak": true`; the
+  dashboard shows the reasons as you type and asks you to tick **Use this value anyway**. Generated secrets are never
+  affected, the minimum length (12) is unchanged, and the audit row of a confirmed weak secret records only
+  `weakAccepted: true`. `acceptWeak` must be a boolean (`400` on the field otherwise).
+- **An API token is never a connector secret.** A typed secret that is, or contains, an API token (`cpeer_...`) is
+  refused with `400` and `code: "header_secret_is_api_token"`, whatever `acceptWeak` says; generated secrets are
+  unaffected.
+- **Connector addresses skip the address-wide request count.** The address-wide request rate of the public MCP endpoints
+  is no longer applied before a connector address checks its credential: it counts every request, so a caller without
+  the secret could use up the allowance of another address and turn a client with the right secret away. Failed
+  attempts keep their own limits, and the per-address and per-endpoint rates apply once the secret has been accepted.
+  The public slug addresses are unchanged.
+- **Rotation.** Replace a connector secret with an optional overlap (`graceSeconds`, up to 24 hours); revoke is immediate.
+  Dashboard API: `POST` and `DELETE /api/mcp/:id/header-secret` (set or replace needs MCP admin, revoke needs write);
+  `GET /api/mcp/:id` gains `headerSecret` (never the value).
+- **Audit.** New actions `header_secret_set`, `header_secret_rotate`, `header_secret_revoke` and `header_secret_denied`
+  (throttled to one row per server every 5 minutes); the request log shows the caller type `connector` and, for either
+  credential, the header's name. An API token call through the header is marked `authChannel: "header"` in its audit row.
+- **A partial `exposure` update keeps what it does not name.** `PATCH` with `{"exposure": {"protocols": ["sse"]}}` used to
+  reset `accessMode` to `token`, which made a public MCP server token-protected without notice. A field left out now
+  keeps the stored value on update and takes its default on create.
+- **Credentials are masked in logs by their shape.** API tokens (`cpeer_…`) and generated connector secrets (`cpmcp_…`)
+  are masked in log output and in persisted MCP request logs wherever they appear, under any field or header name. A
+  typed connector secret has no shape to find: it is protected by never being logged, forwarded or stored in clear.
+- `openapi.yaml` gains the `McpHeaderKey` and `McpConnectorSecret` security schemes, `POST /mcp/{serverKey}/sse` and the
+  three connector operations.
+- **The create-token form has a switch, "Limit this token to the MCP service"**, that appears once an MCP server is picked and creates a token scoped to `mcp` at `write`, as the MCP header channel requires.
 
 ### Guardrail templates
 
@@ -764,6 +1124,55 @@ For the full changelog, see [docs/changelog.md](docs/changelog.md). Released ver
 - Agent manifests that embed MCP servers keep `console_identity` as their auth shape; importing one asks for no credential.
 - Updating an MCP server with settings its source cannot take (Console identity on an npx / uvx, internal or composite
   server) answers `400` instead of `500`.
+
+### Workload authorization grants (agents of other platforms, MCP servers and connected agents)
+
+Support for workload authorization grants (WAG, draft-carleton-workload-authz-grant), in both directions. See
+[docs/guide/workload-authorization-grants.md](docs/guide/workload-authorization-grants.md).
+
+- **Agents of other platforms call Console.** An API token can now trust a workload identity issuer (API token →
+  **Trusted workloads**; `GET`/`PUT`/`DELETE /api/tokens/:id/workload-trust`, owners and admins): the issuer, its keys
+  (OpenID discovery, a JWKS URL or a PEM), the algorithms (ES256, RS256), an optional `tenant` / `aud_tenant` pin, the
+  allowed agents (`sub`, exact or prefix) and scopes, the access token lifetime, the longest grant accepted, the clock
+  skew and single use. Agents of that issuer (Claude Managed Agents, Claude in Slack, an identity provider of your own)
+  exchange a grant at the workspace's authorization server, `POST /api/public/oauth/{tenantId}/token`
+  (`grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`, no client authentication), for a short-lived access token
+  with the token's access, narrowed by scope and by the RFC 8707 `resource`. Metadata (RFC 8414):
+  `/api/public/oauth/{tenantId}/.well-known/oauth-authorization-server` and the root path-insertion address.
+- The client API, the MCP gateway and A2A are also served under `/api/t/{tenantId}/client/v1/...`, a tenant-qualified
+  address whose protected resource metadata (RFC 9728, `/.well-known/oauth-protected-resource/api/t/{tenantId}/...`)
+  names that authorization server, and whose `401` carries `WWW-Authenticate: Bearer resource_metadata=...`, so an MCP
+  client finds where to exchange its grant. Every other token keeps working on both addresses; a token of another
+  workspace is refused on a tenant-qualified one.
+- A workload access token is checked on every call against the token it stands for (expired, suspended, its IP allowlist,
+  project and MCP server restrictions), against the trust (removed, disabled, or changed in any way since the token was
+  issued: the token carries the trust's revision) and against its scope. Each grant is used once (`jti`; across the
+  cluster when Console has a shared cache, per node without one). Exchanges of grants from a trusted issuer, accepted
+  or refused, are in the audit log (`token.workload.exchange`, with the precise reason of a refusal); an audited call
+  made with an access token (a change, or a refusal) records the issuer and the agent.
+- Scopes name parts of the client API: `<area>` (`mcp`, `agents`, `a2a`, …) or `<area>:<key>` (`mcp:crm` is that MCP
+  server only); a trust takes no other word, and a call outside the scope granted is refused.
+- A trust that pins no organisation (no `tenant`, `aud_tenant` or allowed agent) is saved only with
+  `allowAnyAgent: true`: an issuer that signs for many organisations would otherwise let all of their agents in.
+- The token endpoint answers every refusal made before the grant's signature is checked with the same description,
+  limits requests per client address and per trusted workload (`429`), and refuses a `resource` with a query.
+- **Console signs grants for its own agents.** New upstream auth option **Workload grant** for remote and OpenAPI MCP
+  servers (`upstreamAuth.type: "workload_grant"`, optional `upstreamAuth.workloadGrant`: `authorizationServer`,
+  `resource`, `scope`, `audTenant`) and connected agents (`connection.authType: "workload_grant"`). No secret and no
+  client registration are stored: Console signs a grant for the agent making the call (ES256, one minute,
+  `sub` = `wimse://<host>/workspace/<tenantId>[/project/<projectId>]/agent/<agentKey>`, or `.../console` when no agent
+  calls), exchanges it at the upstream's authorization server and sends the access token it gets, kept until shortly
+  before it ends. A refused token is forgotten. The authorization server is chosen when the server or agent is saved
+  (typed, or found through the upstream's RFC 9728 metadata, whose `resource` must cover the address) and stored; a
+  call never asks the upstream where to send a grant. A `resource` must be the upstream's address or a path above it on
+  the same origin. Choosing **Workload grant**, changing its settings, or moving the address of a server or agent that
+  uses it needs MCP admin (MCP servers) or Agents admin (connected agents), on every route that writes them (Console,
+  client API, templates, manifest and document import): `403` otherwise. The grant keys are published in the Console
+  identity key set (`/api/public/identity/{tenantId}/.well-known/jwks.json`), under the same issuer; owners and admins
+  list and rotate them (`GET /api/tokens/workload-grant-keys`, `POST /api/tokens/workload-grant-keys/rotate`,
+  `retirePrevious` drops the old keys at once). Identity assertion verifiers that do not ask for a workload grant
+  refuse one (`typ: oauth-wag+jwt`), and the identity discovery document lists RS256 only.
+- Agent manifests keep `workload_grant` (and its settings) as an MCP server's auth shape; importing one asks for no credential.
 
 ### Portals (Enterprise)
 

@@ -253,8 +253,8 @@ describe('Configure → Files', () => {
     render(h(AgentFilesPanelView, { value, onChange: noop, agentKey: 'support', buckets, ...extra }), locale);
   const ready = (...list: AttachmentBucketOption[]): BucketsState => ({ status: 'ready', buckets: list });
 
-  it('is a section of its own among the capabilities, right before Sandbox, owning config.attachments', () => {
-    expect(BUILD_SECTION_ORDER[BUILD_SECTION_ORDER.indexOf('files') + 1]).toBe('sandbox');
+  it('is a section of its own among the capabilities, right after Memory, owning config.attachments', () => {
+    expect(BUILD_SECTION_ORDER[BUILD_SECTION_ORDER.indexOf('files') - 1]).toBe('memory');
     expect(BUILD_SECTION_GROUPS.find((group) => group.sections.includes('files'))?.id).toBe('capabilities');
     expect(CONFIG_SECTION_KEYS.files).toEqual(['attachments']);
     expect(CONFIG_SECTION_TITLES.files).toBe('Files');
@@ -381,8 +381,8 @@ describe('Configure → Files', () => {
   });
 
   it('warns that a server-disk bucket lives on one server', () => {
-    expect(panel({ enabled: true, bucketKey: 'scratch' }, ready(docs, disk))).toContain('disk of the server running Console');
-    expect(panel({ enabled: true, bucketKey: 'docs' }, ready(docs, disk))).not.toContain('disk of the server running Console');
+    expect(panel({ enabled: true, bucketKey: 'scratch' }, ready(docs, disk))).toContain('disk of the server running Cognipeer');
+    expect(panel({ enabled: true, bucketKey: 'docs' }, ready(docs, disk))).not.toContain('disk of the server running Cognipeer');
   });
 
   it('calls a server-disk bucket single-node storage, and says portal users get the published version', () => {
@@ -410,8 +410,8 @@ describe('Configure → Files', () => {
   });
 
   it('asks the picker endpoint and reads a 403 as “forbidden”, anything else as an outage', () => {
-    const source = readFileSync(join(__dirname, '../../components/agents/studio/AgentFilesPanel.tsx'), 'utf8');
-    expect(source).toContain('res.status === 403');
+    const source = readFileSync(join(__dirname, '../../lib/api/queries/agents.ts'), 'utf8');
+    expect(source).toContain('error.status === 403');
     expect(source).toContain("status: 'forbidden'");
     expect(source).toContain("'/api/agents/attachments/buckets'");
   });
@@ -742,7 +742,8 @@ describe('a model’s input types in the forms', () => {
       .map((file) => file.slice(root.length + 1));
     expect(offenders).toEqual([]);
 
-    for (const file of ['components/models/CreateModelModal.tsx', 'components/models/EditModelModal.tsx']) {
+    // The edit form's update body is built in modelUpdateBody.ts.
+    for (const file of ['components/models/CreateModelModal.tsx', 'components/models/modelUpdateBody.ts']) {
       const source = readFileSync(join(root, file), 'utf8');
       expect(source, file).toContain('inputModalitiesPayload(');
     }

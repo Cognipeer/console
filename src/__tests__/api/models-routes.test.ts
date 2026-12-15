@@ -37,6 +37,10 @@ import { modelsApiPlugin } from '@/server/api/plugins/models';
 import { getDatabase } from '@/lib/database';
 import { createMockDb } from '../helpers/db.mock';
 import {
+  __resetProviderSettingsResolverForTests,
+  registerProviderSettingsResolver,
+} from '@/enterprise/provider-settings';
+import {
   createFastifyApiTestApp,
   parseJsonBody,
 } from '../helpers/fastify-api';
@@ -128,6 +132,23 @@ describe('/api/models', () => {
       const res = await injectGet('/api/models?includeProviders=true');
       const body = parseJsonBody<{ providers: Array<{ key: string }> }>(res.body);
       expect(body.providers).toHaveLength(1);
+    });
+
+    it('the providers carry a derived server type as derived (the model form reads it there)', async () => {
+      (listModelProviders as ReturnType<typeof vi.fn>).mockResolvedValue([
+        { key: 'gpu-pool-qwen', driver: 'openai-compatible', settings: {}, metadata: { source: 'gpu-fleet', poolKey: 'qwen' } },
+      ]);
+      registerProviderSettingsResolver(async () => ({ settings: { serverType: 'vllm' }, source: 'device-center' }));
+      try {
+        const res = await injectGet('/api/models?includeProviders=true');
+        const body = parseJsonBody<{ providers: Array<Record<string, unknown>> }>(res.body);
+        expect(body.providers[0]).toMatchObject({
+          settings: {},
+          derivedSettings: { settings: { serverType: 'vllm' }, source: 'device-center' },
+        });
+      } finally {
+        __resetProviderSettingsResolverForTests();
+      }
     });
 
     it('returns 401 when required headers missing', async () => {

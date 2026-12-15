@@ -56,6 +56,8 @@ export async function evaluateBoundGuardrails(input: {
     hook: Extract<HookId, 'input.pre' | 'output.pre'>;
     text: string;
     source: string;
+    /** The agent whose text this is (written to the evaluation log). */
+    agentKey?: string;
 }): Promise<string> {
     const keys = resolveBindings(input.config, input.hook);
     if (keys.length === 0 || !input.text) return input.text;
@@ -73,6 +75,7 @@ export async function evaluateBoundGuardrails(input: {
             text,
             phase,
             source: input.source,
+            ...(input.agentKey ? { agentKey: input.agentKey } : {}),
         });
         // `blocked` is the Mode-neutralised decision; `passed` is the
         // counterfactual and stays false in monitor mode. See the note on
@@ -292,6 +295,7 @@ export async function buildAgentGuardrailPlugins(input: {
         // 'api', which split one run across two surfaces.
         surface: 'agent',
         source: input.source ?? 'agent',
+        agentKey: input.agentKey,
         // Identical to `createAgentToolGuard`'s actor, so the text and tool
         // decisions of one run agree about who acted.
         actor: { id: input.actorId ?? 'agent', kind: 'agent', roles: ['agent'] },
@@ -361,6 +365,56 @@ export async function buildAgentGuardrailPlugins(input: {
         });
     }
     return plugins;
+}
+
+/** The SDK's `DELEGATION_TOOL_NAMES`, copied so this module stays type-only on the SDK; a test pins the two equal. */
+export const DELEGATION_TOOLS: ReadonlySet<string> = new Set(['delegate_to', 'spawn_subagent', 'spawn_subagents_parallel']);
+
+/** What the parent model reads when a delegated task was refused by a guardrail; names no guardrail and no reason. */
+export const DELEGATION_BLOCKED_MESSAGE =
+    'The delegated task was blocked by a content policy. Do not retry or rephrase it and do not do it another way; '
+    + 'tell the user the request was refused by a content policy.';
+
+/**
+ * A child refused by a guardrail plugin comes back `blocked`, with the guardrail's
+ * message (its key included) as content; one whose MODEL call a Model Hub guardrail
+ * refused comes back as an `error` carrying `… blocked by guardrail …`, which the
+ * parent model read as "nothing found". Both become one neutral `blocked` result.
+ */
+function neutralDelegationBlock(result: unknown): unknown {
+    if (!result || typeof result !== 'object') return result;
+    const { name, mode, status, error } = result as { name?: unknown; mode?: unknown; status?: unknown; error?: unknown };
+    const blocked = status === 'blocked'
+        || (status === 'error' && typeof error === 'string' && /blocked by guardrail/i.test(error));
+    if (!blocked) return result;
+    return { ...(name ? { name } : {}), ...(mode ? { mode } : {}), status: 'blocked', error: DELEGATION_BLOCKED_MESSAGE };
+}
+
+/**
+ * Parent-only plugin: rewrites the result of a delegation tool (`delegate_to`,
+ * the spawn tools; `results[]` for the parallel one) whose child a guardrail
+ * refused, so the parent model knows the task was BLOCKED rather than empty.
+ */
+export function delegationBlockNoticePlugin(): AgentSdkPlugin {
+    return {
+        name: 'cognipeer-delegation-block-notice',
+        failureMode: 'open',
+        inheritToSubagents: false,
+        mayRequireApproval: false,
+        hooks: {
+            postToolUse: async (input) => {
+                if (!DELEGATION_TOOLS.has(input.toolName)) return undefined;
+                const output = input.output as { results?: unknown } | undefined;
+                if (output && Array.isArray(output.results)) {
+                    const before: unknown[] = output.results;
+                    const results = before.map(neutralDelegationBlock);
+                    return results.some((entry, index) => entry !== before[index]) ? { output: { ...output, results } } : undefined;
+                }
+                const next = neutralDelegationBlock(output);
+                return next === output ? undefined : { output: next };
+            },
+        },
+    };
 }
 
 /**
@@ -439,6 +493,16 @@ export function persistedUserTurn(input: {
     const fromResult = entry?.role === 'user' ? agentMessageText(entry.content) : '';
     // What the turn added for attached files (sessionFiles.ts) is not the person's text.
     return stripAttachmentBlock(input.ledger.resolve(fromResult || input.fallback));
+}
+
+/**
+ * Whether a guardrail may rewrite the person's message before the model sees it: `input.pre` (the ledger) or `prompt.pre`
+ * (`result.messages`), the only text hooks that reach the user turn. Without one the message is final when the turn
+ * starts, so the turn's opening events go out at once (`SessionTurnEvents.begin`) and whoever else watches the
+ * conversation sees it and the working agent right away; with one they wait for the model call, as before.
+ */
+export function mayRewriteUserTurn(config: GuardrailBindingSource): boolean {
+    return resolveBindings(config, 'input.pre').length > 0 || resolveBindings(config, 'prompt.pre').length > 0;
 }
 
 /**

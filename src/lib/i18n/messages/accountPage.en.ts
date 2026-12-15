@@ -29,7 +29,7 @@ export const accountPageEn = {
   },
   profile: {
     title: 'Profile',
-    hint: 'How you appear in the console.',
+    hint: 'How you appear in Cognipeer.',
     name: 'Name',
     email: 'Email address',
     emailHint: 'A workspace administrator changes your email address.',

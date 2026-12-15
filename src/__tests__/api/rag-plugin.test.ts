@@ -344,6 +344,27 @@ describe('PATCH /api/rag/modules/{key} whitelists the body', () => {
     expect(ragModule.createdBy).toBe(USER_ID);
   });
 
+  it('sets and clears the chat download block', async () => {
+    const patch = (body: Record<string, unknown>) => app.inject({
+      method: 'PATCH',
+      url: `/api/rag/modules/${MODULE_KEY}`,
+      headers: JSON_HEADERS,
+      payload: JSON.stringify(body),
+    });
+    const blockOf = (body: string) => parseJsonBody<{ module: { blockChatDownload?: boolean | null } }>(body).module.blockChatDownload;
+
+    const blocked = await patch({ blockChatDownload: true });
+    expect(blocked.statusCode).toBe(200);
+    expect(blockOf(blocked.body)).toBe(true);
+
+    const cleared = await patch({ blockChatDownload: null });
+    expect(cleared.statusCode).toBe(200);
+    expect(blockOf(cleared.body) ?? undefined).toBeUndefined();
+
+    const rejected = await patch({ blockChatDownload: 'yes' });
+    expect(rejected.statusCode).toBe(400);
+  });
+
   it('rejects an invalid chunkConfig with 400', async () => {
     const res = await app.inject({
       method: 'PATCH',
@@ -524,6 +545,169 @@ describe('Knowledge Engine OCR settings (extraction) on the module routes', () =
     } finally {
       ocrModels.extract = undefined;
     }
+  });
+});
+
+describe('Knowledge Engine PII / guardrail screening (safety) on the module routes', () => {
+  const patchModule = (payload: Record<string, unknown>) => app.inject({
+    method: 'PATCH', url: `/api/rag/modules/${MODULE_KEY}`, headers: JSON_HEADERS, payload: JSON.stringify(payload),
+  });
+  const moduleOf = (body: string) => parseJsonBody<{ module: { safety?: unknown; reindexRequired?: boolean } }>(body).module;
+
+  beforeAll(async () => {
+    const db = await getDatabase();
+    await db.switchToTenant(TENANT_DB_NAME);
+    await db.createPiiPolicy({
+      tenantId: TENANT_ID, projectId: FAKE_PROJECT_ID, key: 'kb-pii', name: 'KB PII', defaultAction: 'redact',
+      categories: { email: true }, enabled: true, createdBy: USER_ID,
+    });
+    const guardrail = (key: string, hook: 'input.pre' | 'output.pre') => ({
+      tenantId: TENANT_ID, projectId: FAKE_PROJECT_ID, key, name: key, type: 'custom' as const, target: 'input' as const,
+      action: 'block' as const, enabled: true, createdBy: USER_ID,
+      hooks: { contractVersion: 2 as const, policies: [], bindings: { [hook]: { enabled: true, schedule: 'sync' as const } } },
+    });
+    // A context-dependent custom pattern over two lines, and no built-in categories.
+    await db.createPiiPolicy({
+      tenantId: TENANT_ID, projectId: FAKE_PROJECT_ID, key: 'kb-records', name: 'KB records', defaultAction: 'redact',
+      categories: {}, enabled: true, createdBy: USER_ID,
+      customPatterns: [{ id: 'rec-1', categoryId: 'customer_record', label: 'Customer record', pattern: 'INTERNAL CUSTOMER RECORD\\nCUS-\\d{5}', enabled: true }],
+    });
+    await db.createGuardrail(guardrail('kb-shield', 'input.pre'));
+    await db.createGuardrail(guardrail('kb-output-only', 'output.pre'));
+  });
+
+  it('stores a normalised setting, keeps it through an unrelated edit, and null clears it', async () => {
+    const saved = await patchModule({
+      safety: { query: { piiPolicyKey: 'kb-pii', piiAction: 'mask' }, retrieval: { guardrailKey: 'kb-shield', onViolation: 'drop' } },
+    });
+    expect(saved.statusCode).toBe(200);
+    expect(moduleOf(saved.body).safety).toEqual({
+      query: { piiPolicyKey: 'kb-pii', piiAction: 'mask' },
+      retrieval: { guardrailKey: 'kb-shield', onViolation: 'drop' },
+    });
+    // Query and retrieval screening apply to the next query: nothing to rebuild.
+    expect(moduleOf(saved.body).reindexRequired).not.toBe(true);
+
+    const renamed = await patchModule({ description: 'screened' });
+    expect(moduleOf(renamed.body).safety).toMatchObject({ query: { piiPolicyKey: 'kb-pii' } });
+
+    const cleared = await patchModule({ safety: null });
+    expect(cleared.statusCode).toBe(200);
+    expect(moduleOf(cleared.body).safety ?? null).toBeNull();
+  });
+
+  it('flags a re-index when what is indexed is screened differently', async () => {
+    const res = await patchModule({ safety: { ingest: { piiPolicyKey: 'kb-pii' } } });
+    expect(res.statusCode).toBe(200);
+    expect(moduleOf(res.body).reindexRequired).toBe(true);
+    await patchModule({ safety: null });
+  });
+
+  it.each([
+    [{ safety: { indexing: {} } }, 'safety.indexing is not a known stage'],
+    [{ safety: { query: { piiAction: 'tokenize', piiPolicyKey: 'kb-pii' } } }, 'safety.query.piiAction must be one of'],
+    [{ safety: { query: { piiPolicyKey: 'missing-policy' } } }, 'PII policy "missing-policy" not found in this project'],
+    [{ safety: { retrieval: { guardrailKey: 'missing-guardrail' } } }, 'guardrail "missing-guardrail" not found in this project'],
+    [{ safety: { retrieval: { guardrailKey: 'kb-output-only' } } }, 'does not run on the input hook (input.pre)'],
+  ])('refuses %j with 400', async (payload, message) => {
+    const res = await patchModule(payload);
+    expect(res.statusCode).toBe(400);
+    expect(parseJsonBody<{ error: string }>(res.body).error).toContain(message);
+  });
+
+  it('screens a question with the real PII engine and guardrail engine (no mocks)', async () => {
+    const { screenRagQuery } = await import('@/lib/services/rag/ragSafety');
+    const scope = { tenantDbName: TENANT_DB_NAME, tenantId: TENANT_ID, projectId: FAKE_PROJECT_ID };
+    const ragModule = { key: MODULE_KEY, safety: { query: { piiPolicyKey: 'kb-pii', guardrailKey: 'kb-shield' } } };
+    const screened = await screenRagQuery(scope, ragModule, 'Send the contract to ayse.yilmaz@example.com today');
+    expect(screened).not.toContain('ayse.yilmaz@example.com');
+    expect(screened).toContain('Send the contract to');
+
+    const refused = await screenRagQuery(scope, { key: MODULE_KEY, safety: { query: { piiPolicyKey: 'kb-pii', piiAction: 'block' } } }, 'ayse.yilmaz@example.com')
+      .catch((error: unknown) => error);
+    expect(refused).toMatchObject({ name: 'RagSafetyBlockedError', stage: 'query', reason: 'pii', statusCode: 422 });
+    expect((refused as Error).message).not.toContain('ayse');
+  });
+
+  it('fails closed above the PII scan limit, and screens at it (real engine, custom pattern)', async () => {
+    const { screenIngestText, RagSafetyBlockedError } = await import('@/lib/services/rag/ragSafety');
+    const { DEFAULT_MAX_REGEX_INPUT_CHARS } = await import('@/lib/services/guardrail/families/regex');
+    const scope = { tenantDbName: TENANT_DB_NAME, tenantId: TENANT_ID, projectId: FAKE_PROJECT_ID };
+    const ragModule = { key: MODULE_KEY, safety: { ingest: { piiPolicyKey: 'kb-records' } } };
+    const record = 'INTERNAL CUSTOMER RECORD\nCUS-12345';
+    const padTo = (length: number) => `${record}\n${'x'.repeat(length - record.length - 1)}`;
+
+    const atLimit = await screenIngestText(scope, ragModule, padTo(DEFAULT_MAX_REGEX_INPUT_CHARS), { documentId: 'd-at' });
+    expect(atLimit).not.toContain('CUS-12345');
+    expect(atLimit.length).toBeLessThan(DEFAULT_MAX_REGEX_INPUT_CHARS);
+
+    const refused = await screenIngestText(scope, ragModule, padTo(DEFAULT_MAX_REGEX_INPUT_CHARS + 1), { documentId: 'd-over' })
+      .catch((error: unknown) => error);
+    expect(refused).toBeInstanceOf(RagSafetyBlockedError);
+    expect((refused as InstanceType<typeof RagSafetyBlockedError>).incomplete).toContain('scan limit');
+    expect((refused as Error).message).not.toContain('CUS-12345');
+  });
+
+  it('audits a question over the scan limit without any of its text (real engine, real audit log)', async () => {
+    const { screenRagQuery, recordRagQueryRefusal, RagSafetyBlockedError } = await import('@/lib/services/rag/ragSafety');
+    const { DEFAULT_MAX_REGEX_INPUT_CHARS } = await import('@/lib/services/guardrail/families/regex');
+    const { listAuditLogs } = await import('@/lib/services/audit/auditService');
+    const { drainPendingTasks } = await import('@/lib/core/asyncTask');
+    const scope = { tenantDbName: TENANT_DB_NAME, tenantId: TENANT_ID, projectId: FAKE_PROJECT_ID };
+    const ragModule = { key: 'kb-question-audit', safety: { query: { piiPolicyKey: 'kb-records', piiAction: 'block' as const } } };
+    const question = `INTERNAL CUSTOMER RECORD\nCUS-12345\n${'y'.repeat(DEFAULT_MAX_REGEX_INPUT_CHARS)}`;
+
+    const refused = await screenRagQuery(scope, ragModule, question).catch((error: unknown) => error);
+    expect(refused).toBeInstanceOf(RagSafetyBlockedError);
+    recordRagQueryRefusal(scope, ragModule, question, refused as InstanceType<typeof RagSafetyBlockedError>);
+    await drainPendingTasks();
+
+    const rows = await listAuditLogs({ tenantDbName: TENANT_DB_NAME, tenantId: TENANT_ID }, { action: 'security' });
+    const row = rows.find((entry) => entry.event === 'rag.query.refused' && entry.resourceId === 'kb-question-audit');
+    expect(row?.outcome).toBe('denied');
+    expect(row?.metadata).toMatchObject({ stage: 'query', policyKey: 'kb-records', queryOmitted: true, queryChars: question.length });
+    expect(row?.metadata?.query).toBeUndefined();
+    expect(JSON.stringify(row)).not.toContain('CUS-12345');
+  });
+
+  it('refuses a client read of a document over the scan limit instead of returning it unscreened (real engine)', async () => {
+    const { getRagDocumentFullText } = await import('@/lib/services/rag/ragService');
+    const { DEFAULT_MAX_REGEX_INPUT_CHARS } = await import('@/lib/services/guardrail/families/regex');
+    const db = await getDatabase();
+    await db.switchToTenant(TENANT_DB_NAME);
+    const screenedModule = await db.createRagModule({
+      tenantId: TENANT_ID, projectId: FAKE_PROJECT_ID, key: 'kb-records-module', name: 'Records', embeddingModelKey: 'e',
+      vectorProviderKey: 'v', vectorIndexKey: 'i', chunkConfig: { strategy: 'recursive_character', chunkSize: 400, chunkOverlap: 0 },
+      status: 'active', createdBy: USER_ID, safety: { ingest: { piiPolicyKey: 'kb-records' } },
+    });
+    const text = `INTERNAL CUSTOMER RECORD\nCUS-12345\n${'x'.repeat(DEFAULT_MAX_REGEX_INPUT_CHARS)}`;
+    const document = await db.createRagDocument({
+      tenantId: TENANT_ID, projectId: FAKE_PROJECT_ID, ragModuleKey: screenedModule.key, fileName: 'big.txt',
+      status: 'indexed', chunkCount: 0, createdBy: USER_ID, sourceText: text,
+    });
+    await expect(getRagDocumentFullText(TENANT_DB_NAME, TENANT_ID, FAKE_PROJECT_ID, document))
+      .rejects.toMatchObject({ name: 'RagSafetyBlockedError', stage: 'ingest' });
+    // The dashboard reads the stored text, as it may open the file itself.
+    const stored = await getRagDocumentFullText(TENANT_DB_NAME, TENANT_ID, FAKE_PROJECT_ID, document, { screened: false });
+    expect(stored?.totalChars).toBe(text.length);
+  });
+
+  it('validates the setting on create too', async () => {
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/rag/modules',
+      headers: JSON_HEADERS,
+      payload: createModulePayload({ key: 'safety-create', safety: { ingest: { piiPolicyKey: 'missing-policy' } } }),
+    });
+    expect(res.statusCode).toBe(400);
+    const ok = await app.inject({
+      method: 'POST',
+      url: '/api/rag/modules',
+      headers: JSON_HEADERS,
+      payload: createModulePayload({ key: 'safety-create', safety: { ingest: { piiPolicyKey: 'kb-pii' } } }),
+    });
+    expect(ok.statusCode).toBe(201);
+    expect(parseJsonBody<{ module: { safety?: unknown } }>(ok.body).module.safety).toEqual({ ingest: { piiPolicyKey: 'kb-pii' } });
   });
 });
 

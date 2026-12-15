@@ -12,7 +12,6 @@ import {
   installApiMock,
   installDomStubs,
   jsonResponse,
-  mount,
   q,
   qa,
   setInput,
@@ -21,6 +20,10 @@ import {
   type ApiMock,
   type Mounted,
 } from '../helpers/iamCenterUi';
+import { renderWithQuery } from '../helpers/renderWithQuery';
+
+/** `mount`, inside a query client (the screens read through React Query). */
+const mount = (element: Parameters<typeof renderWithQuery>[0], locale = 'en') => renderWithQuery(element, { locale });
 
 vi.mock('next/navigation', () => ({
   useRouter: () => ({ push: vi.fn(), replace: vi.fn(), prefetch: vi.fn() }),
@@ -218,7 +221,8 @@ describe('AlertRuleForm: condition modes', () => {
     const byLabel = (label: string) => chips.find((chip) => chip.textContent?.startsWith(label));
     expect(byLabel('Threshold')?.hasAttribute('disabled')).toBe(false);
     for (const label of ['Baseline', 'Absence', 'SLO burn']) expect(byLabel(label)?.hasAttribute('disabled'), label).toBe(true);
-    expect(q('[data-testid="mode-upsell"]')?.textContent).toContain('need an active Enterprise licence');
+    expect(q('[data-testid="mode-upsell"]')?.textContent).toBe('Your package doesn\'t include baseline and SLO burn conditions. Upgrade your package to use them.');
+    expect(byLabel('Baseline')?.getAttribute('title')).toBe('Not in your package');
     // a click on a blocked mode changes nothing
     await click(byLabel('Baseline'));
     expect(byLabel('Threshold')?.getAttribute('aria-pressed')).toBe('true');
@@ -227,7 +231,7 @@ describe('AlertRuleForm: condition modes', () => {
   it('words the hint for a community build differently', async () => {
     const community: AlertMeta = { ...gated, modes: { ...gated.modes, baseline: { available: false, reason: 'not_enterprise_build' } } };
     await render({ meta: community, initialData: { module: 'agents', metric: 'agent_error_rate' } });
-    expect(q('[data-testid="mode-upsell"]')?.textContent).toContain('part of the Enterprise edition');
+    expect(q('[data-testid="mode-upsell"]')?.textContent).toBe('This installation doesn\'t include baseline and SLO burn conditions.');
   });
 
   it('offers every mode when the server reports them available, and only threshold for a legacy metric', async () => {

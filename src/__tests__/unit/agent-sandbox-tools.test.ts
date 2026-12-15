@@ -12,7 +12,7 @@ import { createTool } from '@cognipeer/agent-sdk';
 
 const licensed = vi.hoisted(() => ({ value: true }));
 vi.mock('@/lib/license/tenantLicense', () => ({
-    isTenantEnterpriseLicensed: vi.fn(async () => licensed.value),
+    isTenantModuleLicensed: vi.fn(async () => licensed.value),
 }));
 
 const conversations = vi.hoisted(() => new Map<string, Record<string, unknown>>());
@@ -184,7 +184,7 @@ describe('which tools an agent gets', () => {
         licensed.value = false;
         const { tools, warnings } = await build({ enabled: true });
         expect(tools).toHaveLength(0);
-        expect(warnings[0]).toMatch(/Enterprise license/);
+        expect(warnings[0]).toMatch(/^Your package doesn't include sandbox access\. Upgrade your package to use it\./);
         expect(fake.calls).toHaveLength(0);
     });
 
@@ -192,7 +192,8 @@ describe('which tools an agent gets', () => {
         agentSandboxRunner.current = null;
         const { tools, warnings } = await build({ enabled: true });
         expect(tools).toHaveLength(0);
-        expect(warnings[0]).toMatch(/no sandbox module/);
+        expect(warnings[0]).toMatch(/This installation doesn't include the sandbox\./);
+        expect(warnings[0]).not.toMatch(/Enterprise|package/);
     });
 });
 

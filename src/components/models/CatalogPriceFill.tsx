@@ -13,11 +13,12 @@
  * notification instead of touching the form.
  */
 
-import { useState } from 'react';
 import { Button } from '@mantine/core';
 import { notifications } from '@mantine/notifications';
 import { IconSparkles } from '@tabler/icons-react';
 import { useTranslations } from '@/lib/i18n';
+import { useSuggestModelPrice } from '@/lib/api/queries/models';
+import { UNIT_PRICE_KEYS } from '@/components/models/modelFormSections/UnitPriceFields';
 
 export interface CatalogPricingFill {
   inputTokenPer1M: number;
@@ -25,6 +26,23 @@ export interface CatalogPricingFill {
   cachedTokenPer1M: number;
   /** 0 = the catalog has no cache-write price (leave the field blank). */
   cacheWriteTokenPer1M: number;
+  /** The per-unit prices of a non-chat model (looked up with `category`); absent = the catalog has none. */
+  inputSecondPer1K?: number;
+  outputSecondPer1K?: number;
+  inputCharacterPer1M?: number;
+  pagePer1K?: number;
+  imagePer1K?: number;
+  imageInputTokenPer1M?: number;
+  imageOutputTokenPer1M?: number;
+}
+
+function unitPrices(pricing: Record<string, unknown> | undefined): Partial<CatalogPricingFill> {
+  const out: Partial<CatalogPricingFill> = {};
+  for (const key of UNIT_PRICE_KEYS) {
+    const value = Number(pricing?.[key]);
+    if (Number.isFinite(value) && value > 0) out[key] = value;
+  }
+  return out;
 }
 
 export interface CatalogFillMeta {
@@ -39,6 +57,8 @@ export interface CatalogFillMeta {
 interface CatalogPriceFillProps {
   /** Model id (or key/name) to look up; matching is the server's concern. */
   modelId: string;
+  /** The model's category: an image, speech, OCR, rerank or moderation model is looked up among its own prices. */
+  category?: string;
   onApply: (pricing: CatalogPricingFill, meta: CatalogFillMeta) => void;
   size?: string;
 }
@@ -47,9 +67,10 @@ function positiveInt(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;
 }
 
-export default function CatalogPriceFill({ modelId, onApply, size = 'compact-xs' }: CatalogPriceFillProps) {
+export default function CatalogPriceFill({ modelId, category, onApply, size = 'compact-xs' }: CatalogPriceFillProps) {
   const t = useTranslations('modelPriceCatalog');
-  const [loading, setLoading] = useState(false);
+  const suggestPrice = useSuggestModelPrice();
+  const loading = suggestPrice.isPending;
 
   const fill = async () => {
     const name = modelId.trim();
@@ -61,14 +82,8 @@ export default function CatalogPriceFill({ modelId, onApply, size = 'compact-xs'
       });
       return;
     }
-    setLoading(true);
     try {
-      const response = await fetch(
-        `/api/model-price-catalog/suggest?names=${encodeURIComponent(name)}`,
-      );
-      const payload = await response.json();
-      if (!response.ok) throw new Error(payload.error ?? 'Request failed');
-      const match = payload.suggestions?.[0]?.match;
+      const match = await suggestPrice.mutateAsync({ name, ...(category ? { category } : {}) });
       if (!match) {
         notifications.show({
           color: 'blue',
@@ -83,6 +98,7 @@ export default function CatalogPriceFill({ modelId, onApply, size = 'compact-xs'
           outputTokenPer1M: Number(match.pricing?.outputTokenPer1M) || 0,
           cachedTokenPer1M: Number(match.pricing?.cachedTokenPer1M) || 0,
           cacheWriteTokenPer1M: Number(match.pricing?.cacheWriteTokenPer1M) || 0,
+          ...unitPrices(match.pricing),
         },
         {
           catalogKey: match.catalogKey,
@@ -105,8 +121,6 @@ export default function CatalogPriceFill({ modelId, onApply, size = 'compact-xs'
         title: t('fill.errorTitle'),
         message: error instanceof Error ? error.message : 'Unknown error',
       });
-    } finally {
-      setLoading(false);
     }
   };
 

@@ -237,6 +237,16 @@ Use these fields to connect traces across tools and dashboards:
 | `GET /api/tracing/agents/health` | Health of every agent: totals, previous period, sparkline and alert state |
 | `GET /api/tracing/agents/:agentName/health` | Health of one agent: bucketed series, normal-range band, markers and alert counts |
 
+### History past the retention
+
+Retention deletes trace sessions after the `trace` duration ([Data retention](./data-retention.md)). Before it deletes a day, the console counts every session created that UTC day into a daily rollup (`agent_tracing_daily`): sessions, events, tokens, durations, errors and status, per project, agent, version, model, source and tool. The dashboard analytics, the agent overview, the agent list and the model overview read the days whose sessions may be gone from that rollup, and the later days from the sessions, so their totals stay the same after the sessions are deleted. The split is by the day a session was created, and a range is filtered by the day it started, on both sides: a session created on one day and started on a later one still counts in a range of its start day after its record is deleted. Raising the `trace` duration, or removing a shorter project setting, does not send these reports back to days whose sessions are already deleted: retention records how far it deleted before each delete.
+
+What the rollup does not keep:
+
+- the session list, the latest session and the insights: these show the sessions that still exist;
+- the time of day: a range read from the rollup counts the whole UTC day a session started on;
+- later changes: a day is compacted a day after it ends, once its abandoned sessions have been closed, and a session that changes after that keeps the figures it had then.
+
 ## Agent health
 
 Every agent that reports sessions gets a health view built from the 5-minute entity rollups, which are kept for `ENTITY_METRICS_RETENTION_DAYS` (45 days by default). Sessions are counted when they reach a final status, so a running session shows up when it ends.

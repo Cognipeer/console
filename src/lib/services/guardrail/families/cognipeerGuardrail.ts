@@ -37,7 +37,9 @@ import type {
   HookScope,
   HookSubject,
   Mutation,
+  PolicyCategoryScore,
   PolicyFamily,
+  PolicyScores,
   SafetyAction,
   SafetyFinding,
 } from '../hooks/contract';
@@ -72,6 +74,8 @@ export interface FamilyRunResult {
   findings: SafetyFinding[];
   mutations: Mutation[];
   degraded?: Array<{ policyId: string; family: PolicyFamily; reason: string }>;
+  /** Raw per-category scores, for display only — never read by a decision. See `HookVerdict.policyScores`. */
+  policyScores?: PolicyScores[];
 }
 
 /** Distinguishes these detectors' findings from the LLM judges' and the
@@ -218,6 +222,22 @@ async function runGate(
     return failWith(`classifier threw while scoring: ${detail}`);
   }
 
+  // DISPLAY-ONLY: read AFTER nothing else and consulted by nothing below, so
+  // the findings loop is exactly what it was. `triggered` repeats that loop's
+  // own test (`risk >= 0.5`) rather than feeding it.
+  const thresholds = (guardrail as unknown as { thresholds?: Record<string, number> }).thresholds ?? {};
+  const scoreEntries: Record<string, PolicyCategoryScore> = {};
+  for (const categoryId of enabledCategories) {
+    const score = scan.scores?.[categoryId];
+    const risk = scan.risk[categoryId];
+    if (typeof score !== 'number' || !Number.isFinite(score) || risk === undefined) continue;
+    scoreEntries[categoryId] = {
+      score,
+      threshold: typeof thresholds[categoryId] === 'number' ? thresholds[categoryId] : 0.5,
+      triggered: risk >= 0.5,
+    };
+  }
+
   const findings: SafetyFinding[] = [];
   for (const categoryId of enabledCategories) {
     const risk = scan.risk[categoryId];
@@ -245,7 +265,13 @@ async function runGate(
     });
   }
 
-  return { findings, mutations: [] };
+  return {
+    findings,
+    mutations: [],
+    ...(Object.keys(scoreEntries).length > 0
+      ? { policyScores: [{ policyId: policy.id, family, profile, categories: scoreEntries }] }
+      : {}),
+  };
 }
 
 export function runCognipeerGuardrailModerationPolicy(

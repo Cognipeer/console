@@ -19,7 +19,7 @@ export function withApiRequestContext<
       return reply
         .code(503)
         .header('Retry-After', '5')
-        .send({ error: 'Service is shutting down' });
+        .send({ error: 'Service is shutting down', code: 'server_shutting_down' });
     }
 
     const session = getSessionContext(request);
@@ -34,6 +34,7 @@ export function withApiRequestContext<
       return sendRbacError(reply, error)
         ?? reply.code(500).send({
           error: error instanceof Error ? error.message : 'Internal server error',
+          code: 'internal_error',
         });
     }
 

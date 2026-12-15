@@ -584,6 +584,11 @@ export const clientInferenceApiPlugin: FastifyPluginAsync = async (app) => {
         return handleAgentChatCompletion({ request, agent, auth, body: body as Record<string, unknown>, model: modelKey, reply });
       }
 
+      // A model call needs at least one message; an empty or missing array is a request error, not a provider call.
+      if (!Array.isArray(body.messages) || body.messages.length === 0) {
+        return chatFail(reply, 400, 'messages must contain at least one message', 'missing_messages', { param: 'messages' });
+      }
+
       const outcome = await runModelChatCompletion(auth, body, { modelKey });
       if (outcome.kind === 'refused') return reply.code(outcome.status).send(outcome.body);
       const { result } = outcome;
@@ -893,11 +898,7 @@ export const clientInferenceApiPlugin: FastifyPluginAsync = async (app) => {
       });
 
       try {
-        const cost = calculateCost(result.model.pricing, {
-          images: result.response.usage?.images ?? result.response.data.length,
-          inputTokens: result.response.usage?.inputTokens ?? 0,
-          outputTokens: result.response.usage?.outputTokens ?? 0,
-        }, result.model);
+        const cost = calculateCost(result.model.pricing, result.usage, result.model);
         if (cost.currency === 'USD' && Number.isFinite(cost.totalCost) && cost.totalCost > 0) {
           void checkBudget(quotaContext, { usd: cost.totalCost }).catch((error) =>
             logger.error('Failed to update image budget usage', { error }),

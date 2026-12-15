@@ -444,6 +444,12 @@ describe('uploads and the project’s file quotas', () => {
   it('the file view carries where the file is stored', () => {
     expect(toSessionFileView(fileRecord('a', { key: 'agent-sessions/agent/c1/a.txt' }))).toMatchObject({ id: 'a', bucketKey: 'docs', path: 'agent-sessions/agent/c1/a.txt' });
   });
+
+  it('the file view says when the agent made the file', () => {
+    expect(toSessionFileView(fileRecord('a', { origin: 'agent_output' })).origin).toBe('agent_output');
+    expect(toSessionFileView(fileRecord('b'))).not.toHaveProperty('origin');
+    expect(toSessionFileView(fileRecord('c', { origin: 'import' }))).not.toHaveProperty('origin');
+  });
 });
 
 describe('the retention sweep when storage is gone', () => {
@@ -487,6 +493,17 @@ describe('the retention sweep when storage is gone', () => {
     expect(hoisted.deleteFile).not.toHaveBeenCalled();
   });
 
+  it('with a retention cap in force, also asks for the files created before the cap, whatever their own expiry', async () => {
+    const now = new Date('2026-11-15T12:00:00.000Z');
+    const db = sweepDb([expired('a'), fileRecord('b', { expiresAt: new Date('2027-06-01T00:00:00.000Z') })]);
+    expect(await cleanupExpiredSessionFiles(db as never, 'tenant_x', now, { capDays: 90 })).toBe(2);
+    expect(db.listExpiredConversationFiles).toHaveBeenCalledWith(now, 200, new Date('2026-08-17T12:00:00.000Z'));
+    // No cap in force (none, or one still in its grace): the files' own expiry only.
+    const plain = sweepDb([]);
+    await cleanupExpiredSessionFiles(plain as never, 'tenant_x', now);
+    expect(plain.listExpiredConversationFiles).toHaveBeenCalledWith(now, 200, undefined);
+  });
+
   it('a file in a healthy bucket is deleted through the file service, not dropped', async () => {
     expect(await cleanupExpiredSessionFiles(sweepDb([expired('a')]) as never, 'tenant_x', new Date())).toBe(1);
     expect(hoisted.deleteFile).toHaveBeenCalledWith('tenant_x', 't1', 'p1', 'docs', 'a', 'system');
@@ -523,8 +540,8 @@ describe('files nobody has sent yet', () => {
     const conversation = {
       _id: 'c1',
       messages: [
-        { role: 'user' as const, content: 'hi', timestamp: new Date(), attachments: [{ fileId: 'sent', name: 'sent.txt', mimeType: 'text/plain', size: 1 }] },
-        { role: 'assistant' as const, content: 'ok', timestamp: new Date() },
+        { id: 'm0', seq: 0, role: 'user' as const, content: 'hi', timestamp: new Date(), attachments: [{ fileId: 'sent', name: 'sent.txt', mimeType: 'text/plain', size: 1 }] },
+        { id: 'm1', seq: 1, role: 'assistant' as const, content: 'ok', timestamp: new Date() },
       ],
     };
     const unsent = await findUnsentSessionFiles(scope, conversation);

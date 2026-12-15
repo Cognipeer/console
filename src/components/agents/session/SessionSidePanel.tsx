@@ -10,7 +10,7 @@
  * The one exception is the Activity tab, which reads the session's event log.
  */
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
     Badge,
     Box,
@@ -99,6 +99,8 @@ export interface SessionSidePanelProps {
         onDelete: (file: SessionFileItem) => void;
         onRetry: () => void;
     };
+    /** A tab another module adds (a room's people, routes and waiting messages), opened first once. */
+    extraTab?: { value: string; label: ReactNode; count: number; panel: ReactNode };
 }
 
 interface FlatEvent {
@@ -131,6 +133,7 @@ export default function SessionSidePanel({
     onGoToAnchor,
     plan = null,
     files,
+    extraTab,
 }: SessionSidePanelProps) {
     const th = useTranslations('agents.hitl');
     const tb = useTranslations('agents.budget');
@@ -141,6 +144,12 @@ export default function SessionSidePanel({
     const tr = useTranslations('agents.reminders');
     const tfl = useTranslations('agents.sessionFlow');
     const [tab, setTab] = useState<string | null>('session');
+    // The extra tab opens first, once — unless somebody already picked a tab.
+    const extraTabValue = extraTab?.value ?? null;
+    const tabPicked = useRef(false);
+    useEffect(() => {
+        if (extraTabValue && !tabPicked.current) setTab(extraTabValue);
+    }, [extraTabValue]);
     // The tab shows only when the agent uses reminders or this session has some.
     const showReminders = remindersEnabled || (reminders?.length ?? 0) > 0;
     const activeReminders = (reminders ?? []).filter((reminder) => reminder.status === 'scheduled').length;
@@ -249,7 +258,7 @@ export default function SessionSidePanel({
     return (
         <Tabs
             value={tab}
-            onChange={setTab}
+            onChange={(next) => { tabPicked.current = true; setTab(next); }}
             className={classes.sidePanel}
             classNames={{ list: classes.sideTabs, tab: classes.sideTab }}
         >
@@ -282,6 +291,11 @@ export default function SessionSidePanel({
             </Box>
 
             <Tabs.List grow>
+                {extraTab ? (
+                    <Tabs.Tab value={extraTab.value}>
+                        {extraTab.label}{extraTab.count > 0 ? <span className={classes.tabCount}>{extraTab.count}</span> : null}
+                    </Tabs.Tab>
+                ) : null}
                 <Tabs.Tab value="session">{tp('tabSession')}</Tabs.Tab>
                 <Tabs.Tab value="events">
                     {tp('tabEvents')}{eventCount > 0 ? <span className={classes.tabCount}>{eventCount}</span> : null}
@@ -311,6 +325,11 @@ export default function SessionSidePanel({
             </Tabs.List>
 
             <ScrollArea className={classes.sidePanelBody}>
+                {extraTab ? (
+                    <Tabs.Panel value={extraTab.value} p="md">
+                        {extraTab.panel}
+                    </Tabs.Panel>
+                ) : null}
                 <Tabs.Panel value="session" p="md">
                     <Stack gap="lg">
                         <Stack gap={0}>

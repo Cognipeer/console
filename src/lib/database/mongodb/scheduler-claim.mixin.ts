@@ -25,6 +25,32 @@ export function SchedulerClaimMixin<TBase extends Constructor<MongoDBProviderBas
       }
     }
 
+    async claimSchedulerLease(key: string, now: Date, expiresAt: Date): Promise<boolean> {
+      const db = this.getTenantDb();
+      try {
+        // The filter matches only a key whose holder's lease ended; a held key matches nothing, so the upsert tries to
+        // insert the same `_id` and the database refuses it (duplicate key) - one winner, decided by the database.
+        await db
+          .collection<{ _id: string; createdAt: Date; expiresAt: Date }>(COLLECTIONS.schedulerClaims)
+          .findOneAndUpdate(
+            { _id: key, expiresAt: { $lte: now } },
+            { $set: { createdAt: now, expiresAt } },
+            { upsert: true },
+          );
+        return true;
+      } catch (error) {
+        if (isDuplicateKeyError(error)) return false;
+        throw error;
+      }
+    }
+
+    async releaseSchedulerLease(key: string, expiresAt: Date): Promise<void> {
+      const db = this.getTenantDb();
+      await db
+        .collection<{ _id: string; createdAt: Date; expiresAt: Date }>(COLLECTIONS.schedulerClaims)
+        .deleteOne({ _id: key, expiresAt });
+    }
+
     async cleanupSchedulerClaims(olderThan: Date): Promise<number> {
       const db = this.getTenantDb();
       const res = await db

@@ -10,6 +10,7 @@
  */
 import type { ReactNode } from 'react';
 import type { IAgentToolBinding } from '@/lib/database';
+import { notInInstallationMessage } from '@/lib/license/packageMessages';
 
 /** What the signed-in person may do with Flows in the active project. */
 export interface FlowsAccess {
@@ -84,7 +85,7 @@ export function useFlowDetailTexts(): FlowDetailTexts {
     flowEyebrow: 'Build · Flow agent',
     flowBuildDescription: '',
     flowsTab: 'Flows',
-    exposeFailed: 'Flows are part of the Enterprise edition.',
+    exposeFailed: notInInstallationMessage('Flows'),
   };
 }
 
@@ -96,7 +97,7 @@ export function FlowAgentCard(props: {
   onSaved: () => void;
 }): ReactNode {
   void props;
-  return <p className="ds-muted">FlowBase agents are part of the Enterprise edition.</p>;
+  return <p className="ds-muted">{notInInstallationMessage('FlowBase agents')}</p>;
 }
 
 /** The Flows tab of an agent. */

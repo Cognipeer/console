@@ -161,9 +161,11 @@ export function WebhookMixin<TBase extends Constructor<SQLiteProviderBase>>(Base
       let sql = `SELECT * FROM ${TABLES.webhookDeliveries} WHERE endpointId = @endpointId`;
       if (options?.status) { sql += ' AND status = @status'; params.status = options.status; }
       sql += ' ORDER BY createdAt DESC, rowid DESC';
-      if (options?.limit && options.limit > 0) { sql += ' LIMIT @limit'; params.limit = options.limit; }
+      const limit = options?.limit && options.limit > 0 ? options.limit : 0;
+      if (limit) { sql += ' LIMIT @limit'; params.limit = limit; }
       if (options?.skip && options.skip > 0) {
-        if (!options.limit) sql += ' LIMIT -1';
+        // SQLite only takes OFFSET after a LIMIT; -1 means "no limit".
+        if (!limit) sql += ' LIMIT -1';
         sql += ' OFFSET @skip';
         params.skip = options.skip;
       }

@@ -82,6 +82,12 @@ export interface RagFileGuard {
   visible<T extends StoredFileRef>(files: readonly T[]): Promise<T[]>;
   /** Throws the error of a file that does not exist when the caller may not read this one. */
   assertVisible(file: StoredFileRef): Promise<void>;
+  /**
+   * For an upload to this whole key: throws the same error when the object that is there (or the key itself, by the
+   * folder it names) belongs to a knowledge base the caller may not read. Changing an object is held to the rule of
+   * reading it, judged by the stored records and the key, never by what the request says.
+   */
+  assertUploadKey(target: { providerKey: string; bucketKey: string; key: string }): Promise<void>;
 }
 
 /** The file checks of one request. Each module is looked up once, however many of its files are asked about. */
@@ -114,6 +120,18 @@ export function ragFileGuard(request: FastifyRequest, where: RagOwnedScope): Rag
     async assertVisible(file) {
       // The error `findFileRecord` throws for a key that has no record: the answer is the same, byte for byte.
       if (await hides(file)) throw new FileServiceError('file_not_found', 404, 'File record not found.');
+    },
+    async assertUploadKey({ providerKey, bucketKey, key }) {
+      const occupants = await runWithTenantScope(where.tenantDbName, (db) => db.listFileRecordsByKeys({
+        providerKey,
+        bucketKey,
+        projectId: where.projectId,
+        keys: [key],
+      }));
+      const stored = occupants.map((record): StoredFileRef => ({ key: record.key, metadata: record.metadata }));
+      for (const file of [{ key }, ...stored]) {
+        if (await hides(file)) throw new FileServiceError('file_not_found', 404, 'File record not found.');
+      }
     },
   };
 }

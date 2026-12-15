@@ -19,6 +19,7 @@ import type {
 import type { IModelUsageRouting, IModelPricing } from '@/lib/database';
 import type { UsageAttribution } from '@/lib/services/usage/usageEvents';
 import type { RoutingCallerContext } from './routingCallerContext';
+import type { ServedInfo } from '@/enterprise/device-models';
 import type { TokenUsage, UsageCostResult } from './usageLogger';
 
 /** agent-sdk shapes the package does not export under their own names. */
@@ -56,6 +57,14 @@ export interface GatewayChatRequest {
   requestId?: string;
 }
 
+/** What `GatewayCallContext.onModelCall` reports: the concrete model that answers a call, and who served it. */
+export interface ModelCallReport {
+  modelKey: string;
+  providerKey?: string;
+  /** Set for a personal-device model's call: the person's device (`route: 'device'`) or its fallback model. */
+  served?: ServedInfo;
+}
+
 /** Who is calling and what rides along. Everything is optional: a plain call needs none of it. */
 export interface GatewayCallContext {
   /** Who asks and through which door (Dynamic LLM caller conditions). */
@@ -71,6 +80,12 @@ export interface GatewayCallContext {
    * failed before the provider generated anything.
    */
   onUsageSettled?: (cost: UsageCostResult, usage?: TokenUsage) => void;
+  /**
+   * Called as a concrete model is about to answer: after a Dynamic LLM chose its child and the personal-device router chose
+   * a device try or the fallback (`served`). A call routed more than once (a device retry, the fallback) reports each try,
+   * so the last report names the model that answered. The caller's own; a hook that throws is ignored.
+   */
+  onModelCall?: (call: ModelCallReport) => void;
   /** Aborts the upstream request; a streamed call that is aborted is logged `cancelled` with estimated output tokens. */
   signal?: AbortSignal;
   /** Usage row route. Default `chat.completions`. */
@@ -116,6 +131,8 @@ export interface GatewayCallContext {
   routingDepth?: number;
   /** Internal: the Dynamic LLM decision this call serves. */
   routedBy?: RoutedBy;
+  /** Internal: who answered a personal-device model call (set by the device router; written on the usage rows). */
+  served?: ServedInfo;
   /**
    * Reversible PII protection asked for by the caller (an agent's own setting). It
    * outranks the model's `piiProtection`. `scope` names whose tokens these are (an

@@ -6,6 +6,7 @@ import {
   IModelUsageRouting,
   ModelUsageStatus,
 } from '@/lib/database';
+import { currentServed, type ServedInfo } from '@/enterprise/device-models';
 import { currentRestrictedKnowledgeTags } from '@/lib/services/rag/access/exposure';
 import type { RoutingRunAttribution } from './routingCallerContext';
 import {
@@ -26,6 +27,7 @@ import { recordEntityMetric } from '@/lib/services/entityMetrics/entityMetricsRo
 import { normalizeFinishReason } from '@/lib/shared/finishReason';
 import { recordRoutedUsage } from './dynamicRoutingState';
 import { resolveTokenRates, tokenRateOptionsFor } from './pricingRates';
+import { modelReportUnits } from './usageHistoryUnits';
 
 export { hasCacheReadPrice, hasCacheWritePrice, resolveTokenRates, type TokenRates } from './pricingRates';
 
@@ -58,6 +60,11 @@ export interface TokenUsage {
   inputCharacters?: number;
   pages?: number;
   images?: number;
+  /** Subset of `inputTokens` that are picture tokens (OpenAI images `input_tokens_details.image_tokens`), priced at
+   *  `imageInputTokenPer1M` when the model has one. */
+  imageInputTokens?: number;
+  /** Subset of `outputTokens` that are picture tokens, priced at `imageOutputTokenPer1M` when the model has one. */
+  imageOutputTokens?: number;
   /** Subset of `outputTokens` (e.g. OpenAI `completion_tokens_details.reasoning_tokens`).
    *  Recorded for attribution only — never added into `totalTokens` and never
    *  fed into `calculateCost` / any pricing arithmetic below. */
@@ -109,6 +116,9 @@ export function costOfCreditQuote(quote: ManagedCreditQuote): UsageCostResult {
  * `model` (driver + model id) lets the cache-write rate follow the provider: a Claude model whose cache-write
  * price was not entered is billed at 1.25 x the input price and flagged as assumed (see `resolveTokenRates`).
  */
+const positiveRate = (value: number | undefined): number | undefined =>
+  typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
+
 export function calculateCost(
   pricing: IModelPricing,
   usage: TokenUsage,
@@ -129,8 +139,14 @@ export function calculateCost(
   // charges those tokens twice. Each slice is priced in full at its own rate.
   const uncachedInputTokens = Math.max(0, inputTokens - cachedTokens - cacheWriteTokens);
 
-  const inputCost = (rates.input * uncachedInputTokens) / TOKENS_PER_MILLION;
-  const outputCost = (rates.output * outputTokens) / TOKENS_PER_MILLION;
+  // Picture tokens of an image model are a slice of the input / output at their own price (the text price when none).
+  const imageInputTokens = Math.min(Math.max(0, usage.imageInputTokens ?? 0), uncachedInputTokens);
+  const imageOutputTokens = Math.min(Math.max(0, usage.imageOutputTokens ?? 0), outputTokens);
+  const imageInputRate = positiveRate(pricing.imageInputTokenPer1M) ?? rates.input;
+  const imageOutputRate = positiveRate(pricing.imageOutputTokenPer1M) ?? rates.output;
+
+  const inputCost = (rates.input * (uncachedInputTokens - imageInputTokens) + imageInputRate * imageInputTokens) / TOKENS_PER_MILLION;
+  const outputCost = (rates.output * (outputTokens - imageOutputTokens) + imageOutputRate * imageOutputTokens) / TOKENS_PER_MILLION;
   const cachedCost = (rates.cacheRead * cachedTokens) / TOKENS_PER_MILLION;
   const cacheWriteCost = (rates.cacheWrite * cacheWriteTokens) / TOKENS_PER_MILLION;
 
@@ -193,6 +209,8 @@ export async function logModelUsage(
     routingBaselineModel?: { providerDriver?: string; modelId?: string };
     /** Explicit attribution for call sites outside the request ALS scope. */
     attribution?: Partial<UsageAttribution>;
+    /** Who answered a personal-device model call; defaults to the ambient `currentServed()` (non-chat calls). */
+    served?: ServedInfo;
     /** Agent the call runs for; the usage rollup's `agent` dimension, and a column of the row. */
     agentKey?: string;
     /** The door the call came through (`RoutingCallerContext.channel`); a column of the row. */
@@ -207,6 +225,10 @@ export async function logModelUsage(
     costOverride?: UsageCostResult;
   },
 ) {
+  // One instant for both records of the call: the log row's createdAt and the usage_daily day. Model usage reports
+  // read days before the telemetry retention line from usage_daily and the rest from the log rows (usageHistory.ts),
+  // so a call logged around midnight must fall on the same UTC day on both sides.
+  const loggedAt = new Date();
   const usage = payload.usage;
   // reasoningTokens is a SUBSET of outputTokens (e.g. OpenAI
   // `completion_tokens_details.reasoning_tokens`) — recorded below for
@@ -247,6 +269,9 @@ export async function logModelUsage(
   if (usage.inputCharacters) units.inputCharacters = usage.inputCharacters;
   if (usage.pages) units.pages = usage.pages;
   if (usage.images) units.images = usage.images;
+  // What the model usage report counts from a log row, kept for the days after the row is gone (usageHistory.ts):
+  // the outcome a request/error pair does not tell apart, the cache counts and the cost split.
+  Object.assign(units, modelReportUnits({ status: payload.status, cacheHit: payload.cacheHit, costs: pricingSnapshot }));
 
   // A platform model has no project of its own: its usage belongs to the project that made the call (the explicit
   // attribution, else the request context), so project views (a model's Logs tab, project usage) show it.
@@ -268,6 +293,7 @@ export async function logModelUsage(
     totalTokens,
     costUsd: pricingSnapshot.totalCost,
     units,
+    occurredAt: loggedAt,
     attribution: payload.attribution,
     ...(payload.agentKey ? { agentKey: payload.agentKey } : {}),
   });
@@ -296,6 +322,7 @@ export async function logModelUsage(
   // the text itself. See logPiiRedaction.ts.
   // Read before the awaits below: what the work had handed on when the call settled.
   const kbRestricted = currentRestrictedKnowledgeTags();
+  const served = payload.served ?? currentServed();
   const [providerRequest, providerResponse, errorMessage] = await Promise.all([
     redactPiiFromLogPayload(redactLogPayload(payload.providerRequest)),
     redactPiiFromLogPayload(redactLogPayload(payload.providerResponse)),
@@ -305,6 +332,7 @@ export async function logModelUsage(
   // The only database work of this function; everything above opens its own scope (or needs none), including the
   // fire-and-forget routing write.
   await runWithTenantScope(tenantDbName, (db) => db.createModelUsageLog({
+    createdAt: loggedAt,
     userId: attribution.userId,
     apiTokenId: attribution.apiTokenId,
     actorType: attribution.actorType,
@@ -333,6 +361,7 @@ export async function logModelUsage(
     cacheHit: payload.cacheHit,
     pricingSnapshot,
     routing,
+    ...(served ? { served, ...(served.route === 'fallback' && served.forModelKey ? { servedFor: served.forModelKey } : {}) } : {}),
     finishReason: normalizeFinishReason(payload.finishReason),
     ...(payload.agentKey ? { agentKey: payload.agentKey } : {}),
     ...(payload.channel ? { channel: payload.channel } : {}),

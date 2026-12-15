@@ -15,9 +15,6 @@
 
 import { settlingModel } from '../helpers/fakeGatewayModel';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
 
 const hoisted = vi.hoisted(() => ({
   getDatabase: vi.fn(),
@@ -55,8 +52,10 @@ import { z } from 'zod';
 import { createTool } from '@cognipeer/agent-sdk';
 import { getDatabase } from '@/lib/database';
 import type { IAgentConversation } from '@/lib/database';
-import { SQLiteProvider } from '@/lib/database/sqlite.provider';
+import type { SQLiteProvider } from '@/lib/database/sqlite.provider';
+import { openTestDatabase, type TestDatabase } from '@/__tests__/helpers/testDatabase';
 import { reloadConfig } from '@/lib/core/config';
+import { readConversation } from '../helpers/conversationMessages';
 import { executeAgentChatLocal } from '@/lib/services/agents/agentService';
 import {
   requestAgentRunCancellation,
@@ -96,13 +95,13 @@ class ScriptedModel {
 }
 
 let db: SQLiteProvider;
-let tmpDir: string;
+let testDb: TestDatabase<SQLiteProvider>;
 let tenantId: string;
 let toolStarted: Promise<void>;
 let releaseTool: () => void;
 
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-const stored = async (id: string) => (await db.findAgentConversationById(id))!;
+const stored = async (id: string) => readConversation(db, id);
 const logged = async (id: string) => db.listAgentSessionEvents(id);
 
 async function newSession(withBudget = true): Promise<IAgentConversation> {
@@ -111,7 +110,6 @@ async function newSession(withBudget = true): Promise<IAgentConversation> {
     projectId: PROJECT_ID,
     agentKey: AGENT_KEY,
     title: 'New conversation',
-    messages: [],
     metadata: { source: 'console' },
     createdBy: OWNER,
     ...(withBudget ? { budget: { maxCostUsd: 1, onReach: 'pause' as const }, spentUsd: 0 } : {}),
@@ -120,9 +118,8 @@ async function newSession(withBudget = true): Promise<IAgentConversation> {
 
 beforeEach(async () => {
   vi.clearAllMocks();
-  tmpDir = mkdtempSync(path.join(tmpdir(), 'agent-cancel-reservation-'));
-  db = new SQLiteProvider(tmpDir, 'test_main');
-  await db.connect();
+  testDb = await openTestDatabase<SQLiteProvider>();
+  db = testDb.db;
   hoisted.getDatabase.mockResolvedValue(db);
   hoisted.db.current = db;
   (getDatabase as unknown as ReturnType<typeof vi.fn>).mockResolvedValue(db);
@@ -169,8 +166,7 @@ afterEach(async () => {
   delete process.env.AGENT_BACKGROUND_MAX_DURATION_MS;
   delete process.env.AGENT_RUN_HEARTBEAT_INTERVAL_MS;
   reloadConfig();
-  await db.disconnect();
-  rmSync(tmpDir, { recursive: true, force: true });
+  await testDb.close();
 });
 
 describe('cancelling a background run that is inside a tool call', () => {

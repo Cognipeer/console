@@ -108,7 +108,6 @@ These client (token-authenticated) endpoints are part of the **Enterprise** edit
 | Sandbox (lifecycle) | `/sandbox/sandboxes`, `/sandbox/sandboxes/:id/{exec,code,start,stop,snapshot,fork,files,preview,...}`, `/sandbox/snapshots` | GET, POST, PATCH, DELETE |
 | Sandbox (toolbox) | `/sandbox/sandboxes/:id/{fs/*,git/*,sessions/*}` | POST, GET, DELETE |
 | MCP Hubs | `/mcp/hubs`, `/mcp/hubs/:hubKey`, `/mcp/hubs/:hubKey/servers` | GET |
-| Aegis | `/aegis/evaluate`, `/aegis/shields`, `/aegis/shields/:id/audit` | GET, POST |
 
 ## Dashboard And Operational Endpoints
 
@@ -128,7 +127,7 @@ These endpoints are documented here because operators often need them during rol
 ## Request Format
 
 - Content-Type: `application/json` (except file uploads)
-- Max body size: configurable via `NEXT_BODY_SIZE_LIMIT` (default 10MB)
+- Max body size: configurable via `NEXT_BODY_SIZE_LIMIT` (default 10MB). The public JSON routes that take a few short fields have a lower limit of their own and answer a larger body with `413` before it is read: `POST /api/auth/login`, `/api/auth/register`, `/api/auth/forgot-password`, `/api/auth/reset-password`, `/api/auth/sso/session` and the portal `embed/session` exchange accept up to 64 KB; the public A2A endpoint (`POST /api/public/a2a/...`) accepts up to `MCP_PUBLIC_BODY_LIMIT_BYTES` (1 MB by default). Every other route keeps `NEXT_BODY_SIZE_LIMIT`.
 - Request IDs: Include `request_id` in the body for correlation
 
 ## Response Format

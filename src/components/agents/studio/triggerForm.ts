@@ -5,7 +5,7 @@
  * without rendering.
  */
 
-import type { AgentTriggerWebhookFilterRule, IAgentVariable } from '@/lib/database/provider/types.domain';
+import type { AgentTriggerWebhookFilterRule, IAgentSessionOverride, IAgentVariable } from '@/lib/database/provider/types.domain';
 import type { serializeAgentTrigger } from '@/lib/services/agents/agentTriggers';
 import type { ConnectorSubscriptionWire, ConnectorTriggerCatalogConnector, ConnectorTriggerFormValue } from '@/lib/shared/connectorTriggers';
 import { DEFAULT_TRIGGER_TIMEZONE, isValidTriggerTimezone, validateTriggerCron } from '@/lib/services/agents/agentTriggerSchedule';
@@ -126,6 +126,11 @@ export interface TriggerForm {
     webhookIncludePayload: boolean;
     /** The connector picker's value (connector, trigger, parameters, events, poll schedule); null until one is picked. */
     connector: ConnectorTriggerFormValue | null;
+    /**
+     * The session settings this trigger's runs use instead of the agent's; null = the agent's. Opaque to the
+     * form: the Session Rooms module (Enterprise) edits it, the community build only carries it.
+     */
+    session: IAgentSessionOverride | null;
 }
 
 export const CRON_PRESETS = [
@@ -190,6 +195,7 @@ export function emptyTriggerForm(timezone = browserTimezone(), now = new Date())
         webhookFilter: [],
         webhookIncludePayload: true,
         connector: null,
+        session: null,
     };
 }
 
@@ -353,6 +359,7 @@ export function formFromTrigger(trigger: TriggerRow, fallbackTimezone = browserT
         callbackUrl: trigger.callback?.url ?? '',
         callbackSigned: Boolean(trigger.callback?.signed),
         responseFormatText: trigger.response_format ? JSON.stringify(trigger.response_format, null, 2) : '',
+        session: trigger.session ?? null,
     };
 }
 
@@ -513,6 +520,7 @@ export function triggerBodyFromForm(
         class: form.runClass,
         metadata: Object.keys(metadata).length > 0 ? metadata : null,
         response_format: responseFormat,
+        ...(sessionChanged(form.session, stored) ? { session: form.session } : {}),
         callback: form.callbackUrl.trim()
             ? { url: form.callbackUrl.trim(), ...(form.callbackSecret ? { secret: form.callbackSecret } : {}) }
             : null,
@@ -526,4 +534,9 @@ export function triggerBodyFromForm(
         Object.assign(body, typeBody.body);
     }
     return { ok: true, body };
+}
+
+/** The session override goes with a write only when it differs from the stored one (a new trigger: when there is one). */
+function sessionChanged(session: IAgentSessionOverride | null, stored: TriggerRow | null | undefined): boolean {
+    return JSON.stringify(session ?? null) !== JSON.stringify(stored?.session ?? null);
 }

@@ -10,10 +10,14 @@ import { Writable } from 'node:stream';
 import type { FastifyInstance } from 'fastify';
 import winston from 'winston';
 
-vi.mock('@/lib/database', async (importActual) => ({
-  ...(await importActual<typeof import('@/lib/database')>()),
-  getDatabase: vi.fn(),
-}));
+vi.mock('@/lib/database', async (importActual) => {
+  const getDatabase = vi.fn();
+  return {
+    ...(await importActual<typeof import('@/lib/database')>()),
+    getDatabase,
+    runWithTenantScope: async (_tenantDbName: string, fn: (db: unknown) => unknown) => fn(await getDatabase()),
+  };
+});
 
 vi.mock('@/lib/services/mcp', async (importActual) => ({
   ...(await importActual<typeof import('@/lib/services/mcp')>()),
@@ -27,6 +31,7 @@ import { logger, resetLogger } from '@/lib/core/logger';
 import {
   executeMcpTool,
   logMcpRequest,
+  McpRateLimitedError,
   McpToolInputError,
   McpUnknownToolError,
   McpUpstreamError,
@@ -458,7 +463,7 @@ describe('public MCP routes', () => {
 
     it('does not reveal why a guardrail or a disabled tool refused', async () => {
       await start();
-      vi.mocked(executeMcpTool).mockRejectedValueOnce(new Error('Blocked by Aegis shield: contains customer IBAN'));
+      vi.mocked(executeMcpTool).mockRejectedValueOnce(new Error('Blocked by guardrail: contains customer IBAN'));
       vi.mocked(executeMcpTool).mockRejectedValueOnce(new Error('Tool "echo" is disabled on MCP server "Payments prod"'));
       for (let i = 0; i < 2; i += 1) {
         const response = await post(callTool());
@@ -473,6 +478,29 @@ describe('public MCP routes', () => {
       expect(response.statusCode).toBe(200);
       expect(json(response).error).toEqual({ code: -32602, message: 'Unknown tool' });
       expect(json(response).id).toBe(1);
+    });
+
+    it('returns a call over a rate limit as a tool result with isError and its message, without a reference', async () => {
+      await start();
+      vi.mocked(executeMcpTool).mockRejectedValueOnce(new McpRateLimitedError({
+        retryAfterSeconds: 30,
+        rule: { max: 5, window: 'hour', per: 'caller' },
+        ruleText: '5 calls per hour per caller',
+        target: 'server',
+        toolName: 'lookup',
+      }));
+      const response = await post(callTool());
+      expect(json(response).error).toBeUndefined();
+      expect(json(response).result).toEqual({
+        content: [{
+          type: 'text',
+          text: 'Rate limit reached for this server (5 calls per hour per caller). Try again in 30 seconds.',
+        }],
+        isError: true,
+      });
+      const [, entry] = vi.mocked(logMcpRequest).mock.calls[0];
+      expect(entry).toMatchObject({ status: 'error', callerType: 'public' });
+      expect((entry as { errorMessage: string }).errorMessage).toMatch(/^Rate limit reached/);
     });
 
     it('returns a bad argument as a tool result with isError and its message, without a reference', async () => {

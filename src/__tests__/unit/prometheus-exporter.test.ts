@@ -12,8 +12,10 @@ import { createMockDb } from '../helpers/db.mock';
 vi.mock('@/lib/database', () => ({
   getTenantDatabase: vi.fn(),
 }));
+vi.mock('@/lib/retention/scheduler', () => ({ getLastSweep: vi.fn().mockResolvedValue(null) }));
 
 import { getTenantDatabase } from '@/lib/database';
+import { getLastSweep } from '@/lib/retention/scheduler';
 import {
   __resetPrometheusHealthCacheForTests,
   collectPrometheusMetrics,
@@ -157,5 +159,79 @@ describe('collectPrometheusMetrics — tracing and entity health', () => {
 
     expect(text).not.toContain('console_tracing_sessions_total');
     expect(text).not.toContain('console_entity_requests_24h');
+  });
+});
+
+describe('collectPrometheusMetrics — retention', () => {
+  beforeEach(() => {
+    __resetPrometheusHealthCacheForTests();
+    vi.clearAllMocks();
+    (getTenantDatabase as ReturnType<typeof vi.fn>).mockResolvedValue(primeDb());
+  });
+
+  it('exports the last sweep: when, rows per class and mode, errors, and the classes enforced', async () => {
+    (getLastSweep as ReturnType<typeof vi.fn>).mockResolvedValue({
+      at: '2026-11-15T10:00:00.000Z',
+      dryRun: false,
+      enforced: ['content'],
+      done: true,
+      deleted: 0,
+      redacted: 12,
+      wouldDelete: 40,
+      wouldRedact: 0,
+      byClass: { content: { deleted: 0, redacted: 12 }, telemetry: { deleted: 0, redacted: 0, wouldDelete: 40 } },
+      errors: 1,
+    });
+
+    const text = await collectPrometheusMetrics('tenant_db', 'tenant-1');
+
+    expect(getLastSweep).toHaveBeenCalledWith('tenant_db');
+    expect(text).toContain(`console_retention_last_sweep_timestamp_seconds ${Date.parse('2026-11-15T10:00:00.000Z') / 1000}`);
+    expect(text).toContain('console_retention_last_sweep_done 1');
+    expect(text).toContain('console_retention_last_sweep_rows{class="content",action="redact",mode="enforced"} 12');
+    expect(text).toContain('console_retention_last_sweep_rows{class="telemetry",action="delete",mode="dry_run"} 40');
+    // Only the class/action pairs some target runs: telemetry is only ever deleted.
+    expect(text).not.toContain('console_retention_last_sweep_rows{class="telemetry",action="redact"');
+    // Every class/action the engine runs is there in both modes, zero included: a drained backlog reads 0. Content is
+    // deleted too (the agent session event log, whose every field is content).
+    expect(text).toContain('console_retention_last_sweep_rows{class="content",action="delete",mode="enforced"} 0');
+    expect(text).toContain('console_retention_last_sweep_rows{class="content",action="redact",mode="dry_run"} 0');
+    expect(text).toContain('console_retention_last_sweep_rows{class="telemetry",action="delete",mode="enforced"} 0');
+    expect(text).toContain('console_retention_last_sweep_rows{class="jobs",action="delete",mode="dry_run"} 0');
+    expect(text).toContain('console_retention_last_sweep_errors 1');
+    expect(text).toContain('console_retention_class_enforced{class="content"} 1');
+    expect(text).toContain('console_retention_class_enforced{class="telemetry"} 0');
+    // Not policy-driven: no enforcement gauge.
+    expect(text).not.toContain('console_retention_class_enforced{class="delivery"}');
+  });
+
+  it('reads a summary cached by an earlier version as counts, not as rows removed', async () => {
+    const { normalizeSweepSummary } = await vi.importActual<typeof import('@/lib/retention/scheduler')>('@/lib/retention/scheduler');
+    // The old shape: a dry run kept its counts in deleted/redacted, with no `enforced` and no `would*`.
+    (getLastSweep as ReturnType<typeof vi.fn>).mockResolvedValue(normalizeSweepSummary({
+      at: '2026-11-14T10:00:00.000Z',
+      dryRun: true,
+      done: true,
+      deleted: 40,
+      redacted: 12,
+      byClass: { content: { deleted: 0, redacted: 12 }, telemetry: { deleted: 40, redacted: 0 } },
+      errors: 0,
+    }));
+
+    const text = await collectPrometheusMetrics('tenant_db', 'tenant-1');
+
+    expect(text).toContain('console_retention_last_sweep_rows{class="telemetry",action="delete",mode="dry_run"} 40');
+    expect(text).toContain('console_retention_last_sweep_rows{class="content",action="redact",mode="dry_run"} 12');
+    expect(text).toContain('console_retention_last_sweep_rows{class="telemetry",action="delete",mode="enforced"} 0');
+    expect(text).toContain('console_retention_last_sweep_rows{class="content",action="redact",mode="enforced"} 0');
+    expect(text).toContain('console_retention_class_enforced{class="content"} 0');
+  });
+
+  it('exports nothing for retention before the first sweep', async () => {
+    (getLastSweep as ReturnType<typeof vi.fn>).mockResolvedValue(null);
+
+    const text = await collectPrometheusMetrics('tenant_db', 'tenant-1');
+
+    expect(text).not.toContain('console_retention_');
   });
 });

@@ -798,4 +798,24 @@ describe('AgentTracingService.getAgentOverview', () => {
       PROJECT_ID,
     );
   });
+
+  it('bucket=hour adds a per-UTC-hour series; without it there is none', async () => {
+    db.listAgentTracingSessions.mockResolvedValue({
+      sessions: [
+        makeSession({ sessionId: 'a', startedAt: new Date('2025-01-11T10:05:00Z'), totalInputTokens: 10, totalOutputTokens: 5 }),
+        makeSession({ sessionId: 'b', startedAt: new Date('2025-01-11T10:55:00Z'), totalInputTokens: 20, totalOutputTokens: 0 }),
+        makeSession({ sessionId: 'c', startedAt: new Date('2025-01-11T12:00:00Z'), totalInputTokens: 1, totalOutputTokens: 1 }),
+      ],
+      total: 3,
+    });
+
+    const hourly = await AgentTracingService.getAgentOverview(TENANT_DB, PROJECT_ID, 'my-agent', { bucket: 'hour' });
+    expect(hourly.analytics.hourly).toEqual([
+      { hour: '2025-01-11T10:00:00.000Z', sessionsCount: 2, totalTokens: 35 },
+      { hour: '2025-01-11T12:00:00.000Z', sessionsCount: 1, totalTokens: 2 },
+    ]);
+
+    const plain = await AgentTracingService.getAgentOverview(TENANT_DB, PROJECT_ID, 'my-agent');
+    expect(plain.analytics).not.toHaveProperty('hourly');
+  });
 });

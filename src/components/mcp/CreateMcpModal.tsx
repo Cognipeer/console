@@ -6,6 +6,7 @@ import {
   Group,
   PasswordInput,
   Select,
+  Switch,
   Textarea,
   TextInput,
 } from '@mantine/core';
@@ -25,14 +26,33 @@ import FormShell, {
 } from '@/components/common/ui/FormShell';
 import SpecImportField, { type SpecFormat } from '@/components/common/SpecImportField';
 import ConsoleIdentityNote, { type ConsoleIdentityIssuerInfo } from '@/components/iam/ConsoleIdentityNote';
+import WorkloadGrantFields, {
+  emptyWorkloadGrantValues,
+  workloadGrantPayload,
+  workloadGrantValuesValid,
+  type WorkloadGrantFormValues,
+} from '@/components/iam/WorkloadGrantFields';
 import type { McpServerView } from '@/lib/services/mcp';
+import { MCP_HEADER_NAME_EXAMPLE, MCP_HEADER_NAME_MAX_LENGTH } from '@/lib/services/mcp/headerAuth';
+import { modulePackageUpgradeMessage, notInInstallationMessage, packageUpgradeMessage, PERSISTENT_SANDBOX } from '@/lib/license/packageMessages';
 import {
+  DEFAULT_RESULT_CHECK_SOURCES,
   MCP_GUARDRAIL_MODE_HINTS,
   mcpGuardrailSelectData,
   readMcpGuardrailOptions,
   type McpGuardrailOption,
 } from './mcpGuardrailOptions';
 import McpGuardrailTemplateMenu from './McpGuardrailTemplateMenu';
+import { headerNameErrorText } from './McpHeaderSecretModal';
+import McpOAuthFields, {
+  EMPTY_MCP_OAUTH_VALUES,
+  mcpOAuthBodyOf,
+  mcpOAuthErrors,
+  type McpOAuthCapabilities,
+  type McpOAuthFormValues,
+} from './McpOAuthFields';
+import { useTranslations } from '@/lib/i18n';
+import { adminRequiredHintKey, readMcpAdminRefusal, useViewerIsMcpAdmin } from './useMcpAdmin';
 
 interface CreateMcpModalProps {
   opened: boolean;
@@ -45,7 +65,7 @@ interface CreateMcpModalProps {
   ownerAgentId?: string;
 }
 
-type AuthType = 'none' | 'token' | 'header' | 'basic' | 'console_identity';
+type AuthType = 'none' | 'token' | 'header' | 'basic' | 'console_identity' | 'oauth2' | 'workload_grant';
 type SourceType = 'openapi' | 'remote' | 'stdio' | 'internal' | 'composite';
 type StdioRuntime = 'npx' | 'uvx';
 type ExecutionMode = 'subprocess' | 'sandbox';
@@ -78,6 +98,8 @@ const FALLBACK_INTERNAL_PROVIDERS: InternalProviderInfo[] = [
 
 /** Token-only providers an older API does not flag yet. */
 const TOKEN_ONLY_FALLBACK = new Set(['browser']);
+/** The internal provider that drives a managed browser: served only by someone with MCP admin permission. */
+const BROWSER_PROVIDER_ID = 'browser';
 
 interface McpCapabilities {
   stdioSubprocess: { enabled: boolean; npx: boolean; uvx: boolean };
@@ -91,15 +113,11 @@ interface McpCapabilities {
    * served by an API binary that predates the rename.
    */
   guardrail?: { available: boolean };
-  /**
-   * @deprecated Pre-rename spelling of `guardrail`, read only as a fallback.
-   * On that older binary the hook really was enterprise-gated, so a `false`
-   * here is an accurate "not enforcing" for that deployment.
-   */
-  aegis?: { hookAvailable: boolean };
   mcpHub?: { available: boolean; enterpriseBuild: boolean; licenseEnterprise?: boolean };
   /** Issuer details shown under the Console identity auth option (absent on an older API). */
   consoleIdentity?: ConsoleIdentityIssuerInfo;
+  /** OAuth 2.0 upstreams: the redirect URI to register with the client, and the connection modes on offer. */
+  oauth?: McpOAuthCapabilities;
   internalProviders?: InternalProviderInfo[];
 }
 
@@ -207,10 +225,17 @@ interface FormValues {
   authHeaderValue: string;
   authUsername: string;
   authPassword: string;
+  /** `oauth2` (remote only): the client side; the connection is made on the server page after saving. */
+  oauth: McpOAuthFormValues;
+  /** `workload_grant`: where the grant is exchanged (all optional). */
+  workloadGrant: WorkloadGrantFormValues;
   // exposure
   protocolHttp: boolean;
   protocolSse: boolean;
   accessMode: AccessMode;
+  /** Optional header authentication (API token access only): off by default. */
+  headerAuthEnabled: boolean;
+  headerAuthName: string;
   endpointSlug: string;
   // guardrail
   /** The guardrail on this server's tool calls ('' = none); its own mode applies. */
@@ -250,6 +275,13 @@ export default function CreateMcpModal({
   const [instanceOptions, setInstanceOptions] = useState<Record<string, InternalInstanceOption[]>>({});
   const [hubs, setHubs] = useState<McpHubOption[]>([]);
   const [memberOptions, setMemberOptions] = useState<McpMemberOption[]>([]);
+  const tOAuth = useTranslations('mcpOAuth');
+  const tWorkload = useTranslations('workloadGrant');
+  const tHeader = useTranslations('mcpHeaderAuth');
+  const tSecurity = useTranslations('mcpSecurity');
+  // A few choices need MCP admin permission (a public URL, the browser provider, a package run as a process of this
+  // host). A viewer without it is not offered what the server would refuse; the server still checks every request.
+  const viewerIsMcpAdmin = useViewerIsMcpAdmin();
 
   const form = useForm<FormValues>({
     initialValues: {
@@ -280,9 +312,13 @@ export default function CreateMcpModal({
       authHeaderValue: '',
       authUsername: '',
       authPassword: '',
+      oauth: { ...EMPTY_MCP_OAUTH_VALUES },
+      workloadGrant: emptyWorkloadGrantValues(),
       protocolHttp: true,
       protocolSse: true,
       accessMode: 'token',
+      headerAuthEnabled: false,
+      headerAuthName: '',
       endpointSlug: '',
       guardrailKey: '',
     },
@@ -310,6 +346,11 @@ export default function CreateMcpModal({
       if (values.sourceType === 'composite' && values.compositeMembers.length === 0) {
         errors.compositeMembers = 'Select at least one member server';
       }
+      // The header name, checked by the same rules as the server (shared validator).
+      if (!ownedByAgent && values.accessMode === 'token' && values.headerAuthEnabled) {
+        const problem = headerNameErrorText(values.headerAuthName, tHeader);
+        if (problem) errors.headerAuthName = problem;
+      }
       if (values.sourceType !== 'stdio' && values.sourceType !== 'internal' && values.sourceType !== 'composite') {
         if (values.authType === 'token' && !values.authToken.trim()) {
           errors.authToken = 'Token is required';
@@ -321,6 +362,14 @@ export default function CreateMcpModal({
         if (values.authType === 'basic') {
           if (!values.authUsername.trim()) errors.authUsername = 'Username is required';
           if (!values.authPassword.trim()) errors.authPassword = 'Password is required';
+        }
+        // The fields show their own messages (below); this only blocks the submit.
+        if (values.authType === 'oauth2' && values.sourceType === 'remote'
+          && Object.keys(mcpOAuthErrors(values.oauth, tOAuth)).length) {
+          (errors as Record<string, string>).oauth = 'invalid';
+        }
+        if (values.authType === 'workload_grant' && !workloadGrantValuesValid(values.workloadGrant)) {
+          (errors as Record<string, string>).workloadGrant = 'invalid';
         }
       }
       return errors;
@@ -447,7 +496,27 @@ export default function CreateMcpModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tokenOnly, form.values.accessMode]);
 
+  // Without MCP admin permission a package cannot run as a process of this host: when a persistent sandbox is
+  // available the form starts there instead of on the choice the server would refuse. (The access mode needs no
+  // such step: the form opens on a token and the public choice is not offered.)
+  const sandboxOffered = capabilities?.stdioSandbox.available ?? false;
+  useEffect(() => {
+    if (!viewerIsMcpAdmin && sandboxOffered && form.values.executionMode === 'subprocess') {
+      form.setFieldValue('executionMode', 'sandbox');
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [viewerIsMcpAdmin, sandboxOffered, form.values.executionMode]);
+
+  // OAuth 2.0 is offered for remote servers only: another source falls back to no authentication.
+  useEffect(() => {
+    if (form.values.sourceType !== 'remote' && form.values.authType === 'oauth2') form.setFieldValue('authType', 'none');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [form.values.sourceType, form.values.authType]);
+
   const v = form.values;
+  // Header authentication belongs to a server with an endpoint of its own that is reached with an API token.
+  const headerAuthOn = !ownedByAgent && v.accessMode === 'token' && v.headerAuthEnabled;
+  const headerNameError = headerAuthOn ? headerNameErrorText(v.headerAuthName, tHeader) : undefined;
 
   const handleSubmit = async () => {
     const validation = form.validate();
@@ -455,13 +524,19 @@ export default function CreateMcpModal({
 
     setLoading(true);
     try {
-      const upstreamAuth: Record<string, string> = {
+      const upstreamAuth: Record<string, unknown> = {
         type: v.sourceType === 'stdio' || v.sourceType === 'internal' || v.sourceType === 'composite'
+          || (v.authType === 'oauth2' && v.sourceType !== 'remote')
           ? 'none'
           : v.authType,
       };
       if (v.sourceType !== 'stdio' && v.sourceType !== 'internal' && v.sourceType !== 'composite') {
-        if (v.authType === 'token') {
+        if (v.authType === 'oauth2' && v.sourceType === 'remote') {
+          upstreamAuth.oauth = mcpOAuthBodyOf(v.oauth);
+        } else if (v.authType === 'workload_grant') {
+          const workloadGrant = workloadGrantPayload(v.workloadGrant);
+          if (Object.keys(workloadGrant).length > 0) upstreamAuth.workloadGrant = workloadGrant;
+        } else if (v.authType === 'token') {
           upstreamAuth.token = v.authToken;
         } else if (v.authType === 'header') {
           upstreamAuth.headerName = v.authHeaderName;
@@ -486,6 +561,8 @@ export default function CreateMcpModal({
         exposure: {
           protocols: protocols.length ? protocols : ['streamable-http', 'sse'],
           accessMode: v.accessMode,
+          // Only sent when switched on: a server created without it has header authentication off.
+          ...(headerAuthOn ? { headerAuth: { enabled: true, headerName: v.headerAuthName.trim() } } : {}),
         },
         endpointSlug: v.accessMode === 'public' && v.endpointSlug.trim()
           ? v.endpointSlug.trim()
@@ -542,7 +619,10 @@ export default function CreateMcpModal({
 
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
-        throw new Error(body.error || 'Failed to create MCP server');
+        // A refusal for want of MCP admin permission is said in the screen's own words, per refused field.
+        const refusal = readMcpAdminRefusal(res.status, body);
+        const hintKey = refusal ? adminRequiredHintKey(refusal.field) : null;
+        throw new Error(hintKey ? tSecurity(`adminRequired.${hintKey}`) : body.error || 'Failed to create MCP server');
       }
 
       const data = await res.json();
@@ -604,6 +684,8 @@ export default function CreateMcpModal({
     if (v.authType === 'token') return Boolean(v.authToken.trim());
     if (v.authType === 'header') return Boolean(v.authHeaderName.trim() && v.authHeaderValue.trim());
     if (v.authType === 'basic') return Boolean(v.authUsername.trim() && v.authPassword.trim());
+    if (v.authType === 'oauth2') return v.sourceType === 'remote' && Object.keys(mcpOAuthErrors(v.oauth, tOAuth)).length === 0;
+    if (v.authType === 'workload_grant') return workloadGrantValuesValid(v.workloadGrant);
     return true;
   })();
   const validSource = useMemo(() => {
@@ -614,9 +696,9 @@ export default function CreateMcpModal({
     return Boolean(v.stdioPackage.trim());
   }, [
     v.sourceType, v.openApiSpec, v.remoteUrl, v.stdioPackage,
-    v.internalProvider, v.internalInstanceKey, v.compositeMembers,
+    v.internalInstanceKey, v.compositeMembers,
   ]);
-  const validExposure = v.protocolHttp || v.protocolSse;
+  const validExposure = (v.protocolHttp || v.protocolSse) && !headerNameError;
   // An internal-service member reads tenant-private data with no credential
   // of its own — exposing it publicly is allowed (that's the point of a
   // public URL), but it's worth a loud warning before the operator commits.
@@ -637,7 +719,9 @@ export default function CreateMcpModal({
     token: 'Bearer token',
     header: 'Custom header',
     basic: 'Basic auth',
-    console_identity: 'Console identity',
+    console_identity: 'Cognipeer identity',
+    oauth2: tOAuth('authLabel'),
+    workload_grant: tWorkload('optionLabel'),
   };
 
   const sourceLabel: Record<SourceType, string> = {
@@ -652,23 +736,20 @@ export default function CreateMcpModal({
   const providerInstances = instanceOptions[v.internalProvider] ?? [];
   const selectedInstance = providerInstances.find((m) => m.key === v.internalInstanceKey);
   const selectedGuardrail = guardrails.find((g) => g.key === v.guardrailKey);
+  // A new server created with no guardrail of its own starts with the default result check, which only observes.
+  const startsWithDefaultCheck = !v.guardrailKey && DEFAULT_RESULT_CHECK_SOURCES.includes(v.sourceType);
 
   const sandboxAvailable = capabilities?.stdioSandbox.available ?? false;
   const subprocessEnabled = capabilities?.stdioSubprocess.enabled ?? true;
   const uvxAvailable = capabilities?.stdioSubprocess.uvx ?? true;
-  // `guardrail.available` on a current API; `aegis.hookAvailable` is the
-  // pre-rename key, read so this UI still tells the truth against an API binary
-  // that has not been redeployed yet.
-  const guardrailAvailable = capabilities?.guardrail?.available
-    ?? capabilities?.aegis?.hookAvailable
-    ?? false;
+  const guardrailAvailable = capabilities?.guardrail?.available ?? false;
   // Distinguish "off because no ENTERPRISE license" (upgradeable on this SaaS
   // deployment) from "off because community build" (edition has no seam).
   const sandboxNeedsPlan = (capabilities?.stdioSandbox.seamAvailable ?? capabilities?.stdioSandbox.enterpriseBuild ?? false)
     && !(capabilities?.stdioSandbox.licenseEnterprise ?? false);
   const sandboxUnavailableReason = sandboxNeedsPlan
-    ? 'Persistent sandbox execution requires an active Enterprise plan. Upgrade under Dashboard → License to enable it.'
-    : 'Persistent sandbox execution is part of the Enterprise edition and is not available on this deployment.';
+    ? packageUpgradeMessage(PERSISTENT_SANDBOX)
+    : notInInstallationMessage(PERSISTENT_SANDBOX);
 
   const summary = (
     <>
@@ -759,6 +840,9 @@ export default function CreateMcpModal({
               label="Access"
               value={v.accessMode === 'public' ? 'Public URL (no auth)' : 'API token required'}
             />
+            {headerAuthOn ? (
+              <SummaryKV label={tHeader('create.label')} value={v.headerAuthName.trim() || <span className="ds-faint">—</span>} />
+            ) : null}
             {v.accessMode === 'public' ? (
               <SummaryKV label="Custom path" value={v.endpointSlug.trim() || 'Auto-generated'} />
             ) : null}
@@ -769,6 +853,8 @@ export default function CreateMcpModal({
             label="Guardrail"
             value={selectedGuardrail ? `${selectedGuardrail.name} · ${selectedGuardrail.mode}` : v.guardrailKey}
           />
+        ) : startsWithDefaultCheck ? (
+          <SummaryKV label="Guardrail" value={tSecurity('guardrail.defaultCheck')} />
         ) : null}
       </SummaryGroup>
 
@@ -808,7 +894,7 @@ export default function CreateMcpModal({
       <FormSection
         number={1}
         title="Identity"
-        description="How this MCP server is identified across the console."
+        description="How this MCP server is identified across Cognipeer."
         done={validIdentity}
       >
         <FormRow cols={1}>
@@ -898,10 +984,16 @@ export default function CreateMcpModal({
 
         {v.sourceType === 'internal' ? (
           <>
-            <FormField label="Internal service" hint="More internal services will show up here over time.">
+            <FormField
+              label="Internal service"
+              hint={viewerIsMcpAdmin
+                ? 'More internal services will show up here over time.'
+                : `More internal services will show up here over time. ${tSecurity('adminRequired.browser')}`}
+            >
               <ChipPicker<string>
                 options={(capabilities?.internalProviders ?? FALLBACK_INTERNAL_PROVIDERS)
                   .filter((p) => p.available !== false || p.id === v.internalProvider)
+                  .filter((p) => p.id !== BROWSER_PROVIDER_ID || viewerIsMcpAdmin || p.id === v.internalProvider)
                   .map((p) => ({ value: p.id, label: p.label }))}
                 value={v.internalProvider}
                 onChange={(val) => {
@@ -944,7 +1036,7 @@ export default function CreateMcpModal({
               optional
               hint={capabilities?.mcpHub?.available
                 ? 'Publish this tool under an MCP hub so it shows up alongside your other catalogued servers.'
-                : 'MCP Hubs require an active Enterprise license. This tool is still created and callable on its own endpoint.'}
+                : `${capabilities?.mcpHub?.enterpriseBuild === false ? notInInstallationMessage('MCP Hubs') : modulePackageUpgradeMessage('mcp-hub')} This tool is still created and callable on its own endpoint.`}
             >
               <Select
                 disabled={!capabilities?.mcpHub?.available}
@@ -1072,7 +1164,7 @@ export default function CreateMcpModal({
             >
               <ChipPicker<ExecutionMode>
                 options={[
-                  { value: 'subprocess', label: 'Stateless subprocess' },
+                  ...(viewerIsMcpAdmin ? [{ value: 'subprocess' as const, label: 'Stateless subprocess' }] : []),
                   { value: 'sandbox', label: sandboxAvailable ? 'Persistent sandbox' : 'Persistent sandbox (unavailable)' },
                 ]}
                 value={v.executionMode}
@@ -1082,6 +1174,16 @@ export default function CreateMcpModal({
                 }}
               />
             </FormField>
+            {!viewerIsMcpAdmin ? (
+              <Alert color="gray" icon={<IconInfoCircle size={16} />} data-testid="stdio-admin-required">
+                {tSecurity('adminRequired.subprocess')} {tSecurity('adminRequired.stdioSource')}
+              </Alert>
+            ) : null}
+            {v.executionMode === 'sandbox' ? (
+              <Alert color="blue" icon={<IconInfoCircle size={16} />} title={tSecurity('sandboxShared.title')} data-testid="sandbox-shared-note">
+                {tSecurity('sandboxShared.text')}
+              </Alert>
+            ) : null}
             {v.executionMode === 'sandbox' ? (
               <FormRow cols={2}>
                 <FormField label="CPU cores">
@@ -1118,12 +1220,25 @@ export default function CreateMcpModal({
                 { value: 'token', label: 'Bearer token' },
                 { value: 'header', label: 'Custom header' },
                 { value: 'basic', label: 'Basic auth' },
-                { value: 'console_identity', label: 'Console identity' },
+                { value: 'console_identity', label: 'Cognipeer identity' },
+                // OAuth connections are for remote MCP servers.
+                ...(v.sourceType === 'remote' ? [{ value: 'oauth2' as const, label: tOAuth('authLabel') }] : []),
+                { value: 'workload_grant', label: tWorkload('optionLabel') },
               ]}
               value={v.authType}
               onChange={(val) => form.setFieldValue('authType', val as AuthType)}
             />
           </FormField>
+
+          {v.authType === 'oauth2' && v.sourceType === 'remote' ? (
+            <McpOAuthFields
+              values={v.oauth}
+              onChange={(next) => form.setFieldValue('oauth', next)}
+              errors={form.errors.oauth ? mcpOAuthErrors(v.oauth, tOAuth) : undefined}
+              remoteUrl={v.remoteUrl}
+              capabilities={capabilities?.oauth}
+            />
+          ) : null}
 
           {v.authType === 'token' ? (
             <FormRow cols={1}>
@@ -1178,6 +1293,14 @@ export default function CreateMcpModal({
           {v.authType === 'console_identity' ? (
             <ConsoleIdentityNote info={capabilities?.consoleIdentity} />
           ) : null}
+
+          {v.authType === 'workload_grant' ? (
+            <WorkloadGrantFields
+              values={v.workloadGrant}
+              onChange={(next) => form.setFieldValue('workloadGrant', next)}
+              info={capabilities?.consoleIdentity}
+            />
+          ) : null}
         </FormSection>
       ) : null}
 
@@ -1218,13 +1341,15 @@ export default function CreateMcpModal({
         <FormField
           label="Access mode"
           hint={tokenOnly
-            ? 'This server\'s tools reach past the console (a browser goes to any address the console can, a sandbox runs code), so it takes an API token only. Callers send a Cognipeer API token (PAT) in the Authorization header.'
+            ? 'This server\'s tools reach past Cognipeer (a browser goes to any address Cognipeer can, a sandbox runs code), so it takes an API token only. Callers send a Cognipeer API token (PAT) in the Authorization header.'
             : v.accessMode === 'public'
               ? 'Anyone with the URL can call this server — treat it like a webhook URL.'
-              : 'Callers must send a Cognipeer API token (PAT) in the Authorization header.'}
+              : viewerIsMcpAdmin
+                ? 'Callers must send a Cognipeer API token (PAT) in the Authorization header.'
+                : `Callers must send a Cognipeer API token (PAT) in the Authorization header. ${tSecurity('adminRequired.publicExposure')}`}
         >
           <ChipPicker<AccessMode>
-            options={tokenOnly
+            options={tokenOnly || !viewerIsMcpAdmin
               ? [{ value: 'token', label: 'API token required' }]
               : [
                 { value: 'token', label: 'API token required' },
@@ -1234,11 +1359,43 @@ export default function CreateMcpModal({
             onChange={(val) => form.setFieldValue('accessMode', val as AccessMode)}
           />
         </FormField>
+        {v.accessMode === 'token' ? (
+          <FormField label={tHeader('create.label')} hint={tHeader('create.hint')}>
+            <Switch
+              label={tHeader('switch.label')}
+              checked={v.headerAuthEnabled}
+              onChange={(event) => {
+                const on = event.currentTarget.checked;
+                form.setFieldValue('headerAuthEnabled', on);
+                // Offered the first time it is switched on; an edited name is kept.
+                if (on && !v.headerAuthName.trim()) form.setFieldValue('headerAuthName', MCP_HEADER_NAME_EXAMPLE);
+              }}
+            />
+          </FormField>
+        ) : null}
+        {headerAuthOn ? (
+          <FormField
+            label={tHeader('name.label')}
+            hint={tokenOnly ? tHeader('name.hint') : `${tHeader('name.hint')} ${tHeader('create.secretHint')}`}
+          >
+            <TextInput
+              aria-label={tHeader('name.label')}
+              placeholder={tHeader('name.placeholder')}
+              value={v.headerAuthName}
+              maxLength={MCP_HEADER_NAME_MAX_LENGTH}
+              autoComplete="off"
+              spellCheck={false}
+              styles={{ input: { fontFamily: 'var(--mantine-font-family-monospace)' } }}
+              error={headerNameError}
+              onChange={(e) => form.setFieldValue('headerAuthName', e.currentTarget.value)}
+            />
+          </FormField>
+        ) : null}
         {v.accessMode === 'public' ? (
           <FormField
             label="Custom path"
             optional
-            hint="Leave blank for a random unguessable path. Set your own to get a memorable, stable public URL — it must be unique and at least 8 characters (letters, numbers, hyphens)."
+            hint={tSecurity('publicPath.hint')}
           >
             <TextInput
               placeholder="e.g. acme-support-tools"
@@ -1288,6 +1445,11 @@ export default function CreateMcpModal({
             />
           </Group>
         </FormField>
+        {startsWithDefaultCheck ? (
+          <Alert color="blue" variant="light" icon={<IconInfoCircle size={16} />} data-testid="create-default-result-check-note">
+            {tSecurity('guardrail.defaultCheckNote')}
+          </Alert>
+        ) : null}
         {selectedGuardrail && !selectedGuardrail.toolBound ? (
           <Alert color="yellow" icon={<IconInfoCircle size={16} />}>
             “{selectedGuardrail.name}” has no tool.pre or tool.post hook enabled, so it checks nothing on

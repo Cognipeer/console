@@ -4,9 +4,9 @@
  * Playwright calls a route handler for the first URL of a redirect chain only,
  * and never for a WebSocket, so a page on an allowed address could reach a
  * blocked one through a redirect or a socket. Here `public.test` is the
- * allowed address — the policy's lookup answers a public IP for it while
- * Chromium maps the name to the fixture server — and 127.0.0.1 is the blocked
- * one.
+ * allowed address — the policy's lookup answers a public IP for it while the
+ * connection guard connects the name to the fixture server — and 127.0.0.1 is
+ * the blocked one.
  */
 
 import { createServer, type IncomingMessage, type Server } from 'node:http';
@@ -17,7 +17,6 @@ import { WebSocketServer } from 'ws';
 
 // Read when the manager first loads its config, so set before any session opens.
 process.env.BROWSER_BLOCK_PRIVATE_NETWORK = 'true';
-process.env.BROWSER_CHROMIUM_EXTRA_ARGS = '--host-resolver-rules=MAP public.test 127.0.0.1';
 
 vi.mock('node:dns/promises', () => ({
   lookup: vi.fn(async (host: string) => {
@@ -26,7 +25,31 @@ vi.mock('node:dns/promises', () => ({
   }),
 }));
 
+// The browser connects through the connection guard, which resolves and checks the
+// name itself: here `public.test` is a public name that reaches the fixture server
+// (0.0.0.0 stands for "a public address that is this host"), everything else follows
+// the real rule.
+vi.mock('@/lib/services/browser/connectionGuard', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/services/browser/connectionGuard')>();
+  return {
+    ...actual,
+    ConnectionGuard: class extends actual.ConnectionGuard {
+      constructor(options: ConnectionGuardOptions) {
+        super({
+          ...options,
+          resolve: async (host) => {
+            if (host === 'public.test') return ['0.0.0.0'];
+            throw new Error(`ENOTFOUND ${host}`);
+          },
+          isPrivate: (address) => address !== '0.0.0.0' && actual.isPrivateIpAddress(address),
+        });
+      }
+    },
+  };
+});
+
 import { browserManager } from '@/lib/services/browser/browserManager';
+import type { ConnectionGuardOptions } from '@/lib/services/browser/connectionGuard';
 import { chromiumAvailable } from '../helpers/browserAvailability';
 
 const SECRET = 'INTERNAL-ONLY-CONTENT';

@@ -33,6 +33,13 @@ function utcDay(date = new Date()): string {
   return date.toISOString().slice(0, 10);
 }
 
+/** The UTC day an event is counted on: its `occurredAt` when valid, else today. */
+function eventDay(occurredAt: string | Date | undefined): string {
+  if (occurredAt === undefined) return utcDay();
+  const at = occurredAt instanceof Date ? occurredAt : new Date(occurredAt);
+  return Number.isFinite(at.getTime()) ? utcDay(at) : utcDay();
+}
+
 function ensureFlushLoop(): void {
   if (flushTimer) return;
   flushTimer = setInterval(() => {
@@ -72,7 +79,7 @@ export function bufferUsageIncrement(
     refKey: event.refKey ?? '',
     agentKey: event.agentKey ?? '',
     metadataKey: canonicalMetadataKey(event.metadata),
-    day: utcDay(),
+    day: eventDay(event.occurredAt),
   };
   const key = [
     dims.projectId,

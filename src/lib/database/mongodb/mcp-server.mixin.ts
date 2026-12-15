@@ -11,37 +11,42 @@ import type {
   IMcpRequestLog,
   IMcpRequestAggregate,
   McpLogServerScope,
+  McpRequestLogFilter,
+  IMcpToolRequestSummary,
   McpServerStatus,
+  McpServerWriteFence,
   OwnedResourceListFilter,
 } from '../provider.interface';
+import { mcpOutcomeMongoCondition, mcpOutcomeMongoExpr, type McpLogMessageOutcome } from '../provider/mcpLogOutcome';
 import type { Constructor } from './types';
 import { MongoDBProviderBase, COLLECTIONS, escapeRegex, ownedResourceCondition } from './base';
+import { idMatch } from './docIds';
+import { nextWriteTime } from '../provider/writeFence';
+
+/** Compare-and-set tries of an unfenced server write before it writes over whatever came first. */
+const MCP_SERVER_WRITE_TRIES = 5;
 
 /**
- * Match a server's request logs by durable `serverId` primarily. The second
- * `$or` branch only extends the match to rows written before `serverId`
- * existed (`serverId` absent) — scoped to this server's own `serverKey` +
- * `projectId`, and no older than this server's own `createdAt`, so a
- * deleted-and-recreated server can never adopt its predecessor's logs just
- * because they share the same name-derived key.
+ * Match a server's request logs by its durable `serverId`. `serverKey` is
+ * never matched: a deleted-and-recreated server regenerates the same
+ * name-derived key and must not adopt its predecessor's logs.
  */
 function mcpLogScopeFilter(scope: McpLogServerScope): Record<string, unknown> {
-  const legacy: Record<string, unknown> = {
-    serverId: { $exists: false },
-    serverKey: scope.serverKey,
-  };
-  if (scope.projectId !== undefined) legacy.projectId = scope.projectId;
-  if (scope.createdAt) legacy.createdAt = { $gte: scope.createdAt };
-  return { $or: [{ serverId: scope.serverId }, legacy] };
+  return { serverId: scope.serverId };
 }
 
-/** Combine the scope filter with the caller's own query options via `$and` (the scope filter already uses `$or`, which can't be merged by object-spread without colliding keys). */
+/** Combine the scope filter with the caller's own query options via `$and` (the keyword option uses `$or`, which can't be merged by object-spread without colliding keys). */
 function buildMcpLogFilter(
   scope: McpLogServerScope,
-  options?: { status?: string; from?: Date; to?: Date; keyword?: string },
+  options?: McpRequestLogFilter,
 ): Record<string, unknown> {
   const clauses: Record<string, unknown>[] = [mcpLogScopeFilter(scope)];
   if (options?.status) clauses.push({ status: options.status });
+  if (options?.toolName) clauses.push({ toolName: options.toolName });
+  if (options?.outcome) clauses.push(mcpOutcomeMongoCondition(options.outcome));
+  if (options?.callerType) clauses.push({ callerType: options.callerType });
+  if (options?.callerUserId) clauses.push({ callerUserId: options.callerUserId });
+  if (options?.callerTokenId) clauses.push({ callerTokenId: options.callerTokenId });
   if (options?.from || options?.to) {
     const range: Record<string, unknown> = {};
     if (options.from) range.$gte = options.from;
@@ -74,17 +79,40 @@ export function McpServerMixin<TBase extends Constructor<MongoDBProviderBase>>(B
     async updateMcpServer(
       id: string,
       data: Partial<Omit<IMcpServer, 'tenantId' | 'createdBy'>>,
+      fence?: McpServerWriteFence,
     ): Promise<IMcpServer | null> {
-      const db = this.getTenantDb();
-      const updateData: Record<string, unknown> = { ...data, updatedAt: new Date() };
+      const collection = this.getTenantDb().collection<IMcpServer>(COLLECTIONS.mcpServers);
+      const _id = new ObjectId(id);
+      const updateData: Record<string, unknown> = { ...data };
       delete updateData._id;
-      const result = await db
-        .collection<IMcpServer>(COLLECTIONS.mcpServers)
-        .findOneAndUpdate(
-          { _id: new ObjectId(id) },
-          { $set: updateData },
+      // A compare-and-set on `updatedAt`, which every write moves past the value it replaces (two writes within a
+      // millisecond stay apart). Fenced: only while it is still the value that was read (as stored; missing matches
+      // missing). Unfenced: against the value stored now, tried again when another write came first.
+      for (let attempt = 0; attempt < MCP_SERVER_WRITE_TRIES; attempt += 1) {
+        let expected: unknown;
+        if (fence) {
+          expected = fence.updatedAt ?? null;
+        } else {
+          const current = await collection.findOne({ _id }, { projection: { updatedAt: 1 } });
+          if (!current) return null;
+          expected = current.updatedAt ?? null;
+        }
+        const result = await collection.findOneAndUpdate(
+          { _id, updatedAt: expected } as Record<string, unknown>,
+          { $set: { ...updateData, updatedAt: nextWriteTime(expected) } },
           { returnDocument: 'after' },
         );
+        if (result) return { ...result, _id: result._id?.toString() } as IMcpServer;
+        if (fence) return null;
+      }
+      // Unfenced and always overtaken: written as before, after the value stored now.
+      const latest = await collection.findOne({ _id }, { projection: { updatedAt: 1 } });
+      if (!latest) return null;
+      const result = await collection.findOneAndUpdate(
+        { _id },
+        { $set: { ...updateData, updatedAt: nextWriteTime(latest.updatedAt) } },
+        { returnDocument: 'after' },
+      );
       if (!result) return null;
       return { ...result, _id: result._id?.toString() } as IMcpServer;
     }
@@ -101,7 +129,7 @@ export function McpServerMixin<TBase extends Constructor<MongoDBProviderBase>>(B
       const db = this.getTenantDb();
       const doc = await db
         .collection(COLLECTIONS.mcpServers)
-        .findOne({ _id: new ObjectId(id) });
+        .findOne({ _id: idMatch(id) });
       return doc as unknown as IMcpServer | null;
     }
 
@@ -169,14 +197,7 @@ export function McpServerMixin<TBase extends Constructor<MongoDBProviderBase>>(B
 
     async listMcpRequestLogs(
       scope: McpLogServerScope,
-      options?: {
-        limit?: number;
-        skip?: number;
-        from?: Date;
-        to?: Date;
-        status?: string;
-        keyword?: string;
-      },
+      options?: McpRequestLogFilter & { limit?: number; skip?: number },
     ): Promise<IMcpRequestLog[]> {
       const db = this.getTenantDb();
       const filter = buildMcpLogFilter(scope, options);
@@ -210,11 +231,46 @@ export function McpServerMixin<TBase extends Constructor<MongoDBProviderBase>>(B
 
     async countMcpRequestLogs(
       scope: McpLogServerScope,
-      options?: { from?: Date; to?: Date; status?: string; keyword?: string },
+      options?: McpRequestLogFilter,
     ): Promise<number> {
       const db = this.getTenantDb();
       const filter = buildMcpLogFilter(scope, options);
       return db.collection(COLLECTIONS.mcpRequestLogs).countDocuments(filter);
+    }
+
+    async summarizeMcpRequestLogsByTool(
+      scope: McpLogServerScope,
+      options?: { from?: Date; to?: Date },
+    ): Promise<IMcpToolRequestSummary[]> {
+      const db = this.getTenantDb();
+      const match = buildMcpLogFilter(scope, { from: options?.from, to: options?.to });
+      const failed = { $eq: ['$status', 'error'] };
+      const flag = (outcomes: McpLogMessageOutcome[]) => ({
+        $sum: { $cond: [{ $and: [failed, mcpOutcomeMongoExpr(outcomes)] }, 1, 0] },
+      });
+      const rows = await db.collection(COLLECTIONS.mcpRequestLogs).aggregate([
+        { $match: match },
+        {
+          $group: {
+            _id: '$toolName',
+            calls: { $sum: 1 },
+            blocked: flag(['blocked']),
+            rateLimited: flag(['rate_limited']),
+            otherRefusals: flag(['auth_required', 'not_allowed']),
+            failures: { $sum: { $cond: [failed, 1, 0] } },
+            avgLatencyMs: { $avg: '$latencyMs' },
+          },
+        },
+        { $sort: { calls: -1 } },
+      ]).toArray();
+      return rows.filter((row) => row._id).map((row) => ({
+        toolName: row._id as string,
+        calls: row.calls as number,
+        errors: (row.failures as number) - (row.blocked as number) - (row.rateLimited as number) - (row.otherRefusals as number),
+        blocked: row.blocked as number,
+        rateLimited: row.rateLimited as number,
+        avgLatencyMs: (row.avgLatencyMs as number | null) ?? null,
+      }));
     }
 
     async aggregateMcpRequestLogs(
@@ -315,7 +371,7 @@ export function McpServerMixin<TBase extends Constructor<MongoDBProviderBase>>(B
     }
 
     async listMcpAuditLogs(options?: {
-      projectId?: string;
+      projectId?: string | null;
       serverKey?: string;
       action?: string;
       limit?: number;
@@ -323,6 +379,7 @@ export function McpServerMixin<TBase extends Constructor<MongoDBProviderBase>>(B
     }): Promise<IMcpAuditLog[]> {
       const db = this.getTenantDb();
       const filter: Record<string, unknown> = {};
+      // `null` matches rows whose projectId is null or missing (tenant-wide servers).
       if (options?.projectId !== undefined) filter.projectId = options.projectId;
       if (options?.serverKey) filter.serverKey = options.serverKey;
       if (options?.action) filter.action = options.action;

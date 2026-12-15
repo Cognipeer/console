@@ -141,7 +141,7 @@ describe('stored state encoding', () => {
         const row = store.rows.get('conv-1')!;
         expect(row.snapshot.startsWith('br64:')).toBe(true);
         expect(row.sizeBytes).toBe(row.snapshot.length);
-        const carried = await loadConversationState(store, { _id: 'conv-1', messages: new Array(2) as never });
+        const carried = await loadConversationState(store, { _id: 'conv-1', messageCount: 2 });
         expect(carried?.toolHistory).toHaveLength(37);
         expect(carried?.messages?.length).toBeGreaterThan(70);
     });

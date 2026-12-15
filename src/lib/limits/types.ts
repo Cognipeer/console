@@ -4,6 +4,8 @@
  * default plan). Hosted (saas) deployments only; see `mode.ts`.
  */
 
+import type { LicensePlanRetentionLimits } from '@/lib/license/planClaim';
+
 /** off = not measured (onprem); on = measured and refused at the limit (saas). */
 export type PlanLimitsMode = 'off' | 'on';
 
@@ -42,9 +44,15 @@ export interface TenantLimits {
   monthly: { flowRuns?: number; crawlerPages?: number; sandboxHours?: number };
   /** Stored bytes the tenant may hold; undefined = no limit. */
   storageBytes?: number;
-  seats: { console?: number; portal?: number };
+  /**
+   * `portalCeiling`: the most portal seats the workspace may reach while it is over `portal` (the soft zone). Absent = no
+   * ceiling, so a workspace over its portal seats is never refused (the default until a license names one).
+   */
+  seats: { console?: number; portal?: number; portalCeiling?: number };
   sandboxMaxSize?: { cpu: number; memoryMb: number };
   realtimeMaxSessionMinutes?: number;
+  /** Retention caps per data class, in days (src/lib/retention/caps.ts); a missing class has no plan cap. */
+  retention?: LicensePlanRetentionLimits;
   /** `usdPerCredit`: what one credit is worth in USD as sold (the license's rate); undefined = not known. */
   credits: { includedPerMonth?: number; usdPerCredit?: number };
   /** License expiry, shown as the renewal date. */
@@ -59,10 +67,14 @@ export interface ResolvedTenantPlan {
   limits: TenantLimits | null;
 }
 
-export type PlanLimitOutcome = 'allowed' | 'refused';
+/**
+ * `overage`: allowed although the limit is passed, because the dimension is soft (portal seats) and any ceiling is not
+ * reached. Only soft dimensions ever report it; everything else is `allowed` or `refused`.
+ */
+export type PlanLimitOutcome = 'allowed' | 'refused' | 'overage';
 
 export interface PlanLimitDecision {
-  /** false only when the effective mode is `on` and the limit is reached. */
+  /** false only when the effective mode is `on` and the limit (or, for a soft dimension, its ceiling) is reached. */
   allowed: boolean;
   outcome: PlanLimitOutcome;
   kind: PlanLimitKind;
@@ -99,7 +111,7 @@ export interface PlanLimitEvent {
   tenantId: string;
   kind: PlanLimitKind;
   dimension?: string;
-  outcome: 'refused' | 'queued' | 'waited';
+  outcome: 'refused' | 'queued' | 'waited' | 'overage';
   /** Always `on`; kept because stored rows carry it. */
   mode: 'on';
   limit?: number;

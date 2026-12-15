@@ -61,9 +61,9 @@ export function buildPagerDutyEvent(
       class: n.rule.metric,
       custom_details: Object.fromEntries(message.fields.map((f) => [f.label, f.value])),
     },
-    client: 'Cognipeer Console',
+    client: 'Cognipeer',
     ...(n.dashboardUrl ? { client_url: n.dashboardUrl } : {}),
-    ...(link ? { links: [{ href: link, text: message.urlLabel || 'Open in Cognipeer Console' }] } : {}),
+    ...(link ? { links: [{ href: link, text: message.urlLabel || 'Open in Cognipeer' }] } : {}),
   };
 }
 

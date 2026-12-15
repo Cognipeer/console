@@ -273,11 +273,42 @@ export const ALERT_TEMPLATES: readonly AlertTemplateDefinition[] = [
   },
 ];
 
+/**
+ * Templates on the Governance metrics. Their collector lives in the enterprise build, so they are part of the catalog
+ * only where a collector exists (`activeTemplates`): a community build lists none of them. Never part of the default set.
+ */
+export const GOVERNANCE_ALERT_TEMPLATES: readonly AlertTemplateDefinition[] = [
+  {
+    key: 'governance-high-findings', version: 1, category: 'safety', module: 'governance', metric: 'governance_high_findings',
+    name: 'Critical or high finding open',
+    description: 'Fires while a critical or high Governance finding is not closed.',
+    condition: threshold('gt', 0, 0, 1), windowMinutes: 15, cooldownMinutes: 60,
+  },
+  {
+    key: 'governance-findings-seen', version: 1, category: 'safety', module: 'governance', metric: 'governance_findings_seen',
+    name: 'Governance findings keep coming',
+    description: 'Fires when more than 5 Governance findings were seen in an hour.',
+    condition: threshold('gt', 5, 0, 1), windowMinutes: 60, cooldownMinutes: 60,
+  },
+  {
+    key: 'governance-pending-work', version: 1, category: 'safety', module: 'governance', metric: 'governance_pending_work',
+    name: 'Governance pending work piles up',
+    description: 'Fires when more than 10 Governance items wait for a decision.',
+    condition: threshold('gt', 10, 0, 1), windowMinutes: 60, cooldownMinutes: 60,
+  },
+];
+
+/** The catalog of this build: the templates, and the Governance ones when the build has their collector. */
+export function activeTemplates(): readonly AlertTemplateDefinition[] {
+  const governance = GOVERNANCE_ALERT_TEMPLATES.filter((def) => getCollectorForMetric(def.metric));
+  return governance.length ? [...ALERT_TEMPLATES, ...governance] : ALERT_TEMPLATES;
+}
+
 /** Keys of the templates new projects get. */
 export const DEFAULT_ALERT_TEMPLATE_KEYS: readonly string[] = ALERT_TEMPLATES.filter((def) => def.default).map((def) => def.key);
 
 export function getAlertTemplate(key: unknown): AlertTemplateDefinition | undefined {
-  return ALERT_TEMPLATES.find((def) => def.key === key);
+  return activeTemplates().find((def) => def.key === key);
 }
 
 /** The rule a template creates; also what the rule form is prefilled with to customise it first. */
@@ -291,7 +322,7 @@ export function templateRuleInput(def: AlertTemplateDefinition): CreateAlertRule
     condition: structuredClone(def.condition),
     windowMinutes: def.windowMinutes,
     cooldownMinutes: def.cooldownMinutes,
-    // Legacy metrics have no entity: they watch the whole project.
+    // Collector metrics have no entity: they watch the whole project.
     ...(metricDef?.source === 'entity' && metricDef.entityType ? { entity: { entityType: metricDef.entityType, mode: 'all' as const } } : {}),
     severity: 'auto',
     notifyOnResolve: true,
@@ -382,7 +413,7 @@ export function defaultSetProgress(rules: IAlertRule[]): { done: number; total: 
 }
 
 async function availabilityOf(def: AlertTemplateDefinition, gate: ModeGate): Promise<AlertTemplateAvailability> {
-  // The collector of a legacy metric can live in the enterprise build only.
+  // The collector of a metric can live in the enterprise build only.
   if (!getCollectorForMetric(def.metric)) return { available: false, reason: 'not_enterprise_build' };
   return gate.check(def.condition.mode);
 }
@@ -406,8 +437,9 @@ async function toItem(def: AlertTemplateDefinition, rules: IAlertRule[], gate: M
 
 function parseKeys(raw: unknown): AlertTemplateDefinition[] | undefined {
   if (raw === undefined || raw === null) return undefined;
-  if (!Array.isArray(raw) || raw.length === 0 || raw.length > ALERT_TEMPLATES.length) {
-    throw new AlertApiError(400, 'invalid_value', `keys must list 1 to ${ALERT_TEMPLATES.length} template keys`);
+  const catalog = activeTemplates();
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > catalog.length) {
+    throw new AlertApiError(400, 'invalid_value', `keys must list 1 to ${catalog.length} template keys`);
   }
   const picked = new Set<string>();
   for (const entry of raw) {
@@ -415,7 +447,7 @@ function parseKeys(raw: unknown): AlertTemplateDefinition[] | undefined {
     if (!def) throw unknownTemplate(entry);
     picked.add(def.key);
   }
-  return ALERT_TEMPLATES.filter((def) => picked.has(def.key));
+  return catalog.filter((def) => picked.has(def.key));
 }
 
 function unknownTemplate(key: unknown): AlertApiError {
@@ -531,7 +563,7 @@ export class AlertTemplateService {
     return {
       version: ALERT_TEMPLATE_CATALOG_VERSION,
       projectId,
-      items: await Promise.all(ALERT_TEMPLATES.map((def) => toItem(def, rules, gate))),
+      items: await Promise.all(activeTemplates().map((def) => toItem(def, rules, gate))),
       projectAdminRecipients: admins.length,
       defaultRulesOnNewProjects: defaultAlertRulesOnCreate(),
     };

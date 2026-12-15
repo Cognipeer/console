@@ -65,7 +65,7 @@ function job(maxConcurrency: number) {
       http: { maxConcurrency },
       rag: { enabled: true, ragModuleKey: 'kb' },
     },
-  };
+  } as never;
 }
 
 let db: ReturnType<typeof createMockDb>;
@@ -75,8 +75,8 @@ beforeEach(() => {
   db = createMockDb();
   (getDatabase as ReturnType<typeof vi.fn>).mockResolvedValue(db);
   db.updateCrawlJob.mockResolvedValue(null);
-  db.createCrawlResult.mockResolvedValue({});
-  db.finalizeCrawlJob.mockResolvedValue({});
+  db.createCrawlResult.mockResolvedValue({} as never);
+  db.finalizeCrawlJob.mockResolvedValue({} as never);
   ingest.mockReset();
 });
 
@@ -102,6 +102,7 @@ describe('crawl job runner — concurrent persistence', () => {
       'job-1',
       'tenant-1',
       expect.objectContaining({ status: 'succeeded', pagesProcessed: 12 }),
+      { startedAt: expect.any(Date) },
     );
   });
 
@@ -112,16 +113,18 @@ describe('crawl job runner — concurrent persistence', () => {
       await new Promise((r) => setTimeout(r, Math.random() * 15));
       return { ragStatus: 'indexed', ragDocumentId: 'doc' };
     });
-    db.updateCrawlJob.mockImplementation(async () => {
-      await new Promise((r) => setTimeout(r, Math.random() * 5));
-      return null;
+    // Progress goes through the claim-guarded write (no status); the run's outcome is the one with a status.
+    db.finalizeCrawlJob.mockImplementation(async (_id: string, _tenantId: string, patch: { status?: string }) => {
+      if (!patch.status) await new Promise((r) => setTimeout(r, Math.random() * 5));
+      return {} as never;
     });
 
     await runCrawlJobLocal(ctx as never, 'job-1');
 
-    const written = db.updateCrawlJob.mock.calls.map(
-      (call: unknown[]) => (call[1] as { pagesProcessed: number }).pagesProcessed,
-    );
+    const written = db.finalizeCrawlJob.mock.calls
+      .filter((call: unknown[]) => !(call[2] as { status?: string }).status)
+      .map((call: unknown[]) => (call[2] as { pagesProcessed: number }).pagesProcessed);
+    expect(written.length).toBeGreaterThan(0);
     expect(written).toEqual([...written].sort((a, b) => a - b));
     expect(written.at(-1)).toBe(10);
   });
@@ -135,11 +138,11 @@ describe('crawl job runner — concurrent persistence', () => {
       await new Promise((r) => setTimeout(r, 10));
       if (row.url.endsWith('/p1')) throw new Error('disk full');
       events.push(`persisted ${row.url}`);
-      return {};
+      return {} as never;
     });
     db.finalizeCrawlJob.mockImplementation(async () => {
       events.push('finalized');
-      return {};
+      return {} as never;
     });
 
     await runCrawlJobLocal(ctx as never, 'job-1');
@@ -149,6 +152,7 @@ describe('crawl job runner — concurrent persistence', () => {
       'job-1',
       'tenant-1',
       expect.objectContaining({ errorMessage: 'disk full' }),
+      { startedAt: expect.any(Date) },
     );
   });
 

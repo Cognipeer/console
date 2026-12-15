@@ -76,7 +76,7 @@ Not affected: viewing targets, campaigns, runs and results; deleting them; editi
 
 `flows` is the one ordinary service whose member default is `read`: members can see flows, run summaries and the node catalog, but building, running and reviewing run details needs `write`, and publishing, deleting or importing from Studio needs `admin`. Grant `write` or `admin` to a person, a group, a project, or through a policy.
 
-The administration services are `automations`, `members`, `providers`, `config`, `license`, `audit`, `gpu-fleet`, `sandbox`, `cluster`, `sso`, `ldap`, `webhooks`, `portals`, `resources` and `iam`. A person gets one of them only through an explicit service permission or a group grant. (Project admins get no extra access to them: to let a project admin manage, say, webhooks, grant that person or their group the service.)
+The administration services are `automations`, `members`, `providers`, `config`, `license`, `audit`, `gpu-fleet` (Device Center; the id it had before the rename), `sandbox`, `cluster`, `sso`, `ldap`, `webhooks`, `portals`, `resources` and `iam`. A person gets one of them only through an explicit service permission or a group grant. (Project admins get no extra access to them: to let a project admin manage, say, webhooks, grant that person or their group the service.)
 
 ### How the settings combine
 
@@ -126,8 +126,30 @@ An API token acts as its owner, with three refinements:
 - Its **scope** is a cap: a service that is not in a scoped token's scope resolves to `none`; `{}` is a scope that allows nothing; no scope means the token inherits the owner unchanged. A scope can only narrow, never widen.
 - It runs in its **project**, so the owner's project permissions in that project limit it. A token without a project runs in the workspace's default project.
 - It never reaches beyond its project: a question that is about the workspace itself, outside any project (for example, whether a tenant-wide webhook endpoint is in reach), is always answered "no" for a token, whoever owns it.
+- Some connectors use [each person's own account](/guide/oauth-apps#each-person-s-own-account). When a token calls one of them, the call uses the **owner's own connected account**. Anyone who can use the token therefore acts with that account. Keep such tokens with their owner, or use [acting for a user](#acting-for-a-user-verified-identity) so that each call uses the account of the person it is made for.
 
 Expiry rules and IP allowlists are part of [Authentication](/guide/authentication#expiry-and-the-tenant-token-policy). The tenant-wide metrics export (`GET /api/metrics`) refuses a token that carries a service scope, because a per-service cap cannot be honoured on an export that spans every module: use an unscoped token for the scraper.
+
+### GPU pool endpoints
+
+A Device Center pool's OpenAI-compatible endpoint (`/api/internal/gpu-pool/<pool>/v1/…`) is offered to one project: the project the pool is published to in the Model Hub. On top of the rules above, the endpoint admits only:
+
+- a token that runs in that project;
+- the token of the pool's own Model Hub provider (the one the Model Hub calls the pool with), whatever project that token runs in.
+
+It refuses every other token, including tokens of the same workspace that have Model Hub access:
+
+| Answer | `code` | Meaning | What to do |
+| --- | --- | --- | --- |
+| 403 | `pool_project_mismatch` | The token runs in another project. The message names the token's own project, not the pool's. | Call the pool with a token of the project it is published in. To offer it to another project, unpublish it and publish it there. |
+| 403 | `pool_not_published` | The pool is not published to the Model Hub, so it accepts no token. | Publish it into a project (Device Center → the pool → **Publish to Model Hub**), then use a token of that project. |
+| 403 | `pool_unpublishing` | The pool is being unpublished. Until that finishes it accepts no token, its provider's included. | Wait for the unpublish to finish. If the pool is still needed, publish it again. |
+| 503 | `pool_access_unverified` | The decision could not be made (a read it needs failed). Nothing reached the model. | Retry. |
+
+Every refusal is a JSON body `{ error, code, projectId }`, where `projectId` is the project the token runs in. Refusals appear in the audit log as denied calls. A refused call is not counted as traffic of the pool.
+
+- **A pool published before publications were bound to a project** is offered in the project its Model Hub rows live in, until its next publication binds it.
+- **Changes apply on the next call:** publishing, unpublishing, re-authorizing the pool, and editing its provider's credential. A token that the pool's provider no longer presents, such as one kept after a re-authorization or after an unpublish, follows the rule above like any other token.
 
 ## Acting for a user (verified identity)
 
@@ -178,7 +200,7 @@ A compact JWT (`Authorization`-style `Bearer ` in front of it is accepted). It i
 2. **By verified email**, members only: an account with that address, when the issuer says the address is verified. With "by identity" also enabled this **links** the account to the subject, so the next call needs no address and the address cannot be taken over later: an account already linked to *another* subject of the issuer is a conflict (`409`-style refusal, code `conflict`). An external account is never found by address, and a service account is not a person an issuer can vouch for.
 3. **Nobody**: create one as configured, or refuse.
 
-A member's own profile (name, email) is never rewritten from a statement; an external account's profile follows the statement. A disabled account is refused. Creating an account counts toward the licence user limit (`seat_limit`), whichever kind. Finding an account by identity scans the workspace's accounts (there is no index), so each node remembers which account an identity resolved to (the account itself is read again on every call) and, for 30 seconds, that nobody holds an identity: an account made for the person elsewhere is recognized within that time.
+A member's own profile (name, email) is never rewritten from a statement; an external account's profile follows the statement. A disabled account is refused. Creating a person account counts toward the workspace's user limit (`seat_limit`). An external account does not count there: where the licence limits the people who use portals, it takes one of those places instead (`seat_limit` too, when none is left). Finding an account by identity scans the workspace's accounts (there is no index), so each node remembers which account an identity resolved to (the account itself is read again on every call) and, for 30 seconds, that nobody holds an identity: an account made for the person elsewhere is recognized within that time.
 
 ### External accounts
 
@@ -191,6 +213,7 @@ An account of kind **external** is a person of a host application. It cannot sig
 - **The project.** The call runs in the project the token is bound to, and the person must be able to open that project themselves, exactly as they would in the dashboard: a project they are a member of, a project one of their groups is assigned to (for an external person, a delegated group an administrator assigned to it), or any project for a person whose own role is administrator (an administrator only through a group needs access to the project like anybody else). Otherwise the call is refused with `403` and `project_not_accessible`; the person is never moved to another project they can open. The refusal does not undo what the statement already did: an account that was created or linked stays, with the groups the claim names, so assigning the project to one of those groups lets the next call in. The check is made on every call, so taking a membership or a group's project away applies at once on this node (other nodes within about 15 seconds). A call without the header is decided as before.
 - **Owners and administrators.** The workspace owner can never be acted for. An administrator (also one through a group that grants the role) can be acted for only when **Allow administrators** is on. The rule is applied before anything is written for the account: a refused owner or administrator is not linked to the statement's subject, and their groups are left alone.
 - **Logs and traces.** Usage rows, request logs, runs and traces record the **person as the subject** (`userId`) and the **application token as the actor** (`apiTokenId`). Records that have a metadata field also keep `via: { kind: "delegated", issuer }` (audit rows, RAG query logs, agent runs and trace tags `via` / `viaIssuer`). The runtime context of an agent run carries `userId` = the person and `tokenId` = the application token. The person's drawer in the IAM center has an **Activity** section: usage by service (with the tokens it came through) and the audit rows they are the subject of.
+- **Connected accounts.** A connector that uses [each person's own account](/guide/oauth-apps#each-person-s-own-account) uses the person's own account, never the account of the token's owner. If the person has not connected one, the call fails and its message tells them where to connect.
 
 ### Refusals
 
@@ -204,7 +227,7 @@ Every refusal carries a **decision id** (body, `X-Decision-Id` header, audit row
 | 401 | `untrusted_key` | No trusted key could verify it: none configured for the algorithm, an unknown `kid`, an unreadable key, a key set that could not be fetched. |
 | 401 | `unknown_principal` | Nobody matches and the token does not create accounts (or a person needs a verified address). |
 | 401 | `disabled` | The person's account is disabled. |
-| 401 | `seat_limit` | Creating the account would exceed the licence user limit. |
+| 401 | `seat_limit` | Creating the account would exceed the licence limit on people: the workspace's user limit for a person account, the portal places for an external one. |
 | 401 | `conflict` | The address belongs to an account linked to another identity of the issuer, or to an existing account when a person would be created. |
 | 403 | `delegation_refused` | The person is the workspace owner, or an administrator and **Allow administrators** is off. |
 | 403 | `project_not_accessible` | The person cannot open the project the token is bound to: no membership of their own or of a group they are in (an external person needs a delegated group that was given the project). |
@@ -227,6 +250,75 @@ With a **group map**, the person's memberships follow the statement's `groups` c
 - Set a **maximum token age** and keep statements short-lived.
 - Leave **Allow administrators** off.
 - Remember that matching by verified email trusts the issuer's `email_verified`. Turn it off if the issuer does not verify addresses.
+
+## Seats and user types
+
+A licence can limit the people of a workspace in two separate counts, because two kinds of people use the product.
+
+| | Console seat | Portal seat |
+|---|---|---|
+| **Who takes it** | Members who can sign in to the dashboard: the owner, administrators, project administrators and users. An invitation that has not been accepted yet counts. | People who only use portals: accounts with the **Portal user** role, and **external** accounts (people of an application that embeds a portal or calls the API for them). |
+| **At the limit** | **Refused.** The next invitation or account fails with `seat_limit`. | **Allowed and reported**, up to a ceiling the licence may set (below). |
+
+| Account | Takes | Signs in to the dashboard |
+|---|---|---|
+| **Member** (owner, administrator, project administrator, user) | a console seat | yes |
+| **Portal user** (invited, or signed up for a portal) | a portal seat | yes, to its portals |
+| **External** (a person of a host application) | a portal seat | no |
+| **Service account** (owns API tokens for a bot or an integration) | no seat | no |
+
+(An external account has the User role, like a member, but its seat is decided by its **kind**: external accounts take portal seats, not console ones.)
+
+A disabled account takes no seat, and neither does an external account that was disabled for inactivity (see [below](#inactive-external-people)). A seat is taken when an account is invited or created, or, for an external person, the first time they arrive; it is freed when the account is disabled and taken again when it is enabled. Enabling an account is refused when its kind of seat is full.
+
+### The soft portal limit and its ceiling
+
+Portal seats are **soft**: the people past the limit are still admitted, and the position is shown in **Settings → Usage** (portal seats in use, how many are invited and how many come from applications, and the applications by issuer). Three positions exist:
+
+- **Within the limit.** Nothing is shown.
+- **Over the limit.** A notice says by how many; people are still admitted.
+- **At the ceiling.** When your licence sets a ceiling, the portal seats stop there: new people are refused (`seat_limit` on the API, and a plain "this chat cannot take new people right now, ask the administrator of the application" in an embedded portal), and people who already have an account carry on. A ceiling below the limit is read as the limit. The ceiling holds when several people arrive at the same moment: the seat check and the account that takes the seat are one step for the whole workspace, so with one seat left exactly one of them is admitted and the others are refused (a caller that cannot get in within a few seconds is told to try again, never let in unchecked).
+
+**When your licence sets no ceiling, nothing is refused for portal seats**, however many people come. The two numbers are the licence's: ask whoever manages it to change them.
+
+The workspace's own user limit (`maxUsers`) counts members only. An external account is never counted there.
+
+### Inactive external people
+
+An external person is not a teammate, and a seat should not be held for someone who stopped coming. The rules are fixed:
+
+- An external account that has not been seen for **90 days** (it counts from its creation when it was never seen) is **disabled by the system**, which frees its seat. Nothing is deleted: the account, its link to the application's identity and its conversations stay. "Seen" is a sign-in through the application, noted at most once an hour; the check runs every few hours.
+- When the person **comes back** through the application, the account is enabled again, if a portal seat is available (up to the ceiling, when there is one; otherwise they are refused like any new person). An account that **an administrator disabled stays disabled**: only the system's own inactivity rule is undone by a sign-in. That includes an account the system had already disabled for inactivity: when an administrator disables it, the disable becomes theirs (it is recorded in the audit log, with what it replaced) and the person's next sign-in no longer brings it back.
+- An external account that has been **disabled for a year** loses what names the person: the name becomes "Removed person" and the email address is cleared. The identity link and the conversations stay, so a person who returns later finds their history, with a profile the application's next statement fills in again.
+
+These rules touch external accounts only. Members, portal users and service accounts are never disabled this way.
+
+### One account per issuer and subject
+
+An external account is found by the **issuer** and the **subject** (`sub`) the application signs, and by nothing else: the same subject of two different issuers is two accounts, and an email address is never used to find an external account, so one issuer cannot take over another's people by claiming an address. Changing the issuer of an application therefore creates new accounts for the same people (and takes new seats): add the new issuer to a new portal or token rather than renaming the old one.
+
+### Self-hosted installations
+
+On a self-hosted installation seats are not measured and nothing is refused for them, the 90-day rule does not run (accounts are disabled by hand), and external accounts are not counted against the licence's user limit. The hosted service enforces all of the above.
+
+## Use an agent from your own interface
+
+An agent of the workspace can be used from an interface you build, a web application, a mobile application or an internal tool. The choice is about **who is told apart**.
+
+| You want | Use | The person |
+|---|---|---|
+| **Your own screens** that call agents for your signed-in people (**recommended**) | Your **backend** calls the client API with an API token and the person's signed statement in `X-Cognipeer-User-Token` ([acting for a user](#acting-for-a-user-verified-identity)). | Becomes an **external** account the first time they arrive, takes a **portal seat**, and has their own usage, limits and history. |
+| **The chat the platform already built**, inside your page | An embedded [portal](#portals): your server signs a token, the page shows the portal's chat. | The same external account and seat. |
+| **Automation** that is not about a person (a nightly job, a back-office tool) | The API token alone, as a [service account](#api-tokens). | Nobody: calls are made as the token's owner, so usage and logs name the application, no per-person limit applies and no seat is taken. |
+
+Setting up the recommended path:
+
+1. Create an **API token** for the application, give it a **scope** and a **project**, and set up **Acting for users** on it: your issuer, the audience, the key, and **When nobody matches → An external account**. Add a group map if people should be grouped.
+2. Turn on **Require a user token** on that token (`requireUserToken`), so a call without a verified person is refused with `user_token_required` and a leaked token alone cannot be used.
+3. Give the people access: the project the token is bound to must be open to a delegated group. An external person holds the **User** role, so the token's **scope** and project are what cap them; keep the scope as narrow as the application needs. (The opposite case, an application whose people must use **portals only** and never the API, is a **deny policy** for their delegated group in every channel but the portal, written in **Settings → IAM center → Policies**: `forbid (principal in Group::"<the group's id>", action, resource) when { context has channel && context.channel != "portal" };`. Do not use it for the group of an application that calls the API for its people: a deny always wins.)
+4. Call the API from your server, for every request, with `Authorization: Bearer <api token>` and `X-Cognipeer-User-Token: <signed statement>` (or the [combined credential](/guide/authentication#one-header-the-combined-credential)).
+
+Do not call the API from a browser on another site, and do not call a portal's own runtime API from there either: the portal API does not answer cross-origin requests, it refuses state-changing requests from a foreign origin, and an embedded session is tied to the sites you listed. Put your backend between your page and the platform, or show the portal embedded.
 
 ## The IAM center
 
@@ -356,7 +448,7 @@ A workspace owner or admin can **open a portal as a test** without being on its 
 
 A portal can be embedded in another application, which tells the portal who the person is with a signed token. The access list decides by default (`access.embedded: access_list`); a portal can instead take every person its token check verified (`any_verified`). The portal marks such requests (`context.embedded`) and only the portal runtime can set the mark. The network restriction applies to both.
 
-The token is checked and the person it names is found by the same two pieces that serve [acting for a user](#acting-for-a-user-verified-identity): the statement is verified like any identity assertion (the pinned algorithm, the issuer, an audience of `cognipeer-portal:<the portal's key>`, a short life, and a `jti` that is accepted **once**, which a portal requires and the API call does not), and the person is found by the same rules as in [Finding the person](#finding-the-person): the identity first, then a verified email address for a member, and `none`, `external` or `person` when nobody matches. Everything said there about **external accounts**, about `trustEmails`, about the licence user limit and about [groups that follow the statement](#groups-that-follow-the-statement) holds for a portal's embed as well. A portal has its own mapping, but the groups a group map fills belong to the issuer: two portals (or an API token) that trust the same issuer fill the same groups.
+The token is checked and the person it names is found by the same two pieces that serve [acting for a user](#acting-for-a-user-verified-identity): the statement is verified like any identity assertion (the pinned algorithm, the issuer, an audience of `cognipeer-portal:<the portal's key>`, a short life, and a `jti` that is accepted **once**, which a portal requires and the API call does not), and the person is found by the same rules as in [Finding the person](#finding-the-person): the identity first, then a verified email address for a member, and `none`, `external` or `person` when nobody matches. Everything said there about **external accounts**, about `trustEmails`, about [seats](#seats-and-user-types) and about [groups that follow the statement](#groups-that-follow-the-statement) holds for a portal's embed as well. A portal has its own mapping, but the groups a group map fills belong to the issuer: two portals (or an API token) that trust the same issuer fill the same groups.
 
 What is specific to a portal: a statement never signs in as a workspace owner, nor as an administrator (by their own role or through a group that grants one), whatever the mapping says, and a refused account is left exactly as it was. The session that follows belongs to that portal and to the page that embedded it. The portal setting `access.embedded` decides whether the person must also be on the access list (`access_list`, the default) or is admitted because the statement was verified (`any_verified`).
 
@@ -428,6 +520,36 @@ No writes from tokens that call from a given network:
 
 `POST /api/iam/policies/compile` returns the Cedar text and the warnings for a draft without saving it, and `POST /api/iam/policies/preview` evaluates a draft against the workspace's people and tokens (up to 1,000 of them, within 5 seconds and 20,000 evaluations) and reports who would flip.
 
+## Access lists on MCP servers
+
+An MCP server can carry an **access list**: `access` on create and update, `{ "mode": "all" }` or `{ "mode": "selected", "userIds": [...], "groupIds": [...] }` (at most 500 entries). A server without a list is open to everyone who can reach it, so nothing changes for one that never set it. The list is the server's built-in policy: the engine asks the action `mcp-server.use` (Read) for the **person** a call is made for, and the built-in rule admits the people and groups the list names. Custom deny rules on `mcp-server.use` still apply on top, to open servers too.
+
+**The list is a boundary.** A workspace owner or administrator who is not on a server's list cannot use the server either; add them to the list, or open it. Only `mcp-server.use` is asked anywhere: the `mcp-server.call` verb of the catalog has no check behind it, so a rule on it changes nothing.
+
+| Where the list is asked | What a person who is not admitted gets |
+|---|---|
+| An agent run | The server's tools are not offered to the run. |
+| A call with an API token (`/api/client/v1/mcp/...`) | The server answers like an unknown key (`404`). The person is the token's owner, or the person the call acts for. |
+| The dashboard playground (`POST /api/mcp/:id/execute`) | `403`, whatever the person's role. |
+| A composite server's members | See below. |
+| A token's hub catalog (Enterprise) | The server is left out. |
+
+**Playground.** The playground follows the same rule as a call from outside: a person who may not use the server is refused with `403` and `code: "forbidden"` (`service: "mcp"`, `required: "read"`, the usual `decisionId`; the body names no policy), before the call is audited or written to the request log. The refusal is a decision like any other and appears in the Authorization log.
+
+**Composite servers.** A composite republishes the tools of its member servers.
+
+- **Saving** a composite (create, or an edit that sends a new member list) needs use access to every member. A member the person may not use is refused exactly like an id that does not exist: `400` with `Member server "<id>" does not exist, or you may not use it.`, nothing stored. The same text for both cases keeps the answer from telling whether a restricted server exists.
+- **Calling** a composite asks the list of the member that runs the tool, for the person behind the call: a signed-in person, the owner of the API token (also when the token came in through the server's custom header), a delegated person (see [Acting for a user](#acting-for-a-user-verified-identity)), or the person an agent run is made for. A person who is not admitted gets `403` for that member's tools (`Member server access refused: …`) and the member is not run; an account that no longer exists is refused too. A refusal is not counted as a failure of the composite.
+- **Calls made for no one** (a public endpoint, a connector address with its secret, a system or scheduled caller) are **not** checked against member lists. Who may reach such a composite is decided by its own exposure settings, which need admin-level `mcp` permission to make public, so add only members you are content to expose to everyone who can reach the composite.
+- A token's own server limit (`allowedMcpServerIds`) is not applied to the members of a composite it is limited to.
+- Rebuilding a composite in the background after a member changes asks nobody: it only refreshes what a person saved.
+
+**Token hub catalog (Enterprise).** The catalog a token reads (`GET /api/client/v1/mcp/hubs/{hubKey}`, `.../servers`, `.../servers/{serverKey}`) lists and describes only the members the token may reach: inside its server limit, and on the list for the person behind the token. Any other member answers as if the hub did not hold it (`404 Server not found in hub`, the same body as an unknown key), paging and search leave no trace of it, and `serverCount` counts the visible members. The public catalog of a hub has no person to ask and is unchanged.
+
+**When access cannot be decided.** A question the engine cannot answer is refused: `503` with `code: "authorization_unavailable"` (see [When authorization is unavailable](#when-authorization-is-unavailable)) when a composite is saved, in the playground and in the hub catalog (list, page and detail). A call on a composite member whose list cannot be checked is refused with an error saying so, and the member is not run. Nothing is answered as allowed, and nothing as "not found", on a guess.
+
+**Agent runs while the engine is unavailable.** When a run is put together and the engine cannot answer, a server with an access list stays out of the run. A server without a list stays in by default, because nobody restricted it; set `AUTHZ_SHARED_RESOURCE_ON_OUTAGE=closed` to leave it out too ([Configuration](/guide/configuration)). The same applies to a shared skill. A run is never started with a restricted resource on a guess.
+
 ## Check access
 
 The **Access check** tab answers "can this person or token do this, and which rule decides?". Choose a person or token, an action (a service level) and, if you want, a project, channel, IP address and time. The result says allowed or denied and names the deciding rule: a built-in one (a role, a project limit, a token scope) or one of your policies. It does not change anything, so people who may only view the IAM center can use it.
@@ -474,7 +596,7 @@ Three safeguards keep that rare:
 
 - **The server will not start without a working engine.** At boot the engine loads Cedar, compiles its schema and the built-in policies and evaluates a few canned decisions. If any step fails the process exits with an explanation instead of serving requests it cannot decide, so a broken installation shows up when you deploy it, not as failing requests.
 - **A broken custom statement does not take the workspace down.** A statement that no longer loads is skipped and reported (the engine is `degraded`); the rest of the policy set applies.
-- **Readiness reports it.** `GET /api/health/ready` has an `authorization-engine` check: `ok`, `degraded` (requests were refused recently, or statements were skipped) or `down` (the canned decisions fail; the endpoint answers `503`). The check carries the status, the Cedar versions and two facts, no counters. Counters and the policy set of the workspace are in `GET /api/iam/engine/stats`.
+- **Readiness reports it.** `GET /api/health/ready` has an `authorization-engine` check: `ok`, `degraded` (requests were refused recently, or statements were skipped) or `down` (the canned decisions fail; the endpoint answers `503`). The public answer carries the status and latency of the check only. The Cedar versions and two facts about the process are in the authorized diagnostics report (**Dependencies** tab), and counters and the policy set of the workspace are in `GET /api/iam/engine/stats`.
 
 ### Owner safety
 
@@ -510,7 +632,7 @@ The proxy must append the client address to `X-Forwarded-For` (nginx: `proxy_set
 - **Background work.** Scheduled jobs (inference polling, alert evaluation, analysis and red-team runs, knowledge-base ingestion) run without a principal. A policy restricts the person who starts something, not a job that was already scheduled.
 - **Realtime connections.** A WebSocket is decided once, when it connects.
 - **Public and self-authenticated routes**, by design.
-- **Individual resources.** The gates decide on services. A rule about one agent or one model is accepted by the Access check and the preview, but nothing asks it at the gate yet, so the editor refuses a deny of that kind. The exceptions are [portals](#portals): opening one and running an agent through it are decided per portal and per agent; and the [session actions](#sessions-and-approvals) of an agent.
+- **Individual resources.** The gates decide on services. A rule about one agent or one model is accepted by the Access check and the preview, but nothing asks it at the gate yet, so the editor refuses a deny of that kind. The exceptions are [portals](#portals): opening one and running an agent through it are decided per portal and per agent; the [session actions](#sessions-and-approvals) of an agent; and the access lists of [MCP servers](#access-lists-on-mcp-servers) and skills (`mcp-server.use`, `skill.use`), which are decided per record for the person a call is made for.
 
 ## API
 
@@ -518,7 +640,7 @@ The IAM API is part of the dashboard API: it authenticates with the session cook
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /api/iam/catalog` | Services, actions, resource types, context attributes and channels. Each action says where a real request is decided on it (`enforcedIn`: `dashboard` and `api` for a service action and for the session actions, `portal` for `portal.use`, `agent.invoke` and `agent.approve` where portals exist); an action without it is only evaluated by the Access check. |
+| `GET /api/iam/catalog` | Services, actions, resource types, context attributes and channels. Each action says where a real request is decided on it (`enforcedIn`: `dashboard` and `api` for a service action and for the session actions, `portal` for `portal.use`, `agent.invoke` and `agent.approve` where portals exist); an action without it is only evaluated by the Access check. `enforced` is `true` when a request is ever decided on the action (the actions with `enforcedIn`, and the level groups); `false` means the policy editor labels the action "not enforced by a runtime check", so a rule written on it has no effect on real requests. |
 | `GET /api/iam/policies`, `GET /api/iam/policies/{policyId}` | Built-in and custom policies. |
 | `POST /api/iam/policies`, `PUT /api/iam/policies/{policyId}`, `DELETE /api/iam/policies/{policyId}` | Create, change (also enable and disable) and delete a custom policy. |
 | `POST /api/iam/policies/compile`, `POST /api/iam/policies/preview` | Compile a draft, and see who it would affect. Read-only. |

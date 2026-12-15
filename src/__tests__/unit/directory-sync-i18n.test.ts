@@ -49,8 +49,8 @@ describe('directorySync messages', () => {
   });
 
   it('keeps the product terms of the rest of the console', () => {
-    // a directory group feeds a "konsol grubu"; the roles are "rol", the workspace is "çalışma alanı"
-    expect(tr.get('groups.consoleGroupLabel')).toBe('Konsol grubu');
+    // a directory group feeds a "Cognipeer grubu"; the roles are "rol", the workspace is "çalışma alanı"
+    expect(tr.get('groups.consoleGroupLabel')).toBe('Cognipeer grubu');
     expect(tr.get('role.label')).toContain('Rol');
     expect(tr.get('role.descriptionOidc')).toMatch(/çalışma alanı/iu);
   });

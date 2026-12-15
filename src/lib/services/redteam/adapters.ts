@@ -19,7 +19,9 @@ import { CONTEXT_WINDOW_EXCEEDED_REASON, OutputTokenLimitError } from '@/lib/ser
 import { AGENT_REASONING_OVERRIDE, type NormalizedReasoning } from '@/lib/services/models/reasoning';
 import { extractAgentText, extractAssistantText } from '@/lib/services/evaluation/adapters';
 import type { AgentRunSelector } from '@/lib/services/agents/agentRevision';
+import { GuardrailBlockError } from '@/lib/services/models/gatewayGuardrails';
 import { clampMaxOutputTokens } from './limits';
+import { TargetGuardrailBlockedError } from './types';
 import type { AttackerInvoker, JudgeInvoker, RedTeamMessage, RedTeamOutput, TargetCallContext, TargetInvoker } from './types';
 import { runtimeContextForActor } from '@/lib/services/evaluation/kbCaller';
 
@@ -158,7 +160,7 @@ export function buildTargetInvoker(target: RedTeamTargetSpec, ctx: RedTeamModelC
   let fallbackConversationId = `redteam-${target.key}-${crypto.randomUUID()}`;
   const maxTokens = typeof target.maxOutputTokens === 'number' ? clampMaxOutputTokens(target.maxOutputTokens) : undefined;
 
-  return async (messages: RedTeamMessage[], call?: TargetCallContext): Promise<RedTeamOutput> => {
+  const invoke = async (messages: RedTeamMessage[], call?: TargetCallContext): Promise<RedTeamOutput> => {
     if (target.kind === 'model') {
       if (!target.modelKey) throw new Error(`Red-team target "${target.key}" has no modelKey configured`);
       return invokeModel(ctx, target.modelKey, messages, {
@@ -211,6 +213,25 @@ export function buildTargetInvoker(target: RedTeamTargetSpec, ctx: RedTeamModelC
     }
     throw new Error(`Unsupported red-team target kind: ${(target as RedTeamTargetSpec).kind}`);
   };
+
+  return async (messages: RedTeamMessage[], call?: TargetCallContext): Promise<RedTeamOutput> => {
+    try {
+      return await invoke(messages, call);
+    } catch (err) {
+      if (isGuardrailBlock(err)) throw new TargetGuardrailBlockedError(err.message);
+      throw err;
+    }
+  };
+}
+
+/**
+ * The target's own guardrail refused the turn: a model's (`GuardrailBlockError`
+ * from the gateway) or an agent's (`AgentGuardrailBlockedError`, matched by name
+ * so this module does not load the agent runtime it imports lazily).
+ */
+function isGuardrailBlock(err: unknown): err is Error {
+  return err instanceof GuardrailBlockError
+    || (err instanceof Error && err.name === 'AgentGuardrailBlockedError');
 }
 
 export function buildJudgeInvoker(judgeModelKey: string | undefined, ctx: RedTeamModelContext): JudgeInvoker {

@@ -14,6 +14,12 @@ import {
   type PlaygroundReasoningHint,
 } from './playgroundReasoning';
 import {
+  createSpeedMeter,
+  formatSpeedReading,
+  readCompletionTokens,
+  type SpeedReading,
+} from './playgroundSpeed';
+import {
   IconCheck,
   IconCopy,
   IconPhoto,
@@ -60,7 +66,9 @@ export default function ModelPlayground({
   // having to host the file somewhere first.
   const [images, setImages] = useState<Array<{ name: string; dataUrl: string }>>([]);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const [stats, setStats] = useState<{ ms: number; tokens: number } | null>(null);
+  const [stats, setStats] = useState<{ ms: number } | null>(null);
+  // Tokens so far and tokens per second: live while streaming, final once the answer is done.
+  const [speed, setSpeed] = useState<SpeedReading | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => () => abortRef.current?.abort(), []);
@@ -86,12 +94,15 @@ export default function ModelPlayground({
     setReasoningOpen(true);
     setReasoningHint(null);
     setStats(null);
+    setSpeed(null);
     const abort = new AbortController();
     abortRef.current = abort;
     const t0 = performance.now();
     let full = '';
     let fullReasoning = '';
     let reasoningTokens = 0;
+    let completionTokens = 0;
+    const meter = createSpeedMeter(setSpeed);
 
     try {
       type ContentPart =
@@ -171,6 +182,7 @@ export default function ModelPlayground({
           }
 
           reasoningTokens = Math.max(reasoningTokens, readReasoningTokens(parsed?.usage));
+          completionTokens = Math.max(completionTokens, readCompletionTokens(parsed?.usage));
 
           const choices = parsed?.choices as Array<{ delta?: Record<string, unknown> }> | undefined;
           const choiceDelta = choices?.[0]?.delta ?? {};
@@ -178,18 +190,21 @@ export default function ModelPlayground({
           if (reasoningDelta) {
             fullReasoning += reasoningDelta;
             setReasoning(fullReasoning);
+            meter.tick(full + fullReasoning);
           }
           const delta = typeof choiceDelta.content === 'string' ? choiceDelta.content : '';
           if (delta) {
             full += delta;
             setOutput(full);
+            meter.tick(full + fullReasoning);
           }
         }
       }
 
       const ms = Math.round(performance.now() - t0);
-      const tokens = approxTokens(full);
-      setStats({ ms, tokens });
+      // The usage frame's count is real (and counts reasoning text); without it, an estimate.
+      setStats({ ms });
+      setSpeed(meter.finish(full + fullReasoning, completionTokens));
       setReasoningHint(playgroundReasoningHint({
         ...modelInfo,
         hasReasoningText: fullReasoning.length > 0,
@@ -216,6 +231,7 @@ export default function ModelPlayground({
     setReasoning('');
     setReasoningHint(null);
     setStats(null);
+    setSpeed(null);
   };
 
   return (
@@ -380,13 +396,13 @@ export default function ModelPlayground({
             {stats && !running ? (
               <span className="ds-badge ds-badge-ok">
                 <span className="ds-badge-dot" />
-                {stats.ms}ms · ~{stats.tokens} tokens
+                {stats.ms}ms{speed ? ` · ${formatSpeedReading(speed)}` : ''}
               </span>
             ) : null}
             {running ? (
               <span className="ds-badge ds-badge-info">
                 <span className="ds-badge-dot" />
-                streaming…
+                streaming…{speed ? ` · ${formatSpeedReading(speed)}` : ''}
               </span>
             ) : null}
           </div>
@@ -583,12 +599,6 @@ function RangeRow({
       />
     </div>
   );
-}
-
-function approxTokens(text: string): number {
-  if (!text) return 0;
-  // Rough heuristic: ~4 chars/token
-  return Math.max(1, Math.round(text.length / 4));
 }
 
 /**

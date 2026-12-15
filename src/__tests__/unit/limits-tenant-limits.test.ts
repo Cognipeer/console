@@ -57,6 +57,7 @@ const claim = {
     storageGb: 1.5,
     realtimeMaxSessionMinutes: 30,
     sandboxMaxSize: { cpu: 2, memoryMb: 1024 },
+    retention: { content: 7, trace: 30 },
   },
   credits: { includedPerMonth: 1000 },
 };
@@ -87,6 +88,7 @@ describe('limitsFromPlanClaim', () => {
       seats: { console: 5, portal: 20 },
       sandboxMaxSize: { cpu: 2, memoryMb: 1024 },
       realtimeMaxSessionMinutes: 30,
+      retention: { content: 7, trace: 30 },
       credits: { includedPerMonth: 1000 },
       expiresAt: exp,
     });
@@ -104,6 +106,7 @@ describe('limitsFromPlanClaim', () => {
     expect(l.concurrency).toEqual({});
     expect(l.concurrency.crawler).toBeUndefined();
     expect(l.storageBytes).toBeUndefined();
+    expect(l.retention).toBeUndefined();
     expect(l.source).toBe('default');
   });
 });
@@ -146,6 +149,10 @@ describe('resolveTenantPlan', () => {
       ['paid without a plan', { licenseId: 'L1', licensePayload: {}, licenseStatus: 'active' }, { status: 'active', licenseType: 'PRO' }, 'restricted'],
       ['active free', { licenseId: 'L1', licensePayload: {}, licenseStatus: 'active' }, { status: 'active', licenseType: 'FREE' }, 'community'],
       ['no license', { licenseId: 'FREE', licenseStatus: 'free' }, { status: 'free', licenseType: 'FREE' }, 'community'],
+      // SQLite creates a tenant with an empty payload; a reset writes null. Neither is a license.
+      ['no license, empty payload (SQLite shape)', { licenseId: 'FREE', licenseStatus: 'free', licensePayload: {} }, { status: 'free', licenseType: 'FREE' }, 'community'],
+      ['license reset', { licenseId: 'FREE', licenseKey: null, licensePayload: null, licenseStatus: 'free' }, { status: 'free', licenseType: 'FREE' }, 'community'],
+      ['stored payload, no longer active', { licenseId: 'FREE', licenseStatus: 'free', licensePayload: { licenseType: 'PRO' } }, { status: 'free', licenseType: 'FREE' }, 'restricted'],
     ];
     for (const [name, tenant, license, plan] of cases) {
       clearTenantPlanCacheForTests();

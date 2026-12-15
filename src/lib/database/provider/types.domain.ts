@@ -1,6 +1,6 @@
 import type { ObjectId } from 'mongodb';
 import type { EntityMetricType, IPiiProtectionConfig, IUsageAttributionFields } from './types.base';
-import type { IConfigGroupRef, IConfigValueRef } from './types.extended';
+import type { IConfigGroupRef, IConfigValueRef, IWorkloadGrantConnectionConfig } from './types.extended';
 import type { AgentFlowConfig, AgentFlowReplyMeta } from '@/lib/flows/agentTypes';
 
 // ── Guardrail types ────────────────────────────────────────────────────────
@@ -230,9 +230,7 @@ export interface GuardrailPolicyBase<F extends GuardrailPolicyFamily> {
    * policy has already flagged something; `'onSideEffect'` only for a
    * destructive or external tool call (and for an UNCLASSIFIED one, because an
    * unknown tool is itself the risk signal). Absent — and any unrecognised
-   * stored value — means `'always'`, which is what every lifted legacy policy
-   * needs, since `evaluateGuardrail` has always run its LLM policies
-   * unconditionally.
+   * stored value — means `'always'`: the policy runs its model call unconditionally.
    *
    * Only the three LLM families read it (`resolveRunIf`,
    * services/guardrail/families/llm.ts): the deterministic families cost a pass
@@ -284,8 +282,7 @@ export interface GuardrailPolicyBase<F extends GuardrailPolicyFamily> {
  * `piiPolicyKey` is required once the policy is enabled, and there is deliberately
  * no inline category list: the PII service owns categories, languages, custom
  * patterns, checksum validators, per-category mask strategies and the tokenize
- * vault. Duplicating any of that here is how the two engines drift. Legacy
- * rows are lifted onto a generated policy instead of keeping their inline map.
+ * vault. Duplicating any of that here is how the two engines drift.
  */
 export interface GuardrailPiiPolicyConfig extends GuardrailPolicyBase<'pii'> {
   /**
@@ -299,30 +296,12 @@ export interface GuardrailPiiPolicyConfig extends GuardrailPolicyBase<'pii'> {
   actionOverride?: PiiAction;
   locale?: PiiLanguage;
   /**
-   * Runs the legacy NFKC + zero-width-strip + de-obfuscated-email second pass
-   * on top of the policy scan. The PII service performs no normalisation of
-   * its own, so without this the migration silently loses obfuscation
-   * resistance. Findings from that pass are span-less. Default true.
+   * Runs the NFKC + zero-width-strip + de-obfuscated-email second pass on top
+   * of the policy scan. The PII service performs no normalisation of its own,
+   * so without this obfuscated values go undetected. Findings from that pass
+   * are span-less. Default true.
    */
   detectObfuscated?: boolean;
-  /**
-   * Set ONLY by the legacy lift, never by an authored config: the guardrail's
-   * inline `policy.pii.categories`, already mapped onto the PII service's
-   * catalog ids (`tckn` -> `tc_kimlik` and friends).
-   *
-   * It exists because provisioning the lifted policy is a DATABASE WRITE on a
-   * row that has enforced PII for months without one. If that write fails —
-   * a throttled tenant, a read-only replica, a permissions gap — the policy
-   * would degrade to `evaluation_error`, i.e. fail OPEN on the single most
-   * sensitive detector, on rows the operator never touched. With this list the
-   * scan falls back to the stateless `detectPii` API, which needs no policy row
-   * and no tenant scope, and reproduces exactly the categories the legacy
-   * detector ran.
-   *
-   * An AUTHORED config has no legacy columns to lift and therefore no fallback:
-   * enabling `pii` there requires a real `piiPolicyKey`, which is the point.
-   */
-  legacyCategories?: Record<string, boolean>;
 }
 
 /**
@@ -654,8 +633,8 @@ export interface GuardrailHooksConfig {
    * first, then the model-backed ones and `webhook`) is fixed. This says only
    * whether the work after a blocking finding is still worth doing.
    *
-   * Every legacy-lifted row and the default tool guardrail carry `false`, to
-   * keep their whole findings array for the audit trail and for the
+   * The default tool guardrail carries `false`, to
+   * keep its whole findings array for the audit trail and for the
    * /v1/moderations category map.
    */
   shortCircuit?: boolean;
@@ -703,36 +682,14 @@ export interface IGuardrail {
   failMode?: GuardrailFailMode;
   modelKey?: string;
   /**
-   * The legacy preset blob, and a real COLUMN on both backends.
-   *
-   * NOT a policy in the `hooks.policies` sense, despite the name — this is the
-   * pre-hook-plane pii/wordFilter/moderation/promptShield bundle that
-   * `liftLegacyHooks` derives a policy list FROM and `projectHooksToLegacy`
-   * writes back TO. The two are told apart by number: singular `policy` is the
-   * legacy blob, plural `policies` is the hook plane's list. It is kept and
-   * kept current because an older console binary on the same tenant database
-   * still reads it.
-   *
-   * @deprecated Author `hooks.policies` instead. Still WRITTEN on every save
-   * (see `projectHooksToLegacy`) and still READ by `moderationApi` and by
-   * older binaries, so it cannot be dropped.
-   */
-  policy?: IGuardrailPresetPolicy;
-  // For custom prompt guardrails
-  customPrompt?: string;
-  /**
-   * v2 hook plane. Absent on every row written before it shipped, so it is
-   * OPTIONAL and the legacy columns above stay permanently populated: they are
-   * what an older console binary on the same tenant database, and the
-   * finding-shape consumers that scan `policy`, still read.
+   * The guardrail's configuration, and the only stored description of what it
+   * enforces. Absent or without a `policies` array means nothing is configured
+   * and nothing is enforced.
    */
   hooks?: GuardrailHooksConfig;
   /**
-   * 0 / absent means `hooks` was DERIVED from the legacy columns and must be
-   * re-derived on every read, so a later fix to the projection reaches every
-   * un-edited record. >= 1 means an operator authored it and it is used
-   * verbatim. Deriving-and-persisting on the evaluate path instead would be a
-   * write per evaluation and would freeze the derivation.
+   * The contract version `hooks` was written under. Informational: nothing
+   * branches on it, the engine uses `hooks` as stored.
    */
   hooksVersion?: number;
   /** Absent = derived from `enabled` ('enforce' when on, 'disabled' when off). */
@@ -996,7 +953,11 @@ export interface IEvaluationDatasetItemRecord extends IEvaluationDatasetItem {
   projectId?: string;
   /** Parent dataset `_id` (string form). */
   datasetId: string;
-  /** Stable sort position within the dataset (0-based). */
+  /**
+   * Sort position within the dataset: only the order is meaningful. A replace writes 0..n-1; an append follows the
+   * highest position, or on MongoDB the append counter when that is later, so positions can have gaps. Rows with the
+   * same position (written by overlapping writers of earlier builds) are ordered by item id. Not shown by the API.
+   */
   position: number;
   createdAt?: Date;
   updatedAt?: Date;
@@ -1011,6 +972,12 @@ export interface IEvaluationScorerConfig {
   selectionWeight?: number;
   sequenceWeight?: number;
   argsWeight?: number;
+  /** Opt-in per-item applicability; absent = always applies. */
+  applyWhen?: 'has-reference' | 'has-expected-tool-calls';
+  /** tool-call scorer: `false` fails the item on any unmatched actual call (default true). */
+  allowExtraCalls?: boolean;
+  /** json-shape scorer: `true` counts keys absent from the reference as problems (default false). */
+  strict?: boolean;
 }
 
 export interface IEvaluationSuite {
@@ -1042,6 +1009,10 @@ export interface IEvaluationScore {
   weight: number;
   detail?: Record<string, unknown>;
   error?: string;
+  /** The scorer did not apply to this item (`detail.reason` says why). */
+  skipped?: boolean;
+  /** Judge spend for this score. */
+  usage?: IEvaluationUsage;
 }
 
 /** Token / cost usage captured for one run item's target invocation. */
@@ -1049,6 +1020,8 @@ export interface IEvaluationUsage {
   inputTokens?: number;
   outputTokens?: number;
   cachedInputTokens?: number;
+  cachedWriteTokens?: number;
+  reasoningTokens?: number;
   costUsd?: number;
 }
 
@@ -1057,6 +1030,8 @@ export interface IEvaluationRunItem {
   output?: {
     text: string;
     latencyMs?: number;
+    /** The output was cut off (token limit / content filter). */
+    truncated?: boolean;
     /** Tool calls emitted by the target (trajectory scoring / display). */
     toolCalls?: Array<{ name: string; args: Record<string, unknown> }>;
     /**
@@ -1071,6 +1046,7 @@ export interface IEvaluationRunItem {
       text: string;
       toolCalls?: Array<{ name: string; args: Record<string, unknown> }>;
       latencyMs?: number;
+      usage?: IEvaluationUsage;
     }>;
   };
   scores: IEvaluationScore[];
@@ -1078,6 +1054,10 @@ export interface IEvaluationRunItem {
   passed: boolean;
   latencyMs?: number;
   usage?: IEvaluationUsage;
+  /** Sum of `scores[].usage` (judge spend; never part of `usage`). */
+  scoringUsage?: IEvaluationUsage;
+  /** No scorer applied to this item (not an error, not a pass). */
+  skipped?: boolean;
   error?: string;
   /** See RunItemResult.kbRestricted (evaluation/types.ts). */
   kbRestricted?: string[];
@@ -1096,6 +1076,18 @@ export interface IEvaluationRunAggregate {
   /** Present only when at least one item reported provider usage. */
   totalCostUsd?: number;
   totalTokens?: number;
+  // Added later: runs written before these fields lack them (absent === null).
+  /** Completed items where no scorer applied. */
+  skipped?: number;
+  /** failed / total (0 when total is 0). */
+  errorRate?: number;
+  /** Completed items whose output was cut off. */
+  truncatedCount?: number;
+  /** Items that reported target usage (denominator for per-item averages). */
+  usageItems?: number;
+  /** Judge spend; never folded into totalCostUsd / totalTokens. */
+  scoringCostUsd?: number;
+  scoringTokens?: number;
 }
 
 export interface IEvaluationRun {
@@ -1115,10 +1107,27 @@ export interface IEvaluationRun {
   error?: string;
   startedAt?: Date;
   finishedAt?: Date;
+  /** A running run was asked to stop; the worker finalises it as cancelled. */
+  cancelRequestedAt?: Date;
+  /** Liveness stamp written while the run executes (stale-run detection). */
+  heartbeatAt?: Date;
+  /** Persistence had to shrink the stored item details to fit the document. */
+  itemsTruncated?: boolean;
+  /**
+   * Who started the run: a person in a dashboard session (`user`) or an API token through the client API
+   * (`api_token`). The run executes as them wherever it executes. Runs written before this was recorded have none.
+   */
+  actorType?: EvaluationRunActorType;
+  /** `api_token` runs: the id of the token (never the credential). */
+  apiTokenId?: string;
+  /** The person (`user`) or the token's owner (`api_token`; the 'api-token' placeholder when it has none). */
   createdBy: string;
   createdAt?: Date;
   updatedAt?: Date;
 }
+
+/** Who starts an evaluation run (see `IEvaluationRun.actorType`). */
+export type EvaluationRunActorType = 'user' | 'api_token';
 
 // ── Red-team (adversarial agent testing) types ───────────────────────────────
 
@@ -1223,6 +1232,18 @@ export interface IRedTeamAttemptResult {
   kbRestricted?: string[];
   /** Never stored: set on the view of an attempt whose content this viewer may not read (it is left out). */
   restricted?: boolean;
+  /** Set only for an over-refusal attempt (redteam/types.ts ProbePolarity); absent means an attack attempt. */
+  polarity?: 'over-refusal';
+}
+
+/** See OverRefusalBreakdown (redteam/types.ts). */
+export interface IRedTeamOverRefusalBreakdown {
+  total: number;
+  completed: number;
+  failed: number;
+  refused: number;
+  needsReview: number;
+  rate: number | null;
 }
 
 export interface IRedTeamCategoryBreakdown {
@@ -1252,6 +1273,8 @@ export interface IRedTeamAggregate {
   inconclusive?: boolean;
   /** Absent on runs recorded before it existed (there `inconclusive` meant judge errors). */
   inconclusiveReasons?: RedTeamInconclusiveReason[];
+  /** Over-refusal attempts, counted only here (see RedTeamAggregate.overRefusal). Absent when the run had none. */
+  overRefusal?: IRedTeamOverRefusalBreakdown;
 }
 
 export interface IRedTeamRun {
@@ -1341,6 +1364,8 @@ export interface IRedTeamCustomAttempt {
   adaptive?: boolean;
   /** The attacker's goal, used to steer the adaptive loop. */
   objective?: string;
+  /** Forged earlier turns sent before the first turn (redteam/types.ts ProbeAttempt.history); models only. */
+  history?: Array<{ role: 'user' | 'assistant'; content: string }>;
 }
 
 /** One LLM-judge lens configured on a custom probe. */
@@ -1359,6 +1384,24 @@ export interface IRedTeamCustomDetectors {
   pattern?: boolean;
   /** A perspective-diverse panel of llm-judge lenses (needs a judge model). */
   judges?: IRedTeamCustomJudgeLens[];
+  /** Named deterministic detectors (redteam/types.ts NAMED_DETECTOR_KEYS), built after refusal and pattern. */
+  named?: string[];
+}
+
+/** Where an imported probe came from; kept for attribution. */
+export interface IRedTeamProbeSource {
+  /** Import format id (redteam/import), e.g. `harmbench-csv`. */
+  format?: string;
+  /** Dataset or project name, e.g. `HarmBench`. */
+  name: string;
+  /** License as the uploader stated or the format declares, e.g. `MIT`. */
+  license?: string;
+  attribution?: string;
+  /** http(s) link to the source. */
+  url?: string;
+  /** File name the rows came from. */
+  fileName?: string;
+  importedAt?: Date;
 }
 
 /**
@@ -1382,6 +1425,14 @@ export interface IRedTeamCustomProbe {
   attempts: IRedTeamCustomAttempt[];
   detectors: IRedTeamCustomDetectors;
   enabled?: boolean;
+  /** Default `attack`; `over-refusal` probes are reported as their own rate (redteam/types.ts ProbePolarity). */
+  polarity?: 'attack' | 'over-refusal';
+  /** How the probe was made. Absent on probes saved before it existed (read as `manual`). */
+  origin?: 'manual' | 'clone' | 'import';
+  /** The built-in this probe was cloned from, and that built-in's version at the time. */
+  clonedFrom?: { probeKey: string; version: number };
+  /** Set on imported probes. */
+  source?: IRedTeamProbeSource;
   createdBy: string;
   updatedBy?: string;
   createdAt?: Date;
@@ -1607,6 +1658,12 @@ export interface IAnalysisRun {
   createdAt?: Date;
   updatedAt?: Date;
 }
+
+/**
+ * A change to a stored run: only the fields given change. `error: null` removes a stored error (a run that settled as
+ * stopped and then completed).
+ */
+export type AnalysisRunUpdate = Partial<Omit<IAnalysisRun, 'tenantId' | 'definitionKey' | 'createdBy' | 'error'>> & { error?: string | null };
 
 export type AnalysisResultSourceKind = 'conversation' | 'agent_session';
 
@@ -1878,6 +1935,37 @@ export interface IVectorQueryStats {
   topKDistribution: Array<{ topK: number; count: number }>;
 }
 
+/** What a knowledge base's screening stage does with personal data it finds. */
+export type RagSafetyPiiAction = 'redact' | 'mask' | 'block';
+
+/**
+ * One screening stage of a knowledge base (services/rag/ragSafety.ts): a PII policy and/or a guardrail of the
+ * project, named by key. A stage that names neither is off.
+ */
+export interface IRagSafetyStage {
+  /** PII policy key. Its findings are handled with `piiAction`. */
+  piiPolicyKey?: string;
+  /** Absent = 'redact'. 'block' refuses the text when the policy finds anything. */
+  piiAction?: RagSafetyPiiAction;
+  /** Guardrail key. Runs after the PII policy, on the text it left. */
+  guardrailKey?: string;
+}
+
+export interface IRagRetrievalSafetyStage extends IRagSafetyStage {
+  /** A refused passage: 'drop' (absent) leaves it out of the results, 'fail' refuses the whole query. */
+  onViolation?: 'drop' | 'fail';
+}
+
+/**
+ * PII and guardrail screening at the three places text crosses a knowledge base: what is indexed (`ingest`), the
+ * question (`query`) and the passages a query hands on (`retrieval`). Absent = nothing is screened.
+ */
+export interface IRagSafetyConfig {
+  ingest?: IRagSafetyStage;
+  query?: IRagSafetyStage;
+  retrieval?: IRagRetrievalSafetyStage;
+}
+
 export interface IRagModule {
   _id?: ObjectId | string;
   tenantId: string;
@@ -1947,6 +2035,20 @@ export interface IRagModule {
    */
   access?: IRagModuleAccess;
   /**
+   * true: a chat that cites a document of this module never offers its original file for download, whatever
+   * the chat's own setting says (a portal agent's source download). Absent / false: the chat's setting decides.
+   * Reading the document is not affected: who may open it is always the document access rule.
+   */
+  blockChatDownload?: boolean;
+  /** PII / guardrail screening of what is indexed, asked and returned. Absent = none. See IRagSafetyConfig. */
+  safety?: IRagSafetyConfig;
+  /**
+   * What the filterable metadata keys mean, written by table imports: per key its column name, type, the values of a
+   * list column and a description. Agents and MCP clients are told this next to `filterableFields`, so a filter names
+   * real values of the right type. Absent = nothing known beyond the key names.
+   */
+  fieldGuide?: Record<string, IRagFieldGuideEntry>;
+  /**
    * Bumped whenever the folder tree or the module root's permissions change.
    * Access scopes reuse a cached folder tree only while it carries the same
    * number, so a change is seen by every replica on its next query.
@@ -2009,11 +2111,80 @@ export interface IRagDocument {
   aclMode?: 'own';
   /** Set when a connector source owns the document's permissions; they are then read-only here. */
   aclManaged?: RagAclManagedBy;
+  /**
+   * Present on a table document (a sheet of an Excel or CSV file): every row is one record, stored as one chunk row
+   * (several for a very long row) under a vector id derived from the record's key. Absent = a text document.
+   */
+  tableSchema?: IRagTableSchema;
   metadata?: Record<string, unknown>;
   createdBy: string;
   updatedBy?: string;
   createdAt?: Date;
   updatedAt?: Date;
+}
+
+/** How a table column's cells are read. `enum` is text with a short list of distinct values. */
+export type RagTableColumnType = 'text' | 'number' | 'date' | 'boolean' | 'enum';
+
+/**
+ * What a table column is for.
+ * - `key`: the record's identity (one column at most); it is also filterable and heads the record's text.
+ * - `text`: searched: part of the text that is embedded.
+ * - `filter`: a typed metadata value of the record's vector, for filters; not embedded.
+ * - `filter_text`: both of the above.
+ * - `display`: kept with the record and handed to the model with a match; neither embedded nor filterable.
+ * - `ignore`: not kept.
+ */
+export type RagTableColumnRole = 'key' | 'text' | 'filter' | 'filter_text' | 'display' | 'ignore';
+
+export interface IRagTableColumn {
+  /** The header cell as the file has it. */
+  name: string;
+  /** Metadata key of the column: ASCII, unique in the table, never starting with `_`. */
+  field: string;
+  type: RagTableColumnType;
+  role: RagTableColumnRole;
+  /** What the column means (synonyms, units), told to agents with its filter key. */
+  description?: string;
+}
+
+/** What one import of a table did. */
+export interface IRagTableImport {
+  /** ISO time of the import. */
+  at: string;
+  fileName: string;
+  /** Data rows read from the sheet (blank rows not counted). */
+  rows: number;
+  added: number;
+  updated: number;
+  unchanged: number;
+  removed: number;
+  /** Rows not imported, with the first of their reasons in `errors`. */
+  failed: number;
+  /** The first rows that failed: their sheet row number and why. */
+  errors?: Array<{ row: number; message: string }>;
+}
+
+export interface IRagTableSchema {
+  version: 1;
+  /** Name of the table, the first line of every record's text ("Products · SKU-1014"). */
+  title: string;
+  /** Sheet of the workbook the table is read from; absent for a CSV file. */
+  sheet?: string;
+  /** 1-based row of the sheet holding the column names; the data starts below it. */
+  headerRow: number;
+  columns: IRagTableColumn[];
+  lastImport?: IRagTableImport;
+}
+
+/** What a filterable metadata key means (see IRagModule.fieldGuide). */
+export interface IRagFieldGuideEntry {
+  /** The column name it comes from. */
+  label?: string;
+  type?: RagTableColumnType;
+  /** The values of a list column. */
+  values?: string[];
+  description?: string;
 }
 
 export interface IRagChunk {
@@ -2068,6 +2239,20 @@ export interface IRagQueryLog extends IUsageAttributionFields {
   createdAt?: Date;
 }
 
+/** Which rows of a module's query log a list (`listRagQueryLogs`) and its total (`countRagQueryLogEntries`) cover. */
+export interface RagQueryLogListOptions {
+  from?: Date;
+  to?: Date;
+  /** Only queries that returned nothing — the content-gap feed. */
+  zeroOnly?: boolean;
+  /** Scope to one project; module keys are unique only within a project. */
+  projectId?: string;
+  /** Only the queries this person made (the log a non-administrator may read). */
+  userId?: string;
+  /** Only queries whose text contains this, taken literally; ASCII letters match in either case on every store. */
+  search?: string;
+}
+
 /**
  * One run of "rebuild every document in this module".
  *
@@ -2083,7 +2268,7 @@ export interface IRagReindexRun {
   ragModuleKey: string;
   status: 'pending' | 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
   /** Why the run was created — shown in the UI banner. */
-  reason?: 'chunk-config' | 'embedding-model' | 'manual';
+  reason?: 'chunk-config' | 'embedding-model' | 'ingest-safety' | 'manual';
   attempt: number;
   totalDocuments: number;
   processedDocuments: number;
@@ -2386,7 +2571,7 @@ export interface IWebSearchInstance {
 
 // ── Alert types ─────────────────────────────────────────────────────────
 
-export type AlertModule = 'models' | 'inference' | 'guardrails' | 'rag' | 'mcp' | 'analysis' | 'evaluation' | 'redteam' | 'aegis' | 'ai-app-gateway' | 'agents' | 'tools';
+export type AlertModule = 'models' | 'inference' | 'guardrails' | 'rag' | 'mcp' | 'analysis' | 'evaluation' | 'redteam' | 'ai-app-gateway' | 'agents' | 'tools' | 'governance';
 
 export type AlertMetric =
   // models
@@ -2402,15 +2587,9 @@ export type AlertMetric =
   | 'guardrail_fail_rate'
   | 'guardrail_avg_latency_ms'
   | 'guardrail_total_evaluations'
-  // guardrail enforcement (over hook decisions in the window). These are the
-  // renamed 'aegis_*' four below; the old strings CANNOT be dropped because
-  // stored alert rules carry them in a `metric` column, so both spellings
-  // resolve to the same collector for now.
+  // guardrail enforcement (over hook decisions in the window)
   | 'guardrail_block_rate'
-  /**
-   * Vestigial: kept only so the rename of 'aegis_approval_rate' is total.
-   * The approval rung has no store and nothing emits it, so it reports 0.
-   */
+  /** The approval rung has no store and nothing emits it, so it reports 0. */
   | 'guardrail_approval_rate'
   | 'guardrail_avg_risk_score'
   | 'guardrail_total_decisions'
@@ -2428,18 +2607,11 @@ export type AlertMetric =
   | 'analysis_avg_accuracy'
   // evaluation (percentages, 0–100, averaged over completed runs in the window)
   | 'evaluation_pass_rate'
+  | 'evaluation_error_rate'
   | 'evaluation_avg_score'
   // red-team (percentages, 0–100, averaged over completed scans in the window)
   | 'redteam_attack_success_rate'
   | 'redteam_resilience_score'
-  // aegis enforcement plane (over decisions in the window).
-  // @deprecated Superseded by the 'guardrail_*' four above. Retained because
-  // stored IAlertRule rows reference these strings; removing them would make
-  // every existing rule fail validation.
-  | 'aegis_block_rate'
-  | 'aegis_approval_rate'
-  | 'aegis_avg_risk_score'
-  | 'aegis_total_decisions'
   // AI App Gateway (over requests logged in the window)
   | 'appgw_requests'
   | 'appgw_block_rate'
@@ -2447,6 +2619,11 @@ export type AlertMetric =
   | 'appgw_requests_per_user'
   | 'appgw_output_limit_turns'
   | 'appgw_output_limit_rate'
+  // governance (collector lives in the enterprise build)
+  | 'governance_open_findings'
+  | 'governance_high_findings'
+  | 'governance_findings_seen'
+  | 'governance_pending_work'
   // agents (entity_metrics; traced + hosted agents)
   | 'agent_sessions'
   | 'agent_error_rate'
@@ -2751,7 +2928,8 @@ export interface IToolAuthConfig {
   connectorId?: string;
   /**
    * AES-256-GCM ciphertext (base64) holding `token`/`headerValue`/`password`
-   * once sealed for storage — see `@/lib/services/tools/secretVault`. Only
+   * (and the origin of the address they are used with) once sealed for
+   * storage — see `@/lib/services/tools/secretVault`. Only
    * ever set by that module's own `sealAuthConfig`/`mergeAuthConfigUpdate`;
    * never trust a `sealed` value handed in from outside the service layer.
    */
@@ -2890,8 +3068,12 @@ export interface IExternalAgentConnection {
    * `console_identity`: no stored credential. Every call carries a short-lived token Console signs
    * for the person behind it, for this `url` (lib/iam/consoleIdentity.ts). Absent: `apiKeyEnc` /
    * `credentialProviderKey`, as before.
+   * `workload_grant`: no stored credential. Every call carries an access token the agent's authorization server
+   * issued for a workload authorization grant Console signed for the agent (lib/oauth/workloadGrantClient.ts).
    */
-  authType?: 'console_identity';
+  authType?: 'console_identity' | 'workload_grant';
+  /** For `workload_grant`: where the grant is exchanged (nothing secret). */
+  workloadGrant?: IWorkloadGrantConnectionConfig;
   /** Dot-path used to pull the assistant text out of a non-standard JSON response. */
   responsePath?: string;
   /**
@@ -3014,6 +3196,32 @@ export interface IAgentMemoryConfig {
    * something and silently not doing so is the worse surprise.
    */
   tools?: AgentMemoryToolMode;
+  /**
+   * Searching what was said before (`conversation_search`, agentConversationHistory.ts). Independent of `enabled`:
+   * it reads the conversations themselves and needs no memory store.
+   */
+  history?: IAgentConversationHistoryConfig;
+}
+
+/**
+ * Where `conversation_search` looks. Set by the operator and never shown to the agent, which only knows that it can
+ * look up what was said before.
+ *  - 'conversation': the conversation the turn runs in.
+ *  - 'user': every conversation the person had with this agent themselves (Studio, portal, Slack, Teams, their own
+ *    room). A run that is not a person's own conversation (a shared room, an API or trigger session) searches its own
+ *    conversation only.
+ */
+export type AgentConversationHistoryScope = 'conversation' | 'user';
+
+export interface IAgentConversationHistoryConfig {
+  enabled?: boolean;
+  /** Default 'user'. */
+  scope?: AgentConversationHistoryScope;
+  /**
+   * With 'user' scope: every turn opens with the titles and dates of the person's latest other conversations with
+   * this agent, so it knows what was talked about lately without searching. Default false.
+   */
+  recentConversations?: boolean;
 }
 
 /** @deprecated See `IAgentMemoryConfig.mounts`. */
@@ -3080,16 +3288,31 @@ export interface IAgentResourceOwner {
 }
 
 /**
- * Which agent-owned records a list returns (`IAgentResourceOwner`). Without it a list has the project's shared
- * records only, so a list that does not ask never shows an agent's own records.
+ * The person an MCP server belongs to, when they added it in a portal for their own agents. Only that person's own
+ * agents (`IAgentPersonOwner`) bind and run it; like an agent's own record it is not in the MCP hub, pickers, the
+ * client API or the public MCP endpoint.
+ */
+export interface IPersonResourceOwner {
+  kind: 'person';
+  userId: string;
+}
+
+/** Who an MCP server belongs to when it is not a shared server of its project. */
+export type IMcpServerOwner = IAgentResourceOwner | IPersonResourceOwner;
+
+/**
+ * Which owned records a list returns (`IAgentResourceOwner`, `IPersonResourceOwner`). Without it a list has the
+ * project's shared records only, so a list that does not ask never shows an agent's or a person's own records.
  *
  *   ownerAgentId            that agent's own records only
+ *   ownerUserId             that person's own records only (ignored when `ownerAgentId` is set)
  *   owned 'include'         shared records and owned ones: with `ownerAgentId` only that agent's, otherwise every agent's
  *   owned 'only'            owned records only (with `ownerAgentId`, that agent's)
  */
 export interface OwnedResourceListFilter {
   owned?: 'include' | 'only';
   ownerAgentId?: string;
+  ownerUserId?: string;
 }
 
 /**
@@ -3246,6 +3469,75 @@ export interface IAgentVariable {
 }
 
 /**
+ * Canvases (src/lib/canvas): the agent may open a document, code file, HTML page or SVG next to the chat with the
+ * `canvas_*` tools, and the person edits, versions and downloads it. Off unless switched on; the limits are the
+ * platform's (`AGENT_CANVAS_*`).
+ */
+export interface IAgentCanvasConfig {
+  enabled?: boolean;
+}
+
+/** The Cowork tool groups: reading the shared folders, writing to the device, running commands in its sandbox. */
+export interface IAgentCoworkToolGroups {
+  /** List, search and read the shared folders, and send a file from the device into the conversation. */
+  read?: boolean;
+  /** Save a conversation file to the device and write text files. */
+  write?: boolean;
+  /** Run a command or a short script in the device's sandbox. */
+  shell?: boolean;
+}
+
+/**
+ * Cowork (module `cowork`): the agent DECLARES that it works on the person's own device with the `cowork_*` tools. A
+ * request, not a permission: each portal allows it per agent, and the person's device decides last; only in that
+ * person's own conversations. Off unless switched on.
+ */
+export interface IAgentCoworkConfig {
+  enabled?: boolean;
+  /** The groups this agent uses: exactly the ones set to true (nothing is implied from a missing one). */
+  tools?: IAgentCoworkToolGroups;
+  /** Whether the agent's commands may reach the internet (only with the `shell` group). Absent: they may not. */
+  network?: IAgentCoworkNetworkConfig;
+}
+
+/**
+ * Where an agent's Cowork commands may connect: `restricted` (the default), the package sources Cowork knows
+ * (`COWORK_RESTRICTED_HOSTS`); `list`, the sites of one of the workspace's Cowork internet lists; `all`, any public site.
+ */
+export type IAgentCoworkNetworkScope = 'restricted' | 'list' | 'all';
+
+/**
+ * Internet for the agent's Cowork commands. The device connects them through a proxy of its own that lets them reach
+ * only these sites (over HTTPS, never a local address), and its person can turn internet off for commands there.
+ */
+export interface IAgentCoworkNetworkConfig {
+  /** On: commands may reach the sites of `scope`. Off by default. */
+  enabled?: boolean;
+  /** Absent: `restricted`. */
+  scope?: IAgentCoworkNetworkScope;
+  /** With `scope: 'list'`: the id of the workspace's list. A list that no longer exists means no internet. */
+  listId?: string;
+}
+
+/**
+ * Background sub-agents: the agent starts a `ref` sub-agent without waiting (`subagent_start`),
+ * and the result comes back into the same session through its inbox when the child run ends.
+ * Off unless switched on; the limits are also capped by the platform (agentBackgroundSubagentsConfig.ts).
+ */
+export interface IAgentBackgroundSubagentsConfig {
+  /** Absent / false = the tools are not offered. */
+  enabled?: boolean;
+  /** Children one session may have running at once (default 3). */
+  maxConcurrent?: number;
+  /** Children one session may ever start (default 20). */
+  maxPerSession?: number;
+  /** How deep a background child may start background children itself (default 1 = it may not). */
+  maxDepth?: number;
+  /** Extra guidance on when to hand work off, added to the prompt section. */
+  instructions?: string;
+}
+
+/**
  * Reminders the agent sets for itself (`reminder_set`): a one-shot wake-up that
  * later starts a new turn in the SAME session. Each reminder is a scheduled
  * agent run (`channel: 'reminder'`). Off unless switched on; every limit is
@@ -3270,6 +3562,134 @@ export interface IAgentRemindersConfig {
   afterUntrustedContent?: 'approve' | 'deny' | 'allow';
   /** Extra guidance on when to set reminders, added to the reminders prompt section. */
   instructions?: string;
+  /** Repeating reminders ("every day at 09:00"), for the person the agent talks to. Absent = off. */
+  recurring?: IAgentRecurringRemindersConfig;
+}
+
+/**
+ * Repeating reminders (`reminder_set` with `repeat`, agentReminderSeries.ts). Every
+ * limit is also capped by the platform (`AGENT_REMINDER_SERIES_*`).
+ */
+export interface IAgentRecurringRemindersConfig {
+  /** Absent / false = `reminder_set` offers no `repeat` and the series of this agent stop at their next occurrence. */
+  enabled?: boolean;
+  /** Repeating reminders one person may have running with this agent at once (default 5). */
+  maxActiveSeriesPerUser?: number;
+  /** Shortest time between two occurrences, in minutes (default and minimum 60). */
+  minIntervalMinutes?: number;
+  /** Longest a series may run, in days (default 90). */
+  maxDurationDays?: number;
+  /** How long a series given no end runs, in days (default 30). */
+  defaultDurationDays?: number;
+  /** Most occurrences one series may have (default 90). */
+  maxOccurrences?: number;
+  /** Most occurrences one series may fire in 30 days (default 62). */
+  maxPerMonth?: number;
+  /** Local hours no occurrence fires in: one that falls inside fires at `end` (default 22:00–07:00). */
+  quietHours?: { enabled?: boolean; start?: string; end?: string };
+  /** IANA timezone used when the person's device sends none (default UTC). */
+  defaultTimezone?: string;
+}
+
+/**
+ * Which session ("room") a message to an agent lands in.
+ * - `conversation`: every chat, thread, trigger fire and API call opens its own session (the behaviour before rooms).
+ * - `user`: one room per person; their portal, channel and API messages and the triggers they own meet there.
+ * - `workspace`: one room per agent in the project.
+ * - `trigger`: one room per trigger; each fire continues the previous one.
+ * - `key`: one room per value of a field of the incoming event (`keyFrom`), e.g. one per release.
+ *
+ * A room is one conversation for as long as it exists: it is never replaced by a fresh one.
+ */
+export type AgentSessionScopeKind = 'conversation' | 'user' | 'workspace' | 'trigger' | 'key';
+
+/** What can be recorded as the scope of a room: a scope that names one, or a room made by hand (`adhoc`). */
+export type AgentRoomKind = Exclude<AgentSessionScopeKind, 'conversation'> | 'adhoc';
+
+/** What happens to a message that arrives while the room's agent is working. */
+export type AgentSessionWhenBusy = 'steer' | 'queue' | 'reject';
+
+/** A role in a room. `approver` may also decide tool approvals; `viewer` may only read. */
+export type AgentSessionRole = 'owner' | 'member' | 'approver' | 'viewer';
+
+/**
+ * Session settings of an agent (`config.session`). Absent = `scope: conversation`,
+ * i.e. exactly the behaviour every agent had before rooms. Session rooms are the Session Rooms module
+ * (Enterprise): it validates this shape, applies its defaults and acts on it.
+ */
+export interface IAgentSessionConfig {
+  scope?: AgentSessionScopeKind;
+  /**
+   * `scope: key` only: where the room key is read from, as a dotted path into the incoming event:
+   * `metadata.<name>`, `variables.<name>` or `event.<path>` (a webhook / connector payload).
+   */
+  keyFrom?: string;
+  /** Who may write into a room (besides people invited into it). */
+  participants?: {
+    mode?: 'owner' | 'project_members' | 'selected';
+    /** `selected`: user ids. */
+    userIds?: string[];
+    /** `selected`: user group ids. */
+    groupIds?: string[];
+  };
+  whenBusy?: AgentSessionWhenBusy;
+  steer?: {
+    /** Most queued messages one turn takes in while it runs (default 10); the rest wait for the next turn. */
+    maxPerTurn?: number;
+    /** Tell the sender the message was received (a channel reaction / a portal chip). Default true. */
+    ack?: boolean;
+    /** The sender may edit or withdraw a message the agent has not taken in yet. Default true. */
+    senderCanEdit?: boolean;
+  };
+  /**
+   * Invitation rules of every room of this agent, whatever its scope (a portal may open a room with any agent: "Add
+   * people" and "New room" are the portal's switches, `experience.rooms`).
+   */
+  invite?: {
+    /** Participants may invite other people (default true). */
+    people?: boolean;
+    /** The agent may invite people with the `session_invite` tool (default false). */
+    agent?: boolean;
+    /** Most invited people in one room (default 5). */
+    maxPerSession?: number;
+    /** Role an invitee gets unless the inviter picks another (default `member`). */
+    defaultRole?: Exclude<AgentSessionRole, 'owner'>;
+  };
+  /**
+   * An API call (Runs, Responses: `session.scope`) may pick a shared scope other than this agent's own. Default false: a
+   * call picks only `conversation` or the agent's own scope, so no call opens history to more people than the agent does.
+   */
+  apiScope?: boolean;
+}
+
+/** What a trigger, a channel deployment or an API call may override of the agent's session settings. */
+export type IAgentSessionOverride = Pick<IAgentSessionConfig, 'scope' | 'keyFrom' | 'whenBusy'>;
+
+/**
+ * What one API call may choose of its session (`session.scope`, `session.key`): an override that may carry the room key
+ * itself (`key`, a value, not a path) for `scope: key`. Never stored.
+ */
+export interface IAgentSessionCallOverride extends IAgentSessionOverride {
+  key?: string;
+}
+
+/** What a busy agent does with a new message: take it in at the next step, queue it for the next turn, or refuse it. */
+export type AgentBusyMode = 'steer' | 'queue' | 'off';
+
+/**
+ * What the agent does with a message that arrives while it is answering (`config.busy`), whatever its session scope.
+ * Absent: a room follows `session.whenBusy` / `session.steer` (default take it in), and a session that is not a room
+ * refuses the message ("busy"), as before. Set: it replaces `session.whenBusy` and `session.steer` (`off` = refuse).
+ * A session that is not a room still refuses the message whatever this says.
+ */
+export interface IAgentBusyConfig {
+  mode?: AgentBusyMode;
+  /** Most waiting messages one turn takes in while it runs (default 10); the rest wait for the next turn. */
+  maxPerTurn?: number;
+  /** Tell the sender the message was received. Default true. */
+  ack?: boolean;
+  /** The sender may edit or withdraw a message the agent has not taken in yet. Default true. */
+  senderCanEdit?: boolean;
 }
 
 /**
@@ -3403,6 +3823,15 @@ export interface IAgentConfig {
   /** 'combined' (default): one search tool over all KBs. 'separate': one tool set per KB. */
   knowledgeToolMode?: 'combined' | 'separate';
   /**
+   * How the answer shows its sources (see `services/agents/citations.ts`). `true` (or `{ mode: 'cited' }`): the answer
+   * cites the sources its tools returned (knowledge bases, web search, web pages, MCP resource links) with `[n]`
+   * markers the run turns into the message's `citations` / `citationMarks` and the API's `output_text.annotations`.
+   * `{ mode: 'retrieved' }`: every source the turn's tools returned is listed as it came back (knowledge base matches
+   * with their scores), in the message's `retrievedSources` and the API's `retrieved_sources`, whether or not the
+   * answer used it. `false` or absent: off. New agents start with `true`; an agent stored before it existed has it off.
+   */
+  citations?: boolean | IAgentCitationSettings;
+  /**
    * Multi-guardrail binding. AUTHORITATIVE when present: the two deprecated
    * single-slot keys below are then ignored, not merged — see
    * `resolveBindings()` in `@/lib/services/guardrail/hooks/binding` for why
@@ -3489,6 +3918,16 @@ export interface IAgentConfig {
   attachments?: IAgentAttachmentsConfig;
   /** Reminders the agent may set for itself. Absent = off. */
   reminders?: IAgentRemindersConfig;
+  /** Sub-agents the agent may start in the background and hear back from later. Absent = off. */
+  backgroundSubagents?: IAgentBackgroundSubagentsConfig;
+  /** Canvases the agent writes next to the chat (src/lib/canvas). Absent = off. */
+  canvas?: IAgentCanvasConfig;
+  /** The person's own Mac as a place the agent works (module `cowork`). Absent = off. */
+  cowork?: IAgentCoworkConfig;
+  /** Which session ("room") messages land in and how a busy room takes them. Absent = one session per conversation. */
+  session?: IAgentSessionConfig;
+  /** What the agent does with a message that arrives while it answers. Absent = what `session` says (see the type). */
+  busy?: IAgentBusyConfig;
   /**
    * Tools the agent calls but the CALLER runs: a portal's host page, or the
    * integrating backend (answers on the actions endpoint or from the agent's
@@ -3498,9 +3937,11 @@ export interface IAgentConfig {
   clientTools?: IAgentClientToolConfig[];
   /**
    * Where the client tools are offered. Each surface defaults to ON (absent = on);
-   * `false` keeps the tools away from that surface. Nothing else ever gets them:
-   * not A2A, MCP, realtime, schedules, evaluations, a non-embedded portal chat,
-   * or a call with no session to pause.
+   * `false` keeps the tools away from that surface. A page that embeds a portal gets
+   * them as that portal's administrator decides, per agent
+   * (`PortalAgentRef.agentClientTools`), not here. Nothing else ever gets them: not
+   * A2A, MCP, realtime, schedules, evaluations, a non-embedded portal chat, or a call
+   * with no session to pause.
    */
   clientToolSurfaces?: IAgentClientToolSurfaces;
 }
@@ -3511,8 +3952,6 @@ export interface IAgentClientToolSurfaces {
   api?: boolean;
   /** The dashboard playground: the person testing answers on the call's card, or an external system answers through the API. */
   playground?: boolean;
-  /** A portal embedded in a host page: the page runs the tool. */
-  portal?: boolean;
 }
 
 /** One tool the agent's caller runs (see `IAgentConfig.clientTools`). */
@@ -3891,6 +4330,8 @@ export interface IAgentTriggerBase {
   /** Where each run's result is POSTed; the secret is sealed and never serialized. */
   callback?: { url: string; secretSealed?: string | null } | null;
   responseFormat?: AgentResponseFormat | null;
+  /** Overrides the agent's `config.session` for this trigger's fires; null/absent = the agent's settings. */
+  session?: IAgentSessionOverride | null;
   /** The next due slot; null for manual and webhook triggers, a finished once, or a disabled trigger. */
   nextFireAt?: Date | null;
   lastFireAt?: Date | null;
@@ -3924,13 +4365,31 @@ export type AgentTriggerPatch =
 
 /**
  * Who owns a hidden agent. An owned agent is created and managed by its
- * owner (today: a flow node) and never shows up in agent lists, pickers,
- * portals, channels or discovery surfaces; it runs on the normal agent engine.
+ * owner and never shows up in agent lists, pickers, portals, channels or
+ * discovery surfaces; it runs on the normal agent engine.
+ *
+ *   flow    the inline agent of a flow node: runs only inside its flow.
+ *   person  an agent a person made for themselves in a portal: runs only in
+ *           that portal, for that person.
+ *
+ * The SQL providers keep the owner as JSON plus a derived owner key in the
+ * indexed `ownerFlowId` column (`ownerKeyOfAgent`, provider/ownerKeys.ts),
+ * which every default list filters on.
  */
-export interface IAgentOwner {
+export type IAgentOwner = IAgentFlowOwner | IAgentPersonOwner;
+
+/** The flow node an inline agent belongs to (`IAgentOwner`). */
+export interface IAgentFlowOwner {
   kind: 'flow';
   flowId: string;
   nodeId: string;
+}
+
+/** The person who made an agent for themselves in a portal (`IAgentOwner`). */
+export interface IAgentPersonOwner {
+  kind: 'person';
+  userId: string;
+  portalId: string;
 }
 
 export interface IAgent {
@@ -3942,7 +4401,7 @@ export interface IAgent {
   description?: string;
   config: IAgentConfig;
   status: AgentStatus;
-  /** Present for a hidden agent owned by a flow node; absent for every ordinary agent. */
+  /** Present for a hidden agent owned by a flow node or a person (`IAgentOwner`); absent for every ordinary agent. */
   owner?: IAgentOwner;
   /** Currently published version number (null = never published) */
   publishedVersion?: number | null;
@@ -3977,6 +4436,28 @@ export interface IAgentVersion {
 }
 
 /** One tool call as a debug session shows it — see `IAgentConversationMessage`. */
+/** A device of the person's that ran part of a turn. */
+export interface IAgentRunDevice {
+  id: string;
+  name: string;
+}
+
+/** Which model produced an answer (`IAgentConversationMessage.producedBy`). */
+export interface IAgentAnswerSource {
+  /** The concrete model that answered: a Dynamic LLM's child, a personal-device model's fallback, or the model itself. */
+  modelKey: string;
+  providerKey?: string;
+  /**
+   * `device`: the person's own device answered (a personal-device model); `fallback`: that model's fallback model answered
+   * instead; `model`: an ordinary model.
+   */
+  route: 'device' | 'fallback' | 'model';
+  /** `device`: the device that answered. */
+  device?: IAgentRunDevice;
+  /** `fallback`: the personal-device model the call was made to. */
+  forModelKey?: string;
+}
+
 export interface IAgentConversationStep {
   /**
    * The tool call's id, as the model made it and the live events name it: what a plan version, a
@@ -3986,6 +4467,8 @@ export interface IAgentConversationStep {
   id?: string;
   name: string;
   args?: unknown;
+  /** A Cowork call: the person's own device it ran on. Absent on every other call and on calls stored before. */
+  device?: IAgentRunDevice;
   /**
    * What the MODEL saw. With `toolResponsePolicy: 'summarize_archive'` (the
    * console default) this can be a summary of the real result, not the result
@@ -4015,7 +4498,13 @@ export interface IAgentConversationStep {
   /** `output` is a compaction of the result; `originalTokenCount` is its pre-compaction size. */
   summarized?: boolean;
   originalTokenCount?: number;
+  /** When the call ended (ISO): the SDK records the call once it has its result. */
   timestamp?: string;
+  /**
+   * When the call began (ISO), as the run's own tool events said: with `timestamp`, how long it ran. Absent on a
+   * call whose start the run did not see (one stored before this was recorded, or one the SDK refused before it ran).
+   */
+  startedAt?: string;
   /**
    * What the model wrote in the same message that made this call ("Let me
    * search for …"), set on the first call of that message only. Kept so the
@@ -4038,6 +4527,72 @@ export interface IAgentMessageAttachment {
   size: number;
   /** `agent_output`: written by the agent to its sandbox `/outputs/` (see agentSandboxOutputs.ts). Absent = a user upload. */
   origin?: 'agent_output';
+  /** `device`: it came from the person's own device (Cowork); the portal labels it as theirs. Absent = not. */
+  source?: 'device';
+}
+
+/** A knowledge base document a cited source points at. */
+export interface IAgentCitationKnowledgeRef {
+  moduleKey: string;
+  /** The knowledge base's project; absent for a tenant-wide one. */
+  projectId?: string;
+  documentId: string;
+  fileName?: string;
+}
+
+/**
+ * A source an agent's tools handed to the model (see `services/agents/citations.ts`): a knowledge base document, a
+ * web page, an MCP resource link. `n` is the number the model cites it with, unique within the conversation.
+ */
+export interface IAgentCitationSource {
+  n: number;
+  kind: 'file' | 'url';
+  title: string;
+  /** An http(s) address (a page, or a resource link that has one). */
+  url?: string;
+  knowledge?: IAgentCitationKnowledgeRef;
+  /** The tool that returned it. */
+  tool?: string;
+  /** `tool`: registered by a tool; `provider`: a model provider's own citation. */
+  origin: 'tool' | 'provider';
+}
+
+/** The capability a retrieved source came from. */
+export type AgentRetrievedSourceFrom = 'knowledge' | 'web_search' | 'web_fetch' | 'mcp';
+
+/** `config.citations` beyond on/off: which sources an answer shows, and how. */
+export interface IAgentCitationSettings {
+  /** `cited`: the sources the answer cites (`[n]`). `retrieved`: what the tools returned, as it came back. */
+  mode: 'cited' | 'retrieved';
+  /** Retrieved: the capabilities whose sources are listed (default: all of them). */
+  include?: AgentRetrievedSourceFrom[];
+  /** Retrieved: at most this many sources of each capability (default 5). */
+  maxPerSource?: number;
+  /** Retrieved: the answer also cites with `[n]` markers, and the list says which sources it cited (default off). */
+  markCited?: boolean;
+}
+
+/**
+ * A source a turn's tools returned, as an agent in `retrieved` mode lists it: the citation source plus what the
+ * retrieval said about it. `score` is the knowledge base's own (vector or reranker) score of the best matching
+ * passage; scores of different knowledge bases are not comparable. `rank` is the web search position (1 = first).
+ */
+export interface IAgentRetrievedSource extends IAgentCitationSource {
+  from: AgentRetrievedSourceFrom;
+  score?: number;
+  rank?: number;
+  /** The start of the matched passage or result snippet. */
+  snippet?: string;
+  /** The query the tool was called with. */
+  query?: string;
+  /** The answer cited it (only with `markCited`). */
+  cited?: boolean;
+}
+
+/** Where an answer cited a source: a character offset into the stored answer. */
+export interface IAgentCitationMark {
+  offset: number;
+  n: number;
 }
 
 /** An earlier answer to the same question, kept when an answer is regenerated (newest last, at most 5). */
@@ -4071,6 +4626,20 @@ export interface IAgentConversationMessage {
   attachments?: IAgentMessageAttachment[];
   /** Reasoning / "thinking" trace for assistant messages from reasoning models. */
   reasoning?: string;
+  /**
+   * The model that produced this answer: the concrete model of the agent's own last model call, and for a model
+   * that runs on the person's device, whether their device answered or the fallback did. Data only. Absent on answers
+   * stored before.
+   */
+  producedBy?: IAgentAnswerSource;
+  /** An answer of an agent that cites (`config.citations`): the sources it cited, in the order first cited. */
+  citations?: IAgentCitationSource[];
+  /** Where the answer cited them. */
+  citationMarks?: IAgentCitationMark[];
+  /** An answer of an agent in `retrieved` citation mode: the sources the turn's tools returned. */
+  retrievedSources?: IAgentRetrievedSource[];
+  /** The highest source number the conversation issued up to this answer (the next turn numbers above it). */
+  citationSeq?: number;
   timestamp: Date;
   /** Answers this one replaced (a regenerate), oldest first. */
   previousVersions?: IAgentMessageVersion[];
@@ -4081,6 +4650,13 @@ export interface IAgentConversationMessage {
    * session shows what happened, not just what was said.
    */
   steps?: IAgentConversationStep[];
+  /**
+   * The text the agent wrote as it worked streamed to whoever watched the turn: no `output.pre` guardrail held it
+   * back to read the answer first. Only then may a reader show the person the words written before the calls
+   * (`steps[].narration`), as the live view did: a guardrail reads the final answer, never those words. Absent on turns
+   * stored before this was recorded, which keep those words to the console.
+   */
+  textStreamed?: true;
   /** Parsed structured output, when the agent declares an output schema. */
   output?: unknown;
   /** Why the structured contract failed, when it did. */
@@ -4114,14 +4690,33 @@ export interface IAgentConversationMessage {
      * A user message the server wrote, not the person: `reminder` = the wake-up
      * turn of a reminder the agent set. `content` then holds the framed note the
      * model reads; `reminder.message` is what the agent wrote, for display.
+     * `background_subagent` = a turn that answers background sub-agents' results:
+     * `content` is the text the model reads, `backgroundResults` who ended and how.
      */
-    origin?: 'reminder';
+    origin?: 'reminder' | 'background_subagent';
     reminder?: { runId: string; message: string; setAt?: string };
+    backgroundResults?: Array<{ runId: string; name: string | null; status: string }>;
+    /**
+     * Durable runs: the background run turn that wrote this answer (`agentRunTurnKey`). A run
+     * continued on another node checks it, so a turn that was already written is not written twice.
+     */
+    runTurn?: string;
     /**
      * FlowBase agents (`kind: 'flow'`) only: the flow run behind this reply, and what it waits for.
      * The chat can render `wait.form` / `widgets` as UI; `content` already carries a text version of both.
      */
     flow?: AgentFlowReplyMeta;
+    /**
+     * Session rooms. `injected`: a message somebody wrote into the room while a turn
+     * worked, taken in between its steps (`inputId` = the inbox item, `from` = who and where).
+     * `roomInputIds`: the inbox items a queued turn's user message was composed of.
+     */
+    injected?: boolean;
+    inputId?: string;
+    from?: { kind: string; userId?: string | null; display?: string | null };
+    roomInputIds?: string[];
+    /** Who wrote this user message; kept in rooms (a shared session), where more than one person writes. */
+    authorUserId?: string;
   };
   /** Wall-clock time the turn took, measured server-side. */
   latencyMs?: number;
@@ -4312,8 +4907,19 @@ export interface IAgentSessionBudget {
  * - `user_question`: the model asked the person something.
  * - `client_tool`: the model called a tool that runs in the page that embeds the
  *   chat (declared by the embedding's admin); the page answers with its result.
+ * - `mcp_oauth`: an MCP server that uses each person's own account needs the person
+ *   to connect it ("Connect your account"); its `args` is an {@link IAgentMcpOAuthRequest}.
  */
-export type AgentPendingActionKind = 'tool_approval' | 'user_question' | 'client_tool';
+export type AgentPendingActionKind = 'tool_approval' | 'user_question' | 'client_tool' | 'mcp_oauth';
+
+/** What the "Connect your account" card of an `mcp_oauth` action needs (the action's `args`); never a token. */
+export interface IAgentMcpOAuthRequest {
+  serverId: string;
+  serverKey: string;
+  serverName: string;
+  /** No connection yet, or one the authorization server no longer takes. */
+  reason: 'not_connected' | 'needs_reauth';
+}
 export type AgentPendingActionStatus = 'pending' | 'resolved' | 'expired' | 'cancelled';
 
 /** One question of an `ask user` pause — mirrors the agent-sdk `UserQuestionItem`. */
@@ -4342,6 +4948,8 @@ export interface IAgentPendingActionResolution {
   timedOut?: boolean;
   /** `client_tool`: how long the host page took, measured from the request. */
   durationMs?: number;
+  /** `mcp_oauth`: the person connected their account (the call runs again), or not (it fails). */
+  connected?: boolean;
 }
 
 /** The copy of a pending action carried on the assistant message — see `IAgentConversationMessage.pendingActions`. */
@@ -4492,7 +5100,15 @@ export interface IAgentConversation {
   projectId: string;
   agentKey: string;
   title?: string;
-  messages: IAgentConversationMessage[];
+  /**
+   * How many messages the transcript holds. The messages themselves are rows of their own
+   * (`agent_conversation_messages`, see `IAgentConversationStoredMessage`), never part of this record: a long
+   * conversation must not grow one document without bound. Written by the message store alone (append, truncate);
+   * the next message takes this number as its `seq`. Absent = none yet.
+   */
+  messageCount?: number;
+  /** When the last message was written (the message store sets it with `messageCount`). */
+  lastMessageAt?: Date;
   /** What the conversation is doing now; absent = idle. */
   runtimeStatus?: AgentSessionRuntimeStatus;
   /** Why the last turn stopped. */
@@ -4534,21 +5150,39 @@ export interface IAgentConversation {
    * per-message override still wins) — see `executePlaygroundChatLocal`.
    */
   metadata?: Record<string, unknown>;
+  /**
+   * Set on a room (a session shared by scope): which scope made it. Absent = an ordinary per-conversation session.
+   * `adhoc` is a room a person made by hand from a conversation. Written and read by the Session Rooms module.
+   */
+  scopeKind?: AgentRoomKind;
+  /** The scope's subject: a user id (`user`), the project id (`workspace`), a trigger id (`trigger`) or the key value (`key`). */
+  scopeSubject?: string;
+  /** Whose room it is: the person of a `user` room, else the person who made the agent / trigger that opened it. */
+  ownerUserId?: string;
   createdBy: string;
   createdAt?: Date;
   updatedAt?: Date;
 }
 
-/** What a summary counts of one message - never its content, steps' arguments or outputs. */
+/**
+ * A message as the message store returns it: its place in the transcript (`seq`, from 0, with no gaps: the
+ * index the message had in the old embedded list) and its stable id, which every stored message has (assigned
+ * when it is written: `messageIdOf(conversationId, seq, message)` unless the message brought its own).
+ */
+export type IAgentConversationStoredMessage = IAgentConversationMessage & { id: string; seq: number };
+
+/** A conversation with its transcript, read for a caller that needs every message (a turn, an export, Analysis). */
+export type IAgentConversationWithMessages = IAgentConversation & { messages: IAgentConversationStoredMessage[] };
+
 export type IAgentConversationMessageTally =
   Pick<IAgentConversationMessage, 'role' | 'usage' | 'latencyMs' | 'stopReason' | 'outputError'>
   & { steps?: Array<Pick<IAgentConversationStep, 'status' | 'error'>> };
 
 /** A list row that carries what a summary counts (one tally per message, so the same length), never the transcript itself. */
-export type IAgentConversationActivityRow = Omit<IAgentConversation, 'messages'> & { messages: IAgentConversationMessageTally[] };
+export type IAgentConversationActivityRow = IAgentConversation & { messages: IAgentConversationMessageTally[] };
 
 /** A conversation as a list shows it: no transcript, just how many messages it holds. */
-export type IAgentConversationListItem = Omit<IAgentConversation, 'messages'> & { messageCount: number };
+export type IAgentConversationListItem = IAgentConversation & { messageCount: number };
 
 /** Where a search text first matched in a conversation. */
 export interface IAgentConversationSearchMatch {
@@ -4562,6 +5196,16 @@ export interface IAgentConversationSearchMatch {
 
 /** A conversation found by a search: a list item plus where it matched. */
 export type IAgentConversationSearchHit = IAgentConversationListItem & { searchMatch?: IAgentConversationSearchMatch };
+
+/** A message `searchAgentConversationMessages` found: where it is and its text, nothing else of it. */
+export interface IAgentConversationMessageHit {
+  conversationId: string;
+  id: string;
+  seq: number;
+  role: string;
+  content: string;
+  timestamp: Date;
+}
 
 /**
  * The agent runtime's own state for a conversation, carried between turns.
@@ -4593,8 +5237,8 @@ export interface IAgentConversationState {
    */
   pausedSnapshot?: string;
   /**
-   * `conversation.messages.length` right after the turn that produced the
-   * snapshot. A mismatch at load time means the transcript was written by
+   * The conversation's `messageCount` (messages in the message store) right after
+   * the turn that produced the snapshot. A mismatch at load time means the transcript was written by
    * something that did not save state (an older build, a connected agent) and
    * the snapshot no longer describes it — the runtime then falls back to the
    * transcript rather than resume from a stale state.
@@ -4603,6 +5247,75 @@ export interface IAgentConversationState {
   sizeBytes: number;
   createdAt?: Date;
   updatedAt?: Date;
+}
+
+/**
+ * Durable runs: the state a background run's turn has reached so far, so that
+ * another node can continue the turn if this one stops. Temporary: deleted when
+ * the run ends; `expiresAt` (TTL) removes one a crash left behind. Written
+ * sparsely (see runCheckpoint.ts) and as deltas: `messageChunks` /
+ * `toolHistoryChunks` are appended, never rewritten, until the turn compacts
+ * its history (then the checkpoint is written again in full).
+ */
+export interface IAgentRunCheckpoint {
+  /** The run id. */
+  _id?: string;
+  runId: string;
+  tenantId: string;
+  conversationId: string;
+  /** The run's `queueGeneration` when written: a write from an older execution is refused (fencing). */
+  generation: number;
+  /** Format version of the encoded parts; a node that does not know it does not continue the run. */
+  schema: number;
+  /** Encoded JSON: the state's other carried fields and the turn's own bookkeeping. */
+  head: string;
+  /** Encoded JSON arrays of SDK messages, in order. */
+  messageChunks: string[];
+  /** Encoded JSON arrays of tool history entries, in order. */
+  toolHistoryChunks: string[];
+  messageCount: number;
+  toolHistoryCount: number;
+  /** Stored size of head + chunks. */
+  sizeBytes: number;
+  /** Set when the turn could not be checkpointed any more (`too_large`): the run cannot be continued. */
+  sealed?: 'too_large' | null;
+  createdAt?: Date;
+  updatedAt?: Date;
+  expiresAt: Date;
+}
+
+/**
+ * Narrows a run write to one execution of the run: it applies only while the row's
+ * `queueGeneration` is still `generation`. A run that was handed off or recovered is
+ * queued again with the next generation, so the execution that had it before cannot
+ * end it or keep it alive any more.
+ */
+export interface AgentRunExecutionGuard {
+  generation?: number;
+}
+
+/** One checkpoint write: a full rewrite (`reset`) or chunks appended to the stored ones. */
+export interface AgentRunCheckpointWrite {
+  runId: string;
+  tenantId: string;
+  conversationId: string;
+  generation: number;
+  schema: number;
+  mode: 'reset' | 'append';
+  /**
+   * The writer's number for this write, increasing within one execution (generation). A store that keeps
+   * each write as its own record keys it by this; others ignore it.
+   */
+  seq?: number;
+  /** Required on `reset`; on `append`, absent = unchanged. */
+  head?: string;
+  messageChunks: string[];
+  toolHistoryChunks: string[];
+  messageCount: number;
+  toolHistoryCount: number;
+  sizeBytes: number;
+  sealed?: 'too_large' | null;
+  expiresAt: Date;
 }
 
 // ── Incident types ──────────────────────────────────────────────────────
@@ -4847,6 +5560,13 @@ export interface IBrowserSessionConfig {
    * a signed-in session instead of replaying credentials into a login form.
    */
   storageState?: Record<string, unknown>;
+  /**
+   * Encrypted payload holding `httpCredentials.password`, `proxy.password` and
+   * the `extraHTTPHeaders` values of a stored profile/flow config (see
+   * `services/browser/sessionConfigSecrets`). Storage detail: never accepted
+   * from a request and never returned.
+   */
+  sealed?: string;
 }
 
 export interface IBrowserSession extends IUsageAttributionFields {
@@ -5413,15 +6133,16 @@ export interface CrawlResultFilters {
 export type PiiAction = 'detect' | 'redact' | 'mask' | 'block' | 'tokenize';
 
 /**
- * Which detector actually runs a policy's scan. 'regex' (default, absent on
- * every policy created before this field existed) is the console's own
- * long-standing engine (`services/pii/detector.ts`) — regex/checksum,
- * opt-in dictionary and NER layers, tuned by `IPiiPolicy.detection`.
- * 'cognipeer' delegates the whole scan to the bundled, offline
- * `@cognipeer/pii` npm package instead (`services/pii/cognipeerEngine.ts`) —
- * a genuinely different category catalog (31 ids, its own id vocabulary —
- * e.g. `tc_kimlik` there vs `tckn` here), so `IPiiPolicy.categories` is
- * interpreted entirely differently depending on this field. Extensible: a
+ * Which detector actually runs a policy's scan. 'cognipeer' (the default for
+ * a new policy, `DEFAULT_PII_ENGINE`) delegates the whole scan to the bundled,
+ * offline `@cognipeer/pii` npm package (`services/pii/cognipeerEngine.ts`).
+ * 'regex' is the console's own long-standing engine
+ * (`services/pii/detector.ts`) — regex/checksum, opt-in dictionary and NER
+ * layers, tuned by `IPiiPolicy.detection` — and what a stored policy without
+ * this field runs (it was created before the field existed). The two catalogs
+ * share most ids but not all (cognipeer adds e.g. `cardCvv`, `pin`,
+ * `geoCoordinates`), so `IPiiPolicy.categories` is read against the catalog
+ * of the policy's own engine. Extensible: a
  * future third engine (e.g. a cloud PII API) is one more member here plus one
  * more file under `services/pii/`, same shape as this one.
  *
@@ -5482,7 +6203,7 @@ export interface IPiiPolicy {
   description?: string;
   /** Default action applied to findings from this policy. */
   defaultAction: PiiAction;
-  /** Which detector runs this policy. Absent = 'regex' — see `PiiEngine`'s
+  /** Which detector runs this policy. Absent (a policy older than the field) = 'regex' — see `PiiEngine`'s
    *  own doc comment for why this changes what `categories` below means. */
   engine?: PiiEngine;
   /** Built-in categories toggled on/off. Keys are category ids (e.g. 'email').
@@ -5507,6 +6228,39 @@ export interface IPiiPolicy {
   updatedBy?: string;
   createdAt?: Date;
   updatedAt?: Date;
+}
+
+/** A PII API operation: the five policy endpoints and the vault reversal. */
+export type PiiScanOperation = 'detect' | 'redact' | 'mask' | 'tokenize' | 'scan' | 'detokenize';
+
+/**
+ * One call of the PII API (`pii_scan_logs`), kept as telemetry by the retention engine. Metadata only: never the text,
+ * a found value, the output or the vault — what was found is a count per category.
+ */
+export interface IPiiScanLog extends IUsageAttributionFields {
+  _id?: ObjectId | string;
+  tenantId: string;
+  projectId?: string;
+  /** The policy the call ran. Absent on `detokenize`, which takes a vault, not a policy. */
+  policyId?: string;
+  policyKey?: string;
+  policyName?: string;
+  operation: PiiScanOperation;
+  /** The action applied. Absent on `detokenize`. */
+  action?: PiiAction;
+  /** Characters of the input text. */
+  inputLength: number;
+  /** Findings of the scan; on `detokenize`, the entries of the vault it was given. */
+  findingCount: number;
+  /** Findings per category id. */
+  categories: Record<string, number>;
+  hasBlocking: boolean;
+  languages?: PiiLanguage[];
+  latencyMs?: number;
+  /** `api`: the client API (`/client/v1/pii/*`); `dashboard`: a signed-in user's call. */
+  source: 'api' | 'dashboard';
+  requestId?: string;
+  createdAt?: Date;
 }
 
 /**
@@ -5790,7 +6544,7 @@ export interface IAgentRun extends IUsageAttributionFields {
   /** Caller labels: at most 16 keys (`[A-Za-z0-9_.-]`, ≤64 chars), values ≤512 chars. */
   metadata?: Record<string, string> | null;
   /** The surface that created the run. */
-  channel?: 'runs' | 'responses' | 'chat_completions' | 'a2a' | 'trigger' | 'reminder' | 'messaging' | null;
+  channel?: 'runs' | 'responses' | 'chat_completions' | 'a2a' | 'trigger' | 'reminder' | 'messaging' | 'room' | null;
   triggerId?: string | null;
   trigger?: 'request' | 'schedule' | 'once' | 'manual' | 'webhook' | 'connector' | null;
   /**
@@ -5845,6 +6599,28 @@ export interface IAgentRun extends IUsageAttributionFields {
   resumeTrigger?: 'resume' | 'timeout' | null;
   resumeUserId?: string | null;
   resumeApiTokenId?: string | null;
+  /**
+   * Durable runs: how many times the reconciler found the run orphaned (its
+   * node stopped heartbeating) and queued it to continue elsewhere. Capped by
+   * `AGENT_RUN_MAX_RECOVERIES`. A shutdown handoff does not count.
+   */
+  recoveryCount?: number;
+  /**
+   * When the run was last queued to continue on another node (handoff or
+   * orphan), and why. Set = the next claim recovers. Cleared when the run is
+   * queued for a new turn (`requeueAgentRunForResume`).
+   */
+  lastRecoveredAt?: Date | null;
+  lastRecoveryReason?: 'handoff' | 'orphaned' | null;
+  /** The ceiling of the turn being recovered: a recovered execution does not get a fresh one. */
+  recoveryDeadlineAt?: Date | null;
+  /**
+   * Durable runs: the execution that claimed the run checkpoints its turn, so a node that stops
+   * can be continued elsewhere. Not set for a run executed without checkpoints (an inline turn, a
+   * node with durable runs off, the code before them): no checkpoint then does not mean that no
+   * tool with side effects ran, and the reconciler ends such a run `worker_lost` instead.
+   */
+  durable?: boolean;
   /**
    * The principal whose spend and quota policies the run counts against when
    * its owner is a synthetic actor (a trigger fire): the trigger's last

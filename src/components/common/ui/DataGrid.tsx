@@ -252,11 +252,11 @@ export default function DataGrid<T>({
   }, [records, rowKey, selected]);
 
   const showToolbar = Boolean(
-    search ||
-      (filters && filters.length > 0) ||
-      toolbarRight ||
-      onRefresh ||
-      (selectable && bulkActions && bulkActions.length > 0),
+    search || (filters && filters.length > 0) || toolbarRight || onRefresh,
+  );
+  const selectedCount = selected?.size ?? 0;
+  const showBulkBar = Boolean(
+    selectable && bulkActions && bulkActions.length > 0 && selectedCount > 0 && (hasRecords || loading),
   );
 
   return (
@@ -304,36 +304,6 @@ export default function DataGrid<T>({
 
             <div style={{ flex: 1 }} />
 
-            {selectable && bulkActions && selected && selected.size > 0 ? (
-              <>
-                <span
-                  className="ds-muted"
-                  style={{ fontSize: 13 }}
-                >
-                  {tGrid('selected', { count: selected.size })}
-                </span>
-                {bulkActions.map((a, i) => (
-                  <Button
-                    key={`bulk-${i}`}
-                    size="xs"
-                    variant="default"
-                    color={a.color}
-                    leftSection={a.icon}
-                    onClick={() => a.onClick(selectedRows)}
-                  >
-                    {a.label}
-                  </Button>
-                ))}
-                <div
-                  style={{
-                    width: 1,
-                    height: 20,
-                    background: 'var(--ds-border-soft)',
-                  }}
-                />
-              </>
-            ) : null}
-
             {toolbarRight}
 
             {onRefresh ? (
@@ -353,12 +323,31 @@ export default function DataGrid<T>({
           </div>
         ) : null}
 
+        {showBulkBar ? (
+          // Takes the place of the column titles, so no row moves when the first one is selected.
+          <div className="ds-tbl-bulk">
+            {(bulkActions ?? []).map((a, i) => (
+              <Button
+                key={`bulk-${i}`}
+                size="compact-sm"
+                variant="default"
+                color={a.color}
+                leftSection={a.icon}
+                onClick={() => a.onClick(selectedRows)}
+              >
+                {a.label}
+              </Button>
+            ))}
+            <span className="ds-muted">{tGrid('selected', { count: selectedCount })}</span>
+          </div>
+        ) : null}
+
         {!loading && !hasRecords ? (
           <EmptyView empty={empty} />
         ) : (
           <div className="ds-tbl-wrap">
             <table className="ds-tbl">
-              <thead>
+              <thead data-bulk={showBulkBar || undefined}>
                 <tr>
                   {selectable ? (
                     <th style={{ width: 36 }}>

@@ -192,6 +192,9 @@ export function describeSessionEvent(event: SessionLogEvent): EventView | null {
                 : { key: 'evSubagentFinished', values: { name }, tone: 'green' };
         }
         case 'action.required':
+            if (data.kind === 'mcp_oauth') {
+                return { key: 'evMcpOAuthRequested', values: { name: typeof data.toolName === 'string' ? data.toolName : '?' }, tone: 'blue' };
+            }
             if (data.kind === 'client_tool') {
                 return { key: 'evClientToolRequested', values: { name: typeof data.toolName === 'string' ? data.toolName : '?' }, tone: 'blue' };
             }
@@ -203,6 +206,12 @@ export function describeSessionEvent(event: SessionLogEvent): EventView | null {
                     tone: 'orange',
                 };
         case 'action.resolved': {
+            if (data.kind === 'mcp_oauth') {
+                const name = typeof data.toolName === 'string' ? data.toolName : '?';
+                return data.ok === true
+                    ? { key: 'evMcpOAuthConnected', values: { name }, tone: 'green' }
+                    : { key: 'evMcpOAuthNotConnected', values: { name }, tone: data.timedOut ? 'gray' : 'red' };
+            }
             if (data.kind === 'client_tool') {
                 return data.ok === false
                     ? { key: 'evClientToolFailed', values: { name: typeof data.toolName === 'string' ? data.toolName : '?' }, tone: 'red' }
@@ -244,7 +253,17 @@ export function describeSessionEvent(event: SessionLogEvent): EventView | null {
         case 'session.truncated':
             return { key: 'evTruncated', values: { removed: String(data.removedMessages ?? '') }, tone: 'gray' };
         case 'session.work_done':
+        // What a running turn wrote so far, kept for who joins it: the answer is its own entry.
+        case 'agent.message.part':
+        case 'agent.reasoning.part':
             return null;
+        // A message written while the agent worked (the event never carries its text).
+        case 'input.queued':
+            return { key: data.mode === 'queue' ? 'evInputQueuedNext' : 'evInputQueued', values: {}, tone: 'blue' };
+        case 'input.edited':
+            return { key: 'evInputEdited', values: {}, tone: 'gray' };
+        case 'input.withdrawn':
+            return { key: 'evInputWithdrawn', values: {}, tone: 'gray' };
         default:
             return { key: 'evOther', values: { type: event.type }, tone: 'gray' };
     }

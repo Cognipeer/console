@@ -6,6 +6,8 @@ import {
   isPortalPagePath,
   MAX_RETURN_TO_LENGTH,
   safeReturnTo,
+  safeWorkspaceHint,
+  ssoStartQuery,
 } from '@/lib/security/returnTo';
 
 describe('safeReturnTo', () => {
@@ -75,6 +77,46 @@ describe('buildLoginPath', () => {
   it('drops a hostile value instead of echoing it', () => {
     expect(buildLoginPath('//evil.example')).toBe('/login');
     expect(buildLoginPath(null)).toBe('/login');
+  });
+
+  it('keeps the workspace the sign-in was for next to the return trip, and an SSO error code first', () => {
+    expect(buildLoginPath('/p/x?agent=a', { workspace: 'team-ws' })).toBe('/login?returnTo=%2Fp%2Fx%3Fagent%3Da&workspace=team-ws');
+    expect(buildLoginPath(null, { workspace: ' Team-WS ' })).toBe('/login?workspace=team-ws');
+    expect(buildLoginPath('/p/x', { ssoError: 'account-link-refused', workspace: 'team-ws' }))
+      .toBe('/login?ssoError=account-link-refused&returnTo=%2Fp%2Fx&workspace=team-ws');
+    expect(buildLoginPath('//evil.example', { ssoError: 'expired' })).toBe('/login?ssoError=expired');
+  });
+
+  it('keeps "show the form" (prompt=login) on the way back, and nothing else as a prompt', () => {
+    expect(buildLoginPath('/p/x', { ssoError: 'account-link-refused', workspace: 'team-ws', prompt: 'login' }))
+      .toBe('/login?ssoError=account-link-refused&returnTo=%2Fp%2Fx&workspace=team-ws&prompt=login');
+    expect(buildLoginPath(null, { prompt: 'login' })).toBe('/login?prompt=login');
+    expect(buildLoginPath('/p/x', { prompt: 'consent' as 'login' })).toBe('/login?returnTo=%2Fp%2Fx');
+    expect(buildLoginPath('/p/x', { prompt: null })).toBe('/login?returnTo=%2Fp%2Fx');
+  });
+
+  it('drops a workspace hint that is not a workspace slug', () => {
+    for (const hint of ['', 'a b', '../x', 'x?y=1', 'x&returnTo=//evil', '-x', 'x-', 'a'.repeat(129), null, undefined]) {
+      expect(buildLoginPath('/p/x', { workspace: hint }), String(hint)).toBe('/login?returnTo=%2Fp%2Fx');
+    }
+  });
+});
+
+describe('ssoStartQuery', () => {
+  it('sends single sign-on the way back, the workspace and "show the form", so a refusal comes back with all three', () => {
+    expect(ssoStartQuery('/p/x?agent=a', { workspace: 'team-ws', prompt: 'login' }))
+      .toBe('returnTo=%2Fp%2Fx%3Fagent%3Da&workspace=team-ws&prompt=login');
+    expect(ssoStartQuery('/dashboard')).toBe('returnTo=%2Fdashboard');
+    expect(ssoStartQuery('//evil.example', { workspace: '../x', prompt: 'consent' as 'login' })).toBe('returnTo=%2Fdashboard');
+  });
+});
+
+describe('safeWorkspaceHint', () => {
+  it('is a lower-case workspace slug, or empty for anything else', () => {
+    expect(safeWorkspaceHint('team-ws')).toBe('team-ws');
+    expect(safeWorkspaceHint(' Acme1 ')).toBe('acme1');
+    expect(safeWorkspaceHint('a'.repeat(128))).toBe('a'.repeat(128));
+    for (const hint of ['', 'a_b', 'a/b', '%2F', 'ä', 'a'.repeat(129), null, undefined]) expect(safeWorkspaceHint(hint)).toBe('');
   });
 });
 

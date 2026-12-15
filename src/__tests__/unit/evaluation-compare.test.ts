@@ -4,7 +4,8 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { compareEvaluationRuns } from '@/lib/services/evaluation/compare';
+import { assertRunsComparable, compareEvaluationRuns } from '@/lib/services/evaluation/compare';
+import { EvaluationConflictError } from '@/lib/services/evaluation/errors';
 import type { IEvaluationRun, IEvaluationRunItem } from '@/lib/database';
 
 function item(itemId: string, passed: boolean, score: number): IEvaluationRunItem {
@@ -52,6 +53,25 @@ describe('compareEvaluationRuns', () => {
     expect(cmp.deltas.passRate).toBeCloseTo(0, 5);
   });
 
+  it('marks items that errored or were skipped in either run as not_comparable', () => {
+    const baseline = run([item('a', true, 1), item('b', true, 1), item('c', true, 1), item('d', true, 1)], 'base');
+    const current = run([
+      { ...item('a', false, 0), error: 'Scoring failed — llm-judge: boom' },
+      { ...item('b', false, 0), skipped: true },
+      item('c', false, 0),
+      item('d', true, 1),
+    ], 'cur');
+    baseline.items[3] = { ...item('d', false, 0), error: 'target failed' };
+    const cmp = compareEvaluationRuns(baseline, current);
+    expect(cmp.summary.not_comparable).toBe(3);
+    expect(cmp.summary.regressed).toBe(1);
+    expect(cmp.summary.fixed).toBe(0);
+    expect(cmp.changes.find((c) => c.itemId === 'a')?.status).toBe('not_comparable');
+    expect(cmp.changes.find((c) => c.itemId === 'd')?.status).toBe('not_comparable');
+    // regressed sorts before not_comparable
+    expect(cmp.changes[0].itemId).toBe('c');
+  });
+
   it('detects added and removed items', () => {
     const baseline = run([item('a', true, 1)], 'base');
     const current = run([item('a', true, 1), item('b', false, 0)], 'cur');
@@ -59,5 +79,37 @@ describe('compareEvaluationRuns', () => {
     expect(cmp.summary.added).toBe(1);
     expect(cmp.summary.unchanged).toBe(1);
     expect(cmp.deltas.passRate).toBeCloseTo(0.5 - 1, 5);
+  });
+});
+
+describe('assertRunsComparable', () => {
+  it('accepts two completed runs of the same dataset', () => {
+    expect(() => assertRunsComparable(run([], 'base'), run([], 'cur'))).not.toThrow();
+  });
+
+  it.each([
+    ['run', 'running', 'The run is running; only completed runs can be compared'],
+    ['baseline', 'pending', 'The baseline run is pending; only completed runs can be compared'],
+  ] as const)('refuses an unfinished %s with a conflict', (which, status, message) => {
+    const baseline = run([], 'base');
+    const current = run([], 'cur');
+    (which === 'run' ? current : baseline).status = status;
+    const error = (() => {
+      try {
+        assertRunsComparable(baseline, current);
+      } catch (e) {
+        return e;
+      }
+      return null;
+    })();
+    expect(error).toBeInstanceOf(EvaluationConflictError);
+    expect((error as Error).message).toBe(message);
+  });
+
+  it('refuses runs of different datasets with a conflict', () => {
+    const current = { ...run([], 'cur'), datasetKey: 'd2' };
+    expect(() => assertRunsComparable(run([], 'base'), current)).toThrow(
+      new EvaluationConflictError('The runs used different datasets ("d1" and "d2") and cannot be compared'),
+    );
   });
 });

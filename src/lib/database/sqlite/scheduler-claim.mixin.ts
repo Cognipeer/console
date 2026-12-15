@@ -28,6 +28,25 @@ export function SchedulerClaimMixin<TBase extends Constructor<SQLiteProviderBase
       }
     }
 
+    async claimSchedulerLease(key: string, now: Date, expiresAt: Date): Promise<boolean> {
+      const db = this.getTenantDb();
+      // One statement: inserts the key, or takes it over only while its holder's lease has ended (a held key matches nothing).
+      const res = db
+        .prepare(
+          `INSERT INTO ${TABLES.schedulerClaims} (key, created_at, expires_at) VALUES (@key, @now, @expiresAt)
+           ON CONFLICT(key) DO UPDATE SET created_at = excluded.created_at, expires_at = excluded.expires_at
+           WHERE ${TABLES.schedulerClaims}.expires_at <= @now`,
+        )
+        .run({ key, now: now.toISOString(), expiresAt: expiresAt.toISOString() });
+      return res.changes > 0;
+    }
+
+    async releaseSchedulerLease(key: string, expiresAt: Date): Promise<void> {
+      const db = this.getTenantDb();
+      db.prepare(`DELETE FROM ${TABLES.schedulerClaims} WHERE key = @key AND expires_at = @expiresAt`)
+        .run({ key, expiresAt: expiresAt.toISOString() });
+    }
+
     async cleanupSchedulerClaims(olderThan: Date): Promise<number> {
       const db = this.getTenantDb();
       const res = db

@@ -308,14 +308,14 @@ describe('a node with its own list', () => {
     const listed = rowTexts();
     expect(listed).toHaveLength(3);
     expect(listed.some((row) => row.includes('Ada Example') && row.includes('Person · ada@example.com'))).toBe(true);
-    expect(listed.some((row) => row.includes('legal@example.com') && row.includes('E-mail · no console person with this address yet'))).toBe(true);
+    expect(listed.some((row) => row.includes('legal@example.com') && row.includes('E-mail · no Cognipeer person with this address yet'))).toBe(true);
   });
 
   it('describes directory groups, API tokens and members of a directory', async () => {
     await open(POLICIES, {}, {
       nodes: { 'folder:f-policies': aclView('folder:f-policies', 'own', [TEAM, BOT, { principal: 'x:sp:all', kind: 'external_all', label: 'All members of HR SharePoint' }], ownEffective('folder', 'f-policies', [TEAM])) },
     });
-    await until(() => rowTexts().some((row) => row.includes('HR SharePoint group · matches 14 console people')), 'the group');
+    await until(() => rowTexts().some((row) => row.includes('HR SharePoint group · matches 14 Cognipeer people')), 'the group');
     const listed = rowTexts();
     expect(listed.some((row) => row.includes('HR Team'))).toBe(true);
     expect(listed.some((row) => row.includes('HR chatbot') && row.includes('API token · for calls without a person'))).toBe(true);
@@ -526,7 +526,7 @@ describe('adding', () => {
     await click(add());
     expect(input.value).toBe('');
     await until(() => rows().length === 2, 'the entry');
-    await until(() => rowTexts().some((row) => row.includes('E-mail · no console person with this address yet')), 'the head count');
+    await until(() => rowTexts().some((row) => row.includes('E-mail · no Cognipeer person with this address yet')), 'the head count');
 
     await setInput(input, 'legal@example.com');
     await click(add());

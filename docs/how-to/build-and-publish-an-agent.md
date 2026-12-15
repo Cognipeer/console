@@ -38,9 +38,8 @@ single thing people get wrong.
 | Optional — a guardrail, already enabled | [Add a guardrail and a PII policy](/how-to/guardrail-and-pii). The picker lists enabled guardrails only. |
 | Optional — an upstream API spec or an MCP server to bind as tools | Covered in [step 3](#_3-give-it-tools) |
 
-Everything on this page runs on a community install. Three sub-features are Enterprise and are marked
-where they appear: **MCP Hubs**, the **persistent sandbox** execution mode for stdio MCP servers, and
-**Aegis shield** enforcement.
+Everything on this page runs on a community install. Two sub-features are Enterprise and are marked
+where they appear: **MCP Hubs** and the **persistent sandbox** execution mode for stdio MCP servers.
 
 ---
 
@@ -93,7 +92,7 @@ the right-hand column is the chat. Work down the card.
 | **Knowledge Engine** | Attach one or more Knowledge Engine modules as retrieval tools. See [Attaching knowledge bases to an agent](/guide/rag#attaching-knowledge-bases-to-an-agent). | `config.knowledgeBindings`, `config.knowledgeToolMode` (legacy: `config.knowledgeEngineKey`) |
 | **Input Guardrail** | "Applied to user messages before processing." | `config.inputGuardrailKey` |
 | **Output Guardrail** | "Applied to assistant responses before returning." | `config.outputGuardrailKey` |
-| **Tools** → **Add Tools** | Opens the **Select Tools** dialog. See [step 3](#_3-give-it-tools). | `config.toolBindings` |
+| **Tools** → **Add** → **Add from hub / library…** | Opens the source catalog. See [step 3](#_3-give-it-tools). | `config.toolBindings` |
 | **Advanced Settings** | Collapsed by default: **Temperature**, **Top P**, **Max Tokens**. The card falls back to 0.7 / 1 / 4096 when the agent carries no value. | `config.temperature`, `config.topP`, `config.maxTokens` |
 
 **Save Configuration** at the foot of the card writes the draft.
@@ -196,7 +195,7 @@ apart from the two sub-features flagged below.
 | 2 · Tool source | **Source type**: **OpenAPI spec** · **Remote MCP URL** · **npx / uvx package** |
 | 3 · Upstream authentication | **Authentication type**: None · Bearer token · Custom header · Basic auth · Console identity (a token for the person behind each call, for remote and OpenAPI servers). "Secrets are encrypted at rest." Not shown for the npx / uvx source, which makes no upstream HTTP call — the two sections below then renumber to 3 and 4. |
 | 4 · Endpoint exposure | **Protocols** — **Streamable HTTP (JSON-RPC)**, **SSE (legacy)**; at least one must stay enabled. **Access mode** — **API token required** or **Public URL (no auth)**. |
-| 5 · Aegis shield | **Mode** — Off · Monitor · Enforce — and **Shield**. |
+| 5 · Guardrail | **Mode** — Off · Monitor · Enforce — and **Guardrail** (the default tool guardrail unless you pick one). Community. |
 
 What each source type asks for:
 
@@ -206,10 +205,9 @@ What each source type asks for:
 | **Remote MCP URL** | **MCP server URL** ("Tools are discovered from this server and proxied through the gateway"), **Upstream transport** — **Streamable HTTP** or **SSE (legacy)**. |
 | **npx / uvx package** | **Runtime** (**npx (Node)** / **uvx (Python)**), **Package**, **Arguments**, **Environment variables** ("One KEY=value per line. Values are encrypted at rest."), **Execution mode**, and for sandbox mode **CPU cores** and **Memory (MB)**. |
 
-::: warning Two Enterprise sub-features on this form
-**Execution mode → Persistent sandbox** and **Aegis shield → Monitor / Enforce** both require an
-Enterprise build *and* an active Enterprise licence. The client API rejects a sandbox-mode server with
-HTTP **402**; the dashboard shows an "Enterprise features inactive" banner on the server's Overview tab
+::: warning Enterprise sub-feature on this form
+**Execution mode → Persistent sandbox** requires an Enterprise build *and* an active Enterprise
+licence. The client API rejects a sandbox-mode server with HTTP **402**; the dashboard shows an "Enterprise features inactive" banner on the server's Overview tab
 and the server will not run. **Stateless subprocess** is the community execution mode.
 :::
 
@@ -235,24 +233,31 @@ For the wire format of the MCP endpoints themselves, see the [MCP API reference]
 
 ### Bind the tools to the agent
 
-Back on the agent, open **Add Tools** in the Configuration card. The **Select Tools** dialog appears —
-"Choose tools from available sources. The agent will be able to call these during conversations."
+Back on the agent, open **Configure → Tools**, then **Add → Add from hub / library…**. The source
+catalog opens full screen: every MCP server, connector, OpenAPI tool and flow of the project as a
+card, with its type, how many tools it has and what they do (how many only read, write, or are
+destructive). A connector's card also says whose account it acts as: **Shared account**, or
+**Personal accounts** (each person's own; such tools do not work in group channels or in flows).
 
-Sources are grouped and tagged:
+- Filter by type, or search. The search also matches tool names: a source is listed with the tools
+  that matched ("Matching tools: …").
+- Tick every source you want. The **To add** panel on the right lists them, each with a choice:
+  - **All** (the default): every tool of the source, **including the ones it gains later**;
+  - **Read-only**: the source's tools that are marked read-only when you add it;
+  - **Pick…**: opens the source's tools, to tick the ones you want.
+- The panel points out destructive tools on the way in, personal-account connectors, and an agent
+  that would end up with more than 40 tools (the model chooses worse among many tools).
+- **Add (N)** binds them all and **saves at once**; you do not need to save the configuration.
 
-| Badge | What it is |
-|---|---|
-| **System** | **Browser Use** — a bundle of `browser_navigate`, `browser_click`, `browser_type`, `browser_snapshot`, `browser_screenshot`, `browser_extract` and more. Pick a **Browser** from the select to add it; see [Automate a browser task](/how-to/automate-a-browser-task). |
-| **OpenAPI** / **MCP** | Tools created under **Tools**. |
-| **MCP (legacy)** | MCP servers created under **MCP Servers**. The label is historical; this is the correct way to bind one. |
+A source the agent already has is marked **Added** on its card. To change what the agent takes from a
+source later, select its tool count on its row in **Configure → Tools** ("All tools · 14", "4/7 tools").
+The drawer that opens offers **All tools** (the source decides, so new tools come too) or **Selected
+tools**; unticking one tool while All tools is on switches to Selected tools with the others ticked.
+Saving changes that source only.
 
-Expand a source and tick individual tools, or use **Select all (N)**. The footer counts
-`N tool(s) selected`. **Confirm** closes the dialog **and writes the draft immediately** — the binding
-and whatever else is currently in the Configuration card. You do not need to press Save Configuration
-after selecting tools.
-
-Only **active** tools and **active** MCP servers are listed, and tools you disabled on an MCP server's
-Tools tab do not appear here at all.
+Switched-off tools and MCP servers are not offered, and tools you disabled on an MCP server's Tools
+tab are left out of All tools too. The agent's own MCP servers (created from the agent) are not in the
+catalog: they have their own rows under **This agent**.
 
 ---
 
@@ -569,6 +574,9 @@ Notes on the payloads:
   exists so a stray update cannot wipe a connection.
 - `toolBindings[].source` is `"tool"` for tools, `"mcp"` for MCP servers, `"system"` for Browser Use.
   `toolNames` holds action keys for `"tool"` bindings and MCP tool names for `"mcp"` bindings.
+  `"toolNames": ["*"]` on a `"tool"` or `"mcp"` binding binds every tool the source has when a run
+  starts (what **All tools** stores): a tool the source gains later is bound too, and tools disabled on
+  an MCP server stay out.
 - Everything is resolved inside the project the token is bound to. A key that exists in another project
   is a 404.
 

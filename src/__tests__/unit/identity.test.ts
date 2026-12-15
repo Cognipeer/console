@@ -17,7 +17,9 @@ import {
   isTenantRole,
   listStatusOf,
   providerOf,
+  readOnlyFieldsOf,
   roleRank,
+  signsInWithPassword,
   userKind,
 } from '@/lib/iam/identity';
 
@@ -63,6 +65,25 @@ describe('who manages an account', () => {
 
   it('keeps name, email and password in the directory for a managed account', () => {
     expect([...DIRECTORY_READ_ONLY_FIELDS]).toEqual(['name', 'email', 'password']);
+  });
+
+  it('lets a local account sign in with a password, and of a directory\'s accounts only the owner', () => {
+    for (const role of TENANT_ROLES) {
+      expect(signsInWithPassword({ role })).toBe(true);
+      expect(signsInWithPassword({ authProvider: 'local', role })).toBe(true);
+      for (const provider of AUTH_PROVIDERS.filter((p) => p !== 'local')) {
+        expect(signsInWithPassword({ authProvider: provider, role })).toBe(role === 'owner');
+      }
+    }
+    // A missing role is not the owner.
+    expect(signsInWithPassword({ authProvider: 'oidc' })).toBe(false);
+  });
+
+  it('leaves the password to the holder whenever they sign in with it: the owner of a directory edits only that', () => {
+    expect(readOnlyFieldsOf({ authProvider: 'local', role: 'user' })).toEqual([]);
+    expect(readOnlyFieldsOf({ authProvider: 'oidc', role: 'user' })).toEqual(['name', 'email', 'password']);
+    expect(readOnlyFieldsOf({ authProvider: 'ldap', role: 'admin' })).toEqual(['name', 'email', 'password']);
+    expect(readOnlyFieldsOf({ authProvider: 'oidc', role: 'owner' })).toEqual(['name', 'email']);
   });
 
   it('calls a group managed when it comes from anywhere but this console', () => {

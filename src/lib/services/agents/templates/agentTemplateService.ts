@@ -52,6 +52,7 @@ import {
   givenConnectorParams,
 } from './templateConfig';
 import { buildSetupItems } from './templateSetup';
+import { notInInstallationMessage, packageUpgradeMessage } from '@/lib/license/packageMessages';
 import type {
   AgentTemplate,
   AgentTemplateDetail,
@@ -323,8 +324,8 @@ async function resolveSandboxTemplateKey(scope: AgentTemplateScope, requested: s
       409,
       'sandbox_unavailable',
       availability.reason === 'license'
-        ? 'This template needs the sandbox, which requires an Enterprise license'
-        : 'This template needs the sandbox, which this edition does not include',
+        ? `This template needs the sandbox. ${packageUpgradeMessage('the sandbox')}`
+        : `This template needs the sandbox. ${notInInstallationMessage('the sandbox')}`,
       { reason: availability.reason },
     );
   }
@@ -550,12 +551,28 @@ export async function instantiateTemplate(
 ): Promise<InstantiateTemplateResult> {
   const template = findAgentTemplate(templateKey);
   if (!template) throw templateNotFound(templateKey);
+  return instantiateTemplateDefinition(scope, template, rawInput, userId, deps);
+}
+
+/**
+ * Creates an agent from a template given as a value rather than by its catalog key: the same checks, the same undo. For
+ * code that builds a template of its own (an app's agent, src/modules/apps/); `metadata` is stored on the agent next
+ * to the template reference.
+ */
+export async function instantiateTemplateDefinition(
+  scope: AgentTemplateScope,
+  template: AgentTemplate,
+  rawInput: unknown,
+  userId: string,
+  deps: AgentTemplateWriteDeps,
+  options: { metadata?: Record<string, unknown> } = {},
+): Promise<InstantiateTemplateResult> {
   const input = parseInstantiateInput(rawInput);
 
   await assertPicksExist(scope, template, input, deps);
   const sandboxTemplateKey = template.requires.sandbox ? await resolveSandboxTemplateKey(scope, input.sandboxTemplateKey) : undefined;
 
-  return serialized(scope.tenantDbName, () => createFromTemplate(scope, template, input, sandboxTemplateKey, userId, deps));
+  return serialized(scope.tenantDbName, () => createFromTemplate(scope, template, input, sandboxTemplateKey, userId, deps, options.metadata));
 }
 
 /** The all-or-nothing part of a create: everything it makes is removed again when a step fails. */
@@ -566,6 +583,7 @@ async function createFromTemplate(
   sandboxTemplateKey: string | undefined,
   userId: string,
   deps: AgentTemplateWriteDeps,
+  extraMetadata?: Record<string, unknown>,
 ): Promise<InstantiateTemplateResult> {
   const copy = defaultCopy(template);
   const templateRef = { key: template.key, version: template.version, catalogVersion: AGENT_TEMPLATE_CATALOG_VERSION };
@@ -593,7 +611,7 @@ async function createFromTemplate(
       ...(description ? { description } : {}),
       config: prepared.config,
       key: created.claimedKey,
-      metadata: { template: templateRef },
+      metadata: { ...extraMetadata, template: templateRef },
     });
     created.agentId = String(agent._id);
 

@@ -8,6 +8,7 @@ import { normalizeOcrSettings, type OcrSettings } from '@/lib/services/extractio
 import { ocrModelProblem, readDocumentExtraction } from '../ragExtraction';
 import {
   aggregateRagQueryScoreDistribution,
+  countRagQueryLogEntries,
   countRagQueryLogs,
   createRagModule,
   deleteRagDocument,
@@ -22,11 +23,13 @@ import {
   listRagModules,
   listRagQueryLogs,
   queryRag,
+  ragQueryLogAskerNames,
   reingestDocument,
   updateRagModule,
   shapeRagQueryResponse,
 } from '@/lib/services/rag/ragService';
 import { clientGone } from '../clientGone';
+import { RagSafetyBlockedError, ragSafetyProblem, readRagSafetyInput, sameRagSafety } from '@/lib/services/rag/ragSafety';
 import { RagDocumentGoneError, RagModuleInactiveError, RagOcrIncompleteError, RagOriginalMissingError, RagReextractIncompleteError, RagStoredTextUnavailableError } from '@/lib/services/rag/errors';
 import type { CreateRagModuleRequest, UpdateRagModuleRequest } from '@/lib/services/rag/types';
 import { validateChunkConfig } from '@/lib/services/rag/chunking';
@@ -47,8 +50,12 @@ import {
   withApiRequestContext,
 } from '../fastify-utils';
 import { sendRouteError } from '../routeErrors';
+import { dateOf, parseDateQueryRange } from '@/lib/utils/dateQueryParam';
+import { optionalQueryLimit, queryLimit, querySkip } from '../utils/pagingQuery';
 import { canAdministerRagAccess, ragAccessForRequest, sendBadBody, sendRagAccessError } from '../ragAccessRequest';
 import { readRagTopK } from '@/lib/services/rag/topK';
+import { loadDocumentFile } from '@/lib/services/rag/ragSource';
+import { documentContentDisposition, documentServing } from '@/lib/services/rag/ragDocumentServe';
 import { kbIndexShareRefusal } from '../ragOwnedResources';
 import { sendPlanLimitRefusal } from '../planLimitReply';
 import type { RagDocumentPlacementInput } from '@/lib/services/rag/ragAccessService';
@@ -59,7 +66,7 @@ const logger = createLogger('api:rag');
 
 const DOCUMENT_STATUSES: readonly RagDocumentStatus[] = ['pending', 'processing', 'indexed', 'failed'];
 
-function decodeFileData(payload: string): Buffer {
+export function decodeFileData(payload: string): Buffer {
   if (payload.startsWith('data:')) {
     const commaIndex = payload.indexOf(',');
     if (commaIndex !== -1) {
@@ -225,6 +232,8 @@ export function readRagModuleCreateFields(
     responseDetail: optional(body, 'responseDetail', asResponseDetail),
     hybrid: optional(body, 'hybrid', asHybrid),
     isolateByModule: optional(body, 'isolateByModule', asBoolean),
+    blockChatDownload: optional(body, 'blockChatDownload', asBoolean),
+    ...(body.safety !== undefined && body.safety !== null ? { safety: readRagSafetyInput(body.safety) } : {}),
     metadata: optional(body, 'metadata', asPlainObject),
   };
 }
@@ -272,9 +281,37 @@ export function readRagModuleUpdateFields(
     responseDetail: clearable(body, 'responseDetail', asResponseDetail),
     hybrid: clearable(body, 'hybrid', asHybrid),
     isolateByModule: clearable(body, 'isolateByModule', asBoolean),
+    blockChatDownload: clearable(body, 'blockChatDownload', asBoolean),
     access: clearable(body, 'access', asAccess),
+    // `null`, or a value that turns every stage off, clears it.
+    ...(body.safety !== undefined ? { safety: readRagSafetyInput(body.safety) } : {}),
     metadata: optional(body, 'metadata', asPlainObject),
   };
+}
+
+/**
+ * Changing the PII / guardrail screening of an existing knowledge base is for Knowledge Engine admins only: turning it
+ * off is the same kind of change as switching access control off. Setting it when the module is created is not (a
+ * module without it screens nothing). True when refused (the 403 is sent).
+ */
+export async function refuseSafetyChange(request: FastifyRequest, reply: FastifyReply): Promise<boolean> {
+  const decision = await authorizeServiceForRequest(request, 'rag', { level: 'admin' });
+  if (decision.allowed) return false;
+  reply.code(403).send({
+    error: 'Changing the PII and guardrail screening of a knowledge base needs Knowledge Engine admin',
+    code: 'access_denied',
+  });
+  return true;
+}
+
+/**
+ * A refusal of the knowledge base's PII / guardrail screening (RagSafetyBlockedError) as the API answers it:
+ * `422 { error, code: 'rag_safety_blocked', stage }`. The message never repeats the refused text. Undefined for any
+ * other error, which the caller's own handling answers.
+ */
+export function sendRagSafetyRefusal(reply: FastifyReply, error: unknown): FastifyReply | undefined {
+  if (!(error instanceof RagSafetyBlockedError)) return undefined;
+  return reply.code(error.statusCode).send({ error: error.message, code: 'rag_safety_blocked', stage: error.stage });
 }
 
 /**
@@ -424,6 +461,16 @@ export function withoutSourceText(document: IRagDocument): Omit<IRagDocument, 's
   return rest;
 }
 
+/** The longest `search` the query log takes; the rest of a longer text is not looked for. */
+const MAX_QUERY_LOG_SEARCH = 200;
+
+/** `?search=` of the query log: the text to look for, trimmed and capped; undefined when there is none. */
+function queryLogSearch(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const text = raw.trim().slice(0, MAX_QUERY_LOG_SEARCH).trim();
+  return text === '' ? undefined : text;
+}
+
 /**
  * Whose queries a module's query log shows this request. The log keeps what
  * people asked word for word, so all of it is for those who administer the
@@ -545,6 +592,8 @@ export const ragApiPlugin: FastifyPluginAsync = async (app) => {
       if (refusal) return reply.code(403).send(refusal);
       const modelProblem = await ocrModelProblem({ tenantDbName: session.tenantDbName, tenantId: session.tenantId, projectId }, fields.extraction?.ocr);
       if (modelProblem) return reply.code(400).send({ error: modelProblem });
+      const safetyProblem = await ragSafetyProblem({ tenantDbName: session.tenantDbName, projectId }, fields.safety);
+      if (safetyProblem) return reply.code(400).send({ error: safetyProblem });
 
       const ragModule = await createRagModule(session.tenantDbName, session.tenantId, projectId, {
         ...fields,
@@ -619,6 +668,11 @@ export const ragApiPlugin: FastifyPluginAsync = async (app) => {
       if (refusal) return reply.code(403).send(refusal);
       const modelProblem = await ocrModelProblem({ tenantDbName: session.tenantDbName, tenantId: session.tenantId, projectId }, fields.extraction?.ocr);
       if (modelProblem) return reply.code(400).send({ error: modelProblem });
+      if (fields.safety !== undefined && !sameRagSafety(existing.safety, fields.safety)) {
+        if (await refuseSafetyChange(request, reply)) return reply;
+        const safetyProblem = await ragSafetyProblem({ tenantDbName: session.tenantDbName, projectId }, fields.safety);
+        if (safetyProblem) return reply.code(400).send({ error: safetyProblem });
+      }
 
       const ragModule = await updateRagModule(session.tenantDbName, String(existing._id), {
         ...fields,
@@ -667,8 +721,8 @@ export const ragApiPlugin: FastifyPluginAsync = async (app) => {
       const status = DOCUMENT_STATUSES.includes(query.status as RagDocumentStatus)
         ? (query.status as RagDocumentStatus)
         : undefined;
-      const limit = Number.parseInt(query.limit ?? '', 10);
-      const offset = Number.parseInt(query.offset ?? '', 10);
+      const limit = optionalQueryLimit(query.limit);
+      const offset = querySkip(query.offset);
       // With access control on, people who do not manage the knowledge base list only what they may read.
       const { scope } = await ragAccessForRequest(request, {
         tenantDbName: session.tenantDbName,
@@ -690,8 +744,8 @@ export const ragApiPlugin: FastifyPluginAsync = async (app) => {
           ...(accessFilter ? { access: accessFilter } : {}),
         },
         {
-          limit: Number.isFinite(limit) ? limit : undefined,
-          offset: Number.isFinite(offset) ? offset : undefined,
+          limit,
+          offset,
         },
       );
 
@@ -789,6 +843,8 @@ export const ragApiPlugin: FastifyPluginAsync = async (app) => {
       const accessRefusal = sendRagAccessError(reply, error);
       if (accessRefusal) return accessRefusal;
       if (isQuotaExceededError(error)) return reply.code(429).send(quotaExceededBody(error));
+      const safetyRefusal = sendRagSafetyRefusal(reply, error);
+      if (safetyRefusal) return safetyRefusal;
       return sendRouteError(reply, error, { logger, log: 'Ingest RAG document error' });
     }
   }));
@@ -924,7 +980,8 @@ export const ragApiPlugin: FastifyPluginAsync = async (app) => {
         return reply.code(404).send({ error: 'Document not found' });
       }
 
-      const result = await getRagDocumentFullText(session.tenantDbName, session.tenantId, projectId, document);
+      // A person here may open the original file itself (`/file`): the stored text, as the document viewer shows it.
+      const result = await getRagDocumentFullText(session.tenantDbName, session.tenantId, projectId, document, { screened: false });
       if (!result) {
         return reply.code(404).send({ error: 'Source text is not available for this document; re-ingest it first' });
       }
@@ -932,6 +989,49 @@ export const ragApiPlugin: FastifyPluginAsync = async (app) => {
       return reply.code(200).send(result);
     } catch (error) {
       return sendRouteError(reply, error, { logger, log: 'Get RAG document full text error' });
+    }
+  }));
+
+  // The file itself, to open (`?disposition=inline`, only for types a browser shows safely) or to save. The same
+  // project scope and document access as /content: a document the caller cannot retrieve is a 404.
+  app.get('/rag/modules/:key/documents/:documentId/file', withApiRequestContext(async (request, reply) => {
+    try {
+      const { documentId, key } = request.params as { documentId: string; key: string };
+      const { projectId, session } = await requireProjectContextForRequest(request);
+      const document = await documentInProjectScope(
+        session.tenantDbName,
+        documentId,
+        key,
+        projectId,
+      );
+
+      if (!document) {
+        return reply.code(404).send({ error: 'Document not found' });
+      }
+      if (await documentHiddenFor(request, {
+        tenantDbName: session.tenantDbName, tenantId: session.tenantId, projectId, ragModuleKey: key,
+      }, document, 'retrieve')) {
+        return reply.code(404).send({ error: 'Document not found' });
+      }
+
+      const file = await loadDocumentFile(session.tenantDbName, session.tenantId, projectId, document);
+      if (!file) {
+        return reply.code(404).send({ error: 'The file is not available for this document' });
+      }
+
+      const asked = (request.query as { disposition?: string } | undefined)?.disposition;
+      const { mimeType, disposition } = documentServing(file.fileName, file.contentType, asked === 'attachment' ? 'attachment' : 'inline');
+      return reply
+        .code(200)
+        .header('Content-Type', mimeType)
+        .header('Content-Disposition', documentContentDisposition(disposition, file.fileName))
+        .header('Content-Length', String(file.data.length))
+        .header('X-Content-Type-Options', 'nosniff')
+        .header('Cache-Control', 'private, no-store')
+        .header('Content-Security-Policy', 'sandbox')
+        .send(file.data);
+    } catch (error) {
+      return sendRouteError(reply, error, { logger, log: 'Get RAG document file error' });
     }
   }));
 
@@ -959,6 +1059,8 @@ export const ragApiPlugin: FastifyPluginAsync = async (app) => {
       const result = await getRagDocumentTextLines(session.tenantDbName, session.tenantId, projectId, document, {
         offset: query.offset !== undefined ? Number(query.offset) : undefined,
         limit: query.limit !== undefined ? Number(query.limit) : undefined,
+        // As /content: the stored text, for a person who may open the original file.
+        screened: false,
       });
       if (!result) {
         return reply.code(404).send({ error: 'Source text is not available for this document; re-ingest it first' });
@@ -1072,6 +1174,8 @@ export const ragApiPlugin: FastifyPluginAsync = async (app) => {
       }
       const accessRefusal = sendRagAccessError(reply, error);
       if (accessRefusal) return accessRefusal;
+      const safetyRefusal = sendRagSafetyRefusal(reply, error);
+      if (safetyRefusal) return safetyRefusal;
       return sendRouteError(reply, error, { logger, log: 'Reingest RAG document error' });
     }
   }));
@@ -1110,6 +1214,8 @@ export const ragApiPlugin: FastifyPluginAsync = async (app) => {
       if (error instanceof RagModuleInactiveError) {
         return reply.code(error.statusCode).send({ error: error.message });
       }
+      const safetyRefusal = sendRagSafetyRefusal(reply, error);
+      if (safetyRefusal) return safetyRefusal;
       if (isQuotaExceededError(error)) return reply.code(429).send(quotaExceededBody(error));
       return sendRouteError(reply, error, { logger, log: 'Query RAG module error' });
     }
@@ -1152,6 +1258,8 @@ export const ragApiPlugin: FastifyPluginAsync = async (app) => {
       if (error instanceof RagModuleInactiveError) {
         return reply.code(error.statusCode).send({ error: error.message });
       }
+      const safetyRefusal = sendRagSafetyRefusal(reply, error);
+      if (safetyRefusal) return safetyRefusal;
       return sendRouteError(reply, error, { logger, log: 'Answer RAG module error' });
     }
   }));
@@ -1167,8 +1275,10 @@ export const ragApiPlugin: FastifyPluginAsync = async (app) => {
       }
 
       const query = (request.query ?? {}) as { from?: string; limit?: string; to?: string };
-      const from = query.from ? new Date(query.from) : undefined;
-      const to = query.to ? new Date(query.to) : undefined;
+      const range = parseDateQueryRange(query);
+      if ('error' in range) return reply.code(400).send({ error: range.error });
+      const from = dateOf(range.from);
+      const to = dateOf(range.to);
       const reader = await queryLogScope(request, ragModule, session.userId);
 
       // `logs` is a page (default 50, newest-first) for the History table;
@@ -1181,7 +1291,7 @@ export const ragApiPlugin: FastifyPluginAsync = async (app) => {
       const [logs, totals] = await Promise.all([
         listRagQueryLogs(session.tenantDbName, key, {
           from,
-          limit: query.limit ? Number(query.limit) : 50,
+          limit: queryLimit(query.limit, 50),
           projectId,
           to,
           ...(reader.userId !== undefined ? { userId: reader.userId } : {}),
@@ -1203,9 +1313,9 @@ export const ragApiPlugin: FastifyPluginAsync = async (app) => {
   }));
 
   /**
-   * The query feed behind the zero-result panel. `zeroOnly=true` narrows it to
-   * the misses — the content gaps worth writing a document for — while the
-   * unfiltered feed is what the panel shows beside them for contrast.
+   * The query feed: the History tab's pages and the zero-result panel. `zeroOnly=true` narrows it to the misses — the
+   * content gaps worth writing a document for; `search` to the queries whose text holds it. `total` counts every row
+   * of the filter, all pages together. To an administrator each row also names who asked it (`userName`).
    */
   app.get('/rag/modules/:key/queries', withApiRequestContext(async (request, reply) => {
     try {
@@ -1220,6 +1330,7 @@ export const ragApiPlugin: FastifyPluginAsync = async (app) => {
       const query = (request.query ?? {}) as {
         from?: string;
         limit?: string;
+        search?: string;
         skip?: string;
         to?: string;
         zeroOnly?: string;
@@ -1227,18 +1338,34 @@ export const ragApiPlugin: FastifyPluginAsync = async (app) => {
 
       // Project-scoped for the same reason as /usage: this feed shows the
       // verbatim query text, and the key alone does not identify one module.
+      const range = parseDateQueryRange(query);
+      if ('error' in range) return reply.code(400).send({ error: range.error });
       const reader = await queryLogScope(request, ragModule, session.userId);
-      const logs = await listRagQueryLogs(session.tenantDbName, key, {
-        from: query.from ? new Date(query.from) : undefined,
-        limit: query.limit ? Number(query.limit) : 50,
+      const search = queryLogSearch(query.search);
+      const filter = {
+        from: dateOf(range.from),
         projectId,
-        skip: query.skip ? Number(query.skip) : undefined,
-        to: query.to ? new Date(query.to) : undefined,
+        to: dateOf(range.to),
         zeroOnly: query.zeroOnly === 'true',
+        ...(search !== undefined ? { search } : {}),
         ...(reader.userId !== undefined ? { userId: reader.userId } : {}),
-      });
+      };
+      const [logs, total] = await Promise.all([
+        listRagQueryLogs(session.tenantDbName, key, {
+          ...filter,
+          limit: queryLimit(query.limit, 50),
+          skip: querySkip(query.skip),
+        }),
+        countRagQueryLogEntries(session.tenantDbName, key, filter),
+      ]);
 
-      return reply.code(200).send({ logs, scope: reader.scope });
+      // Only the whole log names people: a reader of their own queries asked every one of them.
+      if (reader.scope === 'all') {
+        const names = await ragQueryLogAskerNames(session.tenantDbName, logs);
+        const named = logs.map((log) => ({ ...log, userName: (log.userId && names.get(log.userId)) || null }));
+        return reply.code(200).send({ logs: named, scope: reader.scope, total });
+      }
+      return reply.code(200).send({ logs, scope: reader.scope, total });
     } catch (error) {
       return sendRouteError(reply, error, { logger, log: 'List RAG query feed error' });
     }
@@ -1255,10 +1382,12 @@ export const ragApiPlugin: FastifyPluginAsync = async (app) => {
       }
 
       const query = (request.query ?? {}) as { from?: string; to?: string };
+      const range = parseDateQueryRange(query);
+      if ('error' in range) return reply.code(400).send({ error: range.error });
       const buckets = await aggregateRagQueryScoreDistribution(session.tenantDbName, key, {
-        from: query.from ? new Date(query.from) : undefined,
+        from: dateOf(range.from),
         projectId,
-        to: query.to ? new Date(query.to) : undefined,
+        to: dateOf(range.to),
       });
 
       return reply.code(200).send({ buckets });
@@ -1281,9 +1410,9 @@ export const ragApiPlugin: FastifyPluginAsync = async (app) => {
 
       const body = safeReadJsonBody<Record<string, unknown>>(request);
       const reason = body.reason;
-      if (reason !== undefined && reason !== 'chunk-config' && reason !== 'embedding-model' && reason !== 'manual') {
+      if (reason !== undefined && reason !== 'chunk-config' && reason !== 'embedding-model' && reason !== 'ingest-safety' && reason !== 'manual') {
         return reply.code(400).send({
-          error: 'reason must be one of: chunk-config, embedding-model, manual',
+          error: 'reason must be one of: chunk-config, embedding-model, ingest-safety, manual',
         });
       }
 

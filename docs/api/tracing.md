@@ -252,6 +252,14 @@ GET /api/client/v1/tracing/threads/:threadId
 Threads group sessions by `threadId` and return aggregated totals per thread.
 `404` when the thread does not exist.
 
+`from` and `to` take an ISO 8601 date (`2026-08-01T00:00:00.000Z`, or
+`2026-08-01` for UTC midnight) or epoch milliseconds (`1785542400000`); use one
+of these. For compatibility, other date text that JavaScript's `Date` reads
+(e.g. `August 1, 2026`) is still accepted, but how it is read (time zone
+included) depends on that parser, so do not rely on it. A value that is not a
+date answers `400`. The same holds for the `from` / `to` of the dashboard API
+reads below.
+
 ### Dashboard API
 
 Session-authenticated, used by the Console UI. Useful when scripting against

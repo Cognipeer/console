@@ -7,10 +7,8 @@
  */
 
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
-import { SQLiteProvider } from '@/lib/database/sqlite.provider';
+import type { SQLiteProvider } from '@/lib/database/sqlite.provider';
+import { openTestDatabase, type TestDatabase } from '@/__tests__/helpers/testDatabase';
 
 let provider: SQLiteProvider;
 let databaseDown = false;
@@ -36,12 +34,11 @@ import { recordUsageEvent } from '@/lib/services/usage/usageEvents';
 import { flushUsageRollup } from '@/lib/services/usage/usageRollup';
 
 const TENANT_DB = 'tenant_rollup_test';
-let tmpDir = '';
+let testDb: TestDatabase<SQLiteProvider>;
 
 beforeAll(async () => {
-  tmpDir = mkdtempSync(path.join(tmpdir(), 'usage-rollup-'));
-  provider = new SQLiteProvider(tmpDir, 'rollup_main');
-  await provider.connect();
+  testDb = await openTestDatabase<SQLiteProvider>();
+  provider = testDb.db;
   await provider.createTenant({
     companyName: 'Rollup Co',
     slug: 'rollup',
@@ -53,8 +50,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  await provider.disconnect();
-  rmSync(tmpDir, { recursive: true, force: true });
+  await testDb.close();
 });
 
 describe('usage rollup end-to-end', () => {
@@ -135,6 +131,20 @@ describe('usage rollup end-to-end', () => {
     expect(rows[0].apiTokenId).toBe('');
     expect(rows[0].source).toBe('system');
     expect(rows[0].units).toMatchObject({ runtimeMinutes: 12 });
+  });
+
+  it('counts an event on the UTC day it occurred, and on today when that instant is unusable', async () => {
+    const base = { tenantDbName: TENANT_DB, tenantId: 't-1', service: 'occurred', status: 'success' as const };
+    recordUsageEvent({ ...base, refKey: 'past', occurredAt: '2026-03-04T23:59:59.000Z' });
+    recordUsageEvent({ ...base, refKey: 'past', occurredAt: new Date('2026-03-04T00:00:00.000Z') });
+    recordUsageEvent({ ...base, refKey: 'bad', occurredAt: 'not a date' });
+
+    await flushUsageRollup();
+
+    await provider.switchToTenant(TENANT_DB);
+    const rows = await provider.listUsageDaily({ service: 'occurred' });
+    expect(rows.find((r) => r.refKey === 'past')).toMatchObject({ day: '2026-03-04', requests: 2 });
+    expect(rows.find((r) => r.refKey === 'bad')?.day).toBe(new Date().toISOString().slice(0, 10));
   });
 
   it('keeps the rows buffered when the database is unavailable and writes them on the next flush', async () => {

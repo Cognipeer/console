@@ -114,7 +114,7 @@ async function createAgent(config: Partial<IAgentConfig> = {}) {
 
 async function newConversation(metadata: Record<string, unknown> = {}): Promise<IAgentConversation> {
   return db.createAgentConversation({
-    tenantId, projectId: PROJECT_ID, agentKey: AGENT_KEY, title: 'New conversation', messages: [],
+    tenantId, projectId: PROJECT_ID, agentKey: AGENT_KEY, title: 'New conversation',
     metadata: { source: 'console', ...metadata }, createdBy: OWNER,
   });
 }

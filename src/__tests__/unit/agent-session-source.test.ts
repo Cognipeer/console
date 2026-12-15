@@ -7,6 +7,11 @@ describe('agent session source', () => {
         expect(isContinuableSession(undefined)).toBe(true);
     });
 
+    it('lets a session room be continued: who may write is the room\'s own rule, checked by the server', () => {
+        expect(isContinuableSession('room')).toBe(true);
+        expect(sessionSourceLabel('room')).toBe('Room');
+    });
+
     it('keeps real traffic read-only', () => {
         for (const source of ['api', 'a2a', 'trigger', 'evaluation', 'redteam', 'portal', 'slack', 'teams']) {
             expect(isContinuableSession(source)).toBe(false);

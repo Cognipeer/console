@@ -60,8 +60,14 @@ vi.mock('@/lib/core/cluster', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/core/cluster')>();
   return {
     ...actual,
-    routeInstanceCall: vi.fn(async (_ctx: unknown, payload: Record<string, unknown>, local: () => Promise<unknown>) => {
+    routeInstanceCall: vi.fn(async (
+      _ctx: unknown,
+      payloadOrFactory: Record<string, unknown> | (() => Record<string, unknown>),
+      local: () => Promise<unknown>,
+    ) => {
       if (!h.otherNode) return local();
+      // The payload is built (sealed) only for a call that leaves the node.
+      const payload = typeof payloadOrFactory === 'function' ? payloadOrFactory() : payloadOrFactory;
       h.jobs.push(payload);
       const answer = await h.consume!({ name: 'invoke', data: JSON.parse(JSON.stringify(payload)) });
       return JSON.parse(JSON.stringify(answer));
@@ -73,7 +79,9 @@ import { reloadConfig } from '@/lib/core/config';
 import { disconnectDatabase, getDatabase } from '@/lib/database';
 import type { IMcpServer } from '@/lib/database';
 import { createMcpServer, executeMcpTool, listMcpRequestLogs, logMcpRequest, resolveSourceType } from '@/lib/services/mcp';
+import { ALL_MCP_OPTIONS } from '../helpers/mcp-capabilities';
 import { startMcpQueueConsumer } from '@/lib/services/mcp/mcpConsumer';
+import { openMcpInvokeJob } from '@/lib/services/mcp/mcpJobSeal';
 import { responseLogSummaryOf } from '@/lib/services/mcp/responseLog';
 import type { ConsoleIdentityCaller } from '@/lib/iam/consoleIdentity';
 
@@ -92,6 +100,8 @@ let TENANT_ID: string;
 let kbServer: IMcpServer;
 let credentialedKbServer: IMcpServer;
 let composite: IMcpServer;
+/** A call through a composite is checked against the member's access list for the person it is made for: a real account. */
+let COMPOSITE_PERSON: ConsoleIdentityCaller;
 
 function openScope() {
   return { enabled: true, enforced: true, canReadDocument: () => true };
@@ -140,6 +150,10 @@ beforeAll(async () => {
   });
   TENANT_ID = String(tenant._id);
   await db.switchToTenant(TENANT_DB_NAME);
+  const person = await db.createUser({
+    tenantId: TENANT_ID, email: 'person-1@kb-access.example', name: 'Person', password: '$2b$10$x', role: 'user', licenseId: 'FREE', features: [],
+  } as never);
+  COMPOSITE_PERSON = { ...PERSON, userId: String(person._id) };
 
   h.getRagModule.mockResolvedValue(PLAIN_MODULE);
   kbServer = await createMcpServer(TENANT_DB_NAME, TENANT_ID, USER_ID, PROJECT_ID, {
@@ -160,7 +174,7 @@ beforeAll(async () => {
     sourceType: 'composite',
     upstreamAuth: { type: 'none' },
     compositeConfig: { members: [{ serverId: String(kbServer._id) }] },
-  });
+  }, undefined, ALL_MCP_OPTIONS);
   await startMcpQueueConsumer();
 });
 
@@ -204,7 +218,9 @@ describe('who the call is for reaches the provider', () => {
     await executeMcpTool(kbServer, 'search', { query: 'q-queued' }, undefined, PERSON);
 
     expect(h.jobs).toHaveLength(1);
-    expect(h.jobs[0].identity).toEqual(PERSON);
+    // The job is sealed: the person is in what the node that runs it opens, not in the clear.
+    expect(JSON.stringify(h.jobs[0])).not.toContain('person-1');
+    expect(openMcpInvokeJob(h.jobs[0])).toMatchObject({ ok: true, job: { identity: PERSON } });
     expect(h.resolveRagAccess).toHaveBeenCalledTimes(1);
     expect(h.resolveRagAccess.mock.calls[0][0].caller).toEqual({ kind: 'person', userId: 'person-1' });
   });
@@ -224,7 +240,9 @@ describe('who the call is for reaches the provider', () => {
   it('is left out of the job when the call has none', async () => {
     h.otherNode = true;
     await executeMcpTool(kbServer, 'search', { query: 'q-no-identity' });
-    expect(h.jobs[0]).not.toHaveProperty('identity');
+    const opened = openMcpInvokeJob(h.jobs[0]);
+    expect(opened.ok).toBe(true);
+    expect(opened.ok && opened.job).not.toHaveProperty('identity');
   });
 });
 
@@ -317,7 +335,7 @@ describe('the request log of a knowledge base with access control', () => {
     const exposed = composite.tools.find((t) => t.origin?.realName === 'search')!.name;
     const args = { query: 'log-composite' };
 
-    const { result } = await executeMcpTool(composite, exposed, args, undefined, PERSON);
+    const { result } = await executeMcpTool(composite, exposed, args, undefined, COMPOSITE_PERSON);
     expect(JSON.stringify(result)).toContain(PASSAGE);
     await logLikeARoute(composite, exposed, args, result);
 

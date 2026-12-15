@@ -51,7 +51,7 @@ import { runWithTenantDb } from '@/lib/services/agents/agentRunService';
 import { restrictedKnowledgeTagsOf } from '@/lib/services/rag/access/exposure';
 import { authorizationRefusalOf, authorizeResourceForRequest, authorizeServiceForRequest } from '../fastify-utils';
 import { restrictedKnowledgeReaderFor } from '../restrictedKnowledgeRequest';
-import { SESSION_RESTRICTED_MESSAGE, decideSessionAccess, sessionActorOf, type SessionActor } from './agent-session-access';
+import { decideSessionAccess, restrictedSessionMessage, sessionActorOf, type SessionActor } from './agent-session-access';
 
 interface ApprovalQuestion {
   tenantDbName: string;
@@ -88,7 +88,7 @@ async function restrictedRefusal(request: FastifyRequest, question: ApprovalQues
     const actor = question.actor ?? await sessionActorOf(request);
     const mayRead = await restrictedKnowledgeReaderFor(request, { tenantDbName: question.tenantDbName, viewerUserId: actor.userId })
       .mayRead(conversation.kbRestricted, [conversation.createdBy, ...(question.raisedBy ?? [])]);
-    return mayRead ? null : { allowed: false, restricted: true, message: SESSION_RESTRICTED_MESSAGE };
+    return mayRead ? null : { allowed: false, restricted: true, message: restrictedSessionMessage(conversation.kbRestricted) };
   } catch (error) {
     const refusal = authorizationRefusalOf(error);
     if (refusal?.status !== 503) throw error;
@@ -106,6 +106,8 @@ async function askToApprove(request: FastifyRequest, question: ApprovalQuestion)
     const agent = question.agent !== undefined
       ? question.agent
       : await getAgentByKey(question.tenantDbName, conversation.agentKey, conversation.projectId, { includeOwned: true });
+    // A person's own agent (made in a portal) is approved in the portal, by that person: never from here.
+    if (agent?.owner?.kind === 'person') return { allowed: false };
     if (agent?.owner) {
       const flows = await authorizeServiceForRequest(request, 'flows', { level: 'write' });
       return flows.allowed ? { allowed: true } : { allowed: false, ...(flows.decisionId ? { decisionId: flows.decisionId } : {}) };
@@ -148,7 +150,7 @@ async function askToAnswer(request: FastifyRequest, question: ApprovalQuestion):
   });
   if (decision.ok) return { allowed: true };
   if (decision.status === 503) return { allowed: false, unavailable: true, ...(decision.decisionId ? { decisionId: decision.decisionId } : {}) };
-  if (decision.reason === 'restricted') return { allowed: false, restricted: true, message: SESSION_RESTRICTED_MESSAGE };
+  if (decision.reason === 'restricted') return { allowed: false, restricted: true, message: restrictedSessionMessage(question.conversation.kbRestricted) };
   return {
     allowed: false,
     message: 'This question was asked in a session somebody else started, and you are not allowed to answer it.',

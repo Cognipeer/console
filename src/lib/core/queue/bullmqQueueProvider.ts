@@ -18,6 +18,7 @@ import type {
   JobHandler,
   JobOptions,
   JobWorker,
+  QueueDiagnostics,
   QueueProvider,
   QueuePayload,
 } from './queueProvider.interface';
@@ -37,12 +38,30 @@ export function sanitizeBullmqJobId(dedupKey: string | undefined): string | unde
   return dedupKey === undefined ? undefined : dedupKey.replace(/:/g, '_');
 }
 
+/** How long the store keeps a finished job unless the job says otherwise (`JobOptions.retention`). */
+const DEFAULT_COMPLETE_AGE_SECONDS = 3_600;
+const DEFAULT_FAIL_AGE_SECONDS = 24 * 3_600;
+
+/** A retention time in whole seconds, at least 1; anything else (unset, zero, negative, not a number) is the default. */
+function retentionAge(value: number | undefined, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 1 ? Math.floor(value) : fallback;
+}
+
 interface BullMQConfig {
   redisUrl: string;
   prefix: string;
   defaultAttempts: number;
   defaultBackoffMs: number;
+  /** Shutdown: how long the workers' jobs in progress get to finish (default DEFAULT_DRAIN_TIMEOUT_MS). */
+  drainTimeoutMs?: number;
 }
+
+/**
+ * Shutdown runs its handlers one after another within SHUTDOWN_TIMEOUT_MS
+ * (15 s); the queue comes after the agent-run drain and before the database
+ * and usage flush, so it gets a few seconds, not the rest.
+ */
+const DEFAULT_DRAIN_TIMEOUT_MS = 3_000;
 
 export class BullMQQueueProvider implements QueueProvider {
   readonly name = 'bullmq' as const;
@@ -66,19 +85,38 @@ export class BullMQQueueProvider implements QueueProvider {
     // No-op until first publish/consume — keeps boot cheap on idle nodes.
   }
 
+  async pauseConsumers(): Promise<void> {
+    // `true`: stop fetching without waiting for the jobs in progress.
+    await Promise.allSettled([...this.workers.values()].map((worker) => worker.pause(true)));
+  }
+
   async destroy(): Promise<void> {
     this.destroyed = true;
-    for (const worker of this.workers.values()) {
-      await worker.close().catch((err) => log.warn('Worker close failed', { err: String(err) }));
+    const workers = [...this.workers.values()];
+    await this.pauseConsumers();
+    // All workers close at once, each after its jobs in progress. A job that
+    // outlasts the wait is left: once its lock expires another node runs it
+    // again, as after a crash. Waiting for it here would leave the rest of the
+    // shutdown (database, usage flush) no time.
+    const drainTimeoutMs = this.cfg.drainTimeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS;
+    const closing = Promise.allSettled(workers.map((worker) => worker.close()));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const closed = await Promise.race([
+      closing.then(() => true),
+      new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), drainTimeoutMs); }),
+    ]);
+    clearTimeout(timer);
+    if (!closed) {
+      log.warn('Queue workers still had jobs in progress at shutdown; their jobs run again elsewhere', {
+        waitedMs: drainTimeoutMs,
+      });
     }
     this.workers.clear();
-    for (const events of this.events.values()) {
-      await events.close().catch((err) => log.warn('QueueEvents close failed', { err: String(err) }));
-    }
+    await Promise.allSettled([...this.events.values()].map((events) => events.close()
+      .catch((err) => log.warn('QueueEvents close failed', { err: String(err) }))));
     this.events.clear();
-    for (const queue of this.queues.values()) {
-      await queue.close().catch((err) => log.warn('Queue close failed', { err: String(err) }));
-    }
+    await Promise.allSettled([...this.queues.values()].map((queue) => queue.close()
+      .catch((err) => log.warn('Queue close failed', { err: String(err) }))));
     this.queues.clear();
     if (this.connection) {
       this.connection.disconnect();
@@ -181,6 +219,33 @@ export class BullMQQueueProvider implements QueueProvider {
     );
   }
 
+  async describe(options: { failedSample?: number } = {}): Promise<QueueDiagnostics> {
+    const sample = Math.max(0, Math.min(options.failedSample ?? 5, 20));
+    const names = [...new Set([...this.queues.keys(), ...this.workers.keys()])].sort();
+    const queues = await Promise.all(names.map(async (name) => {
+      const localConsumer = this.workers.has(name);
+      try {
+        const queue = this.getOrCreateQueue(name);
+        const counts = await queue.getJobCounts('waiting', 'active', 'delayed', 'failed', 'completed', 'paused');
+        const failed = sample > 0 ? await queue.getFailed(0, sample - 1) : [];
+        return {
+          name,
+          localConsumer,
+          counts,
+          recentFailures: failed.filter(Boolean).map((job) => ({
+            jobName: job.name,
+            failedAt: job.finishedOn ? new Date(job.finishedOn).toISOString() : null,
+            attemptsMade: job.attemptsMade,
+            reason: String(job.failedReason ?? '').slice(0, 500),
+          })),
+        };
+      } catch (error) {
+        return { name, localConsumer, counts: {}, error: error instanceof Error ? error.message : String(error) };
+      }
+    }));
+    return { provider: 'bullmq', queues };
+  }
+
   // ── Internals ─────────────────────────────────────────────────────
 
   private createConnection(role: string): Redis {
@@ -235,8 +300,8 @@ export class BullMQQueueProvider implements QueueProvider {
         delay: opts.backoffMs ?? this.cfg.defaultBackoffMs,
       },
       delay: opts.delayMs,
-      removeOnComplete: { age: 3_600 },
-      removeOnFail: { age: 24 * 3_600 },
+      removeOnComplete: { age: retentionAge(opts.retention?.completeAgeSeconds, DEFAULT_COMPLETE_AGE_SECONDS) },
+      removeOnFail: { age: retentionAge(opts.retention?.failAgeSeconds, DEFAULT_FAIL_AGE_SECONDS) },
       jobId: sanitizeBullmqJobId(opts.dedupKey),
     };
   }
@@ -275,6 +340,7 @@ export class BullMQQueueProvider implements QueueProvider {
           name: job.name,
           data: job.data as QueuePayload,
           attemptsMade: job.attemptsMade,
+          ...(typeof job.opts?.attempts === 'number' ? { attempts: job.opts.attempts } : {}),
         };
         try {
           return await handler(ctx);

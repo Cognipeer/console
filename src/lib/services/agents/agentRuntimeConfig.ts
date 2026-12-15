@@ -33,7 +33,6 @@ export const CONSOLE_AGENT_DEFAULTS = {
     summaryTriggerTokens: 32_000,
     summaryMaxTokens: 48_000,
     summaryPromptMaxTokens: 8_000,
-    lastTurnsToKeep: 10,
     toolResponsePolicy: 'summarize_archive' as const,
     maxToolResponseChars: 80_000,
     maxToolResponseTokens: 20_000,
@@ -43,6 +42,32 @@ export const CONSOLE_AGENT_DEFAULTS = {
         'keep_full' | 'keep_structured' | 'summarize_archive' | 'drop'
     >,
 } as const;
+
+/**
+ * `runtime.context.lastTurnsToKeep` left empty keeps every turn: the token limits and summarization alone bound the
+ * context. The SDK has no value for "all" (0 keeps nothing), so a turn count no conversation reaches stands for it.
+ */
+export const ALL_TURNS = 1_000_000;
+
+/**
+ * The SDK also reads memory facts by `lastTurnsToKeep` (`readMemoryFacts`: that many with `recent_only` / `semantic`,
+ * half of it from each source with `hybrid`, plus the new facts after a summary). With every turn kept that would be
+ * every fact of the scope, so memory reads keep the count they had when 10 turns were the default.
+ */
+export const MEMORY_READ_LIMIT = 10;
+
+/**
+ * The number of memory facts to read for a limit the SDK asked. The SDK derives it from `lastTurnsToKeep`: the window
+ * itself (`ALL_TURNS`), half of it for each source of a `hybrid` read (`ALL_TURNS / 2`), each plus the facts a summary
+ * just wrote (`+ stable_facts.length`). The window part becomes `MEMORY_READ_LIMIT` (or half of it); what is added on
+ * top is kept, so the facts a summary wrote are read back with the others.
+ */
+export function memoryReadLimit(requested: number | undefined): number | undefined {
+    const half = ALL_TURNS / 2;
+    if (requested === undefined || requested < half) return requested;
+    if (requested >= ALL_TURNS) return MEMORY_READ_LIMIT + (requested - ALL_TURNS);
+    return Math.max(3, Math.ceil(MEMORY_READ_LIMIT / 2)) + (requested - half);
+}
 
 /**
  * Shape handed to `createSmartAgent`, minus everything the console injects
@@ -105,6 +130,129 @@ function resolveReasoning(runtime: IAgentRuntimeConfig | undefined) {
 // pure, config-only function has no way to construct, and it moved to its
 // own tab (`IAgentConfig.memory`) rather than living under `runtime`.
 
+/**
+ * A recovered turn reaches the SDK as input state, and the SDK trims input history to the last
+ * `lastTurnsToKeep` turns, counting each assistant step as a turn while the conversation has
+ * fewer user messages than that. The turn's own first steps would drop out of what the model is
+ * shown, and a step that acted (a ticket, an email) could be taken again. Keeps the whole turn,
+ * plus the message before it; token limits and summarization still bound the context.
+ */
+export function keepRecoveredTurn(options: ResolvedAgentRuntimeOptions, turnSteps: number): ResolvedAgentRuntimeOptions {
+    const configured = options.context?.lastTurnsToKeep ?? ALL_TURNS;
+    if (turnSteps < configured) return options;
+    return { ...options, context: { ...options.context, lastTurnsToKeep: turnSteps + 1 } };
+}
+
+/** A model's own window as Model Hub knows it (`resolveModelCapabilities`); either value may be unknown. */
+export interface ModelWindow {
+    contextWindow?: number;
+    maxOutputTokens?: number;
+}
+
+/**
+ * The least context a fitted agent can work with: room for a system prompt and a question. A window that leaves less
+ * once the answer and the tool definitions have their room is refused (ModelWindowTooSmallError), never overrun.
+ */
+export const MIN_FITTED_CONTEXT_TOKENS = 512;
+
+/** The model's window leaves too little room for the conversation; the agent runtime maps it to a 409 (agentErrors.ts). */
+export class ModelWindowTooSmallError extends Error {
+    readonly window: { total: number; answer: number; tools: number; room: number };
+
+    constructor(window: { total: number; answer: number; tools: number; room: number }) {
+        super(
+            `The model's context window (${window.total} tokens) is too small for this agent: after ${window.answer} tokens `
+            + `kept for the answer and about ${window.tools} for its tool definitions, ${Math.max(0, window.room)} are left `
+            + `for the conversation, and at least ${MIN_FITTED_CONTEXT_TOKENS} are needed. Use a model with a larger window `
+            + 'or give the agent fewer tools.',
+        );
+        this.name = 'ModelWindowTooSmallError';
+        this.window = window;
+    }
+}
+
+/** What the tool definitions sent with every model call weigh: their JSON, at four characters a token. */
+export function toolDefinitionTokens(definitions: ReadonlyArray<unknown>): number {
+    if (definitions.length === 0) return 0;
+    try {
+        return Math.ceil(JSON.stringify(definitions).length / 4);
+    } catch {
+        return 0;
+    }
+}
+
+/**
+ * Fits the context limits to a model whose window is known and too small for them, such as a small local or
+ * on-device model. Without it the defaults (48K of context, summarizing from 32K, tool responses of up to 20K
+ * tokens) build requests that a 32K or 4K model cannot take.
+ *
+ * The budget is the window less room for the answer, less the tool definitions sent with each call, less 5% for
+ * the estimate. The answer's room is the model's longest answer, at most a quarter of the window. When the
+ * configured context does not fit, it becomes the budget and the rest follows: summarization starts at two thirds,
+ * the summary's prompt (sent to the same model) gets at most half, and one tool response at most a quarter.
+ * Limits that already fit stay as configured; nothing is raised. The budget is never more than the room left: when
+ * that is under MIN_FITTED_CONTEXT_TOKENS (a small window and many tools), the run is refused with
+ * ModelWindowTooSmallError rather than sent requests the model cannot take.
+ */
+export function fitRuntimeToModelWindow(
+    options: ResolvedAgentRuntimeOptions,
+    window: ModelWindow,
+    toolTokens = 0,
+): ResolvedAgentRuntimeOptions {
+    const total = window.contextWindow;
+    if (typeof total !== 'number' || !Number.isFinite(total) || total <= 0) return options;
+    const quarter = Math.floor(total / 4);
+    const declared = window.maxOutputTokens;
+    const answer = typeof declared === 'number' && declared > 0 ? Math.min(declared, quarter) : quarter;
+    const tools = Number.isFinite(toolTokens) && toolTokens > 0 ? Math.ceil(toolTokens) : 0;
+    const budget = total - answer - tools - Math.ceil(total * 0.05);
+    const configured = options.limits?.maxContextTokens ?? CONSOLE_AGENT_DEFAULTS.maxContextTokens;
+    if (configured <= budget) return options;
+    if (budget < MIN_FITTED_CONTEXT_TOKENS) throw new ModelWindowTooSmallError({ total, answer, tools, room: budget });
+
+    // `false` turns summarization off and `true` leaves it to the SDK profile: only a configured block is fitted.
+    const summarization = options.summarization;
+    const toolResponses = options.toolResponses ?? {};
+    const toolResponseTokens = Math.min(
+        toolResponses.maxToolResponseTokens ?? CONSOLE_AGENT_DEFAULTS.maxToolResponseTokens,
+        Math.max(1, Math.floor(budget / 4)),
+    );
+    return {
+        ...options,
+        limits: { ...options.limits, maxContextTokens: budget },
+        summarization: summarization && typeof summarization === 'object'
+            ? {
+                ...summarization,
+                maxTokens: Math.min(summarization.maxTokens ?? budget, budget),
+                summaryTriggerTokens: Math.min(summarization.summaryTriggerTokens ?? budget, Math.floor((budget * 2) / 3)),
+                summaryPromptMaxTokens: Math.min(
+                    summarization.summaryPromptMaxTokens ?? CONSOLE_AGENT_DEFAULTS.summaryPromptMaxTokens,
+                    Math.floor(budget / 2),
+                ),
+            }
+            : summarization,
+        toolResponses: {
+            ...toolResponses,
+            maxToolResponseTokens: toolResponseTokens,
+            maxToolResponseChars: Math.min(
+                toolResponses.maxToolResponseChars ?? CONSOLE_AGENT_DEFAULTS.maxToolResponseChars,
+                toolResponseTokens * 4,
+            ),
+        },
+    };
+}
+
+/** The assistant steps of the turn in progress: those after the last user message. */
+export function stepsOfTurnInProgress(messages: ReadonlyArray<{ role?: unknown }>): number {
+    let steps = 0;
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+        const role = messages[index].role;
+        if (role === 'user') break;
+        if (role === 'assistant') steps += 1;
+    }
+    return steps;
+}
+
 export function resolveAgentRuntimeOptions(config: IAgentConfig): ResolvedAgentRuntimeOptions {
     const runtime = config.runtime;
     const planning = runtime?.planning;
@@ -138,7 +286,7 @@ export function resolveAgentRuntimeOptions(config: IAgentConfig): ResolvedAgentR
         },
         context: {
             policy: context?.policy ?? 'hybrid',
-            lastTurnsToKeep: positive(context?.lastTurnsToKeep, CONSOLE_AGENT_DEFAULTS.lastTurnsToKeep),
+            lastTurnsToKeep: positive(context?.lastTurnsToKeep, ALL_TURNS),
             toolResponsePolicy: context?.toolResponsePolicy ?? CONSOLE_AGENT_DEFAULTS.toolResponsePolicy,
         },
         toolResponses: {

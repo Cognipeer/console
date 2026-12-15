@@ -51,10 +51,6 @@ vi.mock('@/server/api/plugins/agent-config-write', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/server/api/plugins/agent-config-write')>();
   return { ...actual, redactAgent: vi.fn(actual.redactAgent) };
 });
-vi.mock('@/lib/services/agents/agentSandboxTools', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@/lib/services/agents/agentSandboxTools')>();
-  return { ...actual, resolveSandboxAvailability: vi.fn(async () => hoisted.sandbox.current) };
-});
 vi.mock('@/lib/services/agents/agentTriggers', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/services/agents/agentTriggers')>();
   return {
@@ -81,6 +77,7 @@ import { SQLiteProvider } from '@/lib/database/sqlite.provider';
 import type { IAgent } from '@/lib/database';
 import { agentTemplatesEn } from '@/lib/i18n/messages/agentTemplates.en';
 import { authorizeServiceRequest, getPermissionServiceForPath, getRequiredPermissionLevel } from '@/lib/security/rbac';
+import * as agentSandboxTools from '@/lib/services/agents/agentSandboxTools';
 import { resolveSandboxAvailability } from '@/lib/services/agents/agentSandboxTools';
 import { listAgentTriggers, serializeAgentTrigger } from '@/lib/services/agents/agentTriggers';
 import { listSkills, updateSkill } from '@/lib/services/agents/skillService';
@@ -94,6 +91,15 @@ import { prepareTriggerWrite } from '@/server/api/plugins/agent-triggers';
 import { __resetConnectorTriggerHostForTests, registerConnectorTriggerHost } from '@/enterprise/connector-triggers';
 import { createFastifyApiTestApp, parseJsonBody } from '../helpers/fastify-api';
 import { createFakeConnectorHost } from '../helpers/fakeConnectorHost';
+
+// A spy, not a `vi.mock` factory: the factory had to load the real module (`importOriginal`), and that module's imports
+// reach agentConfigValidation (enterprise registry -> generated API plugins -> flows -> ownedAgents), which then loaded
+// while the factory was still pending and kept the real `resolveSandboxAvailability`. Instantiating a template with a
+// sandbox was then validated against the real licence check. A spy replaces the export every importer reads, whatever
+// the order the modules loaded in.
+vi.spyOn(agentSandboxTools, 'resolveSandboxAvailability').mockImplementation(
+  async () => hoisted.sandbox.current as Awaited<ReturnType<typeof agentSandboxTools.resolveSandboxAvailability>>,
+);
 
 const DB_NAME = 'tenant_template_routes';
 const PROJECT_ID = 'proj-1';
@@ -150,7 +156,7 @@ const addWebSearch = (overrides: Json = {}) => db.createProvider({
   tenantId, projectId: PROJECT_ID, key: 'brave', type: 'websearch', driver: 'brave-search', label: 'Brave', status: 'active',
   credentialsEnc: 'sealed', settings: {}, createdBy: 'user-1', ...overrides,
 } as never);
-const addGuardrail = (name: string, projectId?: string) => createGuardrail(DB_NAME, tenantId, 'user-1', { name, type: 'preset', action: 'block', ...(projectId ? { projectId } : {}) });
+const addGuardrail = (name: string, projectId?: string) => createGuardrail(DB_NAME, tenantId, 'user-1', { name, action: 'block', ...(projectId ? { projectId } : {}) });
 const addAgent = (key: string, projectId = PROJECT_ID) => db.createAgent({
   tenantId, projectId, key, name: key, status: 'active', createdBy: 'user-1', config: { modelKey: MODEL },
 });
@@ -906,12 +912,13 @@ describe('POST instantiate: the sandbox', () => {
     const edition = await instantiate('data-analyst', pick());
     expect(edition.statusCode).toBe(409);
     expect(json(edition)).toMatchObject({ code: 'sandbox_unavailable', reason: 'edition' });
+    expect(json(edition).error).toBe('This template needs the sandbox. This installation doesn\'t include the sandbox.');
 
     hoisted.sandbox.current = noSandbox('license');
     const license = await instantiate('data-analyst', pick());
     expect(license.statusCode).toBe(409);
     expect(json(license)).toMatchObject({ code: 'sandbox_unavailable', reason: 'license' });
-    expect(json(license).error).toContain('Enterprise');
+    expect(json(license).error).toBe('This template needs the sandbox. Your package doesn\'t include the sandbox. Upgrade your package to use it.');
     await expectNothingCreated();
   });
 

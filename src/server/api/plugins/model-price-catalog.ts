@@ -10,8 +10,11 @@
  *                                        key-sorted slice (`offset`, `limit`,
  *                                        `q` substring filter)
  *   POST /model-price-catalog/refresh  – force a refetch of the source file
- *   GET  /model-price-catalog/suggest  – `?names=a,b,c` → per-name pricing
- *                                        suggestions with confidence tiers
+ *   GET  /model-price-catalog/suggest  – `?names=a,b,c[&category=image]` →
+ *                                        per-name pricing suggestions with
+ *                                        confidence tiers; `category` matches an
+ *                                        image / stt / tts / ocr / rerank /
+ *                                        moderation model against its own prices
  */
 
 import type { FastifyPluginAsync, FastifyReply } from 'fastify';
@@ -28,6 +31,7 @@ import {
   sendProjectContextError,
   withApiRequestContext,
 } from '../fastify-utils';
+import { queryLimit, querySkip } from '../utils/pagingQuery';
 
 const logger = createLogger('api:model-price-catalog');
 
@@ -54,8 +58,8 @@ export const modelPriceCatalogApiPlugin: FastifyPluginAsync = async (app) => {
       };
       if (query.entries === '1' || query.entries === 'true') {
         const { total, entries } = await listCatalogEntries({
-          offset: Number(query.offset) || 0,
-          limit: Number(query.limit) || 50,
+          offset: querySkip(query.offset),
+          limit: queryLimit(query.limit, 50),
           search: query.q,
         });
         return reply.code(200).send({ status: getCatalogStatus(), total, entries });
@@ -81,7 +85,7 @@ export const modelPriceCatalogApiPlugin: FastifyPluginAsync = async (app) => {
   app.get('/model-price-catalog/suggest', withApiRequestContext(async (request, reply) => {
     try {
       await requireProjectContextForRequest(request);
-      const query = request.query as { names?: string };
+      const query = request.query as { names?: string; category?: string };
       const names = (query.names ?? '')
         .split(',')
         .map((name) => name.trim())
@@ -90,7 +94,7 @@ export const modelPriceCatalogApiPlugin: FastifyPluginAsync = async (app) => {
       if (names.length === 0) {
         return reply.code(400).send({ error: '`names` is required (comma-separated model names)' });
       }
-      const suggestions = await suggestPricing(names);
+      const suggestions = await suggestPricing(names, typeof query.category === 'string' ? { category: query.category } : {});
       return reply.code(200).send({ status: getCatalogStatus(), suggestions });
     } catch (error) {
       logger.error('Model price catalog suggest error', { error });

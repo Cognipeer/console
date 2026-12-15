@@ -48,7 +48,7 @@
  *   · `components/guardrails/GuardrailHooksMatrix.tsx` — `defaultPolicyFor` is
  *     its own family switch, built before `defaults()` existed here and still
  *     hook-aware in a way `defaults()` is not. Compile error if you forget.
- *   · `hooks/legacy.ts` `validateGuardrailHooks` — its `switch (policy.family)`
+ *   · `hooks/validate.ts` `validateGuardrailHooks` — its `switch (policy.family)`
  *     has a hand-written arm per family, and a family with no arm FALLS THROUGH
  *     SILENTLY. A `required` field declared here is then enforced in the editor
  *     and nowhere on the server, so an incomplete policy saves. No compile
@@ -84,7 +84,7 @@
  * `services/guardrail/constants` — plus `families/secrets` for its pattern
  * TABLE, which is admitted under the same test the other three pass: it reaches
  * neither the database barrel nor React, importing `hooks/contract` and nothing
- * else. Never `hooks/legacy`, `hooks/engine` or `@/lib/database`. `icon` is a
+ * else. Never `hooks/engine` or `@/lib/database`. `icon` is a
  * NAME, not a component, so nothing here pulls React into the server or a plain
  * unit test.
  *
@@ -101,6 +101,7 @@ import {
   REGEX_MAX_MATCH_CHARS,
   STREAM_ELIGIBLE_FAMILIES,
   policyMaxMatchChars,
+  policyNeedsModel,
 } from '../hooks/contract';
 import type {
   BlockReasonClass,
@@ -184,7 +185,7 @@ export interface PolicyFamilySpec<F extends PolicyFamily = PolicyFamily> {
   fields: readonly PolicyFieldSpec[];
   defaults: () => GuardrailPolicyConfigFor<F>;
   /** The card's one-line summary of a CONFIGURED policy. Must survive a partial
-   *  or legacy config, and must never echo a secret. */
+   *  config, and must never echo a secret. */
   summarise: (policy: GuardrailPolicyConfigFor<F>) => string;
   /**
    * Whether `failMode` is a real question here.
@@ -286,9 +287,8 @@ function defaultHooksFor(family: PolicyFamily): HookId[] {
 
 /**
  * The base every `defaults()` spreads. `{ timing: 'sync', onFail: 'block' }` —
- * the stored shape the enforcement control calls BLOCK — matching both the
- * legacy lift and what an operator adding a policy means by it: a policy that
- * only observes cannot stop anything, and nobody adds a guardrail policy hoping
+ * the stored shape the enforcement control calls BLOCK — matching what an
+ * operator adding a policy means by it: a policy that only observes cannot stop anything, and nobody adds a guardrail policy hoping
  * it will not.
  */
 function base<F extends PolicyFamily>(
@@ -328,6 +328,12 @@ const summary = (parts: Array<string | false | undefined>, fallback: string): st
   const kept = parts.filter((part): part is string => typeof part === 'string' && part.length > 0);
   return kept.length > 0 ? kept.join(' · ') : fallback;
 };
+
+/** The summary words for a stored profile. An unset profile runs as 'strict'. */
+function sensitivityLabel(profile: string | undefined): string {
+  const name = profile === 'sensitive' ? 'High' : profile === 'balanced' ? 'Balanced' : 'Low';
+  return `${name} sensitivity`;
+}
 
 function categoryCount(map: unknown, total: number): string {
   const on = enabledKeys(map).length;
@@ -378,7 +384,7 @@ const hostOf = (value: unknown): string => {
  * the field it belongs in — a validator that merely said "invalid" would leave
  * the operator with the same question they started with.
  *
- * A HINT, NOT A GATE. `validateGuardrailHooks` (hooks/legacy.ts) is the save-time
+ * A HINT, NOT A GATE. `validateGuardrailHooks` (hooks/validate.ts) is the save-time
  * authority and knows nothing about this, so a policy carrying a misplaced entry
  * still saves — which is right, because the entry is useless rather than
  * illegal. The drawer surfaces it beside the control; see the handover note.
@@ -517,6 +523,8 @@ const DEFINITIONS: PolicyFamilyDefinitions = {
         // ADVANCED: an override of a rendering the PII service already gets
         // right, and only two of its five values change anything at all.
         advanced: true,
+        // Not drawn: the policy's decision control writes it (Mask / Replace with a label).
+        visibleWhen: () => false,
         options: [
           { value: 'redact', label: 'Redact', description: 'Replace the match with a category tag.' },
           { value: 'mask', label: 'Mask', description: 'Keep the shape, hide the characters.' },
@@ -548,6 +556,8 @@ const DEFINITIONS: PolicyFamilyDefinitions = {
         // ADVANCED: it changes the prose on a finding, not the scan. Which
         // languages are scanned belongs to the referenced PII policy.
         advanced: true,
+        // Not drawn; kept for stored policies, which the engine still honours.
+        visibleWhen: () => false,
         options: [
           { value: 'global', label: 'English (no localisation)' },
           { value: 'en', label: 'English' },
@@ -574,15 +584,6 @@ const DEFINITIONS: PolicyFamilyDefinitions = {
         // expert trade — it is also what makes a PII policy stream-eligible.
         advanced: true,
         help: 'A second pass over normalised text, so “j.doe (at) example.com” still matches. It scans a string of a different length, so its findings carry no position — which is also why a policy with this on cannot run on a stream.',
-      },
-      {
-        kind: 'flag_map',
-        key: 'legacyCategories',
-        label: 'Categories carried over from the old configuration',
-        readOnly: true,
-        advanced: true,
-        defaultValue: false,
-        help: 'Written only by the upgrade from the pre-hook configuration, never by this screen. It is the database-free fallback: if the PII policy above cannot be read, the scan runs statelessly with exactly these categories instead of failing.',
       },
     ]),
     defaults: () => ({ ...base('pii'), piiPolicyKey: '' }),
@@ -691,7 +692,7 @@ const DEFINITIONS: PolicyFamilyDefinitions = {
         label: 'Built-in lists',
         options: BUILTIN_WORD_LIST_OPTIONS,
         defaultValue: false,
-        help: 'Curated lists shipped with the console, matched with obfuscation folding.',
+        help: 'Curated lists shipped with Cognipeer, matched with obfuscation folding.',
       },
       {
         kind: 'reference',
@@ -780,7 +781,8 @@ const DEFINITIONS: PolicyFamilyDefinitions = {
         resource: 'model',
         label: 'Model',
         required: true,
-        help: 'The classifier. An enabled policy with no model reads as active while nothing runs, so the server refuses to save one. Ignored by the Lexicon detector.',
+        help: 'The classifier. An enabled policy with no model reads as active while nothing runs, so the server refuses to save one. The Lexicon detector needs none.',
+        visibleWhen: (config) => policyNeedsModel({ family: 'moderation', detector: config.detector }),
         emptyHint: 'No models available on this project yet.',
       },
       {
@@ -855,7 +857,8 @@ const DEFINITIONS: PolicyFamilyDefinitions = {
         resource: 'model',
         label: 'Model',
         required: true,
-        help: 'The judge. An enabled policy with no model reads as active while nothing runs. Ignored by the Pattern detector.',
+        help: 'The judge. An enabled policy with no model reads as active while nothing runs. The Pattern detector needs none.',
+        visibleWhen: (config) => policyNeedsModel({ family: 'prompt_shield', detector: config.detector }),
         emptyHint: 'No models available on this project yet.',
       },
       {
@@ -908,12 +911,12 @@ const DEFINITIONS: PolicyFamilyDefinitions = {
       {
         kind: 'select',
         key: 'profile',
-        label: 'Profile',
+        label: 'Sensitivity',
         required: true,
         options: [
-          { value: 'strict', label: 'Strict', description: 'The default. ~2% false positives on insult/hate. Best for a public-facing assistant, where a wrongly-blocked message is the visible failure.' },
-          { value: 'balanced', label: 'Balanced', description: '~4% — meaningfully higher recall than strict.' },
-          { value: 'sensitive', label: 'Sensitive', description: 'Uncapped on insult/hate. For a workspace that would rather review more false alarms than miss real abuse.' },
+          { value: 'strict', label: 'Low', description: 'Fewest false alarms (about 2% on insult and hate). Best for a public-facing assistant, where a wrongly blocked message is the visible failure.' },
+          { value: 'balanced', label: 'Balanced', description: 'The default. About 4% false alarms on insult and hate, and it catches noticeably more than Low.' },
+          { value: 'sensitive', label: 'High', description: 'Catches the most, with no cap on false alarms for insult and hate. For a workspace that would rather review extra alerts than miss real abuse.' },
         ],
         help: 'A false-positive BUDGET, not a raw cutoff. sexual/violence/self_harm/illegal score identically in every profile — only insult and hate move.',
       },
@@ -921,11 +924,11 @@ const DEFINITIONS: PolicyFamilyDefinitions = {
     defaults: () => ({
       ...base('cognipeer_guardrail_moderation'),
       categories: defaultFlags(COGNIPEER_GUARDRAIL_MODERATION_CATEGORIES),
-      profile: 'strict' as const,
+      profile: 'balanced' as const,
     }),
     summarise: (policy) =>
       summary(
-        [categoryCount(policy.categories, COGNIPEER_GUARDRAIL_MODERATION_CATEGORIES.length), `${policy.profile ?? 'strict'} profile`],
+        [categoryCount(policy.categories, COGNIPEER_GUARDRAIL_MODERATION_CATEGORIES.length), sensitivityLabel(policy.profile)],
         'Not configured yet.',
       ),
   },
@@ -954,12 +957,12 @@ const DEFINITIONS: PolicyFamilyDefinitions = {
       {
         kind: 'select',
         key: 'profile',
-        label: 'Profile',
+        label: 'Sensitivity',
         required: true,
         options: [
-          { value: 'strict', label: 'Strict', description: 'The default. ~1% false positives. Flags 1 of 124 hand-written must-not-flag strings in the package’s own regression suite.' },
-          { value: 'balanced', label: 'Balanced', description: '~2% — meaningfully higher recall than strict.' },
-          { value: 'sensitive', label: 'Sensitive', description: '~5%. For an assistant wired to private data or tools, where a missed injection costs more than a reviewed false alarm.' },
+          { value: 'strict', label: 'Low', description: 'Fewest false alarms (about 1%; it flags 1 of 124 hand-written must-not-flag strings in the package’s own regression suite).' },
+          { value: 'balanced', label: 'Balanced', description: 'The default. About 2% false alarms, and it catches noticeably more than Low.' },
+          { value: 'sensitive', label: 'High', description: 'Catches the most, with about 5% false alarms. For an assistant wired to private data or tools, where a missed injection costs more than a reviewed false alarm.' },
         ],
         help: 'A false-positive BUDGET, not a raw cutoff — see the package README’s own reasoning against picking the F1-optimal point.',
       },
@@ -967,11 +970,11 @@ const DEFINITIONS: PolicyFamilyDefinitions = {
     defaults: () => ({
       ...base('cognipeer_guardrail_prompt_shield'),
       categories: defaultFlags(COGNIPEER_GUARDRAIL_PROMPT_SHIELD_CATEGORIES),
-      profile: 'strict' as const,
+      profile: 'balanced' as const,
     }),
     summarise: (policy) =>
       summary(
-        [categoryCount(policy.categories, COGNIPEER_GUARDRAIL_PROMPT_SHIELD_CATEGORIES.length), `${policy.profile ?? 'strict'} profile`],
+        [categoryCount(policy.categories, COGNIPEER_GUARDRAIL_PROMPT_SHIELD_CATEGORIES.length), sensitivityLabel(policy.profile)],
         'Not configured yet.',
       ),
   },
@@ -1689,9 +1692,11 @@ export function fieldsOf(family: PolicyFamily): readonly PolicyFieldSpec[] {
 }
 
 /**
- * Whether an enabled policy of this family needs a model, DERIVED from the
+ * Whether an enabled policy of this family CAN need a model, DERIVED from the
  * fields rather than restated: a family whose model reference is required is
- * one the server will refuse to save without a model.
+ * one the server will refuse to save without a model. Per family, so
+ * `moderation` and `prompt_shield` answer yes even though their in-memory
+ * detectors need none; ask `policyNeedsModel` about one policy.
  */
 export function familyNeedsModel(family: PolicyFamily): boolean {
   return fieldsOf(family).some(

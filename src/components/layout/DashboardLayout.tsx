@@ -4,7 +4,7 @@ import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { AppShell } from '@mantine/core';
 import { useDisclosure } from '@mantine/hooks';
 import { notifications } from '@mantine/notifications';
-import { ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import DashboardBreadcrumbs from './DashboardBreadcrumbs';
 import CommandPalette, { openCommandPalette } from './CommandPalette';
 import SlimRail from './launcher/SlimRail';
@@ -26,6 +26,12 @@ import { useEffectivePermissions } from './useEffectivePermissions';
 import { LauncherProvider } from './launcher/LauncherContext';
 import { DashboardUserProvider, type DashboardUser } from './DashboardUserContext';
 import { openSupport } from '@/lib/support/openSupport';
+import {
+  bindRecentApiErrors,
+  clearRecentApiErrors,
+  getRecentApiErrors,
+  unbindRecentApiErrors,
+} from '@/lib/support/recentApiErrors';
 import { useLocale, useTranslations } from '@/lib/i18n';
 import classes from './launcher/LauncherShell.module.css';
 import { DocsDrawerProvider, type OpenDocs } from '@/components/docs/DocsDrawerContext';
@@ -38,10 +44,11 @@ import {
   canWriteDashboardService,
   enterpriseModuleForPath,
   getDashboardServices,
+  hasPackageUpsellPage,
   SETTINGS_NAV_SECTION,
   type DashboardServiceDefinition,
 } from '@/lib/utils/dashboardServices';
-import { EnterpriseUpsell } from '@/components/enterprise/EnterpriseUpsell';
+import { PackageUpgradeNotice } from '@/components/license/PackageUpgradeNotice';
 import { UsageBanner } from '@/components/usage/UsageBanner';
 import type { PermissionService, UserServicePermissions } from '@/lib/security/rbac';
 
@@ -52,10 +59,10 @@ import type { PermissionService, UserServicePermissions } from '@/lib/security/r
  * people build or operate with is a service in the launcher.
  */
 export const SETTINGS_NAV_GROUPS: ReadonlyArray<{ sectionKey: string; ids: readonly string[] }> = [
-  { sectionKey: 'settingsWorkspace', ids: ['projects', 'providers', 'config', 'tokens', 'resources'] },
+  { sectionKey: 'settingsWorkspace', ids: ['projects', 'providers', 'oauth-apps', 'config', 'cowork', 'tokens', 'resources'] },
   { sectionKey: 'settingsAccess', ids: ['iam', 'sso', 'ldap'] },
-  { sectionKey: 'settingsGovernance', ids: ['audit', 'data-retention'] },
-  { sectionKey: 'settingsPlatform', ids: ['automations', 'cluster', 'license', 'usage'] },
+  { sectionKey: 'settingsGovernance', ids: ['audit', 'data-retention', 'governance-integrations'] },
+  { sectionKey: 'settingsPlatform', ids: ['automations', 'cluster', 'license', 'usage', 'diagnostics'] },
 ];
 
 /** Stable default for `disabledServices`, so the menu is not rebuilt on every render when nothing is switched off. */
@@ -90,12 +97,14 @@ interface DashboardLayoutProps {
   isOnPrem?: boolean;
   /** Plan limits are active (hosted deployment): offers the Usage page and its banner. */
   planUsageEnabled?: boolean;
-  /** Whether the tenant holds an active ENTERPRISE license; undefined when it could not be read. */
-  enterpriseLicensed?: boolean;
+  /** The modules the tenant's license package leaves out (their pages show the upsell); undefined when unknown. */
+  unlicensedModules?: readonly string[];
   /** Service ids switched off for the tenant (CONSOLE_*_SERVICES, license claim): left out of the menus. */
   disabledServices?: readonly string[];
   /** Root of the docs site the docs panel and the docs links open (DOCS_BASE_URL). */
   docsBaseUrl?: string;
+  /** Whose the tab's list of recent failed requests is: the server's digest of the workspace and the account (recentErrorsOwnerOf). */
+  recentErrorsOwner?: string;
   user?: {
     name: string;
     email: string;
@@ -107,7 +116,7 @@ interface DashboardLayoutProps {
   };
 }
 
-export default function DashboardLayout({ children, supportEnabled = false, isOnPrem = false, planUsageEnabled = false, enterpriseLicensed, disabledServices = NO_DISABLED_SERVICES, docsBaseUrl: configuredDocsBaseUrl, user }: DashboardLayoutProps) {
+export default function DashboardLayout({ children, supportEnabled = false, isOnPrem = false, planUsageEnabled = false, unlicensedModules, disabledServices = NO_DISABLED_SERVICES, docsBaseUrl: configuredDocsBaseUrl, recentErrorsOwner, user }: DashboardLayoutProps) {
   const router = useRouter();
   const { push: navigate } = useNavigationFeedback();
   const pathname = usePathname() ?? '';
@@ -124,6 +133,16 @@ export default function DashboardLayout({ children, supportEnabled = false, isOn
   const locale = useLocale();
   const tNotifications = useTranslations('notifications');
   const tNavigation = useTranslations('navigation');
+  const tHelp = useTranslations('help');
+
+  // The recent failed requests are this person's: the list is bound to them while the dashboard is open, and someone
+  // else signing in on the tab starts with an empty one. A layout effect, so the binding is in force before the pages'
+  // effects send their first requests.
+  useLayoutEffect(() => {
+    if (!recentErrorsOwner) return undefined;
+    bindRecentApiErrors(recentErrorsOwner);
+    return () => unbindRecentApiErrors();
+  }, [recentErrorsOwner]);
 
   const activeDoc = useMemo(
     () => resolveDoc(docsRequest.target, docsRequest.title),
@@ -141,6 +160,9 @@ export default function DashboardLayout({ children, supportEnabled = false, isOn
   const handleLogout = useCallback(async () => {
     try {
       await fetch('/api/auth/logout', { method: 'POST' });
+      // Signed out: the next person on this tab must not see, or send to Support, this one's failed requests, nor
+      // get the answer to a request this one sent before (it no longer matches the binding).
+      clearRecentApiErrors();
       notifications.show({
         title: tNotifications('logoutSuccessTitle'),
         message: tNotifications('logoutSuccessMessage'),
@@ -157,7 +179,14 @@ export default function DashboardLayout({ children, supportEnabled = false, isOn
   }, [router, tNotifications]);
 
   const handleSupportClick = useCallback(async () => {
-    const opened = await openSupport(locale === 'tr' ? 'tr' : 'en');
+    // After failed requests Support is told so; the failures themselves ride along (see openSupport).
+    const recent = getRecentApiErrors();
+    const opened = await openSupport(
+      locale === 'tr' ? 'tr' : 'en',
+      recent.length > 0
+        ? { summary: tHelp('supportSummary', { count: String(recent.length) }), category: 'support_request' }
+        : undefined,
+    );
     if (!opened) {
       notifications.show({
         title: tNotifications('supportErrorTitle'),
@@ -165,7 +194,7 @@ export default function DashboardLayout({ children, supportEnabled = false, isOn
         color: 'red',
       });
     }
-  }, [locale, tNotifications]);
+  }, [locale, tNotifications, tHelp]);
 
   const defaultUser = user || {
     name: t('defaultUser.name'),
@@ -232,6 +261,12 @@ export default function DashboardLayout({ children, supportEnabled = false, isOn
     [defaultUser.role, defaultUser.servicePermissions, effectivePermissions, isTenantAdmin, isOnPrem, planUsageEnabled, disabledServices],
   );
 
+  // The Help menu links Diagnostics only for someone who may open it.
+  const diagnosticsHref = useMemo(
+    () => allowedServices.find((svc) => svc.id === 'diagnostics')?.href,
+    [allowedServices],
+  );
+
   const settingsServices = useMemo(
     () =>
       allowedServices
@@ -293,12 +328,13 @@ export default function DashboardLayout({ children, supportEnabled = false, isOn
     [allowedServices, pathname],
   );
 
-  // An enterprise module's pages on a tenant without the license: the upsell, not a page whose
-  // every request is refused with 402.
-  const lockedModule = useMemo(
-    () => (enterpriseLicensed === false ? enterpriseModuleForPath(pathname) : undefined),
-    [enterpriseLicensed, pathname],
-  );
+  // The pages of a module the license package leaves out: the upsell, not a page whose every
+  // request is refused with 402. A module hidden until licensed (Apps) has no upsell: its own
+  // layout answers "not found", which is shown as it is.
+  const lockedModule = useMemo(() => {
+    const pageModule = unlicensedModules ? enterpriseModuleForPath(pathname) : undefined;
+    return pageModule && unlicensedModules?.includes(pageModule) && hasPackageUpsellPage(pageModule) ? pageModule : undefined;
+  }, [unlicensedModules, pathname]);
 
   useEffect(() => {
     if (activeService) {
@@ -391,6 +427,7 @@ export default function DashboardLayout({ children, supportEnabled = false, isOn
       doc={activeDoc}
       requestId={docsRequest.id}
       onClose={docsControls.close}
+      onSupportClick={supportEnabled ? handleSupportClick : undefined}
     />
   ) : null;
 
@@ -488,6 +525,9 @@ export default function DashboardLayout({ children, supportEnabled = false, isOn
                 // The pins are read from this browser after the first render: none to change before then.
                 onTogglePin={hydrated ? togglePin : undefined}
                 onHelpClick={openServiceDocs}
+                onSupportClick={supportEnabled ? handleSupportClick : undefined}
+                diagnosticsHref={diagnosticsHref}
+                onOpenDocs={openDocs}
                 pathname={pathname}
               />
             ) : (
@@ -498,6 +538,7 @@ export default function DashboardLayout({ children, supportEnabled = false, isOn
                   activeServiceId={isSettingsActive ? null : (activeService?.id ?? null)}
                   onLauncherClick={() => setLauncherOpen(true)}
                   onHelpClick={openServiceDocs}
+                  onSupportClick={supportEnabled ? handleSupportClick : undefined}
                   settingsHref={settingsHref}
                   settingsActive={isSettingsActive}
                 />
@@ -521,7 +562,7 @@ export default function DashboardLayout({ children, supportEnabled = false, isOn
                 <DashboardBreadcrumbs />
               </div>
               <UsageBanner enabled={planUsageEnabled && isTenantAdmin} />
-              {lockedModule ? <EnterpriseUpsell module={lockedModule} /> : children}
+              {lockedModule ? <PackageUpgradeNotice feature={lockedModule} /> : children}
             </main>
           </div>
 
@@ -574,6 +615,9 @@ export default function DashboardLayout({ children, supportEnabled = false, isOn
                     pinnedIds={pinned}
                     onTogglePin={hydrated ? togglePin : undefined}
                     onHelpClick={openServiceDocs}
+                    onSupportClick={supportEnabled ? handleSupportClick : undefined}
+                    diagnosticsHref={diagnosticsHref}
+                    onOpenDocs={openDocs}
                     pathname={pathname}
                   />
                 ) : undefined

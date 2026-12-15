@@ -2,15 +2,16 @@
  * Which condition modes this deployment and tenant can use.
  *
  * `threshold` and `absence` are core. `baseline` and `slo_burn` are provided by
- * the enterprise overlay through the alert extension seam and also need an
- * active enterprise licence: without the provider the build lacks them
- * (`not_enterprise_build`), without the licence the tenant does (`license_required`).
+ * the enterprise overlay through the alert extension seam (they read the entity
+ * health series) and also need the `health` module in the tenant's license
+ * package: without the provider the build lacks them (`not_enterprise_build`),
+ * without the module the tenant does (`license_required`).
  * The licence lookup is memoised per gate, i.e. once per evaluation sweep.
  */
 
 import type { AlertConditionMode } from '@/lib/database';
 import { getEntityBaselineProvider, getSloBurnEvaluator } from '@/enterprise/alert-extensions';
-import { isTenantEnterpriseLicensed } from '@/lib/license/tenantLicense';
+import { isTenantModuleLicensed } from '@/lib/license/tenantLicense';
 
 export type ModeAvailability =
   | { available: true }
@@ -23,7 +24,7 @@ export interface ModeGate {
 export function createModeGate(tenantId: string): ModeGate {
   let licensed: Promise<boolean> | null = null;
   const isLicensed = () => {
-    licensed ??= isTenantEnterpriseLicensed(tenantId);
+    licensed ??= isTenantModuleLicensed(tenantId, 'health');
     return licensed;
   };
 

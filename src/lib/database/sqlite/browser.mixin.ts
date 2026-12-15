@@ -10,6 +10,7 @@ import type {
   IBrowserSessionEvent,
 } from '../provider.interface';
 import type { Constructor, SqliteRow } from './types';
+import { clampSkip, sqlLimit, sqlLimitOffset } from '../provider/paging';
 import { SQLiteProviderBase, TABLES } from './base';
 
 export function BrowserMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: TBase) {
@@ -383,9 +384,8 @@ export function BrowserMixin<TBase extends Constructor<SQLiteProviderBase>>(Base
       options?: { limit?: number; skip?: number },
     ): Promise<IBrowserSessionEvent[]> {
       const db = this.getTenantDb();
-      let sql = `SELECT * FROM ${TABLES.browserSessionEvents} WHERE sessionId = @sessionId ORDER BY sequence ASC`;
-      if (options?.limit) sql += ` LIMIT ${Math.min(options.limit, 5000)}`;
-      if (options?.skip) sql += ` OFFSET ${options.skip}`;
+      const sql = `SELECT * FROM ${TABLES.browserSessionEvents} WHERE sessionId = @sessionId ORDER BY sequence ASC, createdAt ASC, rowid ASC`
+        + sqlLimitOffset(sqlLimit(options?.limit, 0, 5000), clampSkip(options?.skip));
       const rows = db.prepare(sql).all({ sessionId }) as SqliteRow[];
       return rows.map((row) => ({
         _id: row.id as string,
@@ -721,7 +721,8 @@ export function BrowserMixin<TBase extends Constructor<SQLiteProviderBase>>(Base
       }
       sql += ' ORDER BY createdAt DESC';
       sql += ` LIMIT ${Math.min(filters?.limit && filters.limit > 0 ? filters.limit : 100, 1000)}`;
-      if (filters?.skip) sql += ` OFFSET ${filters.skip}`;
+      const pageSkip = clampSkip(filters?.skip);
+      if (pageSkip) sql += ` OFFSET ${pageSkip}`;
       const rows = db.prepare(sql).all(params) as SqliteRow[];
       return rows.map((row) => this.mapBrowserFlowRun(row));
     }

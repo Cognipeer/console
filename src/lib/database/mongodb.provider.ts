@@ -39,6 +39,7 @@ import { WebSearchMixin } from './mongodb/websearch.mixin';
 import { MemoryMixin } from './mongodb/memory.mixin';
 import { ConfigMixin } from './mongodb/config.mixin';
 import { McpServerMixin } from './mongodb/mcp-server.mixin';
+import { OAuthAppsMixin } from './mongodb/oauth-apps.mixin';
 import { ToolMixin } from './mongodb/tool.mixin';
 import { AgentMixin } from './mongodb/agent.mixin';
 import { SkillMixin } from './mongodb/skill.mixin';
@@ -65,7 +66,7 @@ import { PlanLimitsMixin } from './mongodb/plan-limits.mixin';
 import { IamInvalidationMixin } from './iam-invalidation.mixin';
 import { IamDocsMixin } from './mongodb/iam-docs.mixin';
 import { IamDirectoryMixin } from './mongodb/iam-directory.mixin';
-import { applyEnterpriseMongoDbMixins } from '@/enterprise/registry';
+import { applyEnterpriseMongoDbMixins } from '@/enterprise/db-mixins';
 
 // ── Compose mixins in domain groups ──────────────────────────────────────
 // Order matters where there are cross-mixin dependencies.
@@ -92,7 +93,7 @@ const EvalAnalysisBase = RedTeamMixin(AnalysisMixin(EvaluationMixin(CoreServices
 const AlertingBase = IncidentMixin(AlertMixin(PiiPolicyMixin(EvalAnalysisBase)));
 const RagBase = RagAccessMixin(RagReindexMixin(RagMixin(AlertingBase)));
 const KnowledgeBase = MemoryMixin(WebSearchMixin(RerankerMixin(RagBase)));
-const PlatformBase = McpServerMixin(ConfigMixin(KnowledgeBase));
+const PlatformBase = OAuthAppsMixin(McpServerMixin(ConfigMixin(KnowledgeBase)));
 const ToolingBase = VectorMigrationMixin(SkillMixin(AgentMixin(ToolMixin(PlatformBase))));
 const AdvancedBase = OcrJobMixin(CrawlerMixin(AuditMixin(BrowserMixin(ToolingBase))));
 const BulkBase = UsageRollupMixin(BatchJobMixin(AgentRunMixin(AdvancedBase)));
@@ -117,8 +118,8 @@ const SignupBase = PlanLimitsMixin(BetaAccessCodeMixin(ClusterBase));
 const IamBase = IamDirectoryMixin(IamDocsMixin(SignupBase));
 
 // ── Enterprise overlay seam ───────────────────────────────────────────────
-// Enterprise DB mixins (sandbox runtime + gpu-fleet) are contributed by the
-// overlay registry; no-op in the community edition. See the cognipeer-console-ee repo (docs/licensing/MANIFEST.md).
+// Enterprise DB mixins (sandbox runtime + device-center) are contributed by the
+// overlay registry; no-op in the community edition.
 const FinalBase = applyEnterpriseMongoDbMixins(IamBase);
 
 // ── Final composed class ─────────────────────────────────────────────────

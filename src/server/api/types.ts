@@ -3,6 +3,7 @@ import type { JWTPayload } from '@/lib/license/token-manager';
 import type { ApiTokenContext } from '@/lib/services/apiTokenAuth';
 import type { IUser } from '@/lib/database';
 import type { PermissionService } from '@/lib/security/rbac';
+import type { McpHeaderAuthMarker } from './mcpHeaderCredential';
 
 export interface CookieMutation {
   action: 'set' | 'delete';
@@ -24,6 +25,14 @@ export interface ApiRequestContextHeaders {
 }
 
 declare module 'fastify' {
+  interface FastifyContextConfig {
+    /**
+     * Route `config` of the MCP protocol routes only (message, POST sse, GET sse): the global hook may take the API
+     * token from a custom header there (see `mcpHeaderCredential.ts`). Never set on any other route.
+     */
+    mcpHeaderAuth?: boolean;
+  }
+
   interface FastifyRequest {
     apiContextHeaders?: ApiRequestContextHeaders;
     apiRequestId?: string;
@@ -67,6 +76,11 @@ declare module 'fastify' {
      * one that allowed it), or the one a handler authorized for the resource it resolved. Audit rows name it.
      */
     iamGateService?: PermissionService;
+    /**
+     * Set by `admitMcpHeaderCredential` when the API token arrived in a custom header of an MCP protocol route (it
+     * was moved into `Authorization`): the header NAME only, and the gate's refusal reason. Never the value.
+     */
+    mcpHeaderAuth?: McpHeaderAuthMarker;
   }
 }
 

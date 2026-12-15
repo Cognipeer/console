@@ -328,12 +328,14 @@ describe('invokeChatViaSdk — response format', () => {
 });
 
 describe('resolveSdkProviderConfig — upstream API pin', () => {
-  it('pins openai to the model upstream API (Chat Completions unless the operator chose Responses)', async () => {
+  it('pins openai to the model upstream API (Responses unless the operator chose Chat Completions)', async () => {
     h.loadProviderRuntimeData.mockResolvedValue(providerRecord('openai'));
+    await expect(resolveSdkProviderConfig('tenant_db', makeModel({ settings: { upstreamApi: 'chat' } })))
+      .resolves.toMatchObject({ provider: 'openai', api: 'chat' });
     await expect(resolveSdkProviderConfig('tenant_db', makeModel({ settings: { upstreamApi: 'responses' } })))
       .resolves.toMatchObject({ provider: 'openai', api: 'responses' });
     await expect(resolveSdkProviderConfig('tenant_db', makeModel()))
-      .resolves.toMatchObject({ provider: 'openai', api: 'chat' });
+      .resolves.toMatchObject({ provider: 'openai', api: 'responses' });
   });
 
   it('pins azure the same way: a Responses model on an older provider api-version is upgraded like the gateway does, and never pinned to Responses when its own api-version override predates the route', async () => {
@@ -356,8 +358,37 @@ describe('resolveSdkProviderConfig — upstream API pin', () => {
       api: 'chat', apiVersion: '2024-10-21',
     });
 
+    // No saved choice: Responses where the api-version has the route, Chat Completions where it does not.
     h.loadProviderRuntimeData.mockResolvedValue(azure('2025-04-01-preview'));
-    await expect(resolveSdkProviderConfig('tenant_db', makeModel())).resolves.toMatchObject({ api: 'chat' });
+    await expect(resolveSdkProviderConfig('tenant_db', makeModel())).resolves.toMatchObject({ api: 'responses' });
+    await expect(resolveSdkProviderConfig('tenant_db', makeModel({ settings: { upstreamApi: 'chat' } })))
+      .resolves.toMatchObject({ api: 'chat' });
+    h.loadProviderRuntimeData.mockResolvedValue(azure('2024-10-21'));
+    await expect(resolveSdkProviderConfig('tenant_db', makeModel())).resolves.toMatchObject({
+      api: 'chat', apiVersion: '2024-10-21',
+    });
+  });
+
+  it('calls the Azure deployment the model names and chooses the API for that same deployment, as the gateway does', async () => {
+    const azure = (deploymentName: string) =>
+      providerRecord('azure', { instanceName: 'my-res', deploymentName, apiVersion: '2025-04-01-preview' });
+
+    // The provider's default deployment is Chat-only; the model names its own GPT-5 deployment: both go to gpt-5.
+    h.loadProviderRuntimeData.mockResolvedValue(azure('gpt-35-turbo'));
+    await expect(resolveSdkProviderConfig('tenant_db', makeModel({ modelId: ' gpt-5 ' }))).resolves.toMatchObject({
+      deploymentName: 'gpt-5', api: 'responses',
+    });
+
+    // The other way round: a model naming a Chat-only deployment is called there, on Chat Completions.
+    h.loadProviderRuntimeData.mockResolvedValue(azure('gpt-5'));
+    await expect(resolveSdkProviderConfig('tenant_db', makeModel({ modelId: 'gpt-35-turbo' }))).resolves.toMatchObject({
+      deploymentName: 'gpt-35-turbo', api: 'chat',
+    });
+
+    // A model with no deployment of its own falls back to the provider's default, for the call and for the choice.
+    await expect(resolveSdkProviderConfig('tenant_db', makeModel({ modelId: '  ' }))).resolves.toMatchObject({
+      deploymentName: 'gpt-5', api: 'responses',
+    });
   });
 
   it('leaves the other drivers alone', async () => {
@@ -457,7 +488,7 @@ describe('llm-judge — output limit', () => {
 
   it('hands a cut-off verdict with text to the scorer (which cannot parse it, and says so)', async () => {
     h.complete.mockResolvedValue(sdkResponse({ content: '{"score": 0.', finishReason: 'length' }));
-    await expect(buildJudgeInvoker('judge', CTX)(judgeMessages)).resolves.toBe('{"score": 0.');
+    await expect(buildJudgeInvoker('judge', CTX)(judgeMessages)).resolves.toMatchObject({ text: '{"score": 0.' });
   });
 });
 
@@ -498,7 +529,7 @@ describe('gateway fallback — route and truncation', () => {
     h.handleChatCompletion.mockResolvedValue({
       response: { choices: [{ finish_reason: 'stop', message: { content: 'verdict' } }] },
     });
-    await expect(buildJudgeInvoker('judge', CTX)([{ role: 'user', content: 'Grade.' }])).resolves.toBe('verdict');
+    await expect(buildJudgeInvoker('judge', CTX)([{ role: 'user', content: 'Grade.' }])).resolves.toMatchObject({ text: 'verdict' });
 
     const call = h.handleChatCompletion.mock.calls[0][0];
     expect(call.route).toBe('evaluation');

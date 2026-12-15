@@ -1,6 +1,29 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createMockDb } from '../helpers/db.mock';
 
+/** What the auth routes' own logger was asked to write (the real logger still writes it). */
+const logs = vi.hoisted(() => ({ calls: [] as Array<{ level: string; message: unknown; meta: unknown }> }));
+vi.mock('@/lib/core/logger', async (importActual) => {
+  const actual = await importActual<typeof import('@/lib/core/logger')>();
+  return {
+    ...actual,
+    createLogger: (scope: string) => {
+      const logger = actual.createLogger(scope);
+      if (scope !== 'api:auth') return logger;
+      return new Proxy(logger, {
+        get(target, prop: string) {
+          const value = (target as unknown as Record<string, unknown>)[prop];
+          if (typeof value !== 'function' || !['info', 'warn', 'error'].includes(prop)) return value;
+          return (message: unknown, meta?: unknown) => {
+            logs.calls.push({ level: prop, message, meta });
+            return (value as (m: unknown, x?: unknown) => unknown)(message, meta);
+          };
+        },
+      });
+    },
+  };
+});
+
 vi.mock('@/lib/database', () => {
   const getDatabase = vi.fn();
   return {
@@ -86,6 +109,7 @@ describe('POST /api/auth/register', () => {
 
   beforeEach(async () => {
     vi.clearAllMocks();
+    logs.calls.length = 0;
     db = createMockDb();
     (getDatabase as ReturnType<typeof vi.fn>).mockResolvedValue(db);
     db.findTenantBySlug.mockResolvedValue(null);
@@ -136,6 +160,16 @@ describe('POST /api/auth/register', () => {
       expect(res.statusCode).toBe(201);
       const body = parseJsonBody<{ message: string }>(res.body);
       expect(body.message).toMatch(/registered successfully/i);
+    });
+
+    it('logs a finished sign-up with its outcome code, the new workspace and its plan, never the email, name or password', async () => {
+      const res = await register(validPayload);
+      expect(res.statusCode).toBe(201);
+      const outcomes = logs.calls.map((c) => ({ message: c.message, ...(c.meta as Record<string, unknown>) }));
+      expect(outcomes).toContainEqual({
+        message: 'Sign-up finished', outcome: 'registered', tenantId: 'tenant-new', userId: 'user-new', licenseType: 'FREE', registrationMode: 'open',
+      });
+      expect(JSON.stringify(logs.calls)).not.toMatch(/owner@newco\.com|New Owner|Securepassword123!|New Co|new-co/);
     });
 
     it('creates tenant with correct slug', async () => {

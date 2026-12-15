@@ -352,6 +352,37 @@ export const PROVIDER_DEFINITIONS: ProviderDefinition[] = [
     modelIdHint: 'e.g., prebuilt-read, prebuilt-layout, prebuilt-document, prebuilt-invoice',
   },
   {
+    id: 'azure-speech',
+    label: 'Azure Speech (Microsoft Foundry)',
+    description:
+      'Fast transcription and neural text to speech of a Microsoft Foundry resource, on the resource and key of its model deployments.',
+    categories: ['stt', 'tts'],
+    credentialFields: [
+      {
+        name: 'apiKey',
+        label: 'Foundry resource key',
+        type: 'password',
+        required: true,
+      },
+      {
+        name: 'instanceName',
+        label: 'Foundry resource name',
+        type: 'text',
+        required: false,
+        placeholder: 'my-resource',
+      },
+      {
+        name: 'endpoint',
+        label: 'Endpoint URL (instead of the resource name)',
+        type: 'text',
+        required: false,
+        placeholder: 'https://<your-resource>.cognitiveservices.azure.com',
+      },
+    ],
+    defaultPricingCurrency: 'USD',
+    modelIdHint: 'fast-transcription (speech to text) or neural-tts (text to speech)',
+  },
+  {
     id: 'aws-textract',
     label: 'AWS Textract',
     description:

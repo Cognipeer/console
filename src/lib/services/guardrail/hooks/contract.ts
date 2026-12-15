@@ -546,8 +546,7 @@ export function readPolicyList(hooks: unknown): unknown[] | undefined {
  * `hooks.checks`, the tool gate `family: 'tool_policy'`, and the PII policy's
  * reference `policyKey`. Every guardrail authored before it still carries those
  * names on disk. Read through code that only knows `hooks.policies`, such a row
- * has NO policies — `ensureHooks` then treats it as unauthored and lifts the
- * legacy columns instead, so an operator's whole configuration silently stops
+ * has NO policies, so an operator's whole configuration silently stops
  * running while the UI keeps saying it saved. That is the failure this function
  * exists to make impossible.
  *
@@ -560,7 +559,7 @@ export function readPolicyList(hooks: unknown): unknown[] | undefined {
  * route. They were persisted inside this blob while the policy-lane model
  * existed, so stored rows carry them; a policy declares WHERE it runs with
  * `hooks` and there is nothing left to read them. Dropping them HERE rather
- * than in the engine covers both directions at once: `ensureHooks` runs a
+ * than in the engine covers both directions at once: `readHooks` runs a
  * stored row through this before the engine ever sees it, and
  * `readHooksField` runs the request body through it before the store does — so
  * a PATCH that round-trips a GET response cannot write them back, which is the
@@ -615,6 +614,51 @@ export function normalizeHooksConfig<T>(hooks: T): T {
   delete next.checks;
   delete next.layerSettings;
   return next as T;
+}
+
+/**
+ * A newly authored configuration with nothing in it: no policies, no bindings.
+ * Newly authored configs opt INTO real-time streaming enforcement and into
+ * stopping at the first blocking finding.
+ */
+export function emptyHooksConfig(): GuardrailHooksConfig {
+  return {
+    contractVersion: GUARDRAIL_CONTRACT_VERSION,
+    policies: [],
+    bindings: {},
+    stream: { enabled: true },
+    shortCircuit: true,
+  };
+}
+
+/**
+ * The hook config a record is evaluated with, and the ONLY way the engine,
+ * the stream gate, the SDK adapter and the API read one off a record.
+ *
+ * `hooks` is the only stored guardrail shape. A record whose `hooks` is absent
+ * or has no usable `policies` array carries nothing to enforce, so it resolves
+ * to an empty config (no policies, no bindings) rather than being trusted or
+ * guessed at: the alternative is a guardrail that evaluates whatever a half
+ * written column happens to hold.
+ *
+ * Pure, synchronous and non-mutating: the record comes out of a shared TTL
+ * cache, and every call gets its own empty config, never a shared reference.
+ */
+export function readHooks(record: { hooks?: GuardrailHooksConfig | null }): GuardrailHooksConfig {
+  const hooks = normalizeHooksConfig(record.hooks);
+  if (hooks && Array.isArray(hooks.policies)) return hooks;
+  return { contractVersion: GUARDRAIL_CONTRACT_VERSION, policies: [], bindings: {} };
+}
+
+/**
+ * Whether a record carries a `hooks` config `readHooks` can use. A record
+ * without one enforces nothing (see `readHooks`); the record cache logs a
+ * warning when it loads such a record that is enabled, so the gap is visible
+ * instead of silent.
+ */
+export function hasUsableHooks(record: { hooks?: GuardrailHooksConfig | null }): boolean {
+  const hooks = normalizeHooksConfig(record.hooks);
+  return Boolean(hooks && Array.isArray(hooks.policies));
 }
 
 /**
@@ -971,8 +1015,8 @@ export function toggleGuardrailFields(record: {
  * `prompt_shield` on `output.pre` is NOT a relaxation, it is today's behaviour.
  * `evaluateGuardrail` runs the prompt shield in whichever phase it was called
  * in, so a guardrail attached through `outputGuardrailKey` shields the model's
- * output right now, and `liftLegacyPolicies` binds every lifted policy to both
- * `input.pre` and `output.pre`. Anything narrower here would reject a
+ * output right now, and stored guardrails bind it to both `input.pre` and
+ * `output.pre`. Anything narrower here would reject a
  * configuration the fleet is already running and — because the engine read a
  * widened copy of this table — would have rejected it at save time while
  * running it at evaluation time.
@@ -1092,6 +1136,33 @@ export function policyMaxMatchChars(policy: GuardrailPolicy): number {
   }
 }
 
+/**
+ * Does this policy need an evaluation model to run?
+ *
+ * Decided per POLICY, not per family: `moderation` with the `lexicon` detector
+ * and `prompt_shield` with the `pattern` detector run in memory and never read
+ * a model, while the same families' classifier and judge detectors cannot run
+ * without one. `custom` is always an LLM prompt. Every other family is
+ * deterministic or brings its own engine (the cognipeer classifiers, a
+ * webhook).
+ *
+ * One answer for the save-time validator, the engine's missing-model pre-pass
+ * and the policy form, so none of them can ask for a model the evaluator
+ * would ignore.
+ */
+export function policyNeedsModel(policy: Pick<GuardrailPolicy, 'family'> & { detector?: unknown }): boolean {
+  switch (policy.family) {
+    case 'custom':
+      return true;
+    case 'moderation':
+      return policy.detector !== 'lexicon';
+    case 'prompt_shield':
+      return policy.detector !== 'pattern';
+    default:
+      return false;
+  }
+}
+
 // ── 8. Stream, message and visibility defaults ──────────────────────────────
 
 export const DEFAULT_STREAM_SETTINGS: Required<StreamGuardSettings> = {
@@ -1198,6 +1269,8 @@ export interface HookScope {
   surface: HookSurface;
   /** Persisted as `source` on the evaluation log — same values as today. */
   source: string;
+  /** The agent whose run is evaluated (its text or a tool call), persisted as `agentKey` on the evaluation log. */
+  agentKey?: string;
   requestId?: string;
   traceId: string;
   /** Wall-clock budget for SYNC policies. On expiry, `failMode` decides. */
@@ -1266,6 +1339,31 @@ export interface HookCall<S extends HookSubject = HookSubject> {
    * tokens for the same values). Without it, finding messages are withheld.
    */
   logMask?: (text: string) => Promise<string>;
+}
+
+/**
+ * One category's raw classifier output for a Cognipeer Guardrail policy.
+ *
+ * DISPLAY-ONLY AND ADDITIVE: nothing in the engine reads it, and the decision
+ * and the findings are computed exactly as before it existed. `score` is the
+ * model's raw output (not a calibrated probability), `threshold` the policy's
+ * profile cutoff for that category, `triggered` whether the category raised a
+ * finding (it reached its threshold AND the policy has it enabled).
+ */
+export interface PolicyCategoryScore {
+  score: number;
+  threshold: number;
+  triggered: boolean;
+}
+
+/** The scores of one Cognipeer Guardrail policy run, for the test panel's bars. */
+export interface PolicyScores {
+  policyId: string;
+  family: PolicyFamily;
+  /** The threshold profile the scores were read against. */
+  profile: string;
+  /** Enabled categories of the policy only, keyed by category id. */
+  categories: Record<string, PolicyCategoryScore>;
 }
 
 export interface HookVerdict<S extends HookSubject = HookSubject> {
@@ -1341,6 +1439,14 @@ export interface HookVerdict<S extends HookSubject = HookSubject> {
     family: PolicyFamily;
     reason: string;
   }>;
+  /**
+   * Per-category raw scores of the Cognipeer Guardrail policies that ran
+   * (`cognipeer_guardrail_moderation`, `cognipeer_guardrail_prompt_shield`).
+   * OPTIONAL and ADDITIVE, rendered on the wire as `policy_scores` only when
+   * present; display-only, so decisions and findings are identical with and
+   * without it.
+   */
+  policyScores?: PolicyScores[];
 }
 
 /**
@@ -1402,6 +1508,7 @@ export function mergeVerdicts<S extends HookSubject>(
   const mutations: Mutation[] = [];
   const degraded: NonNullable<HookVerdict<S>['degraded']> = [];
   const cancelled: NonNullable<HookVerdict<S>['cancelled']> = [];
+  const policyScores: PolicyScores[] = [];
   const codes = new Set<string>();
   const guardrailKeys: string[] = [];
   const policyVersions: string[] = [];
@@ -1416,6 +1523,7 @@ export function mergeVerdicts<S extends HookSubject>(
     mutations.push(...v.mutations);
     if (v.degraded) degraded.push(...v.degraded);
     if (v.cancelled) cancelled.push(...v.cancelled);
+    if (v.policyScores) policyScores.push(...v.policyScores);
     for (const code of v.codes) codes.add(code);
     for (const key of v.guardrailKeys) {
       if (!guardrailKeys.includes(key)) guardrailKeys.push(key);
@@ -1461,6 +1569,7 @@ export function mergeVerdicts<S extends HookSubject>(
     latencyMs,
     degraded: degraded.length > 0 ? degraded : undefined,
     cancelled: cancelled.length > 0 ? cancelled : undefined,
+    ...(policyScores.length > 0 ? { policyScores } : {}),
   };
 }
 
@@ -1490,4 +1599,3 @@ export class GuardrailEnforcementError extends Error {
   }
 }
 
-export { GuardrailEnforcementError as AegisEnforcementError };

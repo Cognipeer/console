@@ -10,8 +10,9 @@ import {
   Text,
   useComputedColorScheme,
 } from '@mantine/core';
-import { IconExternalLink, IconX } from '@tabler/icons-react';
+import { IconExternalLink, IconLifebuoy, IconX } from '@tabler/icons-react';
 import { buildDocsUrl, type ResolvedDoc } from '@/lib/docs/docsLinks';
+import { useTranslations } from '@/lib/i18n';
 
 /**
  * The docs panel beside the dashboard: the docs site in a frame, in its embed mode (`embed=1`: no
@@ -32,12 +33,15 @@ interface DocsAsideProps {
   /** Changes with every request to open a page, so asking for the page again goes back to it. */
   requestId: number;
   onClose: () => void;
+  /** Opens Cognipeer Support. Without it (Support is not set up) the panel offers no way to ask. */
+  onSupportClick?: () => void;
 }
 
 /** The page the frame shows, as the docs site reports it. */
 type ShownPage = { path: string; hash: string; title?: string };
 
-export default function DocsAside({ baseUrl, doc, requestId, onClose }: DocsAsideProps) {
+export default function DocsAside({ baseUrl, doc, requestId, onClose, onSupportClick }: DocsAsideProps) {
+  const tNav = useTranslations('navigation');
   const colorScheme = useComputedColorScheme('light');
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const docsOrigin = useMemo(() => new URL(baseUrl).origin, [baseUrl]);
@@ -157,6 +161,23 @@ export default function DocsAside({ baseUrl, doc, requestId, onClose }: DocsAsid
             />
           )}
         </div>
+
+        {onSupportClick ? (
+          <Group justify="space-between" align="center" wrap="nowrap" data-testid="docs-aside-support">
+            <Text size="sm" c="dimmed">
+              {tNav('docsAsideSupportHint')}
+            </Text>
+            <Button
+              variant="light"
+              size="xs"
+              leftSection={<IconLifebuoy size={14} />}
+              onClick={onSupportClick}
+              style={{ flexShrink: 0 }}
+            >
+              {tNav('sidebarSupport')}
+            </Button>
+          </Group>
+        ) : null}
       </Stack>
     </AppShell.Aside>
   );

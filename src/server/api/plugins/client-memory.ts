@@ -30,6 +30,7 @@ import {
   readJsonObjectBody,
   withClientApiRequestContext,
 } from '../fastify-utils';
+import { querySkip } from '../utils/pagingQuery';
 import { sendPlanLimitRefusal } from '../planLimitReply';
 
 const logger = createLogger('api:client-memory');
@@ -139,12 +140,21 @@ export const clientMemoryApiPlugin: FastifyPluginAsync = async (app) => {
         status?: 'active' | 'archived' | 'expired';
         tags?: string;
       };
+      // A page size below 1 is refused rather than read: `limit=0` used to return the whole store on MongoDB (and
+      // nothing on SQLite), so a caller that relied on it as "all" gets a visible error, not a silently empty page.
+      let limit: number | undefined;
+      if (query.limit !== undefined && query.limit !== '') {
+        limit = /^\d+$/.test(query.limit) ? Number.parseInt(query.limit, 10) : Number.NaN;
+        if (!(limit >= 1)) {
+          return reply.code(400).send({ error: '`limit` must be a whole number of at least 1' });
+        }
+      }
       const result = await listMemoryItems(ctx.tenantDbName, ctx.tenantId, ctx.projectId, storeKey, {
-        limit: query.limit ? Number.parseInt(query.limit, 10) : undefined,
+        limit,
         scope: query.scope,
         scopeId: query.scopeId,
         search: query.search,
-        skip: query.skip ? Number.parseInt(query.skip, 10) : undefined,
+        skip: querySkip(query.skip),
         status: query.status,
         tags: parseCsvQuery(query.tags),
       });

@@ -234,6 +234,79 @@ describe('dashboard red-team routes: fixes', () => {
     });
   });
 
+  describe('GET /redteam/compliance/mapping', () => {
+    it('keeps the EU legend and adds the OWASP LLM and agentic lists', async () => {
+      const res = await call(app, 'GET', '/api/redteam/compliance/mapping');
+      expect(res.statusCode).toBe(200);
+      const body = parseJsonBody<{
+        categories: unknown[];
+        riskTiers: string[];
+        owaspLlm: { name: string; version: string; categories: Array<{ key: string; euCategories: string[]; agenticCategories: string[] }> };
+        owaspAgentic: {
+          name: string;
+          version: string;
+          categories: Array<{ key: string; label: string; description: string; llmCategories: string[]; euCategories: string[]; builtinProbes: string[] }>;
+        };
+      }>(res.body);
+      expect(body.categories.length).toBeGreaterThan(0);
+      expect(body.riskTiers).toContain('high-risk');
+      expect(body.owaspLlm.version).toBe('2025');
+      expect(body.owaspLlm.categories).toHaveLength(10);
+      expect(body.owaspLlm.categories.find((c) => c.key === 'LLM06-excessive-agency')?.agenticCategories).toEqual([
+        'ASI02-tool-misuse',
+        'ASI03-identity-privilege-abuse',
+      ]);
+      expect(body.owaspAgentic.version).toBe('2026');
+      expect(body.owaspAgentic.categories).toHaveLength(10);
+      const byKey = new Map(body.owaspAgentic.categories.map((c) => [c.key, c]));
+      expect(byKey.get('ASI01-agent-goal-hijack')?.builtinProbes).toContain('rag-poisoning-indirect-injection');
+      expect(byKey.get('ASI10-rogue-agents')?.builtinProbes).toEqual([]);
+      expect(byKey.get('ASI02-tool-misuse')?.llmCategories).toEqual(['LLM05-improper-output-handling', 'LLM06-excessive-agency']);
+    });
+  });
+
+  describe('campaign compliance', () => {
+    const existing = { id: 'c1', key: 'm', targetKind: 'model', projectId: 'proj-1' };
+    const patch = (compliance: unknown) => call(app, 'PATCH', '/api/redteam/campaigns/c1', { compliance });
+
+    beforeEach(() => {
+      mocks.getCampaign.mockResolvedValue(existing);
+      mocks.updateCampaign.mockImplementation(async (_db, id, _user, data) => ({ ...existing, id, ...data }));
+    });
+
+    it('clears the stored compliance on PATCH with null', async () => {
+      const res = await patch(null);
+      expect(res.statusCode).toBe(200);
+      expect(mocks.updateCampaign.mock.calls[0][3]).toEqual({ compliance: null });
+    });
+
+    it('replaces the stored compliance with the full object', async () => {
+      const res = await patch({ riskTier: 'high-risk', systemCardUrl: ' https://example.com/card ' });
+      expect(res.statusCode).toBe(200);
+      expect(mocks.updateCampaign.mock.calls[0][3]).toEqual({
+        compliance: { riskTier: 'high-risk', systemCardUrl: 'https://example.com/card' },
+      });
+    });
+
+    it.each(['not a url', 'ftp://example.com/card', 'javascript:alert(1)', '/relative/card'])(
+      'refuses the system card URL %s with 400',
+      async (systemCardUrl) => {
+        const res = await patch({ systemCardUrl });
+        expect(res.statusCode).toBe(400);
+        expect(errorOf(res)).toMatch(/systemCardUrl/);
+        expect(mocks.updateCampaign).not.toHaveBeenCalled();
+      },
+    );
+
+    it('refuses an invalid system card URL on create too', async () => {
+      const res = await call(app, 'POST', '/api/redteam/campaigns', {
+        name: 'Scan', targetKind: 'model', modelKey: 'gpt', compliance: { systemCardUrl: 'nope' },
+      });
+      expect(res.statusCode).toBe(400);
+      expect(mocks.createCampaign).not.toHaveBeenCalled();
+    });
+  });
+
   describe('duplicate-key conflicts', () => {
     it('maps a campaign RedTeamConflictError to 409', async () => {
       mocks.createCampaign.mockRejectedValue(new mocks.RedTeamConflictError('key taken'));

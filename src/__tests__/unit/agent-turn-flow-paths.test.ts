@@ -11,14 +11,25 @@
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { IAgent, IAgentConversation } from '@/lib/database';
+import type { IAgent, IAgentConversation, IAgentConversationMessage } from '@/lib/database';
 
 const hoisted = vi.hoisted(() => ({
   runHook: vi.fn(),
   resolveGuardrail: vi.fn(),
   getModelByKey: vi.fn(),
   buildGatewayChatModel: vi.fn(),
-  scripted: { events: [] as Array<Record<string, unknown>> },
+  scripted: {
+    events: [] as Array<Record<string, unknown>>,
+    toolHistory: undefined as Array<Record<string, unknown>> | undefined,
+    modelCalls: undefined as Array<Record<string, unknown>> | undefined,
+  },
+  /** The Cowork host of the run (`getCoworkHost`): none unless a test gives one. */
+  coworkHost: null as unknown,
+}));
+
+vi.mock('@/enterprise/cowork', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/enterprise/cowork')>()),
+  getCoworkHost: () => hoisted.coworkHost,
 }));
 
 vi.mock('@/lib/database', () => {
@@ -47,17 +58,6 @@ vi.mock('@/lib/services/guardrail/hooks/engine', () => ({
   assertContractVersion: vi.fn(),
 }));
 
-vi.mock('@/lib/services/guardrail/hooks/legacy', () => ({
-  ensureHooks: () => ({
-    hooksVersion: 1,
-    hooks: {
-      contractVersion: 2,
-      policies: [],
-      bindings: {},
-    },
-  }),
-}));
-
 /** The SDK at the boundary; each test scripts what `invoke()` reports. */
 vi.mock('@cognipeer/agent-sdk', () => {
   const hookNames = [
@@ -78,10 +78,17 @@ vi.mock('@cognipeer/agent-sdk', () => {
 
   const createSmartAgent = () => ({
     invoke: async (state: { messages: Array<{ role: string; content: unknown }> }, config?: { onEvent?: (event: Record<string, unknown>) => void }) => {
+      // The model calls the gateway made for the agent's loop (what it reports through `onModelCall`), to this run's model
+      const report = hoisted.buildGatewayChatModel.mock.calls
+        .map((call) => (call[0] as { onModelCall?: (report: unknown) => void }).onModelCall)
+        .filter(Boolean)
+        .pop();
+      for (const call of hoisted.scripted.modelCalls ?? []) report?.(call);
       for (const event of hoisted.scripted.events) config?.onEvent?.(event);
       const answer = { role: 'assistant', content: 'all done' };
       const messages = [...state.messages, answer];
-      return { content: answer.content, messages, state: { ...state, messages }, metadata: {} };
+      const toolHistory = hoisted.scripted.toolHistory;
+      return { content: answer.content, messages, state: { ...state, messages, ...(toolHistory ? { toolHistory } : {}) }, metadata: {} };
     },
   });
 
@@ -103,6 +110,7 @@ vi.mock('@cognipeer/agent-sdk', () => {
 
 import { getDatabase } from '@/lib/database';
 import { createMockDb } from '../helpers/db.mock';
+import { appendedMessages } from '../helpers/conversationMessages';
 import { executeAgentChatLocal, executePlaygroundChatLocal } from '@/lib/services/agents/agentService';
 
 const TENANT_DB = 'tenant_acme';
@@ -129,7 +137,6 @@ const conversation = (): IAgentConversation => ({
   projectId: PROJECT_ID,
   agentKey: AGENT_KEY,
   title: 'New conversation',
-  messages: [],
   createdBy: 'user-1',
 });
 
@@ -137,7 +144,8 @@ let db: ReturnType<typeof createMockDb>;
 
 beforeEach(() => {
   vi.clearAllMocks();
-  hoisted.scripted = { events: [] };
+  hoisted.scripted = { events: [], toolHistory: undefined, modelCalls: undefined };
+  hoisted.coworkHost = null;
   db = createMockDb();
   (getDatabase as ReturnType<typeof vi.fn>).mockResolvedValue(db);
   db.findAgentConversationById.mockResolvedValue(conversation());
@@ -199,8 +207,7 @@ function planReadTurn(): Array<Record<string, unknown>> {
 }
 
 const persistedAssistantTurn = () => {
-  const update = db.updateAgentConversation.mock.calls[0][1] as unknown as { messages: Array<Record<string, any>> };
-  return update.messages[update.messages.length - 1];
+  return appendedMessages(db).at(-1) as unknown as Record<string, any>;
 };
 
 /** Everything the turn wrote to the event log, in order. */
@@ -257,6 +264,45 @@ describe('executeAgentChatLocal: the turn flow of a background / API turn', () =
     const message = persistedAssistantTurn();
     expect(message.plans).toEqual([]);
     for (const key of ['subagentRuns', 'subagentRunsDropped', 'compactions']) expect(message).not.toHaveProperty(key);
+  });
+
+  describe('what a reload needs to show the rows the live turn showed', () => {
+    /** One call, seen starting and ending live, and recorded by the SDK when it ended. */
+    const timedCall = () => {
+      hoisted.scripted.events = [
+        { type: 'tool_call', phase: 'start', name: 'lookup', id: 'c9' },
+        { type: 'tool_call', phase: 'success', name: 'lookup', id: 'c9', durationMs: 5 },
+      ];
+      hoisted.scripted.toolHistory = [
+        { executionId: 'ex_9', toolName: 'lookup', args: {}, output: 'ok', status: 'success', tool_call_id: 'c9', timestamp: '2099-01-01T00:00:00.000Z' },
+      ];
+    };
+
+    it('stores when each call began beside when it ended, and that the turn\'s text streamed', async () => {
+      timedCall();
+      const before = Date.now();
+      await executeAgentChatLocal(base);
+      const message = persistedAssistantTurn();
+      expect(message.steps).toHaveLength(1);
+      expect(message.steps[0]).toMatchObject({ id: 'c9', timestamp: '2099-01-01T00:00:00.000Z' });
+      expect(Date.parse(message.steps[0].startedAt)).toBeGreaterThanOrEqual(before);
+      expect(Date.parse(message.steps[0].startedAt)).toBeLessThanOrEqual(Date.now());
+      expect(message.textStreamed).toBe(true);
+    });
+
+    it('says nothing of streamed text when an output guardrail held the text back, nor on a turn without calls', async () => {
+      timedCall();
+      db.findAgentByKey.mockResolvedValue({ ...agent, config: { ...agent.config, guardrails: [{ key: 'gr-out', hooks: ['output.pre'] }] } });
+      await executeAgentChatLocal(base);
+      expect(persistedAssistantTurn().steps).toHaveLength(1);
+      expect(persistedAssistantTurn()).not.toHaveProperty('textStreamed');
+
+      db.appendAgentConversationMessages.mockClear();
+      db.findAgentByKey.mockResolvedValue(agent);
+      hoisted.scripted = { events: [], toolHistory: undefined, modelCalls: undefined };
+      await executeAgentChatLocal(base);
+      expect(persistedAssistantTurn()).not.toHaveProperty('textStreamed');
+    });
   });
 
   it('keeps the plans field off a turn whose only plan call failed', async () => {
@@ -389,7 +435,7 @@ describe('executePlaygroundChatLocal: the turn flow of a playground turn', () =>
     expect(seen.plans).toHaveLength(2);
     expectRecordedFlow(result as Record<string, any>);
     expect(db.appendAgentSessionEvents).not.toHaveBeenCalled();
-    expect(db.updateAgentConversation).not.toHaveBeenCalled();
+    expect(db.appendAgentConversationMessages).not.toHaveBeenCalled();
   });
 
   it('a callback that throws never breaks the run', async () => {
@@ -404,5 +450,123 @@ describe('executePlaygroundChatLocal: the turn flow of a playground turn', () =>
     hoisted.scripted.events = plannedTurn();
     const result = await executePlaygroundChatLocal({ ...base });
     expectRecordedFlow(result as Record<string, any>);
+  });
+
+  it('names a new session after its first message, unless it was named while the turn ran (a title generated as the turn started)', async () => {
+    // the stored title, with the database's conditional write (set only while it is still the expected one)
+    let stored: string | null = 'New conversation';
+    db.setAgentConversationTitleIf.mockImplementation(async (_id: string, title: string, expected: string | null) => {
+      if (stored !== expected) return false;
+      stored = title;
+      return true;
+    });
+    await executePlaygroundChatLocal({ ...base });
+    // the title is set only through the conditional write: never from what the turn read at its start
+    expect(db.updateAgentConversation).not.toHaveBeenCalled();
+    expect(db.setAgentConversationTitleIf).toHaveBeenCalledWith(CONVERSATION_ID, 'plan it', 'New conversation');
+    expect(stored).toBe('plan it');
+
+    // PR review (3): the turn read 'New conversation' at its start; the early title was committed (and sent) right
+    // before the transcript write - the fallback does not overwrite it
+    stored = 'New conversation';
+    db.appendAgentConversationMessages.mockImplementation(async (_id: string, messages: IAgentConversationMessage[]) => {
+      stored = 'Trip planning';
+      return messages.map((message, i) => ({ ...message, id: `m${i}`, seq: i }));
+    });
+    await executePlaygroundChatLocal({ ...base });
+    expect(db.setAgentConversationTitleIf).toHaveBeenLastCalledWith(CONVERSATION_ID, 'plan it', 'New conversation');
+    expect(stored).toBe('Trip planning');
+
+    // a later turn (the session is named) writes no title at all
+    db.setAgentConversationTitleIf.mockClear();
+    db.findAgentConversationById.mockResolvedValue({ ...conversation(), title: 'Trip planning' });
+    db.listAgentConversationMessages.mockResolvedValue([
+      { id: 'm0', seq: 0, role: 'user', content: 'x', timestamp: new Date() },
+      { id: 'm1', seq: 1, role: 'assistant', content: 'y', timestamp: new Date() },
+    ]);
+    await executePlaygroundChatLocal({ ...base });
+    expect(db.setAgentConversationTitleIf).not.toHaveBeenCalled();
+  });
+});
+
+describe('where the turn ran', () => {
+  const deviceTry = { modelKey: 'main', providerKey: 'device', served: { route: 'device', deviceId: 'dev-1', deviceName: 'MacBook', ownerUserId: 'user-1', attempt: 1 } };
+  const fallback = { modelKey: 'cloud', providerKey: 'openai', served: { route: 'fallback', forModelKey: 'main', reason: 'offline' } };
+
+  it('a playground / portal turn tells the place as it changes, and keeps the model that answered on the result and the stored message', async () => {
+    hoisted.scripted.modelCalls = [deviceTry, deviceTry, fallback];
+    const told: unknown[] = [];
+    const result = await executePlaygroundChatLocal({ ...base, onRunPlace: (place) => told.push(place) });
+
+    expect(told).toEqual([{ onDevice: true, deviceName: 'MacBook' }, { onDevice: false }]);
+    const producedBy = { modelKey: 'cloud', providerKey: 'openai', route: 'fallback', forModelKey: 'main' };
+    expect((result as Record<string, any>).producedBy).toEqual(producedBy);
+    expect(persistedAssistantTurn().producedBy).toEqual(producedBy);
+  });
+
+  it('a Dynamic LLM that picks a hosted child after the device one stops saying the device answers', async () => {
+    const hostedChild = { modelKey: 'gpt-child', providerKey: 'openai' };
+    hoisted.scripted.modelCalls = [deviceTry, hostedChild];
+    const told: unknown[] = [];
+    const result = await executePlaygroundChatLocal({ ...base, onRunPlace: (place) => told.push(place) });
+
+    expect(told).toEqual([{ onDevice: true, deviceName: 'MacBook' }, { onDevice: false }]);
+    expect((result as Record<string, any>).producedBy).toEqual({ modelKey: 'gpt-child', providerKey: 'openai', route: 'model' });
+  });
+
+  it('stores the device only on the Cowork calls the run sent there: approved yes, denied no, failed after sending yes', async () => {
+    const sent = new Set(['approved', 'failed']);
+    const buildRunTools = vi.fn(async () => ({
+        tools: [{ name: 'cowork_read_file', description: 'Read a file on the device.', func: async () => 'ok' }],
+        definitions: [],
+        prompt: 'Cowork on MacBook.',
+        device: { id: 'dev-1', name: 'MacBook' },
+        wasDispatched: (callId: string) => sent.has(callId),
+        isolated: false,
+        collectOutputs: async () => ({ attachments: [], warnings: [] }),
+        notePendingApprovals: async () => {},
+      }));
+    hoisted.coworkHost = { buildRunTools };
+    db.findAgentByKey.mockResolvedValue({ ...agent, config: { ...agent.config, cowork: { enabled: true } } });
+    const call = (id: string, status: string, output: string, extra: Record<string, unknown> = {}) =>
+      ({ executionId: `ex_${id}`, toolName: 'cowork_read_file', args: { path: 'a.txt' }, output, status, tool_call_id: id, ...extra });
+
+    // the API chat path, then a portal / playground session turn (whose person comes in its runtime context)
+    const turns = [
+      () => executeAgentChatLocal(base),
+      () => executePlaygroundChatLocal({ ...base, runtimeContext: { userId: 'user-1' } }),
+    ];
+    for (const runTurn of turns) {
+      db.updateAgentConversation.mockClear();
+      hoisted.scripted.toolHistory = [
+        call('approved', 'success', 'hello'),
+        call('denied', 'rejected', 'Rejected: not this file', { rawOutput: null }),
+        call('failed', 'error', 'Error executing tool: the device went away'),
+      ];
+      await runTurn();
+      const steps = new Map((persistedAssistantTurn().steps as Array<Record<string, any>>).map((s) => [s.id, s]));
+      expect(steps.get('approved')).toMatchObject({ device: { id: 'dev-1', name: 'MacBook' } });
+      expect(steps.get('denied')).toMatchObject({ status: 'rejected', deniedByUser: true });
+      expect(steps.get('denied')).not.toHaveProperty('device');
+      expect(steps.get('failed')?.device).toEqual({ id: 'dev-1', name: 'MacBook' });
+    }
+    expect(buildRunTools).toHaveBeenCalledTimes(2);
+  });
+
+  it('a background / API turn keeps the device that answered on the stored message', async () => {
+    hoisted.scripted.modelCalls = [deviceTry];
+    await executeAgentChatLocal(base);
+    expect(persistedAssistantTurn().producedBy).toEqual({ modelKey: 'main', providerKey: 'device', route: 'device', device: { id: 'dev-1', name: 'MacBook' } });
+  });
+
+  it('a turn whose model was never called stores no source, and a caller that throws never breaks the run', async () => {
+    await executeAgentChatLocal(base);
+    expect(persistedAssistantTurn()).not.toHaveProperty('producedBy');
+
+    db.appendAgentConversationMessages.mockClear();
+    hoisted.scripted.modelCalls = [deviceTry];
+    const result = await executePlaygroundChatLocal({ ...base, onRunPlace: () => { throw new Error('caller bug'); } });
+    expect((result as Record<string, any>).content).toBe('all done');
+    expect(persistedAssistantTurn().producedBy).toMatchObject({ route: 'device' });
   });
 });

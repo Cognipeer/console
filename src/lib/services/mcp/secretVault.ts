@@ -19,6 +19,7 @@ import type { IMcpAuthConfig, IMcpStdioConfig } from '@/lib/database';
 
 const MASK = '••••••';
 
+/** The secrets of an auth config. An `oauth2` server has none of its own: its client is an OAuth app's. */
 interface SealedAuthSecrets {
   token?: string;
   headerValue?: string;
@@ -46,13 +47,16 @@ export function sealAuthConfig(auth: IMcpAuthConfig): IMcpAuthConfig {
   return { ...rest, sealed };
 }
 
-/** Decrypt an auth config for runtime use. Legacy plaintext passes through. */
+/**
+ * Decrypt an auth config for runtime use. Legacy plaintext passes through. Only the known secrets are taken out of
+ * the sealed payload (an old record's OAuth client secret in it is not part of the config any more).
+ */
 export function openAuthConfig(auth: IMcpAuthConfig | undefined): IMcpAuthConfig {
   if (!auth) return { type: 'none' };
   if (!auth.sealed) return auth;
-  const secrets = decryptObject<SealedAuthSecrets>(auth.sealed);
+  const { token, headerValue, password } = decryptObject<SealedAuthSecrets>(auth.sealed);
   const { sealed: _s, ...rest } = auth;
-  return { ...rest, ...secrets };
+  return { ...rest, ...(token ? { token } : {}), ...(headerValue ? { headerValue } : {}), ...(password ? { password } : {}) };
 }
 
 /** Redact secrets for API/UI serialization. */
@@ -73,6 +77,19 @@ export function maskAuthConfig(auth: IMcpAuthConfig | undefined): IMcpAuthConfig
   if (auth.token || sealedSecrets.token) masked.token = MASK;
   if (auth.headerValue || sealedSecrets.headerValue) masked.headerValue = MASK;
   if (auth.password || sealedSecrets.password) masked.password = MASK;
+  if (auth.oauth) {
+    // Which app, grant, scopes and resource: configuration, no secret (the client and its secret are the app's).
+    const { appId, grant, scopes, resource, connectionMode } = auth.oauth;
+    masked.oauth = {
+      grant,
+      ...(appId ? { appId } : {}),
+      ...(scopes ? { scopes } : {}),
+      ...(resource ? { resource } : {}),
+      ...(connectionMode ? { connectionMode } : {}),
+    };
+  }
+  // Where a workload grant is exchanged: configuration, no secret (there is none: Console signs the grant).
+  if (auth.type === 'workload_grant' && auth.workloadGrant) masked.workloadGrant = { ...auth.workloadGrant };
   return masked;
 }
 
@@ -120,6 +137,20 @@ export function openStdioEnv(config: IMcpStdioConfig): Record<string, string> {
     }
   }
   return config.env ?? {};
+}
+
+/**
+ * The env values of a stdio config, opened: what the process was handed, and so what its output must never repeat
+ * (masked in results, errors and the stderr tail; values too short to be a secret are left alone by the masker, see
+ * `maskSecretValues`). Never throws; a config without an env, or one that cannot be opened, has none.
+ */
+export function stdioEnvSecretValues(config: IMcpStdioConfig | undefined): string[] {
+  if (!config) return [];
+  try {
+    return Object.values(openStdioEnv(config)).filter((value): value is string => typeof value === 'string');
+  } catch {
+    return [];
+  }
 }
 
 /** Redact env values for API/UI serialization (keys stay visible). */

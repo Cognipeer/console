@@ -4,10 +4,11 @@
  * Includes file records, file buckets, and vector counters.
  */
 
-import { ObjectId } from 'mongodb';
+import { ObjectId, type Filter } from 'mongodb';
 import type { IFileRecord, IFileBucketRecord, IFileBucketStats, IFileEntriesPage, FileListPurpose, FileRecordPatch, FileTypeFilter } from '../provider.interface';
 import type { Constructor } from './types';
 import { MongoDBProviderBase, COLLECTIONS, logger } from './base';
+import { idMatch } from './docIds';
 import { ensureTenantCollectionIndexes } from './indexManifest';
 import { keyPrefixUpperBound, walkFileEntries, type KeyRange } from '../fileEntryWalk';
 import { FILE_KIND_RULES, type FileKindRule } from '../fileTypeFilter';
@@ -118,9 +119,10 @@ export function FileMixin<TBase extends Constructor<MongoDBProviderBase>>(Base: 
 
     async findFileRecordById(id: string): Promise<IFileRecord | null> {
       const db = this.getTenantDb();
+      // A malformed id finds nothing (as on SQLite); a database failure is not "no such file" and goes to the caller.
       const record = await db
         .collection<IFileRecord>(COLLECTIONS.files)
-        .findOne({ _id: new ObjectId(id) });
+        .findOne({ _id: idMatch(id) } as never) as IFileRecord | null;
 
       if (!record) {
         return null;
@@ -320,11 +322,16 @@ export function FileMixin<TBase extends Constructor<MongoDBProviderBase>>(Base: 
       return documents.map((record) => ({ ...record, _id: record._id?.toString() }));
     }
 
-    async listExpiredConversationFiles(before: Date, limit: number): Promise<IFileRecord[]> {
+    async listExpiredConversationFiles(before: Date, limit: number, createdBefore?: Date): Promise<IFileRecord[]> {
+      // `limit(0)` means "no limit" to MongoDB and "nothing" to SQLite: make both nothing.
+      if (!(limit > 0)) return [];
       const db = this.getTenantDb();
+      const filter: Filter<IFileRecord> = createdBefore
+        ? { purpose: 'conversation', $or: [{ expiresAt: { $lt: before } }, { createdAt: { $lt: createdBefore } }] }
+        : { purpose: 'conversation', expiresAt: { $lt: before } };
       const documents = await db
         .collection<IFileRecord>(COLLECTIONS.files)
-        .find({ purpose: 'conversation', expiresAt: { $lt: before } })
+        .find(filter)
         .sort({ expiresAt: 1, createdAt: 1, _id: 1 })
         .limit(limit)
         .toArray();

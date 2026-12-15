@@ -18,6 +18,9 @@ vi.mock('@/server/api/fastify-utils', async (importOriginal) => {
         sendProjectContextError: vi.fn().mockReturnValue(null),
         // Who may touch a session somebody else started is the policy engine's question (agent-session-authz.test.ts); allowed here.
         authorizeResourceForRequest: vi.fn(async () => ({ allowed: true, source: 'engine', reasons: [], policyIds: [] })),
+        // The Flows questions of a Copilot Studio import: write yes, admin no.
+        serviceActionAllowedForRequest: vi.fn(async (_request: unknown, _service: string, level: string) => level === 'write'),
+        serviceOffRefusal: vi.fn(async () => null),
     };
 });
 
@@ -59,11 +62,6 @@ vi.mock('@/lib/services/agents/agentService', () => ({
 vi.mock('@/lib/services/agents/agentSandboxTools', async (importOriginal) => {
     const actual = await importOriginal<typeof import('@/lib/services/agents/agentSandboxTools')>();
     return { ...actual, resolveSandboxAvailability: vi.fn() };
-});
-
-vi.mock('@/lib/services/agents/agentConfigValidation', async (importOriginal) => {
-    const actual = await importOriginal<typeof import('@/lib/services/agents/agentConfigValidation')>();
-    return { ...actual, validateAgentConfig: vi.fn() };
 });
 
 vi.mock('@/lib/services/agents/agentManifest', async (importOriginal) => {
@@ -110,7 +108,7 @@ vi.mock('@/lib/services/agents/skillService', () => ({
     updateSkill: vi.fn(),
 }));
 
-import { requireProjectContextForRequest } from '@/server/api/fastify-utils';
+import { requireProjectContextForRequest, serviceActionAllowedForRequest, serviceOffRefusal } from '@/server/api/fastify-utils';
 import { getDatabase } from '@/lib/database';
 import {
     createConversation,
@@ -126,6 +124,7 @@ import {
 import { applyAgentManifest, previewAgentImport } from '@/lib/services/agents/agentManifest';
 import { createSkill, deleteSkill, getSkillById, listSkills, updateSkill } from '@/lib/services/agents/skillService';
 import { checkAgentModel } from '@/lib/services/agents/agentService';
+import * as agentConfigValidation from '@/lib/services/agents/agentConfigValidation';
 import { validateAgentConfig } from '@/lib/services/agents/agentConfigValidation';
 import { resolveSandboxAvailability } from '@/lib/services/agents/agentSandboxTools';
 import { requestHasSandboxRead, requestHasSandboxWrite } from '@/server/api/plugins/sandbox-permission';
@@ -145,6 +144,15 @@ import { skillsApiPlugin } from '@/server/api/plugins/skills';
 import { createFastifyApiTestApp, parseJsonBody } from '../helpers/fastify-api';
 
 const mockFn = (fn: unknown) => fn as ReturnType<typeof vi.fn>;
+
+// A spy, not a `vi.mock` factory: the factory had to load the real module (`importOriginal`) for the helpers the routes
+// also use, and that module's imports reach the route module itself (crawler -> rag -> guardrail -> enterprise
+// registry -> flows API -> agent-config-write). The route module was then loaded while the factory was still pending
+// and kept the real `validateAgentConfig`, so publish and update ran the real validation against the mocked database.
+// A spy replaces the export every importer reads, whatever the order the modules loaded in.
+vi.spyOn(agentConfigValidation, 'validateAgentConfig').mockImplementation(
+    async () => undefined as unknown as Awaited<ReturnType<typeof agentConfigValidation.validateAgentConfig>>,
+);
 
 const SESSION_CTX = {
     projectId: 'proj-1',
@@ -380,6 +388,42 @@ describe('config validation and model check', () => {
     });
 });
 
+describe('POST /agents/:agentId/publish outside the caller\'s scope', () => {
+    const publish = async (agentId: string) => {
+        const app = await agentsApp();
+        return app.inject({ method: 'POST', url: `/api/agents/${agentId}/publish`, payload: {} });
+    };
+
+    it('404s for an unknown agent id, without publishing', async () => {
+        const res = await publish('no-such-agent');
+        expect(res.statusCode).toBe(404);
+        expect(parseJsonBody<{ error: string }>(res.body)).toEqual({ error: 'Agent not found' });
+        expect(mockFn(publishAgent)).not.toHaveBeenCalled();
+    });
+
+    it('404s for another project\'s agent with the same answer as an unknown id', async () => {
+        const foreign = await publish('agent-9');
+        const unknown = await publish('no-such-agent');
+        expect(foreign.statusCode).toBe(404);
+        expect(foreign.body).toBe(unknown.body);
+        expect(mockFn(publishAgent)).not.toHaveBeenCalled();
+    });
+
+    it('404s for another tenant\'s agent: the id is looked up in the caller\'s tenant only', async () => {
+        mockFn(requireProjectContextForRequest).mockResolvedValue({
+            ...SESSION_CTX,
+            session: { tenantDbName: 'tenant_other', tenantId: 'tenant-2', userId: 'user-2' },
+        });
+        mockFn(getAgentById).mockImplementation(async (tenantDbName: string, id: string) =>
+            (tenantDbName === 'tenant_acme' && id === AGENT._id ? AGENT : null));
+        const res = await publish('agent-1');
+        expect(res.statusCode).toBe(404);
+        expect(parseJsonBody<{ error: string }>(res.body)).toEqual({ error: 'Agent not found' });
+        expect(mockFn(getAgentById)).toHaveBeenCalledWith('tenant_other', 'agent-1');
+        expect(mockFn(publishAgent)).not.toHaveBeenCalled();
+    });
+});
+
 describe('publish and version responses redact the frozen config', () => {
     const VERSION = {
         agentKey: 'field-ops',
@@ -598,6 +642,27 @@ describe('import from a definition document', () => {
             'name: x\nmodel: claude-opus-5-5',
             'claude-managed-agent',
         );
+    });
+
+    it('preview and import ask Flows write (create the topic flows) and Flows admin (publish them) as the Flows routes do', async () => {
+        mockFn(previewAgentDocumentImport).mockResolvedValue({ format: { id: 'copilot-studio' }, warnings: [] });
+        mockFn(applyAgentDocumentImport).mockResolvedValue({ agent: AGENT, action: 'created', created: { mcpServers: [], skills: [] }, warnings: [] });
+        const app = await agentsApp();
+        await app.inject({ method: 'POST', url: '/api/agents/import/document/preview', payload: { content: 'x' } });
+        await app.inject({ method: 'POST', url: '/api/agents/import/document', payload: { content: 'x', modelKey: 'opus' } });
+        for (const ctx of [mockFn(previewAgentDocumentImport).mock.calls.at(-1)![0], mockFn(applyAgentDocumentImport).mock.calls.at(-1)![0]]) {
+            mockFn(serviceActionAllowedForRequest).mockClear();
+            expect(typeof ctx.canNameBucket).toBe('function');
+            expect(await ctx.canWriteFlows()).toBe(true);
+            expect(await ctx.canPublishFlows()).toBe(false);
+            expect(mockFn(serviceActionAllowedForRequest).mock.calls.map((c) => c.slice(1))).toEqual([
+                ['flows', 'write', { projectId: 'proj-1' }],
+                ['flows', 'admin', { projectId: 'proj-1' }],
+            ]);
+        }
+        // Flows switched off for the tenant: no topic flows, whatever the policies say.
+        mockFn(serviceOffRefusal).mockResolvedValueOnce({ allowed: false, service: 'flows', required: 'read', off: { reason: 'disabled' } });
+        expect(await mockFn(applyAgentDocumentImport).mock.calls.at(-1)![0].canWriteFlows()).toBe(false);
     });
 
     it('POST /agents/import/document answers 201 with what it created, and maps import errors to their status', async () => {

@@ -64,10 +64,15 @@ export class TokenManager {
 
   /**
    * Verify and decode JWT token
+   *
+   * Sessions are signed HS256 only (`generateToken`), so that is the one algorithm accepted. The other
+   * tokens signed with the same secret (password reset, invitation, SSO state) carry a `purpose` claim,
+   * which a session never does: such a token is not a session.
    */
   static async verifyToken(token: string): Promise<JWTPayload | null> {
     try {
-      const { payload } = await jwtVerify(token, this.getSecretKey());
+      const { payload } = await jwtVerify(token, this.getSecretKey(), { algorithms: ['HS256'] });
+      if (payload.purpose !== undefined) return null;
       return payload as unknown as JWTPayload;
     } catch {
       // Edge Runtime — cannot use Winston logger here

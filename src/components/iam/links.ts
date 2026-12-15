@@ -107,6 +107,9 @@ export const TOKENS_HREF = '/dashboard/tokens';
 /** The account page of the signed-in person (profile, password, link to their tokens). */
 export const ACCOUNT_HREF = '/dashboard/account';
 
+/** The signed-in person's own MCP connections ("Connected accounts"); the target of a "connect your account" link. */
+export const ACCOUNT_CONNECTIONS_HREF = '/dashboard/account/connections';
+
 /** A portal's page, where its access list is edited. */
 export function portalHref(portalId: string): string {
   return `/dashboard/portals/${encodeURIComponent(portalId)}`;

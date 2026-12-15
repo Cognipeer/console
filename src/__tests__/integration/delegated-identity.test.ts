@@ -18,7 +18,15 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
 
-const hoisted = vi.hoisted(() => ({ getDatabase: vi.fn() }));
+const hoisted = vi.hoisted(() => ({
+  getDatabase: vi.fn(),
+  /** The plan the portal seat check reads (null: the real resolution, which is off in a test). */
+  plan: null as null | { tenantId: string; mode: 'on' | 'off'; limits: unknown },
+}));
+vi.mock('@/lib/limits/tenantLimits', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/limits/tenantLimits')>();
+  return { ...actual, resolveTenantPlan: async (tenantId: string) => (hoisted.plan ? { ...hoisted.plan, tenantId } : actual.resolveTenantPlan(tenantId)) };
+});
 vi.mock('@/lib/database', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/database')>();
   return {
@@ -256,6 +264,9 @@ describeForEachProvider('delegated identity resolution', (getDb) => {
         kind: 'external', role: 'user', canLogin: false, name: 'Vera Visitor', email: 'visitor@host.example.com',
         password: DELEGATED_PASSWORD_PLACEHOLDER, externalIds: { [ISSUER]: 'sub-1' },
       });
+      // it is seen from the first arrival on (the inactivity sweep counts from there)
+      expect(first.user.lastSeenAt).toBeInstanceOf(Date);
+      expect(Date.now() - (first.user.lastSeenAt as Date).getTime()).toBeLessThan(60_000);
       expect(isUserLoginBlocked(first.user)).toBe(true);
       expect(userKind(first.user)).toBe('external');
 
@@ -370,14 +381,20 @@ describeForEachProvider('delegated identity resolution', (getDb) => {
       });
     });
 
-    it('counts a created account toward the limit, whichever kind, and refuses past it', async () => {
-      const first = await limited({ subject: 'seat-1' }, { jit: 'external' });
-      expect(first.created).toBe(true);
-      await expectCode(limited({ subject: 'seat-2' }, { jit: 'external' }), 'seat_limit');
-      await expectCode(limited({ subject: 'seat-3', email: 'p@limited.example.com', emailVerified: true }, { jit: 'person' }), 'seat_limit');
-      // nothing was created by the refusals
+    it('counts a created PERSON toward the limit and refuses past it, but never an external account', async () => {
+      // external people are not the workspace's people: three of them in a workspace of two people and a limit of three
+      for (const subject of ['seat-1', 'seat-2', 'seat-3']) {
+        expect((await limited({ subject }, { jit: 'external' })).created).toBe(true);
+      }
+      // one place is left for a person (owner + second = two of three)...
+      const person = await limited({ subject: 'seat-4', email: 'p@limited.example.com', emailVerified: true }, { jit: 'person' });
+      expect(person.created).toBe(true);
+      // ...and then none, whatever the number of external accounts
+      await expectCode(limited({ subject: 'seat-5', email: 'q@limited.example.com', emailVerified: true }, { jit: 'person' }), 'seat_limit');
+      // the refusal created nothing; external accounts stay admitted
       const count = await db.runWithTenant!(limitedDb, async () => (await db.listUsers({ includeExternal: true })).length);
-      expect(count).toBe(3);
+      expect(count).toBe(6);
+      expect((await limited({ subject: 'seat-6' }, { jit: 'external' })).created).toBe(true);
     });
 
     it('still lets in an account that already exists', async () => {
@@ -385,6 +402,70 @@ describeForEachProvider('delegated identity resolution', (getDb) => {
       expect(again).toMatchObject({ created: false, kind: 'external' });
       const byEmail = await limited({ subject: 'seat-9', email: 'second@limited.example.com', emailVerified: true }, { jit: 'none' });
       expect(byEmail.created).toBe(false);
+    });
+  });
+
+  describe('portal seats of external people', () => {
+    let seatTenant: string;
+    let seatDb: string;
+    const seated = (subject: string, map: Partial<DelegatedMapping> = { jit: 'external' }) =>
+      resolveDelegatedPrincipal({ tenantDbName: seatDb, tenantId: seatTenant, issuer: ISSUER, subject, mapping: mapping(map) });
+    const plan = (seats: { portal?: number; portalCeiling?: number }, mode: 'on' | 'off' = 'on') => {
+      hoisted.plan = { tenantId: seatTenant, mode, limits: { concurrency: {}, monthly: {}, seats, credits: {} } };
+    };
+    const externals = () => db.runWithTenant!(seatDb, async () => (await db.listUsers({ includeExternal: true })).filter((u) => u.kind === 'external'));
+
+    beforeAll(async () => {
+      const slug = `seats-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      seatDb = `tenant_${slug}`;
+      const row = await db.createTenant({ companyName: 'Seats', slug, dbName: seatDb, licenseType: 'FREE', ownerId: 'pending' });
+      seatTenant = String(row._id);
+      await db.runWithTenant!(seatDb, async () => {
+        await db.createProject({ tenantId: seatTenant, key: 'default', name: 'Default', createdBy: 't' });
+        await db.createUser({ tenantId: seatTenant, email: 'owner@seats.example.com', name: 'Owner', password: 'x', role: 'owner', licenseId: 'FREE', features: [] });
+        // one invited portal user: it takes a portal seat from the same pool as the external people
+        await db.createUser({ tenantId: seatTenant, email: 'portal@seats.example.com', name: 'Portal', password: 'x', role: 'portal_user', licenseId: 'FREE', features: [] });
+      });
+    });
+    beforeEach(async () => {
+      resetDelegatedIdentityCachesForTests();
+      hoisted.plan = null;
+      await db.runWithTenant!(seatDb, async () => {
+        for (const user of await db.listUsers({ includeExternal: true })) if (user.kind === 'external') await db.deleteUser(String(user._id));
+      });
+    });
+    afterEach(() => {
+      hoisted.plan = null;
+    });
+
+    it('admits people past the limit when the licence names no ceiling (soft)', async () => {
+      plan({ portal: 2 });
+      for (const subject of ['a', 'b', 'c', 'd']) expect((await seated(subject)).created).toBe(true);
+      expect(await externals()).toHaveLength(4);
+    });
+
+    it('counts invited portal users and external people in one pool, and refuses a NEW person at the ceiling', async () => {
+      plan({ portal: 1, portalCeiling: 3 });
+      expect((await seated('a')).created).toBe(true); // 1 portal user + 1 = 2
+      expect((await seated('b')).created).toBe(true); // 3 of 3
+      await expectCode(seated('c'), 'seat_limit');
+      expect(await externals()).toHaveLength(2);
+      // somebody already inside is not asked for a seat again
+      expect(await seated('a')).toMatchObject({ created: false, kind: 'external' });
+    });
+
+    it('decides nothing when plan limits are off for the workspace or the licence names no portal seats', async () => {
+      plan({ portal: 0, portalCeiling: 0 }, 'off');
+      expect((await seated('a')).created).toBe(true);
+      plan({});
+      expect((await seated('b')).created).toBe(true);
+      hoisted.plan = null;
+      expect((await seated('c')).created).toBe(true);
+    });
+
+    it('does not take a seat for a person who is only matched (jit none)', async () => {
+      plan({ portal: 1, portalCeiling: 1 });
+      await expectCode(seated('nobody', { jit: 'none' }), 'unknown_principal');
     });
   });
 

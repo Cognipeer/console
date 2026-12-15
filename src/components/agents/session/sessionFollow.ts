@@ -21,10 +21,14 @@ import {
     type AgentSubagentEvent,
     type AgentToolCallSubagentStamp,
 } from '@/lib/shared/agentTurnFlow';
+import { backgroundResultsOf, type BackgroundResultView } from './backgroundResultUi';
 
 export type FollowStep =
-    /** `reminder`: the turn is a reminder waking the session — `content` is the framed note the model read. */
-    | { kind: 'user'; content: string; reminder?: { message: string; setAt?: string } }
+    /**
+     * `reminder`: the turn is a reminder waking the session — `content` is the framed note the model read.
+     * `background`: the turn answers background sub-agents' results — `content` is the text the model read.
+     */
+    | { kind: 'user'; content: string; reminder?: { message: string; setAt?: string }; background?: BackgroundResultView[] }
     | {
         kind: 'tool';
         event: {
@@ -104,13 +108,15 @@ export function interpretSessionEvent(event: string, frame: unknown): FollowStep
         case 'user.message': {
             if (typeof data.content !== 'string') return IGNORE;
             const reminder = asRecord(data.reminder);
-            return data.origin === 'reminder' && typeof reminder.message === 'string'
-                ? {
+            if (data.origin === 'reminder' && typeof reminder.message === 'string') {
+                return {
                     kind: 'user',
                     content: data.content,
                     reminder: { message: reminder.message, ...(typeof reminder.setAt === 'string' ? { setAt: reminder.setAt } : {}) },
-                }
-                : { kind: 'user', content: data.content };
+                };
+            }
+            const background = backgroundResultsOf(data);
+            return background ? { kind: 'user', content: data.content, background } : { kind: 'user', content: data.content };
         }
         case 'agent.tool_use':
             return typeof data.name === 'string'

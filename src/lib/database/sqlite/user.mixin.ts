@@ -2,11 +2,13 @@
  * SQLite Provider – User operations mixin
  */
 
-import type { IUser } from '../provider.interface';
+import type { IUser, UserWriteGuard } from '../provider.interface';
 import type { Constructor, SqliteRow } from './types';
 import { SQLiteProviderBase, TABLES, logger } from './base';
 import { normalizeServicePermissions } from '@/lib/security/rbac';
 import { isUsableIdentity, normalizeExternalIds } from '../provider/externalIds';
+import { userMatchesGuard } from '../provider/userGuard';
+import { USER_ATTRIBUTE_FIELDS, normalizeUserAttribute } from '../provider/userAttributes';
 import { iamCollectionTableExists } from './iam-docs.mixin';
 import {
   IDENTITY_COLLECTION,
@@ -22,6 +24,14 @@ import {
 
 /** More than this many accounts holding one identity is not a race, it is a data problem; the resolver only needs the oldest. */
 const MAX_IDENTITY_MATCHES = 5;
+
+/**
+ * The account's revision is its `updatedAt`, moved strictly forward by every write of the account: to the time of the write
+ * (`@updatedAt`), or one millisecond past the stored one when the clock has not moved past it. Two writes of an account never
+ * share a revision, so a guarded write that names one (`UserWriteGuard.updatedAt`) sees every write made since. Computed by the
+ * statement itself, from the row it writes. (The stored values are ISO strings, which compare in time order.)
+ */
+const NEXT_REVISION_SQL = `updatedAt = CASE WHEN updatedAt >= @updatedAt THEN strftime('%Y-%m-%dT%H:%M:%fZ', updatedAt, '+0.001 seconds') ELSE @updatedAt END`;
 
 /** The stored `{at, message?}` of an access request as the account field (null/absent/garbled = none). */
 function mapAccessRequest(raw: { at?: string; message?: string } | null): IUser['accessRequest'] {
@@ -126,7 +136,7 @@ export function UserMixin<TBase extends Constructor<SQLiteProviderBase & WithTen
         if (Object.prototype.hasOwnProperty.call(held, issuer)) return held[issuer] === subject ? 'already' : 'conflict';
         const now = this.now();
         writeIdentityDoc(db, userId, { ...current, externalIds: { ...held, [issuer]: subject } }, now);
-        db.prepare(`UPDATE ${TABLES.users} SET updatedAt = @updatedAt WHERE id = @id`).run({ id: userId, updatedAt: now });
+        db.prepare(`UPDATE ${TABLES.users} SET ${NEXT_REVISION_SQL} WHERE id = @id`).run({ id: userId, updatedAt: now });
         return 'linked';
       }).immediate();
     }
@@ -154,7 +164,13 @@ export function UserMixin<TBase extends Constructor<SQLiteProviderBase & WithTen
       const externalIds = normalizeExternalIds(userData.externalIds);
       // The kind and the external identities are not columns of the users table; they go to the account's identity document
       // (userIdentity.ts), in the same transaction as the account.
-      const identity: IdentityFields = { kind: userData.kind ?? undefined, externalIds };
+      const identity: IdentityFields = {
+        kind: userData.kind ?? undefined,
+        externalIds,
+        ...(userData.lastSeenAt ? { lastSeenAt: userData.lastSeenAt.toISOString() } : {}),
+        department: normalizeUserAttribute(userData.department),
+        costCenter: normalizeUserAttribute(userData.costCenter),
+      };
       const hasIdentity = !isIdentityEmpty(identity);
       if (hasIdentity) ensureIdentityCollection(db);
 
@@ -197,11 +213,15 @@ export function UserMixin<TBase extends Constructor<SQLiteProviderBase & WithTen
         if (hasIdentity) writeIdentityDoc(db, id, identity, now);
       })();
 
-      const { externalIds: _ignored, ...userFields } = userData;
+      const { externalIds: _ignored, department: _department, costCenter: _costCenter, ...userFields } = userData;
       void _ignored;
+      void _department;
+      void _costCenter;
       const createdUser: IUser = {
         ...userFields,
         ...(externalIds ? { externalIds } : {}),
+        ...(identity.department ? { department: identity.department } : {}),
+        ...(identity.costCenter ? { costCenter: identity.costCenter } : {}),
         _id: id,
         email: trimmedEmail,
         emailLower: normalizedEmail,
@@ -234,13 +254,13 @@ export function UserMixin<TBase extends Constructor<SQLiteProviderBase & WithTen
       return createdUser;
     }
 
-    async updateUser(id: string, data: Partial<IUser>): Promise<IUser | null> {
+    async updateUser(id: string, data: Partial<IUser>, guard?: UserWriteGuard): Promise<IUser | null> {
       const db = this.getTenantDb();
       const existing = db.prepare(`SELECT * FROM ${TABLES.users} WHERE id = @id`)
         .get({ id }) as SqliteRow | undefined;
       if (!existing) return null;
 
-      const sets: string[] = ['updatedAt = @updatedAt'];
+      const sets: string[] = [NEXT_REVISION_SQL];
       const params: Record<string, unknown> = { id, updatedAt: this.now() };
 
       if (data.email !== undefined) {
@@ -286,17 +306,27 @@ export function UserMixin<TBase extends Constructor<SQLiteProviderBase & WithTen
       // The kind and the external identities are not columns of the users table: they are in the account's identity document
       // (userIdentity.ts), changed in the same transaction as the account. A null kind clears it; `externalIds` is a whole new
       // map (an empty one clears it).
-      const changesIdentity = data.kind !== undefined || data.externalIds !== undefined;
+      // The allocation attributes live there too: a key that is present with no usable value clears the attribute.
+      const changesAttributes = USER_ATTRIBUTE_FIELDS.some((field) => field in data);
+      const changesIdentity = data.kind !== undefined || data.externalIds !== undefined || data.lastSeenAt !== undefined || changesAttributes;
       const nextExternalIds = data.externalIds !== undefined ? normalizeExternalIds(data.externalIds) : undefined;
-      const updateAccount = (): void => {
-        db.prepare(`UPDATE ${TABLES.users} SET ${sets.join(', ')} WHERE id = @id`).run(params);
-      };
-      if (!changesIdentity) {
-        updateAccount();
-      } else {
-        if (data.kind || nextExternalIds) ensureIdentityCollection(db);
-        db.transaction(() => {
-          updateAccount();
+      const setsAttribute = USER_ATTRIBUTE_FIELDS.some((field) => field in data && normalizeUserAttribute(data[field]));
+      const readAccount = (): SqliteRow | undefined =>
+        db.prepare(`SELECT ${TABLES.users}.*${identitySql(db).column} FROM ${TABLES.users} WHERE id = @id`).get({ id }) as SqliteRow | undefined;
+      if (data.kind || nextExternalIds || setsAttribute) ensureIdentityCollection(db);
+      // One IMMEDIATE transaction: the write lock is taken first, so the guard is read, the account (and its identity document)
+      // written, and the account returned AS THIS WRITE LEFT IT, with no other connection - another process on the same file
+      // included - committing in between. (What the write returns is what a guarded take-back names: read after the commit, it
+      // could be another writer's account.) Synchronous code only keeps another callback of THIS process out; the lock keeps every
+      // other writer out.
+      const row = db.transaction((): SqliteRow | null => {
+        if (guard) {
+          const current = readAccount();
+          // the account no longer is what the guard says (a concurrent change won): nothing is written
+          if (!current || !userMatchesGuard(this.mapUserRow(current), guard)) return null;
+        }
+        if (db.prepare(`UPDATE ${TABLES.users} SET ${sets.join(', ')} WHERE id = @id`).run(params).changes === 0) return null;
+        if (changesIdentity) {
           const next: IdentityFields = { ...(readIdentityDoc(db, id) ?? {}) };
           if (data.kind !== undefined) {
             if (data.kind) next.kind = data.kind;
@@ -306,13 +336,25 @@ export function UserMixin<TBase extends Constructor<SQLiteProviderBase & WithTen
             if (nextExternalIds) next.externalIds = nextExternalIds;
             else delete next.externalIds;
           }
+          // (only an external account keeps a last-seen time: a member never gets an identity document for it)
+          if (data.lastSeenAt !== undefined && next.kind === 'external') {
+            if (data.lastSeenAt) next.lastSeenAt = data.lastSeenAt.toISOString();
+            else delete next.lastSeenAt;
+          }
+          for (const field of USER_ATTRIBUTE_FIELDS) {
+            if (!(field in data)) continue;
+            const value = normalizeUserAttribute(data[field]);
+            if (value) next[field] = value;
+            else delete next[field];
+          }
           writeIdentityDoc(db, id, next, String(params.updatedAt));
-        }).immediate();
-      }
+        }
+        return readAccount() ?? null;
+      }).immediate();
+      // not written: the guard did not hold, or the account is gone
+      if (!row) return null;
 
-      const updated = this.mapUserRow(
-        db.prepare(`SELECT ${TABLES.users}.*${identitySql(db).column} FROM ${TABLES.users} WHERE id = @id`).get({ id }) as SqliteRow,
-      );
+      const updated = this.mapUserRow(row);
 
       // Sync user directory (an external account is never in it)
       try {
@@ -375,7 +417,7 @@ export function UserMixin<TBase extends Constructor<SQLiteProviderBase & WithTen
       // An account without an identity document is a member.
       const identity = identitySql(db);
       const where = options.includeExternal ? '' : `WHERE ${identity.member}`;
-      const rows = db.prepare(`SELECT ${TABLES.users}.*${identity.column} FROM ${TABLES.users} ${where} ORDER BY createdAt DESC`)
+      const rows = db.prepare(`SELECT ${TABLES.users}.*${identity.column} FROM ${TABLES.users} ${where} ORDER BY createdAt DESC, ${TABLES.users}.rowid DESC`)
         .all() as SqliteRow[];
       return rows.map((r) => this.mapUserRow(r));
     }
@@ -413,6 +455,9 @@ export function UserMixin<TBase extends Constructor<SQLiteProviderBase & WithTen
         // No identity document (every account that is not external and holds no external identity) = a member.
         kind: identity.kind,
         externalIds: identity.externalIds,
+        lastSeenAt: identity.lastSeenAt ? new Date(identity.lastSeenAt) : undefined,
+        department: identity.department,
+        costCenter: identity.costCenter,
         createdAt: this.toDate(r.createdAt),
         updatedAt: this.toDate(r.updatedAt),
       };

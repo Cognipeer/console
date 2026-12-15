@@ -62,7 +62,11 @@ type SpendGroup = (typeof SPEND_GROUPS)[number];
 
 function spendLabel(row: CreditSpendRow, t: Translate, group: SpendGroup): string {
   if (row.key === 'unknown') return t('credits.spend.other');
-  if (group === 'service') return row.key === 'chat' || row.key === 'embedding' || row.key === 'search' ? t(`credits.services.${row.key}`) : (row.label ?? row.key);
+  if (group === 'service') {
+    return row.key === 'chat' || row.key === 'embedding' || row.key === 'stt' || row.key === 'tts' || row.key === 'ocr' || row.key === 'search'
+      ? t(`credits.services.${row.key}`)
+      : (row.label ?? row.key);
+  }
   if (row.key === 'search' || row.service === 'search') return t('credits.services.search');
   return row.label ?? row.key;
 }

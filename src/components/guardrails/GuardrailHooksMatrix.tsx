@@ -20,10 +20,9 @@
  *
  * ── WHAT THIS COMPONENT MAY NOT IMPORT ────────────────────────────────────
  * `hooks/contract` only. It is the leaf of the hook plane: type-only imports
- * plus pure constants, no database, no agent SDK. `hooks/legacy` (which owns
- * the authoritative `validateGuardrailHooks`) and `hooks/engine` both import
+ * plus pure constants, no database, no agent SDK. `hooks/engine` imports
  * the `@/lib/database` barrel, which constructs providers on load — pulling
- * either into a client bundle would be a build failure at best. The local
+ * it into a client bundle would be a build failure at best. The local
  * `describeIssues()` below therefore duplicates a SUBSET of the server's
  * validation on purpose; the server stays authoritative and its message is
  * what an operator sees if the two ever disagree.
@@ -83,19 +82,17 @@ import {
   POLICY_VALID_HOOKS,
   DEFAULT_STREAM_SETTINGS,
   GUARDRAIL_CONTRACT_VERSION,
-  GUARDRAIL_ENFORCEMENTS,
   HOOK_IDS,
   REGEX_MAX_MATCH_CHARS,
   STREAM_ELIGIBLE_FAMILIES,
-  fromEnforcement,
   policyMaxMatchChars,
-  toEnforcement,
+  policyNeedsModel,
 } from '@/lib/services/guardrail/hooks/contract';
-// The one home for the three enforcement words and the three mode words.
-import { ENFORCEMENT_VOCABULARY, MODE_VOCABULARY } from './guardrailVocabulary';
+// The one home for the three mode words. What a finding does is set per policy
+// in the drawer ("When it finds something"), not per hook here.
+import { MODE_VOCABULARY } from './guardrailVocabulary';
 import type {
   PolicyFamily,
-  GuardrailEnforcement,
   GuardrailPolicy,
   GuardrailHooksConfig,
   GuardrailMode,
@@ -142,76 +139,6 @@ const RUN_IF_OPTIONS = [
   { value: 'onSideEffect', label: 'Only for destructive or external tool calls' },
 ];
 
-// ── the one enforcement control ───────────────────────────────────────────
-/**
- * ONE COLUMN WHERE THERE WERE TWO.
- *
- * This grid used to carry a `Timing` select and an `On failure` select side by
- * side, which advertised four combinations for a type that has three: the
- * fourth cell was rendered and then greyed out with `disabled={… timing ===
- * 'async'}`, so the screen's own answer to "why can't I pick that?" was a
- * disabled control. An async check has already let the response go; there is
- * nothing left for it to stop.
- *
- * STORED FIELDS THIS CONTROL WRITES — nothing else, and nothing new:
- *   'block'           → schedule = { timing: 'sync',  onFail: 'block' }
- *   'observe'         → schedule = { timing: 'sync',  onFail: 'log'   }
- *   'observe_no_wait' → schedule = { timing: 'async', onFail: 'log'   }
- * on `GuardrailHookBinding.schedule`, and — through `setHookSchedule` — on the
- * `schedule` of every policy bound to that hook. `toEnforcement` reads it back;
- * both live in `hooks/contract` so this screen and the drawer cannot disagree.
- *
- * The words are the guardrail's own vocabulary one scope smaller: OBSERVE here
- * is what MONITOR is for the whole guardrail — everything runs, everything is
- * recorded, no decision is acted on. `timing` and `onFail` are not words an
- * operator needs any more.
- *
- * The copy itself lives in `./guardrailVocabulary`, which is the single home
- * for these three words — this grid, the policy drawer, the policy cards, the
- * detail page and the list all render the same table, so the same choice can no
- * longer be offered in two phrasings on two tabs of one feature.
- */
-
-/**
- * The column-header tooltip's copy: every value with the sentence that says
- * what it does.
- *
- * NOT EXPORTED, deliberately. It used to be, at the name `ENFORCEMENT_OPTIONS`,
- * so the policy cards could import a label table through this 90KB client
- * component — and the drawer exports a DIFFERENT array under the same name
- * whose `label` is the long register, which is exactly the collision
- * `guardrailVocabulary`'s header describes. The cards now call
- * `enforcementSummaryLabel` from that file; anything else that needs these
- * three words should read `ENFORCEMENT_VOCABULARY` and pick its own register.
- */
-const ENFORCEMENT_TOOLTIP_ROWS: ReadonlyArray<{
-  value: GuardrailEnforcement;
-  label: string;
-  description: string;
-}> = ENFORCEMENT_VOCABULARY.map(({ value, short, description }) => ({
-  value,
-  label: short,
-  description,
-}));
-
-/** Mantine `data` for a narrow control: the compact label. */
-const ENFORCEMENT_DATA = ENFORCEMENT_VOCABULARY.map(({ value, short }) => ({
-  value,
-  label: short,
-}));
-/** …and for one with room to say what it does. */
-const ENFORCEMENT_DATA_LONG = ENFORCEMENT_VOCABULARY.map(({ value, long }) => ({
-  value,
-  label: long,
-}));
-
-/** Reads a Mantine `string | null` back as the union without widening the
- *  stored shape: an unrecognised value falls to 'block', the same direction
- *  `fromEnforcement`'s own default takes. */
-function asEnforcement(value: string | null): GuardrailEnforcement {
-  return GUARDRAIL_ENFORCEMENTS.find((option) => option === value) ?? 'block';
-}
-
 /**
  * The guardrail-wide posture, in the same three words everywhere it appears —
  * this toolbar, the per-hook Mode cell, the detail panel. It writes
@@ -227,35 +154,7 @@ const MODE_DATA: ReadonlyArray<{ value: GuardrailMode; label: string }> =
 const MODE_DATA_COMPACT: ReadonlyArray<{ value: GuardrailMode; label: string }> =
   MODE_VOCABULARY.map(({ value, short }) => ({ value, label: short }));
 
-/**
- * `ensureHooks()` gives a lifted policy this prefix (`legacy:pii`,
- * `legacy:word_filter`, …). A lifted column is real and must be shown — a
- * legacy guardrail that rendered an empty grid would read as "nothing runs",
- * which is the opposite of the truth — but its payload was derived rather than
- * authored, so the column is labelled and its per-policy settings stay on the
- * Policies tab.
- */
-const LEGACY_POLICY_ID_PREFIX = 'legacy:';
-
 // ── pure helpers over the config ──────────────────────────────────────────
-
-export function emptyHooksConfig(): GuardrailHooksConfig {
-  return {
-    contractVersion: GUARDRAIL_CONTRACT_VERSION,
-    policies: [],
-    bindings: {},
-    // Newly authored configs opt INTO real-time streaming enforcement; only
-    // rows lifted from the legacy columns get `false`, so no existing tenant's
-    // streaming behaviour moves on upgrade.
-    stream: { enabled: true },
-    shortCircuit: true,
-  };
-}
-
-/** True when this policy came from `ensureHooks()`'s legacy lift. */
-export function isLiftedPolicy(policy: GuardrailPolicy): boolean {
-  return policy.id.startsWith(LEGACY_POLICY_ID_PREFIX);
-}
 
 /**
  * `Object.assign` rather than an object literal spread: `GuardrailPolicy` is a
@@ -305,8 +204,6 @@ export interface MatrixColumn {
   family: PolicyFamily;
   familyLabel: string;
   enabled: boolean;
-  /** Derived by the legacy lift rather than authored here. */
-  lifted: boolean;
   /** The hooks this policy could take given its family AND its own current
    *  configuration — not merely `POLICY_VALID_HOOKS[family]`. */
   validHooks: HookId[];
@@ -333,7 +230,6 @@ export function matrixColumns(
       family: policy.family,
       familyLabel: familyLabel(policy.family),
       enabled: policy.enabled,
-      lifted: isLiftedPolicy(policy),
       validHooks: HOOK_IDS.filter((hook) => canPolicyBind(policy, hook)),
     });
   }
@@ -389,8 +285,7 @@ export function cellBlockedReason(
 }
 
 /**
- * Family-level read, kept because a preset and the legacy screens still ask
- * "does anything from this family run here?".
+ * Family-level read: "does anything from this family run here?".
  */
 export function isCellOn(hooks: GuardrailHooksConfig, family: PolicyFamily, hook: HookId): boolean {
   return (hooks.policies ?? []).some(
@@ -496,18 +391,18 @@ function defaultPolicyFor(
     // No `modelKey` on either: the model ships inside the `@cognipeer/
     // guardrail` npm package, so there is nothing here to invent for the
     // operator the way a PII policy key or an LLM model key would need to be.
+    // Balanced, like the catalog defaults and the templates.
     case 'cognipeer_guardrail_moderation':
     case 'cognipeer_guardrail_prompt_shield':
-      return { ...base, family, categories: {}, profile: 'strict' };
+      return { ...base, family, categories: {}, profile: 'balanced' };
     case 'custom':
       return {
         ...base,
         family,
         modelKey,
         prompt: '',
-        // Authored policies get the honest behaviour: a custom rule with no
-        // model raises an evaluation error rather than passing silently, which
-        // is what lifted legacy policies ('skip') still do.
+        // A custom rule with no model raises an evaluation error rather than
+        // passing silently.
         onMissingModel: 'error_finding',
       };
     case 'tool_access':
@@ -648,28 +543,6 @@ export function setHookEnabled(
   let next = hooks;
   for (const policyId of bound) next = setPolicyHook(next, policyId, hook, false);
   return withBinding(next, hook, { enabled: false });
-}
-
-function scheduleFor(binding: HookBinding | undefined): HookSchedule {
-  return binding?.schedule ?? SYNC_BLOCK;
-}
-
-/**
- * Propagates the hook's schedule down onto every policy bound to it.
- *
- * The two exist at both levels and the engine honours both; keeping them in
- * step from the grid means "this hook observes instead of blocking" is one
- * statement rather than one plus N.
- */
-function setHookSchedule(
-  hooks: GuardrailHooksConfig,
-  hook: HookId,
-  schedule: HookSchedule,
-): GuardrailHooksConfig {
-  const policies = (hooks.policies ?? []).map((policy) =>
-    policy.hooks?.includes(hook) ? Object.assign({}, policy, { schedule }) : policy,
-  );
-  return withBinding({ ...hooks, policies }, hook, { schedule });
 }
 
 // ── streaming cost ────────────────────────────────────────────────────────
@@ -819,7 +692,7 @@ export function describeIssues(hooks: GuardrailHooksConfig): HookIssue[] {
     issues.push({
       policyId: '<config>',
       policyName: 'This guardrail',
-      message: `The stored contract version is ${String(hooks.contractVersion)}; this console writes ${GUARDRAIL_CONTRACT_VERSION} and the server will refuse the save.`,
+      message: `The stored contract version is ${String(hooks.contractVersion)}; this version of Cognipeer writes ${GUARDRAIL_CONTRACT_VERSION} and the server will refuse the save.`,
     });
   }
 
@@ -877,7 +750,7 @@ export function describeIssues(hooks: GuardrailHooksConfig): HookIssue[] {
       case 'moderation':
       case 'prompt_shield':
       case 'custom':
-        if (!policy.modelKey?.trim()) {
+        if (policyNeedsModel(policy) && !policy.modelKey?.trim()) {
           issues.push(at('No model to evaluate this policy, so it reads as active while nothing runs.'));
         }
         if (policy.family === 'custom' && !policy.prompt?.trim()) {
@@ -1161,9 +1034,6 @@ export interface GuardrailHooksMatrixProps {
    *  the persisted shape — see the note under the table. */
   mode: GuardrailMode;
   onModeChange: (mode: GuardrailMode) => void;
-  /** True when this config was DERIVED from the legacy columns rather than
-   *  authored (hooksVersion 0). Saving it promotes it to authored. */
-  derived?: boolean;
   /** Only used to seed a preset's LLM policies with a model. */
   models?: Array<{ value: string; label: string }>;
   readOnly?: boolean;
@@ -1183,7 +1053,6 @@ export default function GuardrailHooksMatrix({
   onChange,
   mode,
   onModeChange,
-  derived = false,
   models = [],
   readOnly,
   onOpenPolicy,
@@ -1343,24 +1212,6 @@ export default function GuardrailHooksMatrix({
         </Alert>
       )}
 
-      {derived && (
-        <Alert
-          color="blue"
-          icon={<IconInfoCircle size={16} />}
-          variant="light"
-          title="Derived from the legacy policy"
-        >
-          These policies were read off the legacy columns rather than authored, and they are
-          re-derived on every evaluation — which is why they carry a{' '}
-          <Text span ff="monospace" size="xs">
-            legacy:
-          </Text>{' '}
-          id and no name of their own. They are real and they run. The moment you save from this tab
-          the configuration becomes the source of truth and the legacy fields stop driving what
-          happens.
-        </Alert>
-      )}
-
       {issues.length > 0 && (
         <Alert
           color="orange"
@@ -1421,34 +1272,6 @@ export default function GuardrailHooksMatrix({
                     </Table.Th>
                   ))}
 
-                  <Table.Th style={{ width: 158 }}>
-                    <Tooltip
-                      label={
-                        <Stack gap={2}>
-                          {ENFORCEMENT_TOOLTIP_ROWS.map((option) => (
-                            <Text size="xs" key={option.value}>
-                              <Text span fw={600} size="xs">
-                                {option.label}
-                              </Text>
-                              {' — '}
-                              {option.description}
-                            </Text>
-                          ))}
-                          <Text size="xs" mt={2}>
-                            There is no fourth combination: a check the request does not wait for
-                            cannot block it.
-                          </Text>
-                        </Stack>
-                      }
-                      multiline
-                      w={340}
-                      withArrow
-                    >
-                      <Text size="xs" fw={600} style={{ cursor: 'help' }}>
-                        Enforcement
-                      </Text>
-                    </Tooltip>
-                  </Table.Th>
                   <Table.Th style={{ width: 108 }}>
                     <Tooltip
                       label="Enforce and monitor are set for the whole guardrail — changing one row changes them all. Only 'off' is per hook."
@@ -1490,7 +1313,6 @@ export default function GuardrailHooksMatrix({
                 {HOOK_IDS.map((hook) => {
                   const bound = hooks.bindings?.[hook];
                   const on = bound?.enabled === true;
-                  const schedule = scheduleFor(bound);
                   const telemetry = byHook[hook];
                   const rowIssues = issuesFor(hook);
                   const expanded = openHook === hook;
@@ -1571,22 +1393,6 @@ export default function GuardrailHooksMatrix({
                         </Table.Td>
                       ))}
 
-                      {/* ONE control, three values. It writes
-                          `binding.schedule` and the `schedule` of every policy
-                          bound here — see ENFORCEMENT_META for the mapping. */}
-                      <Table.Td>
-                        <Select
-                          size="xs"
-                          aria-label={`Enforcement at ${meta.short}`}
-                          data={ENFORCEMENT_DATA}
-                          value={toEnforcement(schedule)}
-                          disabled={readOnly || !on}
-                          onChange={(v) =>
-                            onChange(setHookSchedule(hooks, hook, fromEnforcement(asEnforcement(v))))
-                          }
-                        />
-                      </Table.Td>
-
                       <Table.Td>
                         <Select
                           size="xs"
@@ -1651,9 +1457,6 @@ export default function GuardrailHooksMatrix({
                   onHookEnabledChange={(enabled) =>
                     onChange(setHookEnabled(hooks, openHook, enabled))
                   }
-                  onScheduleChange={(schedule) =>
-                    onChange(setHookSchedule(hooks, openHook, schedule))
-                  }
                   onBindingChange={(patch) => onChange(withBinding(hooks, openHook, patch))}
                   onStreamChange={patchStream}
                   onPolicyChange={patchPolicy}
@@ -1671,8 +1474,8 @@ export default function GuardrailHooksMatrix({
         <Text size="xs" c="dimmed">
           A filled cell runs, a hollow one could and does not, and an em-dash is a hook that policy
           cannot serve — the tooltip says why. Click a column header to open the policy, a row to
-          open its hook settings. <strong>Enforcement</strong> is per hook: whether the request
-          waits for the checks there, and whether a finding stops it. <strong>Mode</strong> belongs
+          open its hook settings. What a finding does is set on each policy (&ldquo;When it finds
+          something&rdquo;). <strong>Mode</strong> belongs
           to the whole guardrail, so changing one row&apos;s mode changes every row; only switching
           a hook off is per row.
           {hiddenCount > 0 && ` ${hiddenCount} disabled policy${hiddenCount === 1 ? ' is' : 's are'} hidden.`}
@@ -1716,9 +1519,6 @@ function ColumnHeader({
       </Text>
       <Text size="xs">{familyMeta(column.family)?.description}</Text>
       {!column.enabled && <Text size="xs">Disabled — it runs nowhere until it is switched on.</Text>}
-      {column.lifted && (
-        <Text size="xs">Derived from the legacy policy; saving promotes it to an authored policy.</Text>
-      )}
       {onOpenPolicy && <Text size="xs">Click to open this policy.</Text>}
     </Stack>
   );
@@ -1894,7 +1694,6 @@ function HookDetailPanel({
   charsPerSecond,
   onCharsPerSecondChange,
   onHookEnabledChange,
-  onScheduleChange,
   onBindingChange,
   onStreamChange,
   onPolicyChange,
@@ -1913,7 +1712,6 @@ function HookDetailPanel({
   charsPerSecond: number;
   onCharsPerSecondChange: (value: number) => void;
   onHookEnabledChange: (enabled: boolean) => void;
-  onScheduleChange: (schedule: HookSchedule) => void;
   onBindingChange: (patch: Partial<HookBinding>) => void;
   onStreamChange: (patch: Partial<StreamGuardSettings>) => void;
   onPolicyChange: (policyId: string, patch: (policy: GuardrailPolicy) => GuardrailPolicy) => void;
@@ -1925,7 +1723,6 @@ function HookDetailPanel({
   // fallback would not be assignable to it.
   const stream: Partial<StreamGuardSettings> = hooks.stream ?? {};
   const on = binding?.enabled === true;
-  const schedule = scheduleFor(binding);
 
   return (
     <Stack gap="md">
@@ -1984,19 +1781,6 @@ function HookDetailPanel({
             onModeChange(v === 'monitor' ? 'monitor' : 'enforce');
           }}
         />
-        {/* Was a Timing select beside an On failure select — four cells for
-            three states, with the fourth greyed out. One control now; the
-            mapping onto the unchanged stored `schedule` is in ENFORCEMENT_META. */}
-        <Select
-          size="xs"
-          w={250}
-          label="Enforcement"
-          description="Whether the request waits for these checks, and whether a finding stops it."
-          data={ENFORCEMENT_DATA_LONG}
-          value={toEnforcement(schedule)}
-          disabled={readOnly || !on}
-          onChange={(v) => onScheduleChange(fromEnforcement(asEnforcement(v)))}
-        />
         {/* `GuardrailHookBinding.timeoutMs`. Described for what it ACTUALLY is:
             this console's engine bounds a policy with `min(policy.timeoutMs,
             scope.budgetMs)` (`resolveBudgetMs`, families/llm.ts) and
@@ -2009,7 +1793,7 @@ function HookDetailPanel({
           size="xs"
           w={230}
           label="Time limit (ms)"
-          description="Published to API clients as this hook's budget. 0 means no limit, which is what every legacy guardrail has. A policy's own time limit is what this console enforces."
+          description="Published to API clients as this hook's budget. 0 means no limit. A policy's own time limit is what Cognipeer enforces."
           min={0}
           max={120_000}
           step={100}

@@ -56,9 +56,25 @@ export function isDirectoryManaged(user: { authProvider?: unknown }): boolean {
   return providerOf(user) !== 'local';
 }
 
+/**
+ * The account signs in here with a password: a local account, and the workspace owner whatever signs them in (the
+ * owner's way in when the directory cannot be reached, e.g. an expired SSO client secret). Any other account of a
+ * directory signs in through the directory only. One rule for every password path: a password is checked at sign-in,
+ * changed and reset exactly when this holds, so a password that opens an account can always be changed.
+ */
+export function signsInWithPassword(user: { authProvider?: unknown; role?: unknown }): boolean {
+  return !isDirectoryManaged(user) || user.role === 'owner';
+}
+
 /** What a directory-managed account cannot be edited for here: the directory is the source of truth. */
 export const DIRECTORY_READ_ONLY_FIELDS = ['name', 'email', 'password'] as const;
 export type DirectoryReadOnlyField = (typeof DIRECTORY_READ_ONLY_FIELDS)[number];
+
+/** The fields of the account its holder cannot edit: a directory's, but the password when it signs in with one. */
+export function readOnlyFieldsOf(user: { authProvider?: unknown; role?: unknown }): DirectoryReadOnlyField[] {
+  if (!isDirectoryManaged(user)) return [];
+  return DIRECTORY_READ_ONLY_FIELDS.filter((field) => field !== 'password' || !signsInWithPassword(user));
+}
 
 /** A group whose members come from a directory (any source but `local`). */
 export function isGroupDirectoryManaged(group: { source?: unknown }): boolean {
@@ -142,6 +158,7 @@ export const PEOPLE_ERROR_CODES = [
   'identity_taken',
   'already_has_access',
   'implicit_access',
+  'user_changed',
 ] as const;
 export type PeopleErrorCode = (typeof PEOPLE_ERROR_CODES)[number];
 

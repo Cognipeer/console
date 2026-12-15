@@ -103,7 +103,9 @@ describe('VLM OCR on the native client', () => {
       }), { status: 200, headers: { 'content-type': 'application/json' } });
     }) as never;
     const wrapped: ModelProviderRuntime = {
-      createNativeChatClient: (cfg, transport) => contract.createNativeChatClient!(cfg, { ...transport, fetch: fetchImpl }),
+      // This test scripts a Chat Completions answer; OpenAI's own default is Responses.
+      createNativeChatClient: (cfg, transport) =>
+        contract.createNativeChatClient!({ ...cfg, modelSettings: { upstreamApi: 'chat', ...cfg.modelSettings } }, { ...transport, fetch: fetchImpl }),
     };
     const result = await createVlmOcrRuntime(wrapped, config).extract({
       document: { kind: 'bytes', data: Buffer.from('PNG'), contentType: 'image/png' },

@@ -264,6 +264,7 @@ describeForEachProvider('portal embed identity (shared core)', (getDb) => {
       const first = await exchange({ sub: 'emp-7', email: 'emp7@host.example.com', name: 'Emp Seven' }, provisioning);
       expect(first.principal).toMatchObject({ kind: 'external', created: true, matchedBy: 'created' });
       const user = first.principal.user;
+      // (the User role, as always: an external person takes a portal seat by its kind, and holds what it held before)
       expect(user).toMatchObject({ kind: 'external', role: 'user', canLogin: false, name: 'Emp Seven', externalIds: { [ISSUER]: 'emp-7' } });
 
       const again = await exchange({ sub: 'emp-7', email: 'emp7@host.example.com', name: 'Emp Seven' }, provisioning);

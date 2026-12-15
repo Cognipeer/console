@@ -14,6 +14,7 @@ import type {
   MemoryItemStatus,
 } from '../provider.interface';
 import type { Constructor, SqliteRow } from './types';
+import { clampSkip, sqlLimit } from '../provider/paging';
 import { SQLiteProviderBase, TABLES } from './base';
 
 export function MemoryMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: TBase) {
@@ -301,8 +302,8 @@ export function MemoryMixin<TBase extends Constructor<SQLiteProviderBase>>(Base:
       if (filters?.search) { clauses.push(this.likeAny(['content'], '@search')); params.search = this.likePattern(filters.search); }
 
       const where = `WHERE ${clauses.join(' AND ')}`;
-      const limit = filters?.limit ?? 50;
-      const skip = filters?.skip ?? 0;
+      const limit = sqlLimit(filters?.limit, 50);
+      const skip = clampSkip(filters?.skip);
 
       const totalRow = db.prepare(`SELECT COUNT(*) as cnt FROM ${TABLES.memoryItems} ${where}`).get(params) as SqliteRow;
       const total = (totalRow.cnt as number) || 0;

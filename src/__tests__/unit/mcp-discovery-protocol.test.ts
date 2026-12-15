@@ -186,7 +186,7 @@ let dir = '';
 function stdioConfig(listMode: 'pages' | 'loop' | 'bare'): IMcpStdioConfig {
   return {
     runtime: 'npx',
-    packageName: 'discovery-test-server',
+    packageName: 'discovery-test-server@1.0.0',
     executionMode: 'subprocess',
     env: { LIST_MODE: listMode },
   } as IMcpStdioConfig;
@@ -195,7 +195,7 @@ function stdioConfig(listMode: 'pages' | 'loop' | 'bare'): IMcpStdioConfig {
 async function loadRunner() {
   vi.resetModules();
   const config = await import('@/lib/core/config');
-  config.setConfigSource({ name: 'test', get: (key) => (key === 'MCP_STDIO_ENABLED' ? 'true' : undefined) });
+  config.setConfigSource({ name: 'test', get: (key) => (({ MCP_STDIO_ENABLED: 'true', MCP_STDIO_ISOLATE_HOME: 'false' }) as Record<string, string>)[key] });
   return import('@/lib/services/mcp/stdioRunner');
 }
 

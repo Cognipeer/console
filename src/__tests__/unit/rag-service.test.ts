@@ -191,6 +191,29 @@ describe('RAG Service', () => {
       expect(runWithTenantScope).toHaveBeenCalledWith(DB_NAME, expect.any(Function));
     });
 
+    it('stores the PII / guardrail screening normalised, and none when every stage is off', async () => {
+      const base = {
+        name: 'Screened',
+        embeddingModelKey: 'emb',
+        vectorProviderKey: 'pin',
+        vectorIndexKey: 'idx',
+        chunkConfig: { strategy: 'recursive_character' as const, chunkSize: 400, chunkOverlap: 0 },
+        createdBy: 'user-1',
+      };
+      db.findRagModuleByKey.mockResolvedValue(null);
+      db.createRagModule.mockResolvedValue(mockModule);
+      await createRagModule(DB_NAME, TENANT_ID, PROJECT_ID, {
+        ...base,
+        safety: { ingest: { piiPolicyKey: 'kvkk', piiAction: 'mask' }, query: {} },
+      });
+      expect(db.createRagModule).toHaveBeenLastCalledWith(expect.objectContaining({
+        safety: { ingest: { piiPolicyKey: 'kvkk', piiAction: 'mask' } },
+      }));
+
+      await createRagModule(DB_NAME, TENANT_ID, PROJECT_ID, { ...base, safety: { query: {} } });
+      expect(db.createRagModule.mock.calls.at(-1)?.[0]).not.toHaveProperty('safety');
+    });
+
     it('throws if module key already exists', async () => {
       db.findRagModuleByKey.mockResolvedValue(mockModule);
       await expect(
@@ -249,6 +272,33 @@ describe('RAG Service', () => {
       );
     });
 
+    it('flags a re-index when the ingest screening changes, and not for the other stages', async () => {
+      db.findRagModuleById.mockResolvedValue({ ...mockModule, safety: { query: { piiPolicyKey: 'kvkk' } } });
+      db.updateRagModule.mockResolvedValue(mockModule);
+      await updateRagModule(DB_NAME, 'ragmod-1', {
+        safety: { query: { piiPolicyKey: 'kvkk' }, retrieval: { guardrailKey: 'shield' } },
+        updatedBy: 'user-1',
+      });
+      let call = (db.updateRagModule as ReturnType<typeof vi.fn>).mock.calls.at(-1)![1];
+      expect(call.reindexRequired).toBeUndefined();
+      expect(call.safety).toEqual({ query: { piiPolicyKey: 'kvkk' }, retrieval: { guardrailKey: 'shield' } });
+
+      await updateRagModule(DB_NAME, 'ragmod-1', { safety: { ingest: { piiPolicyKey: 'kvkk' } }, updatedBy: 'user-1' });
+      call = (db.updateRagModule as ReturnType<typeof vi.fn>).mock.calls.at(-1)![1];
+      expect(call.reindexRequired).toBe(true);
+    });
+
+    it('clears the screening on null with an explicit undefined (the providers unset it)', async () => {
+      db.findRagModuleById.mockResolvedValue({ ...mockModule, safety: { ingest: { piiPolicyKey: 'kvkk' } } });
+      db.updateRagModule.mockResolvedValue(mockModule);
+      await updateRagModule(DB_NAME, 'ragmod-1', { safety: null, updatedBy: 'user-1' });
+      const call = (db.updateRagModule as ReturnType<typeof vi.fn>).mock.calls.at(-1)![1];
+      expect(Object.hasOwn(call, 'safety')).toBe(true);
+      expect(call.safety).toBeUndefined();
+      // Turning ingest screening off changes what is indexed as much as turning it on.
+      expect(call.reindexRequired).toBe(true);
+    });
+
     it('does not flag a re-index for cosmetic changes', async () => {
       db.findRagModuleById.mockResolvedValue(mockModule);
       db.updateRagModule.mockResolvedValue(mockModule);
@@ -301,6 +351,11 @@ describe('RAG Service', () => {
       expect(reindexReasonForUpdate(mockModule, {
         chunkConfig: { strategy: 'token', chunkSize: 512, chunkOverlap: 50 },
       })).toBe('chunk-config');
+    });
+
+    it('names the ingest screening as the reason', () => {
+      expect(reindexReasonForUpdate(mockModule, { safety: { ingest: { guardrailKey: 'g' } } })).toBe('ingest-safety');
+      expect(reindexReasonForUpdate(mockModule, { safety: { retrieval: { guardrailKey: 'g' } } })).toBeUndefined();
     });
 
     it('returns undefined when nothing that shapes a vector changed', () => {
@@ -674,7 +729,10 @@ describe('RAG Service', () => {
     beforeEach(() => {
       db.findRagModuleByKey.mockResolvedValue(mockModule);
       db.createRagDocument.mockResolvedValue({ ...mockDocument, _id: 'ragdoc-1', status: 'processing', chunkCount: 0 });
-      db.updateRagDocument.mockResolvedValue(null);
+      // The row exists: an update answers it, as both providers do (null means it is gone).
+      db.updateRagDocument.mockImplementation(async (id: string, patch: object) => ({
+        ...mockDocument, _id: id, status: 'processing', chunkCount: 0, ...patch,
+      }));
       db.updateRagModule.mockResolvedValue(null);
       db.bulkInsertRagChunks.mockResolvedValue(undefined);
     });
@@ -777,6 +835,35 @@ describe('RAG Service', () => {
         'ragmod-1',
         expect.objectContaining({ documents: 1 }),
       );
+    });
+
+    it('does not count a document deleted while it was being indexed', async () => {
+      db.updateRagDocument.mockResolvedValue(null);
+      await ingestDocument(DB_NAME, TENANT_ID, PROJECT_ID, ingestReq);
+      // Its share goes on before the write and comes off again when the write finds no row.
+      const deltas = (db.incrementRagModuleTotals as ReturnType<typeof vi.fn>).mock.calls.map((c) => c[1]);
+      expect(deltas.reduce((n, d) => n + d.documents, 0)).toBe(0);
+      expect(deltas.reduce((n, d) => n + d.chunks, 0)).toBe(0);
+    });
+
+    it('adds the share of a document before its indexed write lands, never after', async () => {
+      const order: string[] = [];
+      db.incrementRagModuleTotals.mockImplementation(async (_id, delta) => {
+        const documents = delta.documents ?? 0;
+        order.push(`totals ${documents > 0 ? '+' : ''}${documents}`);
+      });
+      db.updateRagDocument.mockImplementation(async (id, patch) => {
+        order.push(`write ${patch.status}`);
+        return { ...mockDocument, _id: id, status: 'processing' as const, chunkCount: 0, ...patch };
+      });
+      await ingestDocument(DB_NAME, TENANT_ID, PROJECT_ID, ingestReq);
+      expect(order).toEqual(['totals +1', 'write indexed']);
+    });
+
+    it('keeps a document whose content was indexed out of the failed state when recording it goes wrong', async () => {
+      db.incrementRagModuleTotals.mockRejectedValueOnce(new Error('totals unavailable'));
+      await expect(ingestDocument(DB_NAME, TENANT_ID, PROJECT_ID, ingestReq)).rejects.toThrow('totals unavailable');
+      expect(db.updateRagDocument).not.toHaveBeenCalledWith('ragdoc-1', expect.objectContaining({ status: 'failed' }));
     });
 
     it('marks document as failed and rethrows on embedding error', async () => {
@@ -1615,6 +1702,16 @@ describe('RAG Service', () => {
       expect(db.incrementRagModuleTotals).toHaveBeenCalledWith('ragmod-1', { documents: -1, chunks: -3 });
     });
 
+    it.each(['failed', 'pending', 'processing'] as const)(
+      'leaves the module totals alone when the deleted document was %s (never counted)',
+      async (status) => {
+        db.findRagDocumentById.mockResolvedValue({ ...mockDocument, status, chunkCount: 0 });
+        await deleteRagDocument(DB_NAME, TENANT_ID, PROJECT_ID, deleteReq);
+        expect(db.incrementRagModuleTotals).not.toHaveBeenCalled();
+        expect(db.deleteRagDocument).toHaveBeenCalledWith('ragdoc-1');
+      },
+    );
+
     it('deletes the document record and returns true', async () => {
       const result = await deleteRagDocument(DB_NAME, TENANT_ID, PROJECT_ID, deleteReq);
       expect(result).toBe(true);
@@ -1664,6 +1761,33 @@ describe('RAG Service', () => {
       return (rows as Array<{ content: string }>).map((r) => r.content).join('');
     };
 
+    describe('module totals', () => {
+      const bumps = () => (db.incrementRagModuleTotals as ReturnType<typeof vi.fn>).mock.calls.map((c) => c[1]);
+      const sum = () => bumps().reduce(
+        (acc, d) => ({ documents: acc.documents + (d.documents ?? 0), chunks: acc.chunks + (d.chunks ?? 0) }),
+        { documents: 0, chunks: 0 },
+      );
+
+      it('counts a failed document once it indexes', async () => {
+        db.findRagDocumentById.mockResolvedValue({ ...mockDocument, status: 'failed', chunkCount: 0, sourceText: 'Some text to index.' });
+        await reingestDocument(DB_NAME, TENANT_ID, PROJECT_ID, reingestReq);
+        expect(sum()).toEqual({ documents: 1, chunks: 1 });
+      });
+
+      it('keeps an indexed document counted once, with its new chunk count', async () => {
+        db.findRagDocumentById.mockResolvedValue({ ...mockDocument, status: 'indexed', chunkCount: 5, sourceText: 'Some text to index.' });
+        await reingestDocument(DB_NAME, TENANT_ID, PROJECT_ID, reingestReq);
+        expect(sum()).toEqual({ documents: 0, chunks: 1 - 5 });
+      });
+
+      it('stops counting an indexed document whose re-ingest fails', async () => {
+        db.findRagDocumentById.mockResolvedValue({ ...mockDocument, status: 'indexed', chunkCount: 5, sourceText: 'Some text to index.' });
+        (handleEmbeddingRequest as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error('Embed fail'));
+        await expect(reingestDocument(DB_NAME, TENANT_ID, PROJECT_ID, reingestReq)).rejects.toThrow('Embed fail');
+        expect(sum()).toEqual({ documents: -1, chunks: -5 });
+      });
+    });
+
     it('re-runs the converter over the stored original bytes', async () => {
       db.findRagDocumentById.mockResolvedValue({
         ...mockDocument,
@@ -1685,10 +1809,14 @@ describe('RAG Service', () => {
         ...mockDocument,
         sourceText: 'The document exactly as it was indexed.',
       });
+      // The chunk rows are read for their vector ids (to replace them), never joined into the text.
+      db.findRagChunksByDocumentId.mockResolvedValue([
+        { vectorId: 'v0', content: 'joined from the chunks', tenantId: TENANT_ID, ragModuleKey: 'my-rag', documentId: 'ragdoc-1', chunkIndex: 0 },
+      ]);
 
       await reingestDocument(DB_NAME, TENANT_ID, PROJECT_ID, reingestReq);
 
-      expect(db.findRagChunksByDocumentId).not.toHaveBeenCalled();
+      expect(indexedText()).not.toContain('joined from the chunks');
       expect(indexedText()).toContain('The document exactly as it was indexed.');
     });
 

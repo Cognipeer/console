@@ -7,7 +7,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Db } from 'mongodb';
 import {
   ensureTenantDbIndexes,
+  settleIndexBuilds,
   TENANT_DB_INDEXES,
+  TENANT_INDEX_PASS_CONCURRENCY,
   TENANT_INDEX_RECHECK_MS,
 } from '@/lib/database/mongodb/indexManifest';
 
@@ -115,6 +117,76 @@ describe('ensureTenantDbIndexes', () => {
     const name = freshName();
     await Promise.all([ensureTenantDbIndexes(fake.db, name), ensureTenantDbIndexes(fake.db, name)]);
     expect(fake.listCollections).toHaveBeenCalledTimes(1);
+  });
+
+  it('builds indexes in at most TENANT_INDEX_PASS_CONCURRENCY tenant DBs at once; the other passes wait their turn', async () => {
+    let building = 0;
+    let mostAtOnce = 0;
+    const built = new Map<string, number>();
+    const slowDb = (name: string) => ({
+      databaseName: name,
+      listCollections: () => ({ toArray: async () => [{ name: 'users' }] }),
+      collection: () => ({
+        createIndex: async () => {
+          building += 1;
+          mostAtOnce = Math.max(mostAtOnce, building);
+          await new Promise((resolve) => setTimeout(resolve, 2));
+          building -= 1;
+          built.set(name, (built.get(name) ?? 0) + 1);
+        },
+      }),
+    }) as unknown as Db;
+
+    const names = Array.from({ length: TENANT_INDEX_PASS_CONCURRENCY + 3 }, () => freshName());
+    await Promise.all(names.map((name) => ensureTenantDbIndexes(slowDb(name), name)));
+
+    expect(mostAtOnce).toBe(TENANT_INDEX_PASS_CONCURRENCY);
+    expect(names.map((name) => built.get(name))).toEqual(names.map(() => TENANT_DB_INDEXES.users.length));
+  });
+});
+
+describe('settleIndexBuilds', () => {
+  it('resolves at once when nothing is building', async () => {
+    await expect(settleIndexBuilds()).resolves.toBe(true);
+  });
+
+  it('gives up after the timeout when a build does not end, so a script can still disconnect', async () => {
+    let release: () => void = () => {};
+    const hung = new Promise<void>((resolve) => { release = resolve; });
+    const name = freshName();
+    const hangingDb = {
+      databaseName: name,
+      listCollections: () => ({ toArray: async () => [{ name: 'users' }] }),
+      collection: () => ({ createIndex: () => hung }),
+    } as unknown as Db;
+    const build = ensureTenantDbIndexes(hangingDb, name);
+    const startedAt = Date.now();
+    await expect(settleIndexBuilds(50)).resolves.toBe(false);
+    expect(Date.now() - startedAt).toBeLessThan(2_000);
+    // Let the build end, so nothing stays in flight for the tests after this one.
+    release();
+    await build;
+    await expect(settleIndexBuilds()).resolves.toBe(true);
+  });
+
+  it('waits for the fire-and-forget builds of a script that is about to disconnect, and starts none', async () => {
+    let finished = 0;
+    const slowDb = (name: string) => ({
+      databaseName: name,
+      listCollections: () => ({ toArray: async () => [{ name: 'users' }] }),
+      collection: () => ({
+        createIndex: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          finished += 1;
+        },
+      }),
+    }) as unknown as Db;
+    const names = [freshName(), freshName(), freshName()];
+    // Not awaited, as the provider does at a tenant bind.
+    for (const name of names) void ensureTenantDbIndexes(slowDb(name), name);
+    expect(finished).toBe(0);
+    await expect(settleIndexBuilds()).resolves.toBe(true);
+    expect(finished).toBe(names.length * TENANT_DB_INDEXES.users.length);
   });
 });
 

@@ -28,6 +28,7 @@ import {
   getMcpServer,
   listMcpRequestLogs,
 } from '@/lib/services/mcp';
+import { ALL_MCP_OPTIONS } from '../helpers/mcp-capabilities';
 import { executeMcpToolLocal } from '@/lib/services/mcp/mcpService';
 import { McpToolInputError } from '@/lib/services/mcp/errors';
 
@@ -82,7 +83,7 @@ describe('composite create — naming, tool count, hasInternalMember', () => {
       sourceType: 'composite',
       upstreamAuth: { type: 'none' },
       compositeConfig: { members: [{ serverId: String(memberA._id) }, { serverId: String(memberB._id) }] },
-    });
+    }, undefined, ALL_MCP_OPTIONS);
 
     expect(composite.tools.length).toBe(6); // 3 tools × 2 identical members
     const names = composite.tools.map((t) => t.name);
@@ -116,7 +117,7 @@ describe('composite create — naming, tool count, hasInternalMember', () => {
       sourceType: 'composite',
       upstreamAuth: { type: 'none' },
       compositeConfig: { members: [] },
-    })).rejects.toThrow(/compositeConfig\.members/i);
+    }, undefined, ALL_MCP_OPTIONS)).rejects.toThrow(/compositeConfig\.members/i);
   });
 
   it('rejects nesting a composite as a member', async () => {
@@ -125,13 +126,13 @@ describe('composite create — naming, tool count, hasInternalMember', () => {
       sourceType: 'composite',
       upstreamAuth: { type: 'none' },
       compositeConfig: { members: [{ serverId: String(memberA._id) }] },
-    });
+    }, undefined, ALL_MCP_OPTIONS);
     await expect(createMcpServer(TENANT_DB_NAME, TENANT_ID, USER_ID, PROJECT_ID, {
       name: 'Outer Composite',
       sourceType: 'composite',
       upstreamAuth: { type: 'none' },
       compositeConfig: { members: [{ serverId: String(composite._id) }] },
-    })).rejects.toThrow(/nested composites/i);
+    }, undefined, ALL_MCP_OPTIONS)).rejects.toThrow(/nested composites/i);
   });
 
   it('rejects a member from a different project', async () => {
@@ -141,7 +142,7 @@ describe('composite create — naming, tool count, hasInternalMember', () => {
       sourceType: 'composite',
       upstreamAuth: { type: 'none' },
       compositeConfig: { members: [{ serverId: String(otherProjectMember._id) }] },
-    })).rejects.toThrow(/different project/i);
+    }, undefined, ALL_MCP_OPTIONS)).rejects.toThrow(/different project/i);
   });
 
   it('allows public exposure when a member is internal-sourced (exposing tenant data is intentional)', async () => {
@@ -151,7 +152,7 @@ describe('composite create — naming, tool count, hasInternalMember', () => {
       upstreamAuth: { type: 'none' },
       compositeConfig: { members: [{ serverId: String(memberA._id) }] },
       exposure: { protocols: ['streamable-http'], accessMode: 'public' },
-    });
+    }, undefined, ALL_MCP_OPTIONS);
     expect(composite.exposure?.accessMode).toBe('public');
   });
 
@@ -190,18 +191,18 @@ describe('custom endpoint slug — public-path override', () => {
       sourceType: 'internal',
       upstreamAuth: { type: 'none' },
       internalConfig: { provider: 'agent-observability', instanceKey: 'project' },
-      endpointSlug: 'taken-path',
+      endpointSlug: 'taken-path-001',
     });
     await expect(createMcpServer(TENANT_DB_NAME, TENANT_ID, USER_ID, PROJECT_ID, {
       name: 'Slug Squatter',
       sourceType: 'internal',
       upstreamAuth: { type: 'none' },
       internalConfig: { provider: 'agent-observability', instanceKey: 'project' },
-      endpointSlug: 'taken-path',
+      endpointSlug: 'taken-path-001',
     })).rejects.toThrow(/already used/i);
   });
 
-  it('rejects a path shorter than the minimum once normalized', async () => {
+  it('rejects a path shorter than the minimum once normalized (12 characters for a new or changed path)', async () => {
     await expect(createMcpServer(TENANT_DB_NAME, TENANT_ID, USER_ID, PROJECT_ID, {
       name: 'Short Slug Attempt',
       sourceType: 'internal',
@@ -217,20 +218,20 @@ describe('custom endpoint slug — public-path override', () => {
       sourceType: 'internal',
       upstreamAuth: { type: 'none' },
       internalConfig: { provider: 'agent-observability', instanceKey: 'project' },
-      endpointSlug: 'first-path',
+      endpointSlug: 'first-path-001',
     });
 
     const renamed = await updateMcpServer(TENANT_DB_NAME, String(server._id), USER_ID, {
-      endpointSlug: 'second-path',
+      endpointSlug: 'second-path-002',
     });
-    expect(renamed?.endpointSlug).toBe('second-path');
+    expect(renamed?.endpointSlug).toBe('second-path-002');
 
     // Re-submitting the server's own current path must not trip the
     // uniqueness check against itself (excludeId).
     const resaved = await updateMcpServer(TENANT_DB_NAME, String(server._id), USER_ID, {
-      endpointSlug: 'second-path',
+      endpointSlug: 'second-path-002',
     });
-    expect(resaved?.endpointSlug).toBe('second-path');
+    expect(resaved?.endpointSlug).toBe('second-path-002');
   });
 });
 
@@ -243,7 +244,7 @@ describe('composite execution — real routed call, member-scoped log, self-refe
       sourceType: 'composite',
       upstreamAuth: { type: 'none' },
       compositeConfig: { members: [{ serverId: String(memberA._id) }] },
-    });
+    }, undefined, ALL_MCP_OPTIONS);
   });
 
   it('routes a call through to the member and returns a real result', async () => {
@@ -263,7 +264,7 @@ describe('composite execution — real routed call, member-scoped log, self-refe
   it('rejects the composite referencing itself as a member', async () => {
     await expect(updateMcpServer(TENANT_DB_NAME, String(composite._id), USER_ID, {
       compositeConfig: { members: [{ serverId: String(composite._id) }] },
-    })).rejects.toThrow(/itself/i);
+    }, undefined, ALL_MCP_OPTIONS)).rejects.toThrow(/itself/i);
   });
 
   it('rejects a tool name the composite does not advertise', async () => {
@@ -291,7 +292,7 @@ describe('reconcile — member update, member delete, empty-members auto-disable
       sourceType: 'composite',
       upstreamAuth: { type: 'none' },
       compositeConfig: { members: [{ serverId: String(solo._id) }] },
-    });
+    }, undefined, ALL_MCP_OPTIONS);
     expect(composite.tools.length).toBe(3);
 
     await updateMcpServer(TENANT_DB_NAME, String(solo._id), USER_ID, {
@@ -311,7 +312,7 @@ describe('reconcile — member update, member delete, empty-members auto-disable
       sourceType: 'composite',
       upstreamAuth: { type: 'none' },
       compositeConfig: { members: [{ serverId: String(keep._id) }, { serverId: String(drop._id) }] },
-    });
+    }, undefined, ALL_MCP_OPTIONS);
     expect(composite.tools.length).toBe(6);
 
     await deleteMcpServer(TENANT_DB_NAME, String(drop._id));
@@ -330,7 +331,7 @@ describe('reconcile — member update, member delete, empty-members auto-disable
       sourceType: 'composite',
       upstreamAuth: { type: 'none' },
       compositeConfig: { members: [{ serverId: String(onlyMember._id) }] },
-    });
+    }, undefined, ALL_MCP_OPTIONS);
 
     await deleteMcpServer(TENANT_DB_NAME, String(onlyMember._id));
 
@@ -349,7 +350,7 @@ describe('composite disable does not affect the member\'s own endpoint', () => {
       sourceType: 'composite',
       upstreamAuth: { type: 'none' },
       compositeConfig: { members: [{ serverId: String(member._id) }] },
-    });
+    }, undefined, ALL_MCP_OPTIONS);
     const toolName = composite.tools.find((t) => t.origin?.realName === 'list_agents')!.name;
 
     const updatedComposite = await updateMcpServer(TENANT_DB_NAME, String(composite._id), USER_ID, {
@@ -372,8 +373,6 @@ describe('sqlite viaServerKey column', () => {
     const logs = await db.listMcpRequestLogs({
       serverId: String(memberA._id),
       serverKey: memberA.key,
-      projectId: memberA.projectId,
-      createdAt: memberA.createdAt,
     }, { limit: 50 });
     expect(logs.some((l) => l.viaServerKey)).toBe(true);
   });

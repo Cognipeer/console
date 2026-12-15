@@ -19,26 +19,22 @@
  * ambient DB without binding its own tenant, this test fails.
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
-import { SQLiteProvider } from '@/lib/database/sqlite.provider';
+import type { SQLiteProvider } from '@/lib/database/sqlite.provider';
+import { openTestDatabase, type TestDatabase } from '@/__tests__/helpers/testDatabase';
 
 let db: SQLiteProvider;
-let tmpDir: string;
+let testDb: TestDatabase<SQLiteProvider>;
 
 beforeAll(async () => {
-  tmpDir = mkdtempSync(path.join(tmpdir(), 'cognipeer-tenant-conc-'));
-  db = new SQLiteProvider(tmpDir, 'conc_main');
-  await db.connect();
+  testDb = await openTestDatabase<SQLiteProvider>();
+  db = testDb.db;
   // Pre-open both tenant DBs (schema + connection cached).
   await db.switchToTenant('tenant_a');
   await db.switchToTenant('tenant_b');
 });
 
 afterAll(async () => {
-  await db.disconnect();
-  rmSync(tmpDir, { recursive: true, force: true });
+  await testDb.close();
 });
 
 // Mirrors the detached-writer shape: resolve db, bind tenant, (optionally yield)

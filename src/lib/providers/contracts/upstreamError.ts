@@ -42,3 +42,19 @@ export class InvalidRequestError extends Error {
     this.name = 'InvalidRequestError';
   }
 }
+
+/**
+ * A model key that names no model of the project: always a 404 `model_not_found`, never a 500. The status is on the
+ * error because the message quotes the key, so reading the message breaks on a long key or on one whose text looks
+ * like another failure (`…-timeout-…`).
+ */
+export class ModelNotFoundError extends Error {
+  readonly status = 404;
+
+  readonly code = 'model_not_found';
+
+  constructor(modelKey: string) {
+    super(`Model with key ${modelKey} not found`);
+    this.name = 'ModelNotFoundError';
+  }
+}

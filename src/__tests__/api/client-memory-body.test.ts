@@ -60,7 +60,7 @@ vi.mock('@/lib/services/memory/memoryService', () => {
 
 import { requireApiTokenFromHeader } from '@/lib/services/apiTokenAuth';
 import { getDatabase } from '@/lib/database';
-import { createMemoryStore, updateMemoryStore, addMemory, addMemoryBatch, searchMemories, recallForChat, updateMemoryItem } from '@/lib/services/memory/memoryService';
+import { createMemoryStore, updateMemoryStore, addMemory, addMemoryBatch, searchMemories, recallForChat, updateMemoryItem, listMemoryItems } from '@/lib/services/memory/memoryService';
 import { clientMemoryApiPlugin } from '@/server/api/plugins/client-memory';
 import { createMockDb } from '../helpers/db.mock';
 import { createFastifyApiTestApp } from '../helpers/fastify-api';
@@ -140,4 +140,34 @@ describe('client memory API — a plan storage refusal', () => {
       expect(res.json()).toMatchObject({ code: 'storage_quota_exceeded' });
     });
   }
+});
+
+describe('client memory API — the page size of a memory list', () => {
+  const list = async (query: string) => {
+    const app = await createFastifyApiTestApp(clientMemoryApiPlugin);
+    return app.inject({ method: 'GET', url: `/api/client/v1/memory/stores/mem-a/memories${query}`, headers: { authorization: 'Bearer tok' } });
+  };
+
+  // `limit=0` read the whole store on MongoDB (and nothing on SQLite): a caller that relied on it as "all" gets a
+  // visible error instead of a silently empty page.
+  for (const limit of ['0', '-1', '1.5', 'abc', '10abc']) {
+    it(`answers 400 to limit=${limit} without reading the store`, async () => {
+      const res = await list(`?limit=${limit}`);
+      expect(res.statusCode).toBe(400);
+      expect(res.json()).toEqual({ error: '`limit` must be a whole number of at least 1' });
+      expect(listMemoryItems).not.toHaveBeenCalled();
+    });
+  }
+
+  it('passes a valid limit through, and no limit (or an empty one) as the default', async () => {
+    mockFn(listMemoryItems).mockResolvedValue({ items: [], total: 0 });
+    expect((await list('?limit=1')).statusCode).toBe(200);
+    expect(mockFn(listMemoryItems).mock.calls[0][4]).toMatchObject({ limit: 1 });
+    expect((await list('?limit=250')).statusCode).toBe(200);
+    expect(mockFn(listMemoryItems).mock.calls[1][4]).toMatchObject({ limit: 250 });
+    expect((await list('')).statusCode).toBe(200);
+    expect(mockFn(listMemoryItems).mock.calls[2][4].limit).toBeUndefined();
+    expect((await list('?limit=')).statusCode).toBe(200);
+    expect(mockFn(listMemoryItems).mock.calls[3][4].limit).toBeUndefined();
+  });
 });

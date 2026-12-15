@@ -122,7 +122,7 @@ export function planClaudeManagedAgent(doc: ParsedAgentDocument): ClaudeAgentPla
         } else if (type === 'custom') {
             unsupported.push({
                 code: 'custom_tool',
-                message: `Custom tool "${str(tool.name) ?? '?'}" is executed by the Claude client that calls the agent; the console has no implementation for it. Add it as a Tool or MCP server and bind it.`,
+                message: `Custom tool "${str(tool.name) ?? '?'}" is executed by the Claude client that calls the agent; Cognipeer has no implementation for it. Add it as a Tool or MCP server and bind it.`,
             });
         } else if (type) {
             unsupported.push({ code: 'unknown_tool', message: `Tool type "${type}" is not recognised and was skipped.` });

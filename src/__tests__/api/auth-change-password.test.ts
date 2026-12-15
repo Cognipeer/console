@@ -201,12 +201,26 @@ describe('POST /api/auth/change-password', () => {
 
   describe('an account whose password lives in a directory', () => {
     it.each(['ldap', 'oidc', 'saml'])('%s: has no password to change here (409) and nothing is checked or written', async (authProvider) => {
-      db.findUserById.mockResolvedValue({ ...mockUser, authProvider } as never);
-      const res = await changePassword({ currentPassword: 'oldpass', newPassword: 'Newpassword123!' });
-      expect(res.statusCode).toBe(409);
-      expect(parseJsonBody<{ code: string }>(res.body).code).toBe('password_managed_externally');
+      for (const role of ['admin', 'user', 'portal_user']) {
+        db.findUserById.mockResolvedValue({ ...mockUser, role, authProvider } as never);
+        const res = await changePassword({ currentPassword: 'oldpass', newPassword: 'Newpassword123!' });
+        expect(res.statusCode).toBe(409);
+        expect(parseJsonBody<{ code: string }>(res.body).code).toBe('password_managed_externally');
+      }
       expect(bcrypt.compare).not.toHaveBeenCalled();
       expect(db.updateUser).not.toHaveBeenCalled();
+    });
+
+    it.each(['ldap', 'oidc'])('%s: the workspace owner keeps a password (their way in when the directory is down), so changes it', async (authProvider) => {
+      db.findUserById.mockResolvedValue({ ...mockUser, role: 'owner', authProvider } as never);
+      const res = await changePassword({ currentPassword: 'oldpass', newPassword: 'Newpassword123!' });
+      expect(res.statusCode).toBe(200);
+      expect(bcrypt.compare).toHaveBeenCalledWith('oldpass', mockUser.password);
+      // A new password ends the sessions the old one opened.
+      expect(db.updateUser).toHaveBeenCalledWith('user-1', expect.objectContaining({
+        password: '$2a$10$newHash',
+        passwordChangedAt: expect.any(Date),
+      }));
     });
 
     it('a local account, with or without the provider field, changes it as before', async () => {
@@ -236,7 +250,7 @@ describe('POST /api/auth/change-password', () => {
     });
 
     it('is not for a directory account, or for a request without a session', async () => {
-      db.findUserById.mockResolvedValue({ ...mockUser, authProvider: 'oidc' } as never);
+      db.findUserById.mockResolvedValue({ ...mockUser, role: 'user', authProvider: 'oidc' } as never);
       expect((await viaMe({ currentPassword: 'oldpass', newPassword: 'Newpassword123!' })).statusCode).toBe(409);
       const anonymous = await changePassword({ currentPassword: 'a', newPassword: 'Newpassword123!' }, { 'x-tenant-db-name': '', 'x-tenant-id': '', 'x-user-id': '' }, '/api/auth/me/password');
       expect(anonymous.statusCode).toBe(401);

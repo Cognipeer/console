@@ -156,7 +156,7 @@ describeForEachProvider('Agent session events / pending actions', (getDb) => {
 
   it('retention deletes only events past their expiresAt; deleting a conversation drops its events and actions', async () => {
     const db = getDb();
-    const conv = await db.createAgentConversation({ tenantId, projectId, agentKey, messages: [], createdBy: 'u1' });
+    const conv = await db.createAgentConversation({ tenantId, projectId, agentKey, createdBy: 'u1' });
     const id = String(conv._id);
     await db.appendAgentSessionEvents([
       { ...event(id, 1), expiresAt: new Date(Date.now() - 1000) },
@@ -206,7 +206,7 @@ describeForEachProvider('Agent session events / pending actions', (getDb) => {
 
   it('stores the conversation runtime fields and the paused snapshot (cleared by a normal save)', async () => {
     const db = getDb();
-    const conv = await db.createAgentConversation({ tenantId, projectId, agentKey, messages: [], createdBy: 'u1' });
+    const conv = await db.createAgentConversation({ tenantId, projectId, agentKey, createdBy: 'u1' });
     const id = String(conv._id);
 
     await db.updateAgentConversationRuntime(id, {
@@ -240,7 +240,7 @@ describeForEachProvider('Agent session events / pending actions', (getDb) => {
 
   it('adds to the session spend atomically: from no total, up to a floor first, never lowering it, and concurrent adds all land', async () => {
     const db = getDb();
-    const conv = await db.createAgentConversation({ tenantId, projectId, agentKey, messages: [], createdBy: 'u1' });
+    const conv = await db.createAgentConversation({ tenantId, projectId, agentKey, createdBy: 'u1' });
     const id = String(conv._id);
     const spent = async () => (await db.findAgentConversationById(id))?.spentUsd;
 
@@ -268,7 +268,7 @@ describeForEachProvider('Agent session events / pending actions', (getDb) => {
 
   it('writes the runtime fields conditionally on the owning turn, and says whether it did', async () => {
     const db = getDb();
-    const conv = await db.createAgentConversation({ tenantId, projectId, agentKey, messages: [], createdBy: 'u1' });
+    const conv = await db.createAgentConversation({ tenantId, projectId, agentKey, createdBy: 'u1' });
     const id = String(conv._id);
 
     // A session from before owners were recorded accepts a conditional write.
@@ -295,6 +295,26 @@ describeForEachProvider('Agent session events / pending actions', (getDb) => {
     expect(await db.updateAgentConversationRuntime(id, { stopReason: 'error' })).toBe(true);
   });
 
+  it('reads the owning turn on its own: none recorded, then the latest turn; none for an unknown session', async () => {
+    const db = getDb();
+    const conv = await db.createAgentConversation({ tenantId, projectId, agentKey, createdBy: 'u1' });
+    const id = String(conv._id);
+    expect(await db.findAgentConversationTurnOwner(id)).toBeNull();
+
+    await db.updateAgentConversationRuntime(id, { runtimeStatus: 'running', runtimeTurnId: 't1' });
+    expect(await db.findAgentConversationTurnOwner(id)).toBe('t1');
+    await db.updateAgentConversationRuntime(id, { runtimeStatus: 'running', runtimeTurnId: 't2' });
+    expect(await db.findAgentConversationTurnOwner(id)).toBe('t2');
+    // A write conditional on what was read lands; one conditional on an older read does not.
+    expect(await db.updateAgentConversationRuntime(id, { pendingActionIds: ['a'] }, { onlyIfTurn: 't2' })).toBe(true);
+    expect(await db.updateAgentConversationRuntime(id, { pendingActionIds: [] }, { onlyIfTurn: 't1' })).toBe(false);
+    expect((await db.findAgentConversationById(id))!.pendingActionIds).toEqual(['a']);
+
+    const other = await db.createAgentConversation({ tenantId, projectId, agentKey, createdBy: 'u1' });
+    await db.deleteAgentConversation(String(other._id));
+    expect(await db.findAgentConversationTurnOwner(String(other._id))).toBeNull();
+  });
+
   it('persists stopReason on a finalized agent run', async () => {
     const db = getDb();
     const conv = `c-${Math.random().toString(36).slice(2, 8)}`;
@@ -305,5 +325,35 @@ describeForEachProvider('Agent session events / pending actions', (getDb) => {
     const done = await db.finalizeAgentRun(String(run._id), tenantId, { status: 'succeeded', stopReason: 'limit', completedAt: new Date() });
     expect(done?.stopReason).toBe('limit');
     expect((await db.getAgentRunById(String(run._id), tenantId, projectId))?.stopReason).toBe('limit');
+  });
+
+  it('notes metadata on a running run row without ending it (the portal settles its turn\'s message place there)', async () => {
+    const db = getDb();
+    const conv = `c-${Math.random().toString(36).slice(2, 8)}`;
+    const run = await db.createAgentRun({
+      mode: 'sync', tenantId, tenantDbName: 'x', projectId, agentKey, conversationId: conv, userMessage: 'hi', status: 'running', startedAt: new Date(),
+    });
+    const noted = await db.finalizeAgentRun(String(run._id), tenantId, { metadata: { userMessageIndex: '2', replacesStored: '1' } });
+    expect(noted).toMatchObject({ status: 'running', metadata: { userMessageIndex: '2', replacesStored: '1' } });
+    await db.finalizeAgentRun(String(run._id), tenantId, { metadata: { userMessageIndex: '2' } });
+    const [row] = await db.listAgentRuns({ tenantId, projectId, conversationId: conv, status: ['running'], limit: 5 });
+    expect(row?.metadata).toEqual({ userMessageIndex: '2' });
+  });
+
+  it('sets a title only while it is still the expected one, and says whether it did', async () => {
+    const db = getDb();
+    const untitled = await db.createAgentConversation({ tenantId, projectId, agentKey, createdBy: 'u1' });
+    const id = String(untitled._id);
+    // a title stored in between (a generated one, a rename) is never overwritten by a writer that read none
+    expect(await db.setAgentConversationTitleIf(id, 'Trip planning', null)).toBe(true);
+    expect(await db.setAgentConversationTitleIf(id, 'plan it', null)).toBe(false);
+    expect((await db.findAgentConversationById(id))?.title).toBe('Trip planning');
+    expect(await db.setAgentConversationTitleIf(id, 'Renamed', 'Trip planning')).toBe(true);
+    expect((await db.findAgentConversationById(id))?.title).toBe('Renamed');
+
+    const named = await db.createAgentConversation({ tenantId, projectId, agentKey, createdBy: 'u1', title: 'New conversation' });
+    expect(await db.setAgentConversationTitleIf(String(named._id), 'plan it', null)).toBe(false);
+    expect(await db.setAgentConversationTitleIf(String(named._id), 'plan it', 'New conversation')).toBe(true);
+    expect((await db.findAgentConversationById(String(named._id)))?.title).toBe('plan it');
   });
 });

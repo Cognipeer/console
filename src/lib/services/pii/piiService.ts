@@ -31,6 +31,7 @@ import { detectAsync, applyReplacements, tokenize, detokenize, explainCustomPatt
 import type { DetectorConfig } from './detector';
 import { scanWithCognipeer } from './cognipeerEngine';
 import { COGNIPEER_PII_CATEGORIES } from './cognipeerCategories';
+import { DEFAULT_PII_ENGINE, STORED_PII_ENGINE_FALLBACK, UNSPECIFIED_PII_ENGINE } from './types';
 import type {
   PiiFinding,
   PiiScanResult,
@@ -87,7 +88,7 @@ async function generateUniqueKey(
 
 // ── Default policy builder ────────────────────────────────────────────────
 
-export function buildDefaultPolicyCategories(engine: PiiEngine = 'regex'): Record<string, boolean> {
+export function buildDefaultPolicyCategories(engine: PiiEngine = DEFAULT_PII_ENGINE): Record<string, boolean> {
   const catalog = engine === 'cognipeer' ? COGNIPEER_PII_CATEGORIES : PII_CATEGORIES;
   return Object.fromEntries(catalog.map((c) => [c.id, c.defaultEnabled]));
 }
@@ -179,7 +180,7 @@ export async function createPiiPolicy(
       name: input.name,
       description: input.description,
       defaultAction: input.defaultAction,
-      engine: input.engine ?? 'regex',
+      engine: input.engine ?? DEFAULT_PII_ENGINE,
       categories: input.categories,
       customPatterns: input.customPatterns ?? [],
       languages: input.languages ?? [],
@@ -279,6 +280,7 @@ export function getCategoryCatalog(
     languages: c.languages,
     severity: c.severity,
     defaultEnabled: c.defaultEnabled,
+    patternBased: Boolean(c.pattern),
   }));
 }
 
@@ -306,6 +308,7 @@ async function runDetection(
         categories: options.categories,
         customPatterns: options.customPatterns,
         languages: options.languages,
+        locale: options.locale,
         detection: options.detection,
       },
       action,
@@ -341,7 +344,9 @@ function applyPiiAction(
 }
 
 async function scanStateless(input: DetectInput, action: PiiAction): Promise<PiiScanResult> {
-  const detected = await runDetection(input.text, input.engine ?? 'regex', input, action);
+  // No engine named = an internal caller (log redaction, the Flows PII node):
+  // it keeps the regex engine. The ad-hoc API routes pass DEFAULT_PII_ENGINE.
+  const detected = await runDetection(input.text, input.engine ?? UNSPECIFIED_PII_ENGINE, input, action);
   const { findings, outputText, hasBlocking, vault } = applyPiiAction(input.text, detected.findings, action);
   return {
     inputLength: input.text.length,
@@ -400,7 +405,7 @@ export async function scanWithPolicy(params: {
   actionOverride?: PiiAction;
   /** Override the response locale. Defaults to 'en'. */
   locale?: PiiLanguage;
-}): Promise<PiiScanResult & { policyKey: string; policyName: string }> {
+}): Promise<PiiScanResult & { policyId: string; policyKey: string; policyName: string }> {
   return runWithTenantScope(params.tenantDbName, async (db) => {
     const policy = await db.findPiiPolicyByKey(params.policyKey, params.projectId);
     if (!policy) {
@@ -416,6 +421,7 @@ export async function scanWithPolicy(params: {
         hasBlocking: false,
         action: policy.defaultAction,
         languages: policy.languages ?? [],
+        policyId: String(policy._id),
         policyKey: policy.key,
         policyName: policy.name,
       };
@@ -424,7 +430,7 @@ export async function scanWithPolicy(params: {
     const action: PiiAction = params.actionOverride ?? policy.defaultAction;
     const detected = await runDetection(
       params.text,
-      policy.engine ?? 'regex',
+      policy.engine ?? STORED_PII_ENGINE_FALLBACK,
       {
         categories: policy.categories,
         customPatterns: policy.customPatterns,
@@ -443,6 +449,7 @@ export async function scanWithPolicy(params: {
       action,
       languages: policy.languages ?? [],
       ...(vault ? { vault } : {}),
+      policyId: String(policy._id),
       policyKey: policy.key,
       policyName: policy.name,
       ...(detected.degraded.length > 0 ? { degraded: detected.degraded } : {}),
@@ -477,7 +484,7 @@ export async function loadPolicyScanner(params: {
       scan: async (text) => {
         const detected = await runDetection(
           text,
-          policy.engine ?? 'regex',
+          policy.engine ?? STORED_PII_ENGINE_FALLBACK,
           {
             categories: policy.categories,
             customPatterns: policy.customPatterns,

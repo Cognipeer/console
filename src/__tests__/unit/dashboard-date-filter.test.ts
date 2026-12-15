@@ -121,3 +121,27 @@ describe('URL round-trip', () => {
     ).toBe('total');
   });
 });
+
+describe('a page with a default period of its own', () => {
+  it('reads a URL without a usable period as that default', () => {
+    for (const query of ['', 'period=bogus', 'period=custom']) {
+      expect(dashboardDateFilterFromSearchParams(new URLSearchParams(query), 'last_day').period).toBe('last_day');
+    }
+  });
+
+  it('keeps its default out of the URL and writes total like any other period', () => {
+    const params = new URLSearchParams('foo=bar&period=last_7_days');
+    applyDashboardDateFilterToSearchParams({ period: 'last_day', dateRange: [null, null] }, params, 'last_day');
+    expect(params.get('period')).toBeNull();
+    expect(params.get('foo')).toBe('bar');
+
+    applyDashboardDateFilterToSearchParams(defaultDashboardDateFilter(), params, 'last_day');
+    expect(params.get('period')).toBe('total');
+    expect(dashboardDateFilterFromSearchParams(params, 'last_day').period).toBe('total');
+  });
+
+  it('reads a period the URL names, whatever the default', () => {
+    const params = new URLSearchParams('period=last_30_days');
+    expect(dashboardDateFilterFromSearchParams(params, 'last_day').period).toBe('last_30_days');
+  });
+});

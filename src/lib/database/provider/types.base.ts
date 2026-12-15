@@ -4,6 +4,7 @@
  */
 
 import type { ObjectId } from 'mongodb';
+import type { ServedInfo } from '@/enterprise/device-models';
 import type {
   QuotaDomain,
   QuotaLimits,
@@ -37,8 +38,104 @@ export interface ITenant {
   licenseExpiresAt?: Date | null;
   licenseError?: string | null;
   ownerId?: string;
+  /**
+   * Offboarding (src/lib/tenancy/offboarding): absent or null while the tenant is active. A tenant `purging` or
+   * `deleted` is closed: `listTenants()` leaves it out and its database refuses to bind.
+   */
+  lifecycleStatus?: TenantLifecycleStatus | null;
+  /** The offboarding request, the purge's progress and, once deleted, the destruction certificate (JSON values). */
+  offboarding?: ITenantOffboarding | null;
   createdAt?: Date;
   updatedAt?: Date;
+}
+
+/** `scheduled_for_deletion`: the export window runs; `purging`: closed, being deleted; `deleted`: the tombstone. */
+export type TenantLifecycleStatus = 'scheduled_for_deletion' | 'purging' | 'deleted';
+
+/** A purge step's outcome: rows or objects per store, and what was left with its reason. */
+export interface ITenantOffboardingStepResult {
+  doneAt: string;
+  counts: Record<string, number>;
+  /** Stores the platform does not delete from (customer-owned), with why. */
+  retained?: Array<{ store: string; reason: string }>;
+}
+
+export interface ITenantOffboardingCertificate {
+  tenantId: string;
+  tenantSlug: string;
+  companyName: string;
+  requestedAt: string;
+  requestedBy: string;
+  reason?: string;
+  purgeStartedAt: string;
+  deletedAt: string;
+  steps: Record<string, ITenantOffboardingStepResult>;
+  /** Audit rows kept (operator access only) until this date, then dropped; see `auditDroppedAt`. */
+  auditKeepUntil: string;
+  /** Billing records kept until this date (legal period), then deleted. */
+  billingKeepUntil: string;
+  auditDroppedAt?: string;
+  billingDeletedAt?: string;
+  /** SHA-256 of the certificate's canonical JSON without this field. */
+  digest: string;
+}
+
+/**
+ * Deletion work claimed but not yet counted (the purge's journal, src/lib/tenancy/offboarding.ts): written before the
+ * work starts, counted once it is confirmed done, so a failure or a crash between a deletion and its record neither
+ * loses nor doubles a count.
+ */
+export interface ITenantOffboardingPending {
+  /** A main-database table, with the keys of the tenant's rows of the batch being deleted (`keys`). */
+  table?: string;
+  /** The row keys of a main-table batch (`id`, or `rowid` where the table has none; `_id` on MongoDB), as text. */
+  keys?: string[];
+  /** Rows per table of the tenant database before a purge call. */
+  rows?: Record<string, number>;
+  /** File records whose objects and record are being removed. */
+  files?: string[];
+  /** A file bucket record being removed. */
+  bucket?: string;
+  /** A vector index being removed (the index, then its record). */
+  index?: string;
+  planned?: number;
+}
+
+export interface ITenantOffboarding {
+  /**
+   * A random id that every offboarding write replaces, and that every write expects (with the lifecycle status): a
+   * write prepared from an earlier read never lands, whatever happened since (another request, a cancel, a run).
+   */
+  etag?: string;
+  /** A random id per deletion request. */
+  requestId?: string;
+  requestedAt: string;
+  requestedBy: string;
+  origin: 'crm' | 'operator';
+  reason?: string;
+  windowDays: number;
+  /** End of the export window: the purge starts at the first run after it. */
+  purgeAfter: string;
+  cancelledAt?: string;
+  cancelledBy?: string;
+  /** Why the purge waits past `purgeAfter` (a legal hold in force), and since when. */
+  blockedBy?: 'legal_hold';
+  blockedAt?: string;
+  purgeStartedAt?: string;
+  /** Finished steps by id; a run resumes at the first one missing. */
+  steps?: Record<string, ITenantOffboardingStepResult>;
+  /** What the unfinished step removed so far (a step can take several runs), and the work it has claimed. */
+  progress?: {
+    step: string;
+    counts: Record<string, number>;
+    retained?: Array<{ store: string; reason: string }>;
+    pending?: ITenantOffboardingPending;
+  };
+  /** When the last step ran: the next waits out the quiet period after it. */
+  lastStepAt?: string;
+  attempts?: number;
+  lastError?: string;
+  certificate?: ITenantOffboardingCertificate;
 }
 
 export interface IProject {
@@ -171,6 +268,19 @@ export interface IUser {
    * (`findUsersByExternalIdentity`). Not indexed: the lookup scans the workspace's accounts, so callers cache what it finds.
    */
   externalIds?: Record<string, string>;
+  /**
+   * When an `external` account was last seen signing in through a host application (written at most once an hour). Only
+   * external accounts carry it: the sweep that disables people who stopped coming reads it (lib/iam/externalLifecycle.ts).
+   * Absent = never recorded, read as `createdAt`. SQL providers keep it in the account's identity document, like `kind`.
+   */
+  lastSeenAt?: Date;
+  /**
+   * Allocation attributes of the person (spend showback): free text, trimmed, 1-120 characters, absent = not set. Set by an
+   * administrator, by a directory sign-in or by a CSV import. SQL providers keep them in the account's identity document,
+   * like `kind`; MongoDB keeps plain fields and clears them with `$unset`. Never null, never empty.
+   */
+  department?: string;
+  costCenter?: string;
   invitedBy?: string;
   invitedAt?: Date;
   inviteAcceptedAt?: Date;
@@ -413,6 +523,8 @@ export interface IAgentTracingAgentAggregate extends IAgentTracingTokenAggregate
   sessionsCount: number;
   totalEvents: number;
   averageDurationMs: number;
+  /** Sum of the sessions' `durationMs` (missing = 0); the daily rollup's merge adds these. */
+  totalDurationMs?: number;
 }
 
 export interface IAgentTracingDashboardAggregate {
@@ -451,8 +563,12 @@ export interface IAgentTracingDashboardAggregate {
       totalEvents: number;
       totalTokens: number;
       averageDurationMs: number;
+      /** Sum of the sessions' `durationMs` (missing = 0); the daily rollup's merge adds these. */
+      totalDurationMs?: number;
     }>;
   };
+  /** Set when days were read from the daily rollup: the first UTC day read from the raw sessions. */
+  rolledUpBefore?: string;
 }
 
 export interface IAgentTracingEvent {
@@ -541,6 +657,12 @@ export interface IModelPricing {
   pagePer1K?: number;
   // Image generation / vision input pricing: cost per 1,000 images
   imagePer1K?: number;
+  /** Image models priced per token (GPT image, Gemini image): the picture tokens of the input (an image to edit) per
+   *  1M. Blank = billed at the input price. */
+  imageInputTokenPer1M?: number;
+  /** The picture tokens of the output per 1M (what drawing an image costs on a token-priced image model). Blank =
+   *  billed at the output price. */
+  imageOutputTokenPer1M?: number;
 }
 
 // ── Dynamic LLM routing ───────────────────────────────────────────────────
@@ -1267,6 +1389,10 @@ export interface IModelUsageLog extends IUsageAttributionFields {
   pricingSnapshot?: IModelPricing & IModelUsageCostSnapshot;
   /** Present on Dynamic LLM router rows (route 'chat.completions.router'). */
   routing?: IModelUsageRouting;
+  /** Personal-device models: who answered (device or fallback model). Persisted as JSON. */
+  served?: ServedInfo;
+  /** Fallback rows of a device model: the device model's key (its Logs tab lists them via `includeServedFor`). */
+  servedFor?: string;
   /** The agent the call ran for, and the door it came through (`RoutingCallerContext`). */
   agentKey?: string;
   channel?: string;
@@ -1400,6 +1526,11 @@ export interface IUsageDailyIncrement {
 }
 
 export type EntityMetricType = 'agent' | 'model' | 'tool' | 'mcp' | 'kb';
+/**
+ * Every entity type the rollup stores: the Health boards' types (`EntityMetricType`), and `gpu-pool` (the
+ * requests that reach a Device Center endpoint, counted by its pool proxy and read by the fleet's Overview only).
+ */
+export type EntityMetricStoredType = EntityMetricType | 'gpu-pool';
 /** 'tracing' = external SDK/OTLP traces; 'hosted' = console-hosted agent runs (internal sink);
  *  'gateway' = model gateway (logModelUsage); 'service' = rag / mcp / tools services. */
 export type EntityMetricSource = 'tracing' | 'hosted' | 'gateway' | 'service';
@@ -1421,7 +1552,7 @@ export interface IEntityMetricIncrement extends Partial<EntityMetricCounters> {
   tenantId: string;
   /** '' sentinel, never null. */
   projectId: string;
-  entityType: EntityMetricType;
+  entityType: EntityMetricStoredType;
   /** Trimmed, max 200 chars. */
   entityKey: string;
   source: EntityMetricSource;
@@ -1435,7 +1566,7 @@ export interface IEntityMetricRow extends EntityMetricCounters {
   _id?: string;
   tenantId: string;
   projectId: string;
-  entityType: EntityMetricType;
+  entityType: EntityMetricStoredType;
   entityKey: string;
   source: EntityMetricSource;
   bucketMs: number;
@@ -1450,7 +1581,7 @@ export interface EntityMetricsAggregateQuery {
   tenantId: string;
   /** Omit = tenant-wide (prometheus/admin only). */
   projectId?: string;
-  entityType?: EntityMetricType;
+  entityType?: EntityMetricStoredType;
   /** At most 500. */
   entityKeys?: string[];
   sources?: EntityMetricSource[];
@@ -1465,12 +1596,129 @@ export interface EntityMetricsAggregateQuery {
 }
 
 export interface IEntityMetricAggregate extends EntityMetricCounters {
-  entityType?: EntityMetricType;
+  entityType?: EntityMetricStoredType;
   entityKey?: string;
   source?: EntityMetricSource;
   projectId?: string;
   bucketMs?: number;
 }
+
+/** `aggregateUsageDailyByDay`: which usage_daily rows to sum, per UTC day. */
+export interface UsageDailyDayQuery {
+  service: string;
+  refKey?: string;
+  projectId?: string;
+  /** Rows of these sources are left out (e.g. 'tracing', usage observed rather than served). */
+  excludeSources?: string[];
+  /** Inclusive 'YYYY-MM-DD' bounds. */
+  fromDay?: string;
+  toDay?: string;
+  /** Units summed per day; others are not read. Names are letters, digits and `_` (others are ignored). */
+  units?: string[];
+}
+
+/** The sums of one UTC day's usage_daily rows. */
+export interface IUsageDailyDayTotals {
+  day: string;
+  requests: number;
+  errors: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedInputTokens: number;
+  cachedWriteTokens: number;
+  reasoningTokens: number;
+  totalTokens: number;
+  costUsd: number;
+  latencyMsSum: number;
+  latencyCount: number;
+  /** The requested units; 0 when no row of the day has one. */
+  units: Record<string, number>;
+}
+
+// ── agent_tracing_daily: the daily rollup of tracing sessions ─────────────
+// Written by the closed-day compactor (services/tracing/tracingDailyRollup.ts), read by the tracing dashboards for
+// the days whose sessions retention may have deleted. One compaction unit is a UTC day of the sessions' `createdAt`
+// (the field retention deletes by): its rows are replaced together, then its 'day' marker is written.
+
+/**
+ * - 'session': one row per group of the day's sessions (counters of those sessions);
+ * - 'model' / 'tool': the same, per model / tool the sessions used (`key`), for the per-model and per-tool figures;
+ * - 'day': the marker of a compacted day (no counters), written last; coverage is read from these.
+ */
+export type AgentTracingDailyKind = 'session' | 'model' | 'tool' | 'day';
+
+/** The text dimensions of a row ('' when the session has none), in the order of the row's natural key. */
+export const AGENT_TRACING_DAILY_DIMS = [
+  'projectId', 'startDay', 'agentName', 'agentVersion', 'agentModel', 'source', 'status', 'key',
+] as const;
+export type AgentTracingDailyDim = (typeof AGENT_TRACING_DAILY_DIMS)[number];
+
+/** Additive counters of a row. `lat0..lat14` is the histogram of session durations (entity_metrics' buckets). */
+export const AGENT_TRACING_DAILY_COUNTERS = [
+  'sessions', 'events', 'inputTokens', 'outputTokens', 'cachedInputTokens', 'reasoningTokens',
+  'durationMsSum', 'durationCount', 'errorEvents', 'toolErrors', 'aiErrors', 'truncatedEvents',
+  ...ENTITY_LATENCY_BUCKET_FIELDS,
+] as const;
+export type AgentTracingDailyCounter = (typeof AGENT_TRACING_DAILY_COUNTERS)[number];
+export type AgentTracingDailyCounters = Record<AgentTracingDailyCounter, number>;
+
+export interface IAgentTracingDailyRow extends AgentTracingDailyCounters, Record<AgentTracingDailyDim, string> {
+  _id?: string;
+  tenantId: string;
+  kind: AgentTracingDailyKind;
+  /** UTC day ('YYYY-MM-DD') of the sessions' `createdAt`: the compaction unit. */
+  day: string;
+  /** Midnight (UTC) of `day`: the field retention deletes the rollup by. */
+  dayDate: Date;
+  /** Sessions a flow owns (`metadata.flowOwned`), left out of the agent directory. */
+  flowOwned: boolean;
+  /** Latest activity (`startedAt`, else `createdAt`) of the row's sessions, epoch ms; 0 when none. */
+  lastActivityMs: number;
+  /** When the row was written, epoch ms (a 'day' marker's settles coverage; see getAgentTracingDailyCoverage). */
+  compactedAtMs: number;
+}
+
+/** Fields a reader can group rollup rows by. */
+export type AgentTracingDailyGroupField = Exclude<AgentTracingDailyDim, 'projectId'> | 'flowOwned';
+
+export interface AgentTracingDailyQuery {
+  kind: Exclude<AgentTracingDailyKind, 'day'>;
+  /** Omit = every project of the tenant. */
+  projectId?: string;
+  /** Rows of compaction days strictly before this UTC day ('YYYY-MM-DD'): the days the rollup answers for. */
+  beforeDay: string;
+  /** Inclusive bounds on `startDay` ('YYYY-MM-DD'). */
+  startFromDay?: string;
+  startToDay?: string;
+  agentName?: string;
+  /** Exact `key` (model / tool name). */
+  key?: string;
+  /** Leave out the sessions a flow owns. */
+  excludeFlowOwned?: boolean;
+  groupBy: AgentTracingDailyGroupField[];
+}
+
+/** One group of rollup rows: its group values, the summed counters and the latest activity. */
+export interface IAgentTracingDailyGroup extends AgentTracingDailyCounters {
+  startDay?: string;
+  agentName?: string;
+  agentVersion?: string;
+  agentModel?: string;
+  source?: string;
+  status?: string;
+  key?: string;
+  flowOwned?: boolean;
+  lastActivityMs: number;
+}
+
+/** The fields of a session the compactor reads. */
+export type AgentTracingSessionRollupFields = Pick<
+  IAgentTracingSession,
+  | 'sessionId' | 'projectId' | 'agentName' | 'agentVersion' | 'agentModel' | 'source' | 'status' | 'metadata'
+  | 'startedAt' | 'createdAt' | 'durationMs' | 'modelsUsed' | 'toolsUsed' | 'totalEvents' | 'totalInputTokens'
+  | 'totalOutputTokens' | 'totalCachedInputTokens' | 'totalReasoningTokens' | 'errorEvents' | 'toolErrors'
+  | 'aiErrors' | 'truncatedEvents'
+>;
 
 export interface IModelUsageAggregate {
   modelKey: string;
@@ -1486,7 +1734,16 @@ export interface IModelUsageAggregate {
   cacheHits: number;
   cacheMisses: number;
   avgLatencyMs: number | null;
+  /** Calls `avgLatencyMs` is the average of (those with a latency), so averages can be combined. */
+  latencySamples?: number;
   costSummary?: IModelUsageCostSnapshot;
+  /**
+   * Set when days of the range come from the daily usage rollup (usage_daily) because retention has deleted, or
+   * may have deleted, their log rows: every UTC day before this one ('YYYY-MM-DD'). Those days carry no hourly
+   * detail, and calls logged before the rollup kept cache and cost-split counts add nothing to `cacheHits`,
+   * `cacheMisses` or the cost split (the totals are complete).
+   */
+  rolledUpBefore?: string;
   timeseries?: Array<{
     period: string;
     callCount: number;

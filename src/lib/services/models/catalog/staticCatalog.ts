@@ -60,6 +60,20 @@ const STATIC_CATALOGS: Readonly<Record<string, readonly StaticCatalogEntry[]>> =
     ocr('prebuilt-receipt', 'Receipt', 'Fields of sales receipts.'),
     ocr('prebuilt-idDocument', 'ID document', 'Fields of passports and identity cards.'),
   ],
+  'azure-speech': [
+    {
+      id: 'fast-transcription',
+      name: 'Fast transcription',
+      category: 'stt',
+      description: 'Synchronous speech to text with word timings and speaker separation.',
+    },
+    {
+      id: 'neural-tts',
+      name: 'Neural text to speech',
+      category: 'tts',
+      description: 'Neural voices over SSML; pick a voice by its Azure name (for example tr-TR-EmelNeural).',
+    },
+  ],
   'mistral-ocr': [
     ocr('mistral-ocr-latest', 'Mistral OCR (latest)'),
   ],

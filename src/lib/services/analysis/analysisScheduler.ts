@@ -11,6 +11,7 @@ import { isServiceEnabled } from '@/lib/services/availability/serviceAvailabilit
 import { getDatabase } from '@/lib/database';
 import { getCache } from '@/lib/core/cache';
 import { createLogger } from '@/lib/core/logger';
+import { isTenantSuspended } from '@/enterprise/tenant-access';
 import { runScheduledAnalyses } from './service';
 
 const logger = createLogger('analysis-scheduler');
@@ -35,6 +36,8 @@ async function runOnce(): Promise<void> {
     const tenants = await mainDb.listTenants();
     for (const tenant of tenants) {
       if (!tenant.dbName) continue;
+      // A suspended tenant (hosted): nothing is claimed or advanced; its schedules resume after reactivation.
+      if (isTenantSuspended(String(tenant._id))) continue;
       // Switched off for this tenant: skip the tick without claiming or advancing
       // anything, so the work runs on a later tick once the service is back on.
       if (!(await isServiceEnabled({ tenantDbName: tenant.dbName, tenantId: String(tenant._id) }, 'analysis'))) continue;

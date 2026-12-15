@@ -225,7 +225,8 @@ describe('the boot of the server', () => {
   it('runs the sweep after the files consumer is registered, and before the server reports itself ready', () => {
     const consumer = source.indexOf('startFilesQueueConsumer(),');
     const sweep = source.indexOf('resumeDeletingFileBuckets,');
-    const ready = source.indexOf('applicationReady = true;');
+    // The ready flag lives in readiness.ts; bootstrap sets it here.
+    const ready = source.indexOf('markApplicationReady();');
 
     expect(consumer).toBeGreaterThan(-1);
     expect(sweep).toBeGreaterThan(consumer);

@@ -9,8 +9,12 @@
 export type ToolContentBlock =
     | { type: 'text'; text: string }
     /** `data` (base64, no data: prefix) OR `fileId` (agent-internal reference to an image the agent run
-     *  can already resolve: a conversation file id or a tool-media id `tm_…`). Exactly one of them. */
-    | { type: 'image'; mimeType: string; data?: string; fileId?: string; name?: string; width?: number; height?: number }
+     *  can already resolve: a conversation file id or a tool-media id `tm_…`). Exactly one of them.
+     *  `savedFileId`: the conversation file the image is also saved as (a connector's mail attachment). Only
+     *  named in what the model reads, so it can read the file in a later turn; never resolved to show it.
+     *  `size` (bytes): such a saved image whose data was left out because it can never be shown (its type, its
+     *  size, or the media limits of one result); the model is told why, and which file it is. */
+    | { type: 'image'; mimeType: string; data?: string; fileId?: string; name?: string; width?: number; height?: number; savedFileId?: string; size?: number }
     | { type: 'audio'; mimeType: string; data: string; name?: string }
     | { type: 'resource_link'; uri: string; name?: string; title?: string; description?: string; mimeType?: string; size?: number }
     | { type: 'resource'; resource: { uri: string; mimeType?: string; text?: string; blob?: string } };

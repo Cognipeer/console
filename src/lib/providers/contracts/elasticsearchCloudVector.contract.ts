@@ -10,6 +10,7 @@ import type {
   VectorListResult,
 } from '../domains/vector';
 import { FULL_FILTER_OPERATORS } from '../domains/vectorFilter';
+import { assertElasticsearchNodeAllowed, elasticsearchTransportOptions } from './elasticsearchEndpoint';
 import { esQueryVectors, esVectorDocument, esVectorMapping } from './elasticsearchSearch';
 
 interface ElasticsearchCloudCredentials {
@@ -167,7 +168,10 @@ export const ElasticsearchCloudVectorProviderContract: ProviderContract<
     'vector.filterRaw': true,
     'vector.supportsHybrid': true,
   },
-  async createRuntime({ credentials, settings, providerKey, logger }) {
+  async validateSettings({ credentials, tenantId }) {
+    await assertElasticsearchNodeAllowed({ cloudId: credentials?.cloudId }, { tenantId });
+  },
+  async createRuntime({ tenantId, operatorConnection, credentials, settings, providerKey, logger }) {
     if (!credentials?.cloudId?.trim()) {
       throw new Error('Elastic Cloud ID is required.');
     }
@@ -187,11 +191,15 @@ export const ElasticsearchCloudVectorProviderContract: ProviderContract<
       );
     }
 
+    const owner = { tenantId, operatorConnection };
+    await assertElasticsearchNodeAllowed({ cloudId }, owner);
+
     // eslint-disable-next-line @typescript-eslint/no-explicit-any, @typescript-eslint/ban-ts-comment
     // @ts-ignore – @elastic/elasticsearch is an optional peer dependency
     const { Client } = await import(/* webpackIgnore: true */ '@elastic/elasticsearch') as any;
 
     const config: Record<string, unknown> = {
+      ...elasticsearchTransportOptions(owner),
       cloud: { id: cloudId },
     };
 

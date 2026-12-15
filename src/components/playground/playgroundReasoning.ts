@@ -9,7 +9,7 @@ import {
 } from '@/lib/services/models/reasoning';
 import { requestReasoningEffortAccepted } from '@/lib/providers/unsupportedParams';
 import { sdkProviderForDriver } from '@/lib/services/models/modelRules';
-import { resolveUpstreamApi } from '@/lib/services/models/upstreamApi';
+import { knownUpstreamApi } from '@/lib/services/models/upstreamApi';
 
 /**
  * Reasoning in the model playgrounds. Pure on purpose (no React): the control, the
@@ -116,7 +116,8 @@ export function playgroundReasoningHint(input: PlaygroundModelInfo & {
   if (!shouldReturnReasoning(input.settings)) return null;
 
   const { driver, modelId = '' } = input;
-  if ((driver === 'openai' || driver === 'azure') && resolveUpstreamApi(input.settings) === 'chat') {
+  // The playground's model info carries no provider settings: an Azure model whose default it cannot tell gets no hint.
+  if ((driver === 'openai' || driver === 'azure') && knownUpstreamApi(input.settings, { driver, modelId }) === 'chat') {
     return 'responsesOnly';
   }
   if (driver === 'anthropic' || (driver === 'bedrock' && bedrockCarriesThinking(modelId))) {

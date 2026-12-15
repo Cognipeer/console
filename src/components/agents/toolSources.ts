@@ -1,18 +1,32 @@
 'use client';
 
 /**
- * Where an agent's tools come from, as groups: the system tools, custom tools, MCP servers (the hub's and the agent's
- * own) and, where available, flows and channel tools. The agent's Tools list and the tool picker both read these, so
+ * Where an agent's tools come from, as groups: custom tools, MCP servers (the hub's and the agent's own) and, where
+ * available, flows and channel tools. The built-in capabilities (web search, web page fetch, browser) are not here:
+ * they have Build sections of their own. The agent's Tools list and the tool picker both read these, so
  * a source has the same name and the same tool count in both.
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { IconBrowser, IconWorldDownload, IconWorldSearch } from '@tabler/icons-react';
-import type { IAgentToolBinding } from '@/lib/database/provider/types.domain';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { IAgentToolBinding, IToolAction, IToolActionAnnotations } from '@/lib/database/provider/types.domain';
+import type { McpSourceType } from '@/lib/database/provider/types.extended';
 import { useFlowToolSource, type FlowToolSource } from '@/components/enterprise/EnterpriseFlowAgentUi';
 import { useChannelToolGroup, type ChannelToolGroup } from '@/components/enterprise/EnterpriseChannelToolsUi';
+import { useConnectorAccountModes } from '@/components/enterprise/EnterpriseConnectorToolsUi';
+import { apiGet } from '@/lib/api/client';
+import { classifyTool } from '@/lib/services/agents/agentHumanInTheLoop';
+import { effectiveActionAnnotations, mcpToolMarkings, toolHintsTrusted, type ToolKind } from '@/lib/services/tools/actionAnnotations';
+import { defaultAnnotationsForSource } from '@/lib/services/mcp/toolAnnotations';
 
 export type ToolBinding = IAgentToolBinding;
+
+/** One tool of a source. */
+export interface ToolSourceTool {
+  name: string;
+  description: string;
+  /** What it does as approval reads it (the classification the runtime makes); absent where the source says nothing. */
+  kind?: ToolKind;
+}
 
 /** One source of tools: what a binding's `source` + `sourceKey` point at. */
 export interface ToolSourceGroup {
@@ -33,59 +47,15 @@ export interface ToolSourceGroup {
   recordId?: string;
   /** Switched off: its bound tools are still listed, but it is not offered for new ones. */
   inactive?: boolean;
-  /** Available tools within this source */
-  tools: { name: string; description: string }[];
+  /** Available tools within this source (an MCP server's without the ones switched off on it). */
+  tools: ToolSourceTool[];
+  /** An MCP server: how many of its tools are switched off on it (not offered, not bound by "All tools"). */
+  disabledToolCount?: number;
+  /** A connector's tool: the connector it belongs to. */
+  connectorId?: string;
+  /** A connector's tool: whose account it acts as, where that is known (each person's own, or the project's). */
+  accountMode?: 'org' | 'user';
 }
-
-/**
- * System tools whose whole binding is one config field picked from a
- * `Select` (a browser, a web search instance, a crawler) rather than a checkbox list of
- * discrete tool names. Each renders as its own group, in this order.
- */
-export const SYSTEM_TOOLS = [
-  {
-    sourceKey: 'browser_use',
-    field: 'browserId',
-    icon: IconBrowser,
-    name: 'Browser Use',
-    description: 'Drive a Playwright browser session: navigate, click, type, snapshot, screenshot, extract, close.',
-    toolDescription: 'Bundle of browser_navigate, browser_click, browser_type, browser_snapshot, browser_screenshot, browser_extract and more.',
-    label: 'Browser',
-    placeholder: 'Select a browser to add Browser Use',
-    emptyPlaceholder: 'No browsers available',
-    hint: 'Selecting a browser adds the Browser Use system tool to this agent.',
-    nothingFound: 'No browsers',
-  },
-  {
-    sourceKey: 'web_search',
-    field: 'providerKey',
-    icon: IconWorldSearch,
-    name: 'Web Search',
-    description: 'Search the web through a configured Web Search instance and return ranked results, optionally with a synthesized answer.',
-    toolDescription: 'Search the web and return ranked results (title, url, snippet), with an optional AI-synthesized answer.',
-    label: 'Web Search instance',
-    placeholder: 'Select an instance to add Web Search',
-    emptyPlaceholder: 'No web search instances available',
-    hint: 'Selecting an instance adds the Web Search system tool to this agent.',
-    nothingFound: 'No web search instances',
-  },
-  {
-    sourceKey: 'crawler',
-    field: 'crawlerKey',
-    icon: IconWorldDownload,
-    name: 'Web Fetch',
-    description: 'Fetch a single page in real time through a configured Crawler (its engine, headers and auth) and return it as markdown.',
-    toolDescription: 'Fetch one web page live and return its content as markdown. Limited to the hosts the crawler is configured for.',
-    label: 'Crawler',
-    placeholder: 'Select a crawler to add Web Fetch',
-    emptyPlaceholder: 'No crawlers available',
-    hint: 'Selecting a crawler adds the Web Fetch system tool to this agent. Pages are limited to the crawler\'s seed hosts and allow list.',
-    nothingFound: 'No crawlers',
-  },
-] as const;
-
-export const systemToolFor = (source: string, sourceKey: string) =>
-  source === 'system' ? SYSTEM_TOOLS.find((tool) => tool.sourceKey === sourceKey) : undefined;
 
 /** `source::sourceKey`: one group, one binding. */
 export const sourceIdOf = (ref: { source: string; sourceKey: string }) => `${ref.source}::${ref.sourceKey}`;
@@ -94,8 +64,7 @@ const isInactive = (status: unknown) => typeof status === 'string' && status !==
 
 async function getJson<T>(url: string): Promise<T | null> {
   try {
-    const res = await fetch(url, { cache: 'no-store' });
-    return res.ok ? ((await res.json()) as T) : null;
+    return await apiGet<T>(url);
   } catch {
     return null;
   }
@@ -118,12 +87,18 @@ export async function loadToolSources({ agentId, bindings, flowTools, channelToo
   flowsByKey: Record<string, unknown>;
 }> {
   type ToolRecord = {
-    key: string; name: string; description?: string; type: string; status?: string; managedBy?: { id: string };
-    actions?: { key: string; name: string; description: string }[];
+    key: string; name: string; description?: string; type: string; status?: string; managedBy?: { id: string }; metadata?: Record<string, unknown>;
+    actions?: Array<{ key: string; name: string; description: string } & Partial<Pick<IToolAction, 'executionType' | 'httpMethod' | 'annotations'>>>;
   };
   type McpRecord = {
     id: string; key: string; name: string; description?: string; status?: string; owner?: unknown;
-    tools?: { name: string; description: string }[]; disabledTools?: string[];
+    tools?: { name: string; description: string; annotations?: IToolActionAnnotations; httpMethod?: string }[];
+    disabledTools?: string[];
+    /** The operator's annotation overrides by tool name, and the server's source type (the kinds are read from them). */
+    toolAnnotations?: Record<string, unknown>;
+    sourceType?: string;
+    /** Effective trust in the server's own hints (`serverHintsTrusted`, served by `/api/mcp`); absent reads as not trusted. */
+    hintsTrusted?: boolean;
   };
 
   const [toolsData, mcpData] = await Promise.all([
@@ -132,14 +107,9 @@ export async function loadToolSources({ agentId, bindings, flowTools, channelToo
     getJson<{ servers?: McpRecord[] }>(`/api/mcp${agentId ? `?agentId=${encodeURIComponent(agentId)}` : ''}`),
   ]);
 
-  const groups: ToolSourceGroup[] = SYSTEM_TOOLS.map((tool) => ({
-    source: 'system' as const,
-    sourceKey: tool.sourceKey,
-    name: tool.name,
-    description: tool.description,
-    typeLabel: 'System',
-    tools: [{ name: tool.sourceKey, description: tool.toolDescription }],
-  }));
+  // Web search, web page fetch and the browser are not tools here: they are the agent's built-in capabilities, each
+  // with a Build section of its own (`agentCapabilities.ts`).
+  const groups: ToolSourceGroup[] = [];
   if (channelToolGroup) groups.push(channelToolGroup);
 
   for (const t of toolsData?.tools ?? []) {
@@ -150,13 +120,22 @@ export async function loadToolSources({ agentId, bindings, flowTools, channelToo
       description: t.description,
       typeLabel: t.type === 'openapi' ? 'OpenAPI' : t.type === 'connector' ? 'Connector' : 'MCP',
       managed: Boolean(t.managedBy),
+      ...(t.managedBy?.id ? { connectorId: t.managedBy.id } : {}),
       inactive: isInactive(t.status),
-      tools: (t.actions ?? []).map((a) => ({ name: a.key, description: a.description || a.name })),
+      tools: (t.actions ?? []).map((a) => ({
+        name: a.key,
+        description: a.description || a.name,
+        // As the approvals table classifies it (`boundToolKinds`): the same rule the runtime applies.
+        kind: classifyTool(a.name, effectiveActionAnnotations(a as Pick<IToolAction, 'executionType' | 'httpMethod' | 'annotations'>, { trustServerHints: toolHintsTrusted(t) })),
+      })),
     });
   }
 
   for (const s of mcpData?.servers ?? []) {
     const disabled = new Set(s.disabledTools ?? []);
+    const overrides = s.toolAnnotations ?? {};
+    const sourceDefaults = defaultAnnotationsForSource(s.sourceType as McpSourceType | undefined);
+    const tools = s.tools ?? [];
     groups.push({
       source: 'mcp',
       sourceKey: s.key,
@@ -166,7 +145,12 @@ export async function loadToolSources({ agentId, bindings, flowTools, channelToo
       ownedByAgent: Boolean(s.owner),
       recordId: s.id,
       inactive: isInactive(s.status),
-      tools: (s.tools ?? []).filter((t) => !disabled.has(t.name)),
+      tools: tools.filter((t) => !disabled.has(t.name)).map((t) => ({
+        name: t.name,
+        description: t.description,
+        kind: classifyTool(t.name, mcpToolMarkings(t, Object.hasOwn(overrides, t.name) ? overrides[t.name] : undefined, sourceDefaults, { trustServerHints: s.hintsTrusted ?? false })),
+      })),
+      disabledToolCount: tools.filter((t) => disabled.has(t.name)).length,
     });
   }
 
@@ -226,5 +210,16 @@ export function useToolSources({
     if (enabled) void reload();
   }, [enabled, reload, reloadKey]);
 
-  return { ...state, loading, reload };
+  // Whose account a connector's tool acts as: asked for only once a source is a connector's.
+  const accountModes = useConnectorAccountModes(enabled && state.sources.some((group) => group.connectorId));
+  const sources = useMemo(
+    () => (accountModes
+      ? state.sources.map((group) => (group.connectorId && accountModes[group.connectorId]
+        ? { ...group, accountMode: accountModes[group.connectorId] }
+        : group))
+      : state.sources),
+    [state.sources, accountModes],
+  );
+
+  return { ...state, sources, loading, reload };
 }

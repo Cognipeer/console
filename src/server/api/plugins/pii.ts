@@ -8,12 +8,15 @@
  *   GET    /api/pii/policies/:id                          – fetch one
  *   PATCH  /api/pii/policies/:id                          – update
  *   DELETE /api/pii/policies/:id                          – delete
+ *   GET    /api/pii/policies/:id/scans                    – the policy's logged API calls (metadata only)
  *   POST   /api/pii/detect                                – ad-hoc detection (no persistence)
  *   POST   /api/pii/redact                                – ad-hoc redact ([REDACTED_X])
  *   POST   /api/pii/mask                                  – ad-hoc partial mask
  *   POST   /api/pii/tokenize                              – ad-hoc reversible mask ([EMAIL_1] + vault)
  *   POST   /api/pii/detokenize                            – restore originals from a vault
  *   POST   /api/pii/scan                                  – scan with stored policy
+ *
+ * `scan` and `detokenize` are logged (services/pii/scanLog: metadata only); the ad-hoc draft runs are not.
  */
 
 import type { FastifyPluginAsync, FastifyReply } from 'fastify';
@@ -37,7 +40,11 @@ import {
   updatePiiPolicy,
 } from '@/lib/services/pii';
 import type { PiiServicePolicyView, PiiVault } from '@/lib/services/pii';
+import { DEFAULT_PII_ENGINE, PII_ENGINES, isPiiEngine } from '@/lib/services/pii/types';
 import { PII_LANGUAGES, parsePiiLanguages, parsePiiLocale } from '@/lib/services/pii/categories';
+import { listPiiScanLogs, logPiiDetokenize, logPiiScan } from '@/lib/services/pii/scanLog';
+import { dateOf, parseDateQueryRange } from '@/lib/utils/dateQueryParam';
+import { queryLimit, querySkip } from '../utils/pagingQuery';
 import {
   parseBooleanQuery,
   readJsonBody,
@@ -51,14 +58,12 @@ const logger = createLogger('api:pii');
 
 const VALID_ACTIONS: PiiAction[] = ['detect', 'redact', 'mask', 'block', 'tokenize'];
 const ACTIONS_HINT = 'detect, redact, mask, block, or tokenize';
-const VALID_ENGINES: PiiEngine[] = ['regex', 'cognipeer'];
-const ENGINES_HINT = 'regex or cognipeer';
+const ENGINES_HINT = PII_ENGINES.join(' or ');
 
-const isEngine = (value: unknown): value is PiiEngine =>
-  typeof value === 'string' && (VALID_ENGINES as string[]).includes(value);
+const isEngine = isPiiEngine;
 
 function parseEngine(value: unknown): PiiEngine {
-  return isEngine(value) ? value : 'regex';
+  return isEngine(value) ? value : DEFAULT_PII_ENGINE;
 }
 
 function sendError(reply: FastifyReply, error: unknown) {
@@ -101,7 +106,7 @@ export const piiApiPlugin: FastifyPluginAsync = async (app) => {
         categories: getCategoryCatalog(locale, languages, engine),
         defaults: buildDefaultPolicyCategories(engine),
         supportedLanguages: PII_LANGUAGES,
-        supportedEngines: VALID_ENGINES,
+        supportedEngines: PII_ENGINES,
       });
     } catch (error) {
       return sendError(reply, error);
@@ -184,6 +189,31 @@ export const piiApiPlugin: FastifyPluginAsync = async (app) => {
     }
   }));
 
+  // ── The policy's logged API calls (metadata only), newest first ──
+  app.get('/pii/policies/:id/scans', withApiRequestContext(async (request, reply) => {
+    try {
+      const { projectId, session } = await requireProjectContextForRequest(request);
+      const { id } = request.params as { id: string };
+      const query = (request.query ?? {}) as { limit?: string; skip?: string; from?: string; to?: string };
+      const policy = await policyInProjectScope(session.tenantDbName, id, projectId);
+      if (!policy) return reply.code(404).send({ error: 'PII policy not found' });
+      const range = parseDateQueryRange(query, { toEndOfDay: true });
+      if ('error' in range) return reply.code(400).send({ error: range.error });
+      const limit = queryLimit(query.limit, 50, 200);
+      const skip = querySkip(query.skip);
+      const scans = await listPiiScanLogs(session.tenantDbName, policy.id, {
+        limit,
+        skip,
+        from: dateOf(range.from),
+        to: dateOf(range.to),
+      });
+      return reply.code(200).send({ scans, limit, skip });
+    } catch (error) {
+      logger.error('List PII scans error', { error });
+      return sendError(reply, error);
+    }
+  }));
+
   // ── Update ──
   app.patch('/pii/policies/:id', withApiRequestContext(async (request, reply) => {
     try {
@@ -261,7 +291,7 @@ export const piiApiPlugin: FastifyPluginAsync = async (app) => {
           customPatterns: customPatterns.patterns,
           languages: parsePiiLanguages(body.languages),
           locale: parsePiiLocale(body.locale),
-          engine: isEngine(body.engine) ? body.engine : undefined,
+          engine: parseEngine(body.engine),
           detection: detection.detection,
         };
         const result = await ADHOC[op](payload);
@@ -276,7 +306,7 @@ export const piiApiPlugin: FastifyPluginAsync = async (app) => {
   // ── Detokenize: reverse a prior tokenize using its vault ──
   app.post('/pii/detokenize', withApiRequestContext(async (request, reply) => {
     try {
-      requireSessionContext(request);
+      const session = requireSessionContext(request);
       const body = readJsonBody<Record<string, unknown>>(request);
       if (typeof body.text !== 'string') {
         return reply.code(400).send({ error: 'text is required' });
@@ -284,7 +314,13 @@ export const piiApiPlugin: FastifyPluginAsync = async (app) => {
       if (typeof body.vault !== 'object' || body.vault === null || Array.isArray(body.vault)) {
         return reply.code(400).send({ error: 'vault is required (object returned by /pii/tokenize)' });
       }
+      const startedAt = Date.now();
       const result = detokenizePii({ text: body.text, vault: body.vault as PiiVault });
+      logPiiDetokenize(
+        { tenantDbName: session.tenantDbName, tenantId: session.tenantId, source: 'dashboard' },
+        { inputLength: body.text.length, vaultSize: Object.keys(body.vault).length },
+        startedAt,
+      );
       return reply.code(200).send(result);
     } catch (error) {
       logger.error('PII detokenize error', { error });
@@ -308,6 +344,7 @@ export const piiApiPlugin: FastifyPluginAsync = async (app) => {
       if (actionOverride !== undefined && !VALID_ACTIONS.includes(actionOverride)) {
         return reply.code(400).send({ error: `action must be ${ACTIONS_HINT}` });
       }
+      const startedAt = Date.now();
       const result = await scanWithPolicy({
         tenantDbName: session.tenantDbName,
         policyKey,
@@ -316,6 +353,12 @@ export const piiApiPlugin: FastifyPluginAsync = async (app) => {
         actionOverride,
         locale: parsePiiLocale(body.locale),
       });
+      logPiiScan(
+        { tenantDbName: session.tenantDbName, tenantId: session.tenantId, projectId, source: 'dashboard' },
+        'scan',
+        result,
+        startedAt,
+      );
       return reply.code(200).send(result);
     } catch (error) {
       logger.error('PII scan error', { error });

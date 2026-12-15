@@ -265,17 +265,17 @@ describe('MCP PII protection with a guardrail on the server', () => {
     const reason = 'Path /home/ayse@example.com/notes is deny-listed';
     mcpGuardrailHook.current = guardrail({ beforeToolCall: async () => ({ allowed: false, reason }) });
     const pre = executeMcpToolLocal(guarded(), 'find_contact', { email: 'ayse@example.com' });
-    await expect(pre).rejects.toThrow(/^Blocked by Aegis shield: Path \/home\/\[EMAIL_[a-z]{8}\]\/notes is deny-listed$/);
+    await expect(pre).rejects.toThrow(/^Blocked by guardrail: Path \/home\/\[EMAIL_[a-z]{8}\]\/notes is deny-listed$/);
 
     mcpGuardrailHook.current = guardrail({ afterToolCall: async () => ({ allowed: false, reason }) });
     remoteCallTool.mockImplementation(echo);
     const post = executeMcpToolLocal(guarded(), 'find_contact', { email: 'ayse@example.com' });
-    await expect(post).rejects.toThrow(/^Response blocked by Aegis shield: Path \/home\/\[EMAIL_[a-z]{8}\]\/notes is deny-listed$/);
+    await expect(post).rejects.toThrow(/^Response blocked by guardrail: Path \/home\/\[EMAIL_[a-z]{8}\]\/notes is deny-listed$/);
 
     // A server without PII protection gives the reason as it is.
     mcpGuardrailHook.current = guardrail({ beforeToolCall: async () => ({ allowed: false, reason }) });
     const plain = executeMcpToolLocal(guarded({ metadata: {} } as Partial<IMcpServer>), 'find_contact', { email: 'ayse@example.com' });
-    await expect(plain).rejects.toThrow(`Blocked by Aegis shield: ${reason}`);
+    await expect(plain).rejects.toThrow(`Blocked by guardrail: ${reason}`);
   });
 
   it('hands the guardrail a masker for its finding messages, with the call’s tokens', async () => {

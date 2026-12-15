@@ -790,6 +790,26 @@ html[data-mantine-color-scheme='dark'] .mantine-Table-tr:hover {
   top: 0;
   z-index: 1;
 }
+/* Bulk actions of the selected rows (DataGrid): they lie over the column titles, right of the select-all box. The
+   titles only turn invisible: they keep the column widths and stay readable for a screen reader. No `top`: the bar
+   lies where it stands in the card, right above the table. */
+.ds-tbl-bulk {
+  position: absolute;
+  left: 46px;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  max-width: calc(100% - 46px);
+  padding: 0 12px;
+  overflow-x: auto;
+  font-size: 13px;
+  white-space: nowrap;
+}
+.ds-tbl-bulk > * { flex-shrink: 0; }
+.ds-tbl thead[data-bulk] th:not(:first-child) { color: transparent; }
+.ds-tbl thead[data-bulk] th:not(:first-child) > * { opacity: 0; pointer-events: none; }
 .ds-tbl tbody tr { transition: background var(--ds-m-fast); }
 .ds-tbl tbody tr:hover { background: var(--ds-surface-1); }
 .ds-tbl tbody tr.clickable { cursor: pointer; }
@@ -1038,6 +1058,13 @@ textarea.ds-input { height: auto; padding: 10px 12px; line-height: 1.5; resize: 
   .ds-detail-grid {
     grid-template-columns: minmax(0, 1fr) !important;
   }
+}
+
+/* The section list of the model page's Settings tab follows the scroll beside the sections. On a narrow screen the
+   sections stack in one column and the list would only push them down a screen, so it is not shown. */
+.ds-settings-nav { position: sticky; top: 16px; }
+@media (max-width: 960px) {
+  .ds-settings-nav { display: none; }
 }
 
 /* Playground grid */

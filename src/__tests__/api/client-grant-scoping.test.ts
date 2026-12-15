@@ -139,6 +139,25 @@ describe('client admin surface grant scoping', () => {
       expect(updateProviderConfig).not.toHaveBeenCalled();
     });
 
+    it('refuses a non-admin port change, in settings or in credentials', async () => {
+      await boot(clientProvidersApiPlugin, authFor(MEMBER));
+      (getProviderConfigById as ReturnType<typeof vi.fn>).mockResolvedValue({
+        _id: 'prov-1', tenantId: 'tenant-1', projectId: 'p1', driver: 'postgres',
+        settings: { host: 'db.example.com', port: 5432, database: 'vectors' },
+      });
+      for (const payload of [
+        { settings: { host: 'db.example.com', port: 6543, database: 'vectors' } },
+        { credentials: { port: 6543 } },
+      ]) {
+        const patch = await app.inject({
+          method: 'PATCH', url: '/api/client/v1/providers/prov-1', headers, payload: JSON.stringify(payload),
+        });
+        expect(patch.statusCode).toBe(403);
+        expect(parseJsonBody<{ code: string }>(patch.body).code).toBe('provider_target_change_requires_admin');
+      }
+      expect(updateProviderConfig).not.toHaveBeenCalled();
+    });
+
     it('does not let a non-admin caller touch a provider outside its project', async () => {
       await boot(clientProvidersApiPlugin, authFor(MEMBER));
       (getProviderConfigById as ReturnType<typeof vi.fn>).mockResolvedValue({ _id: 'prov-2', tenantId: 'tenant-1', projectId: 'p2' });

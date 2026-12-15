@@ -517,9 +517,22 @@ describe('dashboard red-team routes', () => {
         expect(sentToService()).toEqual({ probeKeys: [] });
       });
 
-      it('leaves compliance out when the body sends nothing usable for it', async () => {
+      it('clears compliance when the body sends an explicit null', async () => {
         await patch({ name: 'Renamed', compliance: null });
+        expect(sentToService()).toEqual({ name: 'Renamed', compliance: null });
+      });
+
+      it('leaves compliance unchanged when the body omits it', async () => {
+        await patch({ name: 'Renamed' });
         expect(sentToService()).toEqual({ name: 'Renamed' });
+        expect(sentToService()).not.toHaveProperty('compliance');
+      });
+
+      it('forwards no compliance when the object holds nothing usable, and refuses one that is not an object', async () => {
+        await patch({ name: 'Renamed', compliance: { notes: '   ' } });
+        expect(sentToService()).toEqual({ name: 'Renamed' });
+        const refused = await patch({ name: 'Renamed', compliance: 'high-risk' });
+        expect(refused.statusCode).toBe(400);
       });
 
       it.each([

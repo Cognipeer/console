@@ -121,6 +121,7 @@ const paramsFor = (suiteKey: string, extra: Partial<RunSuiteParams> = {}): RunSu
   tenantId: TENANT_ID,
   projectId: PROJECT_ID,
   createdBy: ACTOR,
+  actorType: 'user',
   suiteKey,
   ...extra,
 });
@@ -280,6 +281,30 @@ describe('a run that could not test what it was asked to', () => {
     await expect(
       runSuite(paramsFor(suite.key), { buildTargetInvoker: recordingInvoker().build }),
     ).rejects.toThrow(/Version 7 not found/);
+    expect(await listRuns(TENANT_DB_NAME, { projectId: PROJECT_ID, suiteKey: suite.key })).toHaveLength(0);
+  });
+
+  it("refuses a person's own agent (made in a portal) like a missing one, in every revision, and creates no run", async () => {
+    const db = await getDatabase();
+    await db.switchToTenant(TENANT_DB_NAME);
+    await db.createAgent({
+      tenantId: TENANT_ID,
+      projectId: PROJECT_ID,
+      key: 'mine',
+      name: 'Mine',
+      config: configOf('private prompt'),
+      status: 'active',
+      publishedVersion: 1,
+      latestVersion: 1,
+      createdBy: 'person-1',
+      owner: { kind: 'person', userId: 'person-1', portalId: 'P1' },
+    });
+    const { suite } = await makeSuite({ agentKey: 'mine' });
+    for (const agentVersion of [1, 'draft', undefined] as const) {
+      await expect(
+        runSuite(paramsFor(suite.key, agentVersion === undefined ? {} : { agentVersion }), { buildTargetInvoker: recordingInvoker().build }),
+      ).rejects.toThrow('Agent "mine" not found');
+    }
     expect(await listRuns(TENANT_DB_NAME, { projectId: PROJECT_ID, suiteKey: suite.key })).toHaveLength(0);
   });
 });
@@ -475,6 +500,7 @@ describe('a run asks the caller before it creates anything', () => {
       tenantId: TENANT_ID,
       projectId: PROJECT_ID,
       createdBy: ACTOR,
+      actorType: 'user',
       suiteKey: suite.key,
       agentVersion: 'draft',
       runId: run.id,

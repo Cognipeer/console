@@ -18,13 +18,16 @@
 import type { FastifyPluginAsync } from 'fastify';
 import { createLogger } from '@/lib/core/logger';
 import type { LicenseType } from '@/lib/license/license-manager';
-import type { QuotaDomain, QuotaPolicy, QuotaScope } from '@/lib/quota/types';
+import type { QuotaBudget, QuotaBudgetWindow, QuotaDomain, QuotaPolicy, QuotaScope } from '@/lib/quota/types';
 import { ENFORCED_QUOTA_DOMAINS, QUOTA_DOMAIN_SPECS } from '@/lib/quota/domains';
-import { getBudgetUsage } from '@/lib/quota';
+import { getBudgetUsage, type BudgetWindowUsage } from '@/lib/quota';
 import {
+  assertValidQuotaBudget,
   createQuotaPolicy,
   deleteQuotaPolicy,
   listQuotaPolicies,
+  normalizeQuotaBudget,
+  QuotaPolicyValidationError,
   updateQuotaPolicy,
 } from '@/lib/services/quota/quotaService';
 import {
@@ -47,7 +50,7 @@ const logger = createLogger('api:client-spend');
 const VALID_DOMAINS: QuotaDomain[] = ENFORCED_QUOTA_DOMAINS.filter((domain) => QUOTA_DOMAIN_SPECS[domain].budget);
 const VALID_SCOPES: QuotaScope[] = ['tenant', 'user', 'token', 'resource', 'provider'];
 const VALID_GROUP_BY = ['hour', 'day', 'month'] as const;
-const VALID_GROUP_BY_ENTITY: SpendGroupByEntity[] = ['user', 'agent'];
+const VALID_GROUP_BY_ENTITY: string[] = ['user', 'agent', 'department', 'cost_center'];
 
 function parseDate(value: string | undefined, field: string): Date | undefined {
   if (!value) return undefined;
@@ -59,10 +62,50 @@ function parseDate(value: string | undefined, field: string): Date | undefined {
 }
 
 class SpendRequestError extends Error {
-  constructor(message: string) {
+  constructor(message: string, readonly code?: string) {
     super(message);
     this.name = 'SpendRequestError';
   }
+}
+
+/** The 4xx body of a refused request: the message, and the machine-readable code when there is one. */
+const spendErrorBody = (error: SpendRequestError) => (error.code ? { error: error.message, code: error.code } : { error: error.message });
+
+/** Alert thresholds as the API has always read them: numbers only, anything else dropped (range checks are the validator's). */
+function parseAlertThresholds(value: unknown): number[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return (value as unknown[]).map((entry) => Number(entry)).filter((entry) => Number.isFinite(entry));
+}
+
+/** A budget as it is stored, or the 400 that says why it cannot be. */
+function validatedBudget(budget: QuotaBudget): QuotaBudget {
+  const normalized = normalizeQuotaBudget(budget as Record<string, unknown>) as QuotaBudget;
+  try {
+    assertValidQuotaBudget(normalized);
+  } catch (error) {
+    if (error instanceof QuotaPolicyValidationError) throw new SpendRequestError(error.message, error.code);
+    throw error;
+  }
+  return normalized;
+}
+
+/** `window` and `time_zone` of a request body; `undefined` means "not sent". */
+function parsePeriodFields(body: Record<string, unknown>): { window?: QuotaBudgetWindow; timeZone?: string | null } {
+  const fields: { window?: QuotaBudgetWindow; timeZone?: string | null } = {};
+  if (body.window !== undefined && body.window !== null) {
+    if (body.window !== 'rolling' && body.window !== 'calendar') {
+      throw new SpendRequestError('`window` must be rolling or calendar', 'invalid_budget_window');
+    }
+    fields.window = body.window;
+  }
+  if (body.time_zone === null) fields.timeZone = null;
+  else if (body.time_zone !== undefined) {
+    if (typeof body.time_zone !== 'string') {
+      throw new SpendRequestError('`time_zone` must be an IANA time zone', 'invalid_time_zone');
+    }
+    fields.timeZone = body.time_zone;
+  }
+  return fields;
 }
 
 function isBudgetPolicy(policy: QuotaPolicy): boolean {
@@ -88,6 +131,8 @@ function toClientBudget(policy: QuotaPolicy): Record<string, unknown> {
     daily_limit_usd: budget.dailySpendLimit ?? null,
     monthly_limit_usd: budget.monthlySpendLimit ?? null,
     alert_thresholds: budget.alertThresholds ?? null,
+    window: budget.window ?? 'rolling',
+    time_zone: budget.window === 'calendar' ? budget.timeZone ?? 'UTC' : null,
     enabled: policy.enabled,
     priority: policy.priority,
     created_at: policy.createdAt ?? null,
@@ -142,9 +187,10 @@ export const clientSpendApiPlugin: FastifyPluginAsync = async (app) => {
           });
         }
         if (!metadataKey && !(VALID_GROUP_BY_ENTITY as readonly string[]).includes(query.group_by_entity)) {
-          return reply.code(400).send({ error: '`group_by_entity` must be user, agent, or metadata.<key>' });
+          return reply.code(400).send({ error: '`group_by_entity` must be user, agent, department, cost_center, or metadata.<key>' });
         }
-        const entity = query.group_by_entity as SpendGroupByEntity;
+        // The request spells the cost centre `cost_center`; the service calls it `costCenter`.
+        const entity = (query.group_by_entity === 'cost_center' ? 'costCenter' : query.group_by_entity) as SpendGroupByEntity;
 
         const breakdown = await getSpendEntityBreakdown(
           {
@@ -164,7 +210,43 @@ export const clientSpendApiPlugin: FastifyPluginAsync = async (app) => {
           ? metadataKey
           : entity === 'agent'
             ? 'agent_key'
-            : 'user_id';
+            : entity === 'department'
+              ? 'department'
+              : entity === 'costCenter'
+                ? 'cost_center'
+                : 'user_id';
+        const totalsBody = {
+          total_requests: breakdown.totals.requests,
+          total_errors: breakdown.totals.errors,
+          total_input_tokens: breakdown.totals.inputTokens,
+          total_output_tokens: breakdown.totals.outputTokens,
+          total_tokens: breakdown.totals.totalTokens,
+          total_cost: breakdown.totals.costUsd,
+        };
+        // department / cost_center: one row per bucket. The id is null for the two special buckets (`unassigned`: people
+        // with no value, `no_user`: spend of no person), which `bucket` tells apart.
+        if (breakdown.buckets) {
+          return reply.code(200).send({
+            object: 'spend.breakdown',
+            group_by_entity: query.group_by_entity,
+            from: breakdown.fromDay ?? null,
+            to: breakdown.toDay ?? null,
+            model: query.model ?? null,
+            currency: 'USD',
+            ...totalsBody,
+            breakdown: breakdown.buckets.map((bucket) => ({
+              [idField]: bucket.id,
+              bucket: bucket.bucket,
+              people: bucket.people,
+              requests: bucket.requests,
+              errors: bucket.errors,
+              input_tokens: bucket.inputTokens,
+              output_tokens: bucket.outputTokens,
+              total_tokens: bucket.totalTokens,
+              cost: bucket.costUsd,
+            })),
+          });
+        }
         return reply.code(200).send({
           object: 'spend.breakdown',
           group_by_entity: entity,
@@ -172,12 +254,7 @@ export const clientSpendApiPlugin: FastifyPluginAsync = async (app) => {
           to: breakdown.toDay ?? null,
           model: query.model ?? null,
           currency: 'USD',
-          total_requests: breakdown.totals.requests,
-          total_errors: breakdown.totals.errors,
-          total_input_tokens: breakdown.totals.inputTokens,
-          total_output_tokens: breakdown.totals.outputTokens,
-          total_tokens: breakdown.totals.totalTokens,
-          total_cost: breakdown.totals.costUsd,
+          ...totalsBody,
           breakdown: breakdown.entries.map((entry) => ({
             [idField]: entry.id,
             name: entry.name ?? null,
@@ -270,10 +347,15 @@ export const clientSpendApiPlugin: FastifyPluginAsync = async (app) => {
           : undefined,
       });
 
-      const toWindow = (window: { limitUsd: number | null; usedUsd: number; remainingUsd: number | null }) => ({
+      const toWindow = (window: BudgetWindowUsage) => ({
         limit_usd: window.limitUsd,
         used_usd: window.usedUsd,
         remaining_usd: window.remainingUsd,
+        window: window.window,
+        time_zone: window.timeZone ?? null,
+        period_id: window.periodId ?? null,
+        period_start: window.periodStart ?? null,
+        resets_at: window.resetsAt ?? null,
       });
 
       return reply.code(200).send({
@@ -330,9 +412,15 @@ export const clientSpendApiPlugin: FastifyPluginAsync = async (app) => {
       if (dailyLimit === undefined && monthlyLimit === undefined) {
         return reply.code(400).send({ error: 'At least one of `daily_limit_usd` or `monthly_limit_usd` is required' });
       }
-      const alertThresholds = Array.isArray(body.alert_thresholds)
-        ? (body.alert_thresholds as unknown[]).map((value) => Number(value)).filter((value) => Number.isFinite(value))
-        : undefined;
+      const alertThresholds = parseAlertThresholds(body.alert_thresholds);
+      const period = parsePeriodFields(body);
+      const budget = validatedBudget({
+        dailySpendLimit: dailyLimit,
+        monthlySpendLimit: monthlyLimit,
+        alertThresholds,
+        ...(period.window ? { window: period.window } : {}),
+        ...(period.timeZone ? { timeZone: period.timeZone } : {}),
+      });
 
       const policy = await createQuotaPolicy(auth.tenantDbName, auth.tenantId, {
         createdBy: auth.tokenRecord.userId ? String(auth.tokenRecord.userId) : 'api-token',
@@ -340,13 +428,7 @@ export const clientSpendApiPlugin: FastifyPluginAsync = async (app) => {
         domain,
         enabled: body.enabled !== false,
         label: typeof body.label === 'string' ? body.label : 'Budget',
-        limits: {
-          budget: {
-            dailySpendLimit: dailyLimit,
-            monthlySpendLimit: monthlyLimit,
-            alertThresholds,
-          },
-        },
+        limits: { budget },
         priority: Number(body.priority ?? 100),
         projectId: auth.projectId,
         scope,
@@ -356,7 +438,7 @@ export const clientSpendApiPlugin: FastifyPluginAsync = async (app) => {
       return reply.code(201).send(toClientBudget(policy));
     } catch (error) {
       if (error instanceof SpendRequestError) {
-        return reply.code(error.message.includes('owner/admin') ? 403 : 400).send({ error: error.message });
+        return reply.code(error.message.includes('owner/admin') ? 403 : 400).send(spendErrorBody(error));
       }
       logger.error('Client budget create error', { error });
       return sendApiTokenError(reply, error)
@@ -379,18 +461,21 @@ export const clientSpendApiPlugin: FastifyPluginAsync = async (app) => {
         return reply.code(404).send({ error: 'Budget not found' });
       }
 
-      const budget = { ...existing.limits.budget };
+      const draft = { ...existing.limits.budget };
       if (body.daily_limit_usd !== undefined) {
-        budget.dailySpendLimit = parseOptionalNumber(body.daily_limit_usd, 'daily_limit_usd');
+        draft.dailySpendLimit = parseOptionalNumber(body.daily_limit_usd, 'daily_limit_usd');
       }
       if (body.monthly_limit_usd !== undefined) {
-        budget.monthlySpendLimit = parseOptionalNumber(body.monthly_limit_usd, 'monthly_limit_usd');
+        draft.monthlySpendLimit = parseOptionalNumber(body.monthly_limit_usd, 'monthly_limit_usd');
       }
       if (body.alert_thresholds !== undefined) {
-        budget.alertThresholds = Array.isArray(body.alert_thresholds)
-          ? (body.alert_thresholds as unknown[]).map((value) => Number(value)).filter((value) => Number.isFinite(value))
-          : undefined;
+        draft.alertThresholds = parseAlertThresholds(body.alert_thresholds);
       }
+      const period = parsePeriodFields(body);
+      if (period.window) draft.window = period.window;
+      if (period.timeZone === null) delete draft.timeZone;
+      else if (period.timeZone !== undefined) draft.timeZone = period.timeZone;
+      const budget = validatedBudget(draft);
 
       const updated = await updateQuotaPolicy(
         auth.tenantDbName,
@@ -409,7 +494,7 @@ export const clientSpendApiPlugin: FastifyPluginAsync = async (app) => {
       return reply.code(200).send(toClientBudget(updated));
     } catch (error) {
       if (error instanceof SpendRequestError) {
-        return reply.code(error.message.includes('owner/admin') ? 403 : 400).send({ error: error.message });
+        return reply.code(error.message.includes('owner/admin') ? 403 : 400).send(spendErrorBody(error));
       }
       logger.error('Client budget update error', { error });
       return sendApiTokenError(reply, error)

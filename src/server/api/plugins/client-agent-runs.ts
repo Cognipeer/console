@@ -75,6 +75,7 @@ import {
 } from './agent-invocation';
 import { toAgentResponseObject } from './agent-response-object';
 import { streamAgentRunAsResponses, streamRunSnapshot } from './agent-responses-stream';
+import { answerBusySession, joinApiSessionRoom, readApiSessionOption } from './agent-session-option';
 import { listSessionEvents, streamSessionEvents } from './agent-session-events';
 import {
   refuseSessionLinked,
@@ -266,12 +267,16 @@ export const clientAgentRunsApiPlugin: FastifyPluginAsync = async (app) => {
       if (!metadata.ok) return bad(metadata.message, 'invalid_metadata');
       const responseFormat = parseInvocationResponseFormat(reply, 'client', body.response_format, 'response_format');
       if (!responseFormat) return reply;
-      const variables = resolveInvocationVariables(reply, 'client', await resolveInvocationConfig(ctx, target), body.variables);
+      const runConfig = await resolveInvocationConfig(ctx, target);
+      const variables = resolveInvocationVariables(reply, 'client', runConfig, body.variables);
       if (!variables) return reply;
 
-      // The session it continues (`session_id`), or a new one.
+      // The session it continues (`session_id`), or a new one; `session` chooses its scope and what a busy one does.
+      const sessionNamed = body.session_id !== undefined && body.session_id !== null;
+      const sessionOption = readApiSessionOption(reply, 'client', body.session, { sessionNamed });
+      if (!sessionOption) return reply;
       let conversation: IAgentConversation | null = null;
-      if (body.session_id !== undefined && body.session_id !== null) {
+      if (sessionNamed) {
         if (typeof body.session_id !== 'string' || body.session_id.trim() === '') return bad('session_id must be a session id (a string)', 'invalid_request');
         const found = await getConversationById(ctx.tenantDbName, body.session_id.trim()).catch(() => null);
         if (!found || found.agentKey !== agent.key || found.projectId !== ctx.projectId) {
@@ -284,6 +289,23 @@ export const clientAgentRunsApiPlugin: FastifyPluginAsync = async (app) => {
           'file_id names a file already uploaded to a session: continue that session with session_id, or send file_data / image_url.',
           'attachment_not_found',
         );
+      } else {
+        // An agent whose sessions are shared by scope (`config.session`), or the scope the call asks for
+        // (`session.scope`): the run joins that room - the caller's (user), the project's (workspace), or the one a key
+        // names (key).
+        const room = await joinApiSessionRoom(reply, 'client', ctx, {
+          agent,
+          config: runConfig,
+          option: sessionOption,
+          byAgentScope: true,
+          metadata: metadata.metadata,
+          variables: variables.variables,
+        });
+        if (room === undefined) return reply;
+        if (room) {
+          if (!await checkSessionContinuable(request, reply, 'client', ctx, agent, room)) return reply;
+          conversation = room;
+        }
       }
 
       let sessionBudget;
@@ -378,7 +400,23 @@ export const clientAgentRunsApiPlugin: FastifyPluginAsync = async (app) => {
         limits,
       };
 
+      // A busy session: its waiting list takes the message (`session.when_busy`, the agent's setting the ceiling; a room
+      // follows its agent without it), the running turn takes it in between steps or the next turn starts with it.
+      const answerBusy = (busyConversation: IAgentConversation) => answerBusySession(reply, 'client', ctx, {
+        conversation: busyConversation,
+        config: runConfig,
+        asked: sessionOption.whenBusy,
+        roomFollowsAgent: true,
+        text: input.userMessage,
+        hasFiles: input.userInput.files.length > 0,
+        metadata: metadata.metadata,
+        idempotencyKey: idempotency.key,
+      });
+
       if (stream) {
+        // Asked to wait: a busy session answers 202 with the waiting message instead of a stream it cannot give. The
+        // run's own start decides that it is busy (another caller may take it at any moment): nothing is sent before.
+        const waits = conversation && sessionOption.whenBusy && sessionOption.whenBusy !== 'reject' ? conversation : null;
         return await streamAgentRunAsResponses(reply, base, {
           cancelOnDisconnect: body.on_disconnect === 'cancel',
           modelKey: chosenModel.modelChoice?.modelKey,
@@ -386,6 +424,7 @@ export const clientAgentRunsApiPlugin: FastifyPluginAsync = async (app) => {
           streamReasoning: true,
           object,
           newSession: prepared.created,
+          ...(waits ? { onBusy: () => answerBusy(waits) } : {}),
         });
       }
 
@@ -395,6 +434,7 @@ export const clientAgentRunsApiPlugin: FastifyPluginAsync = async (app) => {
         ...(waitMs > 0 && !schedule.notBefore ? { waiting: true as const } : {}),
       };
       const outcome = await startRunOnSession({ ...base, execution }, { tenantDbName: ctx.tenantDbName, conversationId: prepared.conversationId, created: prepared.created });
+      if (outcome.kind === 'conflict' && conversation) return answerBusy(conversation);
       const refusal = runOutcomeRefusal(outcome);
       if (refusal) return sendRunRefusal(reply, 'client', refusal);
       if (outcome.kind !== 'accepted' && outcome.kind !== 'replay') return reply.code(500).send(INTERNAL_ERROR_BODY);

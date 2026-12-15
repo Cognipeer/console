@@ -31,7 +31,7 @@ vi.mock('@/lib/core/cache', () => ({
   getCache: vi.fn(async () => h.cache),
 }));
 vi.mock('@/lib/license/tenantLicense', () => ({
-  isTenantEnterpriseLicensed: vi.fn().mockResolvedValue(true),
+  isTenantModuleLicensed: vi.fn().mockResolvedValue(true),
 }));
 vi.mock('@/lib/email/mailer', () => ({ sendEmail: vi.fn() }));
 vi.mock('@/lib/services/alerts/channels', () => ({
@@ -57,7 +57,7 @@ import { AlertApiError } from '@/lib/services/alerts/alertApiError';
 import { validateRuleInput } from '@/lib/services/alerts/alertService';
 import { resetAlertEmailUserCache } from '@/lib/services/alerts/channels/emailChannel';
 import { getMetricDef } from '@/lib/services/alerts/metricCatalog';
-import { isTenantEnterpriseLicensed } from '@/lib/license/tenantLicense';
+import { isTenantModuleLicensed } from '@/lib/license/tenantLicense';
 import {
   __resetAlertExtensionsForTests,
   registerEntityBaselineProvider,
@@ -152,7 +152,7 @@ beforeEach(() => {
   cache = new MemoryCacheProvider(300, 3600);
   h.cache = cache;
   __resetAlertExtensionsForTests();
-  (isTenantEnterpriseLicensed as ReturnType<typeof vi.fn>).mockResolvedValue(true);
+  (isTenantModuleLicensed as ReturnType<typeof vi.fn>).mockResolvedValue(true);
 });
 
 afterEach(async () => {
@@ -777,7 +777,7 @@ describe('template availability', () => {
 
   it('threshold and absence templates are available in any build', async () => {
     useRuleStore(db);
-    (isTenantEnterpriseLicensed as ReturnType<typeof vi.fn>).mockResolvedValue(false);
+    (isTenantModuleLicensed as ReturnType<typeof vi.fn>).mockResolvedValue(false);
     expect(await availabilityOf('agent-errors')).toEqual({ available: true });
     expect(await availabilityOf('agent-traffic-stopped')).toEqual({ available: true });
     expect(await availabilityOf('guardrail-blocks')).toEqual({ available: true });
@@ -792,7 +792,7 @@ describe('template availability', () => {
   it('and license_required when the provider is there but the tenant has no licence', async () => {
     useRuleStore(db);
     provide();
-    (isTenantEnterpriseLicensed as ReturnType<typeof vi.fn>).mockResolvedValue(false);
+    (isTenantModuleLicensed as ReturnType<typeof vi.fn>).mockResolvedValue(false);
     expect(await availabilityOf('agent-cost-spike')).toEqual({ available: false, reason: 'license_required' });
     expect(await availabilityOf('agent-error-budget')).toEqual({ available: false, reason: 'license_required' });
   });
@@ -808,7 +808,7 @@ describe('template availability', () => {
     useRuleStore(db);
     provide();
     await AlertTemplateService.list(DB_NAME, TENANT_ID, PROJECT_ID);
-    expect(isTenantEnterpriseLicensed).toHaveBeenCalledTimes(1);
+    expect(isTenantModuleLicensed).toHaveBeenCalledTimes(1);
   });
 
   it('is separate from the state: an added template can be unavailable', async () => {

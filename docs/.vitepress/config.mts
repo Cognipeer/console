@@ -31,7 +31,7 @@ const howToSidebar = [
 export default defineConfig({
   title: 'Cognipeer Console',
   description:
-    'Open-source, self-hosted AI gateway: LLM routing, RAG, MCP hub, GPU fleet, sandboxes, AI red-teaming, guardrails, and cost optimization for multi-tenant orgs.',
+    'Open-source, self-hosted AI gateway: LLM routing, RAG, MCP hub, Device Center, sandboxes, AI red-teaming, guardrails, and cost optimization for multi-tenant orgs.',
   base: docsBase,
   // The canonical OpenAPI document lives in the repository root; the site serves a copy next to the pages.
   buildEnd: ({ outDir }) => {
@@ -131,6 +131,8 @@ export default defineConfig({
             { text: 'Multi-Tenancy', link: '/guide/multi-tenancy' },
             { text: 'Authentication', link: '/guide/authentication' },
             { text: 'Authorization', link: '/guide/authorization' },
+            { text: 'OAuth Apps', link: '/guide/oauth-apps' },
+            { text: 'Workload Authorization Grants', link: '/guide/workload-authorization-grants' },
             { text: 'Service Catalog', link: '/guide/service-catalog' },
             { text: 'Command Palette', link: '/guide/command-palette' },
             { text: 'Providers', link: '/guide/providers' },
@@ -194,17 +196,21 @@ export default defineConfig({
           ],
         },
         {
-          text: 'GPU Fleet',
+          text: 'Device Center',
           collapsed: false,
           items: [
-            { text: 'Overview', link: '/guide/gpu-fleet/overview' },
-            { text: 'Onboarding Hosts', link: '/guide/gpu-fleet/onboarding' },
-            { text: 'Deploying Models', link: '/guide/gpu-fleet/deploying-models' },
-            { text: 'Pools & Load Balancing', link: '/guide/gpu-fleet/pools' },
-            { text: 'MIG Reconfigure', link: '/guide/gpu-fleet/mig' },
-            { text: 'Terminal Access', link: '/guide/gpu-fleet/terminal' },
-            { text: 'Troubleshooting', link: '/guide/gpu-fleet/troubleshooting' },
-            { text: 'FAQ', link: '/guide/gpu-fleet/faq' },
+            { text: 'Overview', link: '/guide/device-center/overview' },
+            { text: 'Onboarding Hosts', link: '/guide/device-center/onboarding' },
+            { text: 'Deploying Models', link: '/guide/device-center/deploying-models' },
+            { text: 'Multi-GPU Models', link: '/guide/device-center/multi-gpu' },
+            { text: 'Mac & MLX', link: '/guide/device-center/mac-mlx' },
+            { text: 'Networking & Connection Modes', link: '/guide/device-center/networking' },
+            { text: 'Pools & Load Balancing', link: '/guide/device-center/pools' },
+            { text: 'MIG Reconfigure', link: '/guide/device-center/mig' },
+            { text: 'Terminal Access', link: '/guide/device-center/terminal' },
+            { text: 'Provider Containers (No Docker)', link: '/guide/device-center/provider-containers' },
+            { text: 'Troubleshooting', link: '/guide/device-center/troubleshooting' },
+            { text: 'FAQ', link: '/guide/device-center/faq' },
           ],
         },
         {

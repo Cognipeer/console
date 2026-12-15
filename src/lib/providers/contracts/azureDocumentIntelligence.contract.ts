@@ -1,9 +1,12 @@
-import { guardedFetch } from './guardedFetch';
+import { createGuardedFetch, guardedFetch } from './guardedFetch';
 import type { ProviderContract } from '../types';
 import type { ModelProviderRuntime } from '../domains/model';
+import { OcrJobFailedError, OcrSubmissionUnknownError } from '../domains/ocr';
 import type {
   OcrBlock,
   OcrExtractInput,
+  OcrJob,
+  OcrSubmitOptions,
   OcrKeyValuePair,
   OcrPageResult,
   OcrResult,
@@ -29,9 +32,31 @@ async function readErrorBody(response: Response): Promise<string> {
   }
 }
 
-async function sleep(ms: number) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function abortError(signal: AbortSignal): Error {
+  const reason: unknown = signal.reason;
+  if (reason instanceof Error && reason.name === 'AbortError') return reason;
+  const error = new Error('The operation was aborted');
+  error.name = 'AbortError';
+  return error;
 }
+
+async function sleep(ms: number, signal?: AbortSignal) {
+  if (signal?.aborted) throw abortError(signal);
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(abortError(signal!));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/** Poll answers worth asking again: the job is still there, the service could not answer this time. */
+const TRANSIENT_POLL_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
 
 function buildAnalyzeBody(input: OcrExtractInput) {
   if (input.document.kind === 'url') {
@@ -129,8 +154,12 @@ function createAzureDiRuntime(opts: {
 }): OcrRuntime {
   const base = opts.endpoint.replace(/\/$/, '');
 
-  return {
-    async extract(input: OcrExtractInput): Promise<OcrResult> {
+  /**
+   * Sends the document; resolves with the job's address once the service has accepted it (202). Sent but not answered,
+   * or accepted without a usable job address: `OcrSubmissionUnknownError` (the service may be running the job).
+   */
+  async function submit(input: OcrExtractInput, options: OcrSubmitOptions = {}): Promise<string> {
+      const { signal } = options;
       const features = (input.features ?? []).filter(Boolean).join(',');
       const queryParts = [`api-version=${encodeURIComponent(opts.apiVersion)}`];
       if (features) queryParts.push(`features=${encodeURIComponent(features)}`);
@@ -142,14 +171,30 @@ function createAzureDiRuntime(opts: {
       }
       const url = `${base}/documentintelligence/documentModels/${encodeURIComponent(opts.modelId)}:analyze?${queryParts.join('&')}`;
 
-      const startResponse = await guardedFetch(url, {
-        method: 'POST',
-        headers: {
-          'Ocp-Apim-Subscription-Key': opts.apiKey,
-          'Content-Type': 'application/json',
+      let sent = false;
+      const post = createGuardedFetch({
+        onDispatch: () => {
+          sent = true;
+          options.onSent?.();
         },
-        body: JSON.stringify(buildAnalyzeBody(input)),
       });
+      let startResponse: Response;
+      try {
+        startResponse = await post(url, {
+          method: 'POST',
+          headers: {
+            'Ocp-Apim-Subscription-Key': opts.apiKey,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(buildAnalyzeBody(input)),
+          ...(signal ? { signal } : {}),
+        });
+      } catch (error) {
+        if (sent) {
+          throw new OcrSubmissionUnknownError('Azure Document Intelligence: no answer to the analyze request.', { cause: error });
+        }
+        throw error;
+      }
 
       if (startResponse.status !== 202) {
         throw new Error(
@@ -159,27 +204,48 @@ function createAzureDiRuntime(opts: {
 
       const operationUrl = startResponse.headers.get('operation-location');
       if (!operationUrl) {
-        throw new Error('Azure Document Intelligence: missing operation-location header.');
+        throw new OcrSubmissionUnknownError('Azure Document Intelligence: missing operation-location header.');
       }
 
       if (!isSameOrigin(operationUrl, base)) {
-        throw new Error('Azure Document Intelligence: operation-location does not match the configured endpoint.');
+        throw new OcrSubmissionUnknownError(
+          'Azure Document Intelligence: operation-location does not match the configured endpoint.',
+        );
       }
+      return operationUrl;
+  }
 
+  /**
+   * Polls one accepted job until it ends. A poll the service could not answer (a network error, 408/429/5xx) is asked
+   * again until the deadline: the document itself is never sent again. The signal stops the waiting, not the job.
+   */
+  async function waitFor(operationUrl: string, input: OcrExtractInput, signal?: AbortSignal): Promise<OcrResult> {
       // Long-polling. Azure typically completes in 2-10s for small docs.
       const startedAt = Date.now();
       const maxWaitMs = 120_000;
       let payload: Record<string, unknown> | null = null;
+      let lastPollError: string | undefined;
 
       while (Date.now() - startedAt < maxWaitMs) {
-        await sleep(1000);
-        const pollResponse = await guardedFetch(operationUrl, {
-          headers: { 'Ocp-Apim-Subscription-Key': opts.apiKey },
-        });
+        await sleep(1000, signal);
+        let pollResponse: Response;
+        try {
+          pollResponse = await guardedFetch(operationUrl, {
+            headers: { 'Ocp-Apim-Subscription-Key': opts.apiKey },
+            ...(signal ? { signal } : {}),
+          });
+        } catch (error) {
+          if (signal?.aborted) throw abortError(signal);
+          lastPollError = error instanceof Error ? error.message : String(error);
+          continue;
+        }
         if (!pollResponse.ok) {
-          throw new Error(
-            `Azure Document Intelligence poll failed (${pollResponse.status}): ${await readErrorBody(pollResponse)}`,
-          );
+          const detail = `Azure Document Intelligence poll failed (${pollResponse.status}): ${await readErrorBody(pollResponse)}`;
+          if (TRANSIENT_POLL_STATUSES.has(pollResponse.status)) {
+            lastPollError = detail;
+            continue;
+          }
+          throw new Error(detail);
         }
         const data = (await pollResponse.json()) as Record<string, unknown>;
         const status = typeof data.status === 'string' ? data.status : '';
@@ -188,14 +254,18 @@ function createAzureDiRuntime(opts: {
           break;
         }
         if (status === 'failed') {
-          throw new Error(
+          throw new OcrJobFailedError(
             `Azure Document Intelligence reported failure: ${JSON.stringify(data.error ?? data)}`,
           );
         }
       }
 
       if (!payload) {
-        throw new Error('Azure Document Intelligence analyze timed out.');
+        throw new Error(
+          lastPollError
+            ? `Azure Document Intelligence analyze timed out (last poll: ${lastPollError}).`
+            : 'Azure Document Intelligence analyze timed out.',
+        );
       }
 
       const analyzeResult =
@@ -222,6 +292,15 @@ function createAzureDiRuntime(opts: {
         invokedVia: 'native',
         raw: payload,
       };
+  }
+
+  return {
+    async extract(input: OcrExtractInput): Promise<OcrResult> {
+      return waitFor(await submit(input), input);
+    },
+    async submitExtract(input: OcrExtractInput, options?: OcrSubmitOptions): Promise<OcrJob> {
+      const operationUrl = await submit(input, options);
+      return { result: (resultOptions) => waitFor(operationUrl, input, resultOptions?.signal) };
     },
   };
 }

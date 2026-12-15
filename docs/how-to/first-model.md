@@ -15,7 +15,7 @@ client API. For the reference material behind each screen see
 
 | Outcome | Where it shows up |
 |---|---|
-| A **key** — the value clients send in the `model` field | Model Hub table, model detail **Usage** tab |
+| A **key** — the value clients send in the `model` field | Model Hub table, model detail **API** tab |
 | An OpenAI-compatible endpoint under `/api/client/v1` | `POST /api/client/v1/chat/completions` and friends |
 | Calls, average latency and spend per model | Model Hub list columns **Calls**, **Avg latency** and **Spend**, plus the **Usage analytics** card below the list |
 | A model that agents, guardrails, evaluations and the Playground can select | everywhere a model picker appears |
@@ -128,9 +128,10 @@ lets you repoint the upstream later without touching a single client.
 
 ### 3 · Capabilities
 
-**Supports tool calls** and **Multimodal (vision)**. Both are driven by the
-driver's declared capabilities, and neither can be changed here — see the
-call-out below.
+Shown for an LLM: **Supports tool calls**, **Supports reasoning**, **Supports
+structured outputs** and **Input types** (what can be sent to the model, detected
+from the model ID unless you change it). **Supports tool calls** is disabled when
+the provider has no tool calls.
 
 When **Category** is OCR, an extra section **3a · OCR mode** appears with
 **Invocation mode** (**Native OCR** / **Vision LLM**) and, in Vision LLM mode, an
@@ -185,10 +186,10 @@ Open the model to reach the detail page.
 
 ![Model detail](/screenshots/how-to/first-model/02-model-detail.png)
 
-The tabs are **Overview**, **Playground** (LLM, STT, TTS and OCR models),
-**Configure**, **Logs** and **Usage**. The header **Endpoint** button copies the
-endpoint URL for this model's category; **Test**, shown only where there is a
-Playground, jumps to it.
+An LLM has the tabs **Overview**, **Playground**, **Replicas**, **Settings**,
+**Logs** and **API**. The header **Endpoint** button copies the endpoint URL for
+this model's category; **Test**, shown only where there is a Playground, jumps to
+it; **Edit settings** opens the **Settings** tab.
 
 | Category | Endpoint the **Endpoint** button copies |
 |---|---|
@@ -197,14 +198,17 @@ Playground, jumps to it.
 | Speech-to-Text | `POST /api/client/v1/audio/transcriptions` |
 | Text-to-Speech | `POST /api/client/v1/audio/speech` |
 | OCR | `POST /api/client/v1/ocr` |
+| Image generation | `POST /api/client/v1/images/generations` |
+| Moderation | `POST /api/client/v1/moderations` |
+| Decision | `POST /api/client/v1/decisions` |
 
-Rerank is not in that table because it has no entry of its own: the **Endpoint**
-button falls back to the embeddings path for a rerank model. Rerank models are
-driven through the reranker service instead — see [Reranker](/guide/reranker).
+A rerank model has no endpoint of its own, so it has no **Endpoint** button. It
+is called through the reranker service instead — see [Reranker](/guide/reranker).
 
-The **Usage** tab shows **Model key** with a copy button, then ready-to-paste
-snippets: **cURL**, **TypeScript SDK**, **Python (httpx)** and, for LLM models,
-**Python — OpenAI compatible**. The equivalent by hand:
+The **API** tab shows **Model key** with a copy button. For an LLM it also has
+ready-to-paste snippets — **cURL**, **TypeScript SDK**, **Python (httpx)** and
+**Python — OpenAI compatible** — and a switch to the **Anthropic Messages**
+dialect. The equivalent by hand:
 
 ```bash
 curl -X POST https://console.example.com/api/client/v1/chat/completions \
@@ -293,7 +297,7 @@ The response carries both shapes: `data` is the OpenAI catalogue
 (`{ id, object, created, owned_by }`, where `id` is the model key), and `models`
 is the full Console record. OpenAI-compatible clients read `data`.
 
-## Three things that catch people out
+## Two things that catch people out
 
 ### Pricing defaults to zero — and a zero-priced model reports zero spend forever
 
@@ -322,41 +326,28 @@ in by hand. If you genuinely want a free model — a
 local runtime, say — leave the zeros deliberately and write it in the
 **Description** so the next operator does not read the flat spend line as a bug.
 
-### Capability toggles do not stick in the create form
-
-Section 3 shows **Supports tool calls** and **Multimodal (vision)** as editable
-switches, but they are not. The form re-applies the provider driver's declared
-capabilities whenever either toggle diverges from them, so a change is reverted
-as soon as you make it. Where the driver declares no support, the switch is
-disabled outright.
-
-Set capabilities after the model exists, on `/dashboard/models/<id>/edit`:
-tick **Supports multimodal inputs** or **Supports tool calls**, then **Save
-changes**. Everything else on the edit page — pricing, provider, key, request
-parameters, semantic cache — applies in place on save, with no separate publish
-step.
-
 ### There is no status field
 
 Models carry no status. The **Status** column in the list renders a hardcoded
-"active" badge on every row, and the **Configure** tab is entirely read-only —
-its own panel says "Configuration is read-only here. Use the edit page to change
-settings." and offers **Open editor**.
+"active" badge on every row.
 
 There is therefore no switch that takes a model out of service while keeping the
 definition. To stop traffic, delete the model — the row menu's **Delete model**,
-or the **Delete deployment** row in the Configure tab's **Danger zone** — or
-repoint the callers.
+or **Delete** in the **Danger zone** of the **Settings** tab — or repoint the
+callers.
 
-A request naming a key the runtime cannot resolve fails as HTTP **500** with
-`Model with key <key> not found`, not a 404. Sending an embedding, rerank, STT,
-TTS or OCR model to `/chat/completions` is also a 500, with `Model is not
-configured for chat completions`. Both look like server faults in a client's
-logs; they are configuration errors.
+A request naming a key the project does not have fails with HTTP **404**, the
+code `model_not_found` and the message `Model with key <key> not found`. Sending
+an embedding, rerank, STT, TTS or OCR model to `/chat/completions` is a **400**
+with `Model is not configured for chat completions`.
 
 ## Also worth knowing
 
 - The create form is an overlay on `/dashboard/models`, not a page of its own.
+- Everything set in the create form can be changed later in the model's
+  **Settings** tab, section by section. A change applies on save; there is no
+  separate publish step. See
+  [Editing a model](/guide/model-hub#editing-a-model).
 - `GET /api/client/v1/models` returns **every** category. An OpenAI-compatible
   client pointed at Console lists your embedding and speech models next to the
   chat ones; hide them in the client. See

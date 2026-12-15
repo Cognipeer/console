@@ -12,6 +12,7 @@ import { MODEL_PROVIDER_CONTRACTS } from './modelContracts';
 import { WEBSEARCH_PROVIDER_CONTRACTS } from './webSearchContracts';
 import { MistralOcrProviderContract } from './mistralOcr.contract';
 import { AzureDocumentIntelligenceProviderContract } from './azureDocumentIntelligence.contract';
+import { AzureSpeechProviderContract } from './azureSpeech.contract';
 import { AwsTextractProviderContract } from './awsTextract.contract';
 import { GoogleDocumentAiProviderContract } from './googleDocumentAi.contract';
 import { ChromaVectorProviderContract } from './chromaVector.contract';
@@ -57,6 +58,7 @@ export const CORE_PROVIDER_CONTRACTS = [
   ...WEBSEARCH_PROVIDER_CONTRACTS,
   MistralOcrProviderContract,
   AzureDocumentIntelligenceProviderContract,
+  AzureSpeechProviderContract,
   AwsTextractProviderContract,
   GoogleDocumentAiProviderContract,
 ] as unknown as LooseProviderContract[];

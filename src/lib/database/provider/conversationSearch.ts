@@ -8,6 +8,30 @@ export const CONVERSATION_SEARCH_MIN_LENGTH = 2;
 export const CONVERSATION_SEARCH_MAX_LENGTH = 200;
 export const CONVERSATION_SEARCH_SNIPPET_MAX = 160;
 
+/** `searchAgentConversationMessages` bounds: how many conversations, patterns and rows one call takes. */
+export const MESSAGE_SEARCH_MAX_CONVERSATIONS = 500;
+export const MESSAGE_SEARCH_MAX_PATTERNS = 32;
+export const MESSAGE_SEARCH_MAX_PATTERN_LENGTH = 100;
+export const MESSAGE_SEARCH_MAX_LIMIT = 500;
+
+/** The filter of `searchAgentConversationMessages` within its bounds; null when it can match nothing. */
+export function boundMessageSearch(filter: {
+  conversationIds: string[];
+  patterns: string[];
+  limit: number;
+}): { conversationIds: string[]; patterns: string[]; limit: number } | null {
+  const conversationIds = [...new Set(filter.conversationIds.filter((id) => typeof id === 'string' && id.length > 0))]
+    .slice(0, MESSAGE_SEARCH_MAX_CONVERSATIONS);
+  const patterns = [...new Set(filter.patterns
+    .filter((pattern) => typeof pattern === 'string')
+    .map((pattern) => pattern.slice(0, MESSAGE_SEARCH_MAX_PATTERN_LENGTH))
+    .filter((pattern) => pattern.trim().length > 0))]
+    .slice(0, MESSAGE_SEARCH_MAX_PATTERNS);
+  if (conversationIds.length === 0 || patterns.length === 0) return null;
+  const limit = Math.min(MESSAGE_SEARCH_MAX_LIMIT, Math.max(1, Math.floor(Number.isFinite(filter.limit) ? filter.limit : 1)));
+  return { conversationIds, patterns, limit };
+}
+
 /** The text to look for: trimmed, capped at 200 characters; `undefined` when it is too short to search. */
 export function normalizeConversationSearch(raw: string | undefined | null): string | undefined {
   if (typeof raw !== 'string') return undefined;
@@ -66,10 +90,4 @@ export function findConversationSearchMatch(
     };
   }
   return undefined;
-}
-
-/** The Mongo condition for "title or a message's text contains the needle": a literal, case-insensitive regex. */
-export function buildMongoConversationSearchCondition(needle: string): Record<string, unknown> {
-  const pattern = { $regex: escapeRegex(needle), $options: 'i' };
-  return { $or: [{ title: pattern }, { messages: { $elemMatch: { content: pattern } } }] };
 }

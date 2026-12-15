@@ -8,7 +8,7 @@
  */
 
 import { useEffect, useMemo, useState } from 'react';
-import { Select, Textarea, TextInput } from '@mantine/core';
+import { Select, TagsInput, Textarea, TextInput } from '@mantine/core';
 import { notifications } from '@mantine/notifications';
 import { IconBulb } from '@tabler/icons-react';
 import FormShell, {
@@ -19,6 +19,8 @@ import FormShell, {
     SummaryGroup,
     SummaryKV,
 } from '@/components/common/ui/FormShell';
+import { useTranslations } from '@/lib/i18n';
+import { parseSkillBody, setSkillAllowedTools, SUGGESTED_SKILL_TOOLS } from '@/lib/services/agents/skillFrontmatter';
 import type { SkillView } from './types';
 
 interface SkillEditorModalProps {
@@ -40,6 +42,7 @@ interface FormValues {
 }
 
 export default function SkillEditorModal({ opened, onClose, skill, onSaved, ownerAgentId }: SkillEditorModalProps) {
+    const t = useTranslations('skillEditor');
     const [saving, setSaving] = useState(false);
     const isEdit = Boolean(skill);
     const ownedByAgent = isEdit ? Boolean(skill?.owner) : Boolean(ownerAgentId);
@@ -63,7 +66,8 @@ export default function SkillEditorModal({ opened, onClose, skill, onSaved, owne
 
     const validTitle = values.title.trim().length > 0;
     const validHeader = values.header.trim().length > 0;
-    const validBody = values.body.trim().length > 0;
+    const parsedBody = useMemo(() => parseSkillBody(values.body), [values.body]);
+    const validBody = parsedBody.body.trim().length > 0;
     const ready = validTitle && validHeader && validBody;
 
     const checklist = [
@@ -228,6 +232,19 @@ export default function SkillEditorModal({ opened, onClose, skill, onSaved, owne
                 description="Disclosed to the model only after it opens this skill — write it like a focused system-prompt fragment, not documentation for a human."
                 done={validBody}
             >
+                <FormRow cols={1}>
+                    <FormField label={t('toolsLabel')} hint={t('toolsHint')} optional>
+                        <TagsInput
+                            aria-label={t('toolsLabel')}
+                            placeholder={t('toolsPlaceholder')}
+                            data={SUGGESTED_SKILL_TOOLS}
+                            value={parsedBody.allowedTools}
+                            onChange={(next) => set('body', setSkillAllowedTools(values.body, next))}
+                            splitChars={[',', ' ']}
+                            clearable
+                        />
+                    </FormField>
+                </FormRow>
                 <FormRow cols={1}>
                     <FormField label="Body" required>
                         <Textarea

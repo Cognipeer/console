@@ -302,13 +302,15 @@ describe('who passes countFailure', () => {
     });
   }
 
-  it('only the file service, the gateway and the guardrail judge opt in (for a safety refusal): every other caller keeps counting every failure', () => {
+  it('only the file service, the gateway, the guardrail judge (for a safety refusal) and device models opt in: every other caller keeps counting every failure', () => {
     const users = sourceFiles(SRC)
       .filter((file) => /\bcountFailure\s*\??:/.test(readFileSync(file, 'utf8')))
       .map((file) => path.relative(SRC, file).split(path.sep).join('/'))
       .sort();
 
     expect(users).toEqual([
+      // A `device` model: one person's device failing must not open the breaker every caller of the model shares.
+      'enterprise/device-models.ts',
       'lib/core/resilience.ts',
       'lib/services/files/fileService.ts',
       'lib/services/guardrail/llmEvaluator.ts',

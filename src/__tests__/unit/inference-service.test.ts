@@ -6,6 +6,8 @@ import {
   OutputTokenLimitError,
 } from '@/lib/services/models/inferenceService';
 import { handleDecisionRequest } from '@/lib/services/models/decisionService';
+import { normalizeInferenceError } from '@/lib/services/models/openaiErrors';
+import { ModelNotFoundError } from '@/lib/providers/contracts/upstreamError';
 import type { ModelProviderRuntime } from '@/lib/providers/domains/model';
 import {
   chunk,
@@ -214,6 +216,16 @@ describe('handleChatCompletion', () => {
     await expect(
       handleChatCompletion({ ...BASE_PARAMS, body: { messages: [] } }),
     ).rejects.toThrow('Model with key gpt-4o not found');
+  });
+
+  it('rejects an unknown model key of any length with a 404 model_not_found', async () => {
+    (getModelByKey as ReturnType<typeof vi.fn>).mockResolvedValue(null);
+    const modelKey = 'a-very-long-key-that-names-nothing-at-all-1234';
+
+    const error = await handleChatCompletion({ ...BASE_PARAMS, modelKey, body: { messages: [] } }).catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(ModelNotFoundError);
+    expect(normalizeInferenceError(error)).toMatchObject({ status: 404, error: { code: 'model_not_found', param: 'model' } });
   });
 
   it('throws when model category is not llm', async () => {
@@ -2501,6 +2513,20 @@ describe('handleEmbeddingRequest', () => {
         body: { input: 'hello' },
       }),
     ).rejects.toThrow('Model with key emb-model not found');
+  });
+
+  it('rejects an unknown model key of any length with a 404 model_not_found', async () => {
+    (getModelByKey as ReturnType<typeof vi.fn>).mockResolvedValue(null);
+
+    const error = await handleEmbeddingRequest({
+      tenantDbName: 'tenant_acme',
+      modelKey: 'a-very-long-key-that-names-nothing-at-all-1234',
+      projectId: 'proj-1',
+      body: { input: 'hello' },
+    }).catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(ModelNotFoundError);
+    expect(normalizeInferenceError(error)).toMatchObject({ status: 404, error: { code: 'model_not_found', param: 'model' } });
   });
 
   it('throws when model category is not embedding', async () => {

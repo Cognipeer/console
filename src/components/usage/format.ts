@@ -29,6 +29,14 @@ export function formatNumber(value: number, locale?: string): string {
 }
 
 /**
+ * A credit rate as charged: rates per 1K tokens go well below 0.01 (0.005 credits per 1K cached tokens), so they keep
+ * up to 6 decimals (the precision the credit policy rounds rates to) instead of formatNumber's 2.
+ */
+export function formatRate(value: number, locale?: string): string {
+  return new Intl.NumberFormat(locale, { maximumFractionDigits: 6 }).format(value);
+}
+
+/**
  * The USD figure of credits (`$` + `formatUsd`), or null when none of the `credits` has a USD value (no rate was
  * known for them): the caller shows a dash then. `partial` = some of the credits have no USD value, so the figure
  * is a lower bound.

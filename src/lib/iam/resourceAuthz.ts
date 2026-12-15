@@ -171,6 +171,11 @@ export interface ResourceAuthzInput {
   /** What the audit row and the decision lookup name: `portalId` in the portal channel, `deploymentId` in the messaging channel. */
   subject: ResourceAuthzSubject;
   client?: ResourceAuthzClient;
+  /**
+   * The answer shapes a response rather than refuses a request (a list that offers only what the person may use): a "no" is
+   * counted but gets no decision id, no log line and no audit row. The request that then uses the thing decides again.
+   */
+  quiet?: boolean;
 }
 
 /**
@@ -190,6 +195,12 @@ export interface ResourcePersonAuthzInput {
   /** The record with its access list (`accessListResource`); a function receives the person's groups to slice a long list. */
   resource: IamResource | ((requester: ResourceAuthzRequester) => IamResource);
   subject?: ResourceAuthzSubject;
+  /**
+   * The answer shapes a response rather than refuses a request (a catalog that lists only what the person may use): a
+   * "no" is counted but gets no decision id, no log line and no audit row. The request that then uses the thing asks
+   * again, and that one is recorded.
+   */
+  quiet?: boolean;
 }
 
 /** A decision for a request of the dashboard or the API: the principal is the one the request gate built. */
@@ -572,8 +583,10 @@ export async function authorizeResourceAccess(input: ResourceAuthzInput): Promis
     resource: i.resource as Decision['resource'],
     subject: (i.subject ?? {}) as ResourceAuthzSubject,
     client: i.client,
-    // The portal runtime answers through a server that hijacks the reply: no hook writes this row for it.
-    auditUnavailable: true,
+    // The portal runtime answers through a server that hijacks the reply: no hook writes this row for it. (A quiet
+    // question writes none: the request that uses the thing asks again, and that one is recorded.)
+    auditUnavailable: i.quiet !== true,
+    ...(i.quiet === true ? { quiet: true } : {}),
   });
 }
 
@@ -612,6 +625,7 @@ export async function authorizeResourceForPerson(input: ResourcePersonAuthzInput
     subject: input.subject ?? {},
     // An outage is answered by the runtime (the resource is left out of the run), not audited as a refusal here.
     auditUnavailable: false,
+    ...(input.quiet === true ? { quiet: true } : {}),
   };
   if (!validDecision(decision)) {
     return { allowed: false, unavailable: true, source: 'unavailable', reasons: [], policyIds: [] };

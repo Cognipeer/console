@@ -10,17 +10,19 @@
  */
 
 import { useState } from 'react';
-import { Alert, Button, Code, Group, Select, Stack, Switch, Text } from '@mantine/core';
+import { Alert, Button, Code, Divider, Group, Select, Stack, Switch, Text } from '@mantine/core';
 import { notifications } from '@mantine/notifications';
 import { IconInfoCircle, IconPlus } from '@tabler/icons-react';
 import { useTranslations } from '@/lib/i18n';
 import { useCanWriteService } from '@/components/layout/launcher/LauncherContext';
 import CreateMemoryStoreModal from '@/components/memory/CreateMemoryStoreModal';
 import type {
+    AgentConversationHistoryScope,
     AgentMemoryReadPolicy,
     AgentMemoryScope,
     AgentMemoryToolMode,
     AgentMemoryWritePolicy,
+    IAgentConversationHistoryConfig,
     IAgentMemoryConfig,
 } from '@/lib/database/provider/types.domain';
 import { resolveAgentMemoryStore, toSingleStoreMemoryConfig } from '@/lib/services/agents/agentMemoryStore';
@@ -44,6 +46,7 @@ export interface AgentMemoryPanelProps {
 
 export default function AgentMemoryPanel({ value: stored, onChange, stores, onStoreCreated }: AgentMemoryPanelProps) {
     const t = useTranslations('agents.memoryStore');
+    const tHistory = useTranslations('agents.memoryHistory');
     const tMemory = useTranslations('memory');
     const canCreate = useCanWriteService('memory') && Boolean(onStoreCreated);
     const [createOpen, setCreateOpen] = useState(false);
@@ -53,11 +56,16 @@ export default function AgentMemoryPanel({ value: stored, onChange, stores, onSt
     const enabled = value?.enabled ?? false;
     const patch = (patch: Partial<IAgentMemoryConfig>) => onChange({ ...(value ?? {}), ...patch });
     const tools = value?.tools ?? 'readwrite';
+    // Conversation history needs no store: it is on or off whatever the store settings above are.
+    const history = value?.history;
+    const historyScope: AgentConversationHistoryScope = history?.scope ?? 'user';
+    const patchHistory = (next: Partial<IAgentConversationHistoryConfig>) => patch({ history: { ...(history ?? {}), ...next } });
 
     const activeStores = stores.filter((s) => s.status === 'active');
 
     return (
         <Stack gap="md">
+            <Text fw={600} size="sm">{t('sectionTitle')}</Text>
             <Switch
                 label="Remember across runs"
                 description="Recall relevant memories before answering, and let the SDK's own summarizer decide what's worth saving as it compacts context."
@@ -180,7 +188,7 @@ export default function AgentMemoryPanel({ value: stored, onChange, stores, onSt
 
                     {/*
                       What the SDK does on its own, verified against its source
-                      rather than its docs — and what the console adds on top.
+                      rather than its docs — and what Cognipeer adds on top.
                     */}
                     <Alert variant="light" color="gray">
                         <Text size="xs">
@@ -229,6 +237,45 @@ export default function AgentMemoryPanel({ value: stored, onChange, stores, onSt
                     }}
                 />
             ) : null}
+
+            <Divider />
+
+            <Stack gap="md" data-testid="memory-history">
+                <Text fw={600} size="sm">{tHistory('title')}</Text>
+                <Switch
+                    label={tHistory('switch')}
+                    description={tHistory('switchDescription')}
+                    checked={history?.enabled === true}
+                    onChange={(event) => patchHistory({ enabled: event.currentTarget.checked })}
+                />
+                {history?.enabled === true ? (
+                    <>
+                        <Select
+                            label={tHistory('scopeLabel')}
+                            description={tHistory('scopeDescription')}
+                            data={[
+                                { value: 'user', label: tHistory('scopeUser') },
+                                { value: 'conversation', label: tHistory('scopeConversation') },
+                            ]}
+                            value={historyScope}
+                            onChange={(next) => patchHistory({ scope: (next as AgentConversationHistoryScope | null) ?? 'user' })}
+                            allowDeselect={false}
+                        />
+                        {historyScope === 'user' ? (
+                            <Switch
+                                label={tHistory('recentLabel')}
+                                description={tHistory('recentDescription')}
+                                checked={history.recentConversations === true}
+                                onChange={(event) => patchHistory({ recentConversations: event.currentTarget.checked })}
+                            />
+                        ) : null}
+                        <Alert variant="light" color="gray">
+                            <Text size="xs">{tHistory('howItWorks')}</Text>
+                            {historyScope === 'user' ? <Text size="xs" mt={6}>{tHistory('userScopeLimits')}</Text> : null}
+                        </Alert>
+                    </>
+                ) : null}
+            </Stack>
         </Stack>
     );
 }

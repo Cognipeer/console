@@ -1,5 +1,5 @@
 import type { FastifyPluginAsync } from 'fastify';
-import { checkHealth, checkLiveness } from '@/lib/core/health';
+import { checkHealth, checkLiveness, toPublicHealthReport } from '@/lib/core/health';
 import { isApplicationReady } from '@/server/bootstrap';
 import { authz } from '@/lib/iam/routeAuthz';
 import { withApiRequestContext } from '../fastify-utils';
@@ -21,7 +21,9 @@ export const healthApiPlugin: FastifyPluginAsync = async (app) => {
       });
     }
 
+    // Public endpoint: statuses and timings only. The messages and details of the checks are in the authorized
+    // diagnostics report (`/api/diagnostics/report`) and, when a check changes state, in the server log.
     const report = await checkHealth();
-    return reply.code(report.status === 'down' ? 503 : 200).send(report);
+    return reply.code(report.status === 'down' ? 503 : 200).send(toPublicHealthReport(report));
   }));
 };

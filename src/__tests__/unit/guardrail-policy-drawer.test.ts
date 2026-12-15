@@ -33,7 +33,6 @@ import { describe, expect, it } from 'vitest';
 import {
   ADVANCED_SECTION_ORDER,
   BLOCK_REASON_LABEL,
-  ENFORCEMENT_OPTIONS,
   advancedContentsLine,
   advancedInDrawOrder,
   advancedSection,
@@ -43,7 +42,6 @@ import {
   commonField,
   describeFieldValue,
   describeMessageInheritance,
-  enforcementSummaryLabel,
   groupConfigFields,
   isAdvancedIssue,
   isKnownFamily,
@@ -104,7 +102,7 @@ import type {
 import { BLOCK_REASON_FOR_FAMILY } from '@/lib/services/guardrail/hooks/messages';
 import {
   ENFORCEMENT_COPY,
-  ENFORCEMENT_VOCABULARY,
+  enforcementSummaryLabel,
 } from '@/components/guardrails/guardrailVocabulary';
 
 // ── fixtures ────────────────────────────────────────────────────────────────
@@ -443,10 +441,10 @@ describe('policyAdvancedControls — what is behind the chevron', () => {
     }
   });
 
-  it('always carries the enforcement control and the id', () => {
+  it('always carries the id, and no longer a "How it runs" control', () => {
     for (const family of POLICY_FAMILIES) {
       const controls = policyAdvancedControls(defaultPolicy(family) as GuardrailPolicy);
-      expect(controls.find((control) => control.key === 'schedule')?.kind).toBe('enforcement');
+      expect(controls.find((control) => control.key === 'schedule')).toBeUndefined();
       expect(controls.find((control) => control.key === 'id')?.kind).toBe('id');
     }
   });
@@ -476,20 +474,11 @@ describe('policyAdvancedControls — what is behind the chevron', () => {
     // No catalog entry, so no family fields — but every common one is offered,
     // `runIf` included: a policy authored by a newer console should show what it
     // has rather than have it quietly hidden.
-    expect(keys).toEqual(['schedule', 'enabled', 'failMode', 'timeoutMs', 'runIf', 'message', 'id']);
+    expect(keys).toEqual(['enabled', 'failMode', 'timeoutMs', 'runIf', 'message', 'id']);
   });
 });
 
-describe('the enforcement control — one select where there were two', () => {
-  it('offers the contract’s three values, strongest first, each with prose', () => {
-    expect(ENFORCEMENT_OPTIONS.map((option) => option.value)).toEqual([...GUARDRAIL_ENFORCEMENTS]);
-    expect(ENFORCEMENT_OPTIONS.every((option) => Boolean(option.description))).toBe(true);
-    // Three, because the type has three. The fourth combination the two selects
-    // advertised — async that blocks — is not a setting anybody was refused, it
-    // is one that cannot exist: the response has already gone.
-    expect(ENFORCEMENT_OPTIONS).toHaveLength(3);
-  });
-
+describe('the enforcement words and the stored schedule', () => {
   it('writes the STORED schedule and reads it back unchanged', () => {
     for (const value of GUARDRAIL_ENFORCEMENTS) {
       expect(toEnforcement(fromEnforcement(value))).toBe(value);
@@ -534,21 +523,6 @@ describe('the enforcement control — one select where there were two', () => {
       expect(enforcementSummaryLabel(value)).not.toContain('—');
     }
   });
-
-  /**
-   * ONE VOCABULARY, which is the whole point of the pass. The drawer's select
-   * and the hooks matrix' select used to carry independent phrasings of these
-   * three options; both now read from `guardrailVocabulary`, so this pins that
-   * they cannot drift apart again without a test failing.
-   */
-  it('renders the same three options the rest of the feature does', () => {
-    expect(ENFORCEMENT_OPTIONS.map((option) => option.value)).toEqual(
-      ENFORCEMENT_VOCABULARY.map((entry) => entry.value),
-    );
-    expect(ENFORCEMENT_OPTIONS.map((option) => option.label)).toEqual(
-      ENFORCEMENT_VOCABULARY.map((entry) => entry.long),
-    );
-  });
 });
 
 describe('policyAdvancedChanges — what a closed section admits to', () => {
@@ -561,19 +535,18 @@ describe('policyAdvancedChanges — what a closed section admits to', () => {
     expect(policyAdvancedChanges(PII)).toEqual([]);
   });
 
-  it('names a fail mode, an enforcement and a time limit in the control’s own words', () => {
+  it('names a fail mode and a time limit in the control’s own words, and ignores the schedule', () => {
     const changes = policyAdvancedChanges({
       ...PII,
       failMode: 'closed',
       timeoutMs: 2000,
       schedule: { timing: 'sync', onFail: 'log' },
     });
-    expect(changes.map((entry) => entry.key).sort()).toEqual(['failMode', 'schedule', 'timeoutMs']);
+    expect(changes.map((entry) => entry.key).sort()).toEqual(['failMode', 'timeoutMs']);
     // 'Block it', not 'closed': the operator chose a sentence and the database
     // holds a token, and the badge is for the operator.
     expect(changes.find((entry) => entry.key === 'failMode')?.value).toBe('Block it');
     expect(changes.find((entry) => entry.key === 'timeoutMs')?.value).toBe('2000 ms');
-    expect(changes.find((entry) => entry.key === 'schedule')?.value).toBe('Observe');
   });
 
   it('reports a parked policy and a family field left off its default', () => {
@@ -657,7 +630,6 @@ describe('advancedContentsLine — the closed section’s table of contents', ()
       expect(new Set(drawn.map((control) => control.key))).toEqual(
         new Set(controls.map((control) => control.key)),
       );
-      expect(drawn[0].key, family).toBe('schedule');
       expect(advancedContentsLine(drawn).length, family).toBeGreaterThan(0);
     }
   });

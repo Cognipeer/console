@@ -109,7 +109,7 @@ describe('stdioRunner with a real npx MCP server', () => {
   it('lists and calls tools on @modelcontextprotocol/server-everything', async () => {
     const config = {
       runtime: 'npx' as const,
-      packageName: '@modelcontextprotocol/server-everything',
+      packageName: '@modelcontextprotocol/server-everything@2.4.1',
       executionMode: 'subprocess' as const,
     };
 

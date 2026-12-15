@@ -465,6 +465,27 @@ describe('session turn recorder', () => {
     expect(result?.data).toMatchObject({ toolCallId: 'd1', ok: false, error: 'model unavailable', subagent: 'researcher' });
   });
 
+  it('marks a delegation that handed its task to a background sub-agent (a parallel one by its call), and no other call', async () => {
+    const db = fakeDb();
+    const turn = startSessionTurnEvents({ db, ...ids, bus: recordingBus().bus, trigger: 'message', userMessage: 'hi' });
+    const at = '2026-11-24T10:00:00.000Z';
+    const delegate = (id: string, result: Record<string, unknown>) => {
+      turn.onSdkEvent({ type: 'tool_call', phase: 'start', name: 'delegate_to', id, args: { subagent: 'researcher' } } as never);
+      turn.onSubagent({ phase: 'result', id: `s-${id}`, name: 'researcher', parentToolCallId: id, at, ...result });
+      turn.onSdkEvent({ type: 'tool_call', phase: 'success', name: 'delegate_to', id, args: { subagent: 'researcher' } } as never);
+    };
+    delegate('d1', { status: 'started' });
+    delegate('d2', { status: 'ok' });
+    turn.onSdkEvent({ type: 'tool_call', phase: 'start', name: 'spawn_subagents_parallel', id: 'p1', args: { tasks: [] } } as never);
+    turn.onSubagent({ phase: 'result', id: 's-p1', name: 'researcher', parentToolCallId: 'p1#1', parallel: true, status: 'started', at });
+    turn.onSdkEvent({ type: 'tool_call', phase: 'success', name: 'spawn_subagents_parallel', id: 'p1', args: { tasks: [] } } as never);
+    await turn.finish({ stopReason: 'end_turn', content: 'a', messageIndex: 1 });
+    const results = db.rows.filter((r) => r.type === 'agent.tool_result').map((r) => r.data as Record<string, unknown>);
+    expect(results.map((d) => [d.toolCallId, d.background ?? false])).toEqual([['d1', true], ['d2', false], ['p1', true]]);
+    // the sub-agent's own lifecycle is logged as it was
+    expect(db.rows.filter((r) => r.type === 'agent.subagent')).toHaveLength(3);
+  });
+
   it('records a thrown turn as session.error + idle(error) and no work_done', async () => {
     const db = fakeDb();
     const turn = startSessionTurnEvents({ db, ...ids, bus: recordingBus().bus, trigger: 'message', userMessage: 'hi' });

@@ -27,7 +27,7 @@ import { I18nProvider } from '@/lib/i18n';
 import ServiceSubNav, { SUBNAV_CONFIG } from '@/components/layout/launcher/ServiceSubNav';
 import { findDashboardService } from '@/lib/utils/dashboardServices';
 import TracingHealthPage from '@/app/dashboard/tracing/health/page';
-import { EnterpriseUpsell } from '@/components/enterprise/EnterpriseUpsell';
+import { PackageUpgradeNotice } from '@/components/license/PackageUpgradeNotice';
 import { ENTERPRISE_API_RULES } from '@/lib/license/enterprise-access';
 import { getPermissionServiceForPath } from '@/lib/security/rbac';
 import { en } from '@/lib/i18n/messages/en';
@@ -91,14 +91,15 @@ describe('the Tracing sub-nav', () => {
 
 // The Enterprise overlay replaces the placeholder page with the real scoreboard (covered by the overlay's
 // entity-health-ui test); detect the composed EE tree by the component only the overlay ships.
-const isEeTree = existsSync(join(process.cwd(), 'src/components/entityHealth/HealthScoreboard.tsx'));
+const isEeTree = existsSync(join(process.cwd(), 'src/modules/health/ui/components/HealthScoreboard.tsx'));
 
 describe('the community Health page', () => {
-  it.skipIf(isEeTree)('is the Enterprise placeholder for the health module', () => {
-    const element = TracingHealthPage() as React.ReactElement<{ module: string }>;
-    expect(element.type).toBe(EnterpriseUpsell);
-    expect(element.props.module).toBe('health');
-    expect(render(element)).toContain('Entity Health is an Enterprise feature');
+  it.skipIf(isEeTree)('is the "not in this installation" placeholder for the health module', () => {
+    const element = TracingHealthPage() as React.ReactElement<{ feature: string; reason: string }>;
+    expect(element.type).toBe(PackageUpgradeNotice);
+    expect(element.props).toMatchObject({ feature: 'health', reason: 'installation' });
+    expect(render(element)).toContain('This installation doesn&#x27;t include Entity Health');
+    expect(render(element, 'tr')).toContain('Varlık Sağlığı bu kurulumda yok');
   });
 });
 

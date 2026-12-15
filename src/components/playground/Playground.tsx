@@ -35,6 +35,7 @@ import {
 import { notifications } from '@mantine/notifications';
 import { useTranslations } from '@/lib/i18n';
 import type { ReasoningEffort } from '@/lib/services/models/reasoning';
+import { createSpeedMeter, formatSpeedReading, readCompletionTokens, type SpeedReading } from './playgroundSpeed';
 import PlaygroundReasoningControl, { PlaygroundReasoningHintNote } from './PlaygroundReasoningControl';
 import { LinkifiedText } from '@/components/common/ui/ExternalLinks';
 import {
@@ -102,6 +103,8 @@ export function Playground({
   const [isGenerating, setIsGenerating] = useState(false);
   const [streamingContent, setStreamingContent] = useState('');
   const [streamingReasoning, setStreamingReasoning] = useState('');
+  // Tokens so far and tokens per second of the current / last answer: live while streaming, final once done.
+  const [speed, setSpeed] = useState<SpeedReading | null>(null);
   // Reasoning depth for the next message. '' = "Model default": nothing is sent.
   const [effort, setEffort] = useState<'' | ReasoningEffort>('');
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -196,6 +199,7 @@ export function Playground({
     setIsGenerating(true);
     setStreamingContent('');
     setStreamingReasoning('');
+    setSpeed(null);
 
     const abortController = new AbortController();
     abortControllerRef.current = abortController;
@@ -240,6 +244,8 @@ export function Playground({
       let fullContent = '';
       let fullReasoning = '';
       let reasoningTokens = 0;
+      let completionTokens = 0;
+      const meter = createSpeedMeter(setSpeed);
       let sseBuffer = '';
       partial.content = '';
       partial.reasoning = '';
@@ -261,18 +267,21 @@ export function Playground({
             try {
               const parsed = JSON.parse(data);
               reasoningTokens = Math.max(reasoningTokens, readReasoningTokens(parsed.usage));
+              completionTokens = Math.max(completionTokens, readCompletionTokens(parsed.usage));
               const choiceDelta = parsed.choices?.[0]?.delta ?? {};
               const reasoningDelta = extractReasoningDelta(choiceDelta);
               if (reasoningDelta) {
                 fullReasoning += reasoningDelta;
                 partial.reasoning = fullReasoning;
                 setStreamingReasoning(fullReasoning);
+                meter.tick(fullContent + fullReasoning);
               }
               const delta = choiceDelta.content ?? '';
               if (delta) {
                 fullContent += delta;
                 partial.content = fullContent;
                 setStreamingContent(fullContent);
+                meter.tick(fullContent + fullReasoning);
               }
             } catch {
               // Skip unparseable chunks
@@ -281,6 +290,7 @@ export function Playground({
         }
       }
 
+      setSpeed(meter.finish(fullContent + fullReasoning, completionTokens));
       // Add completed assistant message
       if (fullContent || fullReasoning) {
         setMessages((prev) => [
@@ -334,6 +344,7 @@ export function Playground({
     setMessages([]);
     setStreamingContent('');
     setStreamingReasoning('');
+    setSpeed(null);
     inputRef.current?.focus();
   };
 
@@ -359,6 +370,11 @@ export function Playground({
               <IconSparkles size={18} />
             </ThemeIcon>
             <Text fw={600}>{title ?? t('title')}</Text>
+            {speed ? (
+              <Badge variant="light" color={isGenerating ? 'blue' : 'teal'} size="sm" tt="none">
+                {formatSpeedReading(speed)}
+              </Badge>
+            ) : null}
           </Group>
           <Group gap="xs">
             <Tooltip label={t('actions.clear')}>

@@ -61,16 +61,14 @@ vi.mock('@/lib/services/guardrail/hooks/engine', () => ({
   assertContractVersion: vi.fn(),
 }));
 
-vi.mock('@/lib/services/guardrail/hooks/legacy', () => ({
-  ensureHooks: () => ({
-    hooksVersion: 1,
-    hooks: {
-      contractVersion: 2,
-      policies: [
-        { id: 'pii:1', family: 'pii', enabled: true, hooks: ['input.pre'], schedule: { timing: 'sync', onFail: 'block' } },
-      ],
-      bindings: { 'input.pre': { enabled: true } },
-    },
+vi.mock('@/lib/services/guardrail/hooks/contract', async (orig) => ({
+  ...(await orig<Record<string, unknown>>()),
+  readHooks: () => ({
+    contractVersion: 2,
+    policies: [
+      { id: 'pii:1', family: 'pii', enabled: true, hooks: ['input.pre'], schedule: { timing: 'sync', onFail: 'block' } },
+    ],
+    bindings: { 'input.pre': { enabled: true } },
   }),
 }));
 
@@ -154,6 +152,7 @@ vi.mock('@cognipeer/agent-sdk', () => {
 
 import { getDatabase } from '@/lib/database';
 import { createMockDb } from '../helpers/db.mock';
+import { persistedTurn } from '../helpers/conversationMessages';
 import { executeAgentChatLocal } from '@/lib/services/agents/agentService';
 
 const TENANT_DB = 'tenant_acme';
@@ -177,14 +176,13 @@ function nativeAgent(): IAgent {
   } as IAgent;
 }
 
-function conversation(messages: IAgentConversation['messages'] = []): IAgentConversation {
+function conversation(): IAgentConversation {
   return {
     _id: CONVERSATION_ID,
     tenantId: TENANT_ID,
     projectId: PROJECT_ID,
     agentKey: AGENT_KEY,
     title: 'New conversation',
-    messages,
     createdBy: 'user-1',
   };
 }
@@ -258,12 +256,8 @@ function request(userMessage: string) {
   };
 }
 
-function persisted(): { messages: IAgentConversation['messages']; title?: string } {
-  const [, patch] = db.updateAgentConversation.mock.calls.at(-1) as [
-    string,
-    { messages: IAgentConversation['messages']; title?: string },
-  ];
-  return patch;
+function persisted() {
+  return persistedTurn(db);
 }
 
 describe('a PII-redact guardrail on input.pre, local agent path', () => {
@@ -285,12 +279,20 @@ describe('a PII-redact guardrail on input.pre, local agent path', () => {
     expect(JSON.stringify(patch)).not.toContain(CARD);
   });
 
+  it('the session log\'s user message carries the placeholder: with input.pre bound the log waits for the guardrail', async () => {
+    await executeAgentChatLocal(request(`my card is ${CARD}`));
+
+    const logged = db.appendAgentSessionEvents.mock.calls.flatMap((call) => call[0] as Array<{ type: string; data: Record<string, unknown> }>);
+    expect(logged.find((event) => event.type === 'user.message')?.data).toMatchObject({ content: `my card is ${MASK}` });
+    expect(JSON.stringify(logged)).not.toContain(CARD);
+  });
+
   it('the next turn replays the placeholder as history', async () => {
     await executeAgentChatLocal(request(`my card is ${CARD}`));
     const stored = persisted().messages;
 
     // Turn two reads back what turn one wrote.
-    db.findAgentConversationById.mockResolvedValue(conversation(stored));
+    db.listAgentConversationMessages.mockResolvedValue(stored.map((message, seq) => ({ ...message, id: `m${seq}`, seq })));
     const response = await executeAgentChatLocal(request('thanks, anything else needed?'));
 
     const wire = hoisted.providerCalls[1];

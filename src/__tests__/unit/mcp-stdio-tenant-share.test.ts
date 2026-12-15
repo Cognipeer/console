@@ -2,8 +2,9 @@
  * Stdio (npx/uvx) MCP servers run as subprocesses of the gateway, a pool of
  * MCP_STDIO_MAX_CONCURRENT slots shared by every tenant. One tenant may hold
  * only its share of it (MCP_STDIO_MAX_CONCURRENT_PER_TENANT), and what a
- * subprocess writes to stderr reaches a caller only with the values it was
- * given masked.
+ * subprocess writes to stderr reaches a person who saves or refreshes a server
+ * (discovery) only with the values it was given masked, and a caller of a tool
+ * not at all.
  */
 
 import { EventEmitter } from 'node:events';
@@ -35,7 +36,7 @@ let children: FakeChild[];
 
 const CONFIG: IMcpStdioConfig = {
   runtime: 'npx',
-  packageName: '@acme/mcp-server',
+  packageName: '@acme/mcp-server@1.2.3',
   executionMode: 'subprocess',
   env: { ACME_TOKEN: 'sk-live-0123456789abcdef' },
 };
@@ -46,7 +47,7 @@ async function loadRunner(settings: Record<string, string | undefined> = {}) {
   vi.unstubAllEnvs();
   vi.stubEnv('MCP_STDIO_ENABLED', 'true');
   const config = await import('@/lib/core/config');
-  config.setConfigSource({ name: 'test', get: (key) => settings[key] });
+  config.setConfigSource({ name: 'test', get: (key) => ({ MCP_STDIO_ISOLATE_HOME: 'false', ...settings })[key] });
   return import('@/lib/services/mcp/stdioRunner');
 }
 
@@ -56,9 +57,17 @@ async function loadRunner(settings: Record<string, string | undefined> = {}) {
  * moment — a call that was let through and is running.
  */
 function startCall(runner: Awaited<ReturnType<typeof loadRunner>>, tenantId: string | undefined) {
+  return startRun(() => runner.stdioCallTool(CONFIG, 'tool', {}, { tenantId }));
+}
+
+/** The same for a discovery run (what a person who saves, refreshes or tests a server is shown). */
+function startDiscovery(runner: Awaited<ReturnType<typeof loadRunner>>, tenantId: string | undefined) {
+  return startRun(() => runner.stdioListTools(CONFIG, { tenantId }));
+}
+
+function startRun(run: () => Promise<unknown>) {
   const before = children.length;
-  const promise = runner.stdioCallTool(CONFIG, 'tool', {}, { tenantId });
-  const settled = promise.then(
+  const settled = run().then(
     () => ({ ok: true as const }),
     (error: Error) => ({ ok: false as const, message: error.message }),
   );
@@ -198,16 +207,19 @@ describe('a tenant\'s share of the stdio pool', () => {
 });
 
 describe('what a stdio process says on stderr', () => {
-  it('reaches the caller with the values the process was given masked, also across the cut', async () => {
+  const afterStderr = (call: ReturnType<typeof startRun>, stderr: string, code: number) => async () => {
+    call.child().stderr.write(stderr);
+    await new Promise((resolve) => setImmediate(resolve));
+    call.child().die(code);
+    return call.outcome;
+  };
+
+  it('reaches a person who refreshes a server with the values the process was given masked, also across the cut', async () => {
     const runner = await loadRunner();
     const secret = CONFIG.env!.ACME_TOKEN;
-    const call = startCall(runner, 'tenant-a');
+    const call = startDiscovery(runner, 'tenant-a');
     // 414 characters: cutting the last 400 of the raw text would keep the tail of the secret.
-    call.child().stderr.write(`${secret}${'y'.repeat(390)}`);
-    await new Promise((resolve) => setImmediate(resolve));
-    call.child().die(1);
-
-    const outcome = await call.outcome;
+    const outcome = await afterStderr(call, `${secret}${'y'.repeat(390)}`, 1)();
     expect(outcome.ok).toBe(false);
     const message = (outcome as { message: string }).message;
     expect(message).toContain('exited (code 1) before responding');
@@ -217,24 +229,28 @@ describe('what a stdio process says on stderr', () => {
 
   it('is cut to the last 400 characters', async () => {
     const runner = await loadRunner();
-    const call = startCall(runner, 'tenant-a');
-    call.child().stderr.write(`${'a'.repeat(1000)}END`);
-    await new Promise((resolve) => setImmediate(resolve));
-    call.child().die(2);
-    const message = (await call.outcome as { message: string }).message;
+    const call = startDiscovery(runner, 'tenant-a');
+    const message = (await afterStderr(call, `${'a'.repeat(1000)}END`, 2)() as { message: string }).message;
     const stderr = message.split('stderr: ')[1];
     expect(stderr).toHaveLength(400);
     expect(stderr.endsWith('END')).toBe(true);
   });
 
-  it('is unchanged when the process was given nothing secret', async () => {
+  it('is unchanged in a discovery error when the process was given nothing secret', async () => {
     const runner = await loadRunner();
-    const call = runner.stdioCallTool({ ...CONFIG, env: undefined }, 'tool', {}, { tenantId: 'tenant-a' })
+    const call = runner.stdioListTools({ ...CONFIG, env: undefined }, { tenantId: 'tenant-a' })
       .catch((error: Error) => error.message);
     const child = children[0];
     child.stderr.write('npm ERR! 404 Not Found');
     await new Promise((resolve) => setImmediate(resolve));
     child.die(1);
     expect(await call).toBe('Stdio MCP server exited (code 1) before responding — stderr: npm ERR! 404 Not Found');
+  });
+
+  it('does not reach the caller of a tool: the error says that the process exited and nothing it wrote', async () => {
+    const runner = await loadRunner();
+    const call = startCall(runner, 'tenant-a');
+    const outcome = await afterStderr(call, 'npm ERR! 404 Not Found: internal-registry.example/@acme/mcp-server', 1)();
+    expect(outcome).toEqual({ ok: false, message: 'Stdio MCP server exited (code 1) before responding' });
   });
 });

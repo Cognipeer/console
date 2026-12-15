@@ -351,7 +351,7 @@ export function buildRetrievalUpdate(
   return update;
 }
 
-export type RagReindexReason = 'chunk-config' | 'embedding-model';
+export type RagReindexReason = 'chunk-config' | 'embedding-model' | 'ingest-safety';
 
 /**
  * Why a saved edit has to rebuild the module's vectors, or null when it doesn't.
@@ -361,9 +361,11 @@ export type RagReindexReason = 'chunk-config' | 'embedding-model';
 export function reindexReasonFor(
   chunkingChanged: boolean,
   embeddingChanged: boolean,
+  ingestSafetyChanged = false,
 ): RagReindexReason | null {
   if (chunkingChanged) return 'chunk-config';
   if (embeddingChanged) return 'embedding-model';
+  if (ingestSafetyChanged) return 'ingest-safety';
   return null;
 }
 

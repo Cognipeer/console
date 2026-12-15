@@ -93,6 +93,12 @@ export function extractAgentEdges(a: Doc): ResourceEdgeInput[] | undefined {
       edges.add('agent.webSearchProvider', c.providerKey, `config.toolBindings[${i}].config.providerKey`);
     } else if (binding.sourceKey === 'crawler') {
       edges.add('agent.crawler', c.crawlerKey, `config.toolBindings[${i}].config.crawlerKey`);
+    } else if (binding.sourceKey === 'media') {
+      // The models the Media tools call (`mediaCapabilities.ts`): deleting one breaks the agent as the main model would.
+      const kinds = (c.kinds ?? {}) as Record<string, Doc | undefined>;
+      for (const [kind, entry] of Object.entries(kinds)) {
+        edges.add('agent.model', entry?.modelKey, `config.toolBindings[${i}].config.kinds.${kind}.modelKey`);
+      }
     }
   });
 

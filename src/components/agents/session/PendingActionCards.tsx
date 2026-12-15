@@ -12,7 +12,7 @@
  * is sent); the transcript owns the resolve call and the continuation.
  */
 
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
     Alert,
     Anchor,
@@ -29,10 +29,14 @@ import {
     TextInput,
     Textarea,
 } from '@mantine/core';
-import { IconCheck, IconHandStop, IconHelp, IconInfoCircle, IconPlugConnected, IconX } from '@tabler/icons-react';
+import { IconCheck, IconHandStop, IconHelp, IconInfoCircle, IconKey, IconPlugConnected, IconX } from '@tabler/icons-react';
+import { ACCOUNT_CONNECTIONS_HREF } from '@/components/iam/links';
+import { onPopupOutcome, openSignInPopup } from '@/components/mcp/mcpOAuthPopup';
 import { useTranslations } from '@/lib/i18n';
 import {
     answerText,
+    mcpOAuthRequestOfView,
+    type McpOAuthResolveBody,
     argsDiffer,
     buildAnswers,
     buildApprovalBody,
@@ -476,6 +480,114 @@ function ClientToolCard({
     );
 }
 
+/**
+ * A tool that works with the person's own account on an MCP server they have not connected (or must sign in to again).
+ * "Connect account" opens the sign-in in a popup (mcpOAuthPopup.ts); when it comes back connected, the card answers
+ * "connected" by itself and the same call runs again. "I have connected" covers a blocked popup or a sign-in done
+ * elsewhere; "Give up" lets the model go on without the tool. Only the person whose account it is can say
+ * "connected" (the server checks it, and that they really are).
+ */
+function McpOAuthCard({
+    action,
+    busy,
+    resolving,
+    lockedReason,
+    onShowInGroup,
+    onResolve,
+}: CardProps & { onResolve: (body: McpOAuthResolveBody) => void }) {
+    const t = useTranslations('agents.hitl');
+    const request = mcpOAuthRequestOfView(action);
+    const locked = lockedReason !== undefined;
+    const off = busy || locked;
+    const why = locked ? lockedReason : undefined;
+    const [waiting, setWaiting] = useState(false);
+    const [blocked, setBlocked] = useState(false);
+    const latest = useRef({ onResolve, off });
+    latest.current = { onResolve, off };
+    const serverId = request?.serverId;
+
+    // The popup reports how the sign-in ended (same origin only); a connected one answers the request.
+    useEffect(() => {
+        if (!serverId) return undefined;
+        return onPopupOutcome((outcome) => {
+            if (outcome.serverId !== serverId) return;
+            setWaiting(false);
+            if (outcome.ok && !latest.current.off) latest.current.onResolve({ connected: true });
+        });
+    }, [serverId]);
+
+    if (!request) return null;
+    const connect = () => {
+        if (off) return;
+        const popup = openSignInPopup(request.serverId);
+        setBlocked(!popup);
+        setWaiting(Boolean(popup));
+    };
+
+    return (
+        <Paper withBorder radius="md" p="sm" className={classes.card} data-locked={locked ? 'true' : undefined} data-testid="mcp-oauth-card">
+            <Stack gap="xs">
+                <Group gap={6} wrap="wrap">
+                    <Badge size="xs" variant="light" color="blue" leftSection={<IconKey size={10} />}>
+                        {t('mcpOAuthWaiting')}
+                    </Badge>
+                    <Text size="sm" fw={600}>{request.serverName}</Text>
+                    {action.toolName ? <Text size="xs" ff="monospace" c="dimmed">{action.toolName}</Text> : null}
+                    {action.subagent ? <Badge size="xs" variant="outline" color="violet">{t('askedBySubagent', { name: action.subagent })}</Badge> : null}
+                </Group>
+                <Text size="sm">
+                    {request.reason === 'needs_reauth'
+                        ? t('mcpOAuthNeedsReauth', { server: request.serverName })
+                        : t('mcpOAuthNotConnected', { server: request.serverName, tool: action.toolName ?? '—' })}
+                </Text>
+                <Text size="xs" c="dimmed">{t('mcpOAuthHint')}</Text>
+                {blocked ? (
+                    <Alert variant="light" color="orange" p="xs" icon={<IconInfoCircle size={14} />}>
+                        <Text size="xs">{t('mcpOAuthPopupBlocked')}</Text>
+                        <Anchor href={`${ACCOUNT_CONNECTIONS_HREF}?server=${encodeURIComponent(request.serverId)}`} target="_blank" rel="noopener" size="xs">
+                            {t('mcpOAuthPopupBlockedLink')} ›
+                        </Anchor>
+                    </Alert>
+                ) : null}
+                <Group justify="flex-end" gap="xs">
+                    <ShowInGroupLink action={action} onShowInGroup={onShowInGroup} />
+                    <Button
+                        size="xs"
+                        variant="default"
+                        color="gray"
+                        disabled={off}
+                        title={why}
+                        loading={resolving && busy}
+                        onClick={() => { if (!off) onResolve({ cancelled: true }); }}
+                    >
+                        {t('mcpOAuthGiveUp')}
+                    </Button>
+                    <Button
+                        size="xs"
+                        variant="default"
+                        disabled={off}
+                        title={why}
+                        loading={resolving && busy}
+                        onClick={() => { if (!off) onResolve({ connected: true }); }}
+                    >
+                        {t('mcpOAuthContinue')}
+                    </Button>
+                    <Button
+                        size="xs"
+                        leftSection={<IconPlugConnected size={13} />}
+                        disabled={off}
+                        title={why}
+                        variant={waiting ? 'light' : 'filled'}
+                        onClick={connect}
+                    >
+                        {waiting ? t('mcpOAuthWaitingPopup') : t('mcpOAuthConnect')}
+                    </Button>
+                </Group>
+            </Stack>
+        </Paper>
+    );
+}
+
 /** What the person typed as the tool's result: JSON when it is JSON, otherwise the text itself. */
 export function parseClientToolResult(text: string): unknown {
     const trimmed = text.trim();
@@ -504,8 +616,10 @@ function SettledAction({ action }: { action: PendingActionView }) {
         cancelled: t('cancelled'),
         tool_ran: t('clientToolRan'),
         tool_failed: action.resolution?.timedOut ? t('clientToolTimedOut') : t('clientToolFailed'),
+        signed_in: t('mcpOAuthConnected'),
+        sign_in_skipped: action.resolution?.timedOut ? t('mcpOAuthTimedOut') : t('mcpOAuthGivenUp'),
     }[kind];
-    const tone = kind === 'approved' || kind === 'approved_edited' || kind === 'answered' || kind === 'tool_ran'
+    const tone = kind === 'approved' || kind === 'approved_edited' || kind === 'answered' || kind === 'tool_ran' || kind === 'signed_in'
         ? classes.settledApproved
         : kind === 'denied' ? classes.settledDenied : '';
     const answers = kind === 'answered' ? action.resolution?.answers : undefined;
@@ -514,7 +628,7 @@ function SettledAction({ action }: { action: PendingActionView }) {
         <Paper withBorder radius="md" px="sm" py={6} className={`${classes.card} ${classes.settled} ${tone}`}>
             <Stack gap={2}>
                 <Group gap={6} wrap="wrap">
-                    {kind === 'denied' || kind === 'expired' || kind === 'cancelled' || kind === 'tool_failed'
+                    {kind === 'denied' || kind === 'expired' || kind === 'cancelled' || kind === 'tool_failed' || kind === 'sign_in_skipped'
                         ? <IconX size={13} />
                         : <IconCheck size={13} />}
                     <Text size="xs" fw={600}>{label}</Text>
@@ -593,6 +707,19 @@ export default function PendingActionList({ actions, busy, resolvingId, onResolv
             ) : null}
             {actions.map((action) => {
                 if (action.status !== 'pending') return <SettledAction key={action.id} action={action} />;
+                if (action.kind === 'mcp_oauth') {
+                    return (
+                        <McpOAuthCard
+                            key={action.id}
+                            action={action}
+                            busy={busy}
+                            resolving={resolvingId === action.id}
+                            lockedReason={lockedReasonOf(action)}
+                            onShowInGroup={onShowInGroup}
+                            onResolve={(body) => onResolve(action.id, body)}
+                        />
+                    );
+                }
                 if (action.kind === 'client_tool') {
                     return (
                         <ClientToolCard

@@ -1,7 +1,7 @@
 import { redactDataUrls } from '@/lib/services/logRedaction';
 import { isPlanLimitError } from '@/lib/limits/errors';
 import { isServiceDisabledError } from '@/lib/services/availability/serviceAvailability';
-import { UpstreamRequestError } from '@/lib/providers/contracts/upstreamError';
+import { ModelNotFoundError, UpstreamRequestError } from '@/lib/providers/contracts/upstreamError';
 import type { TokenUsage, UsageCostResult } from './usageLogger';
 
 export type OpenAIErrorBody = {
@@ -283,7 +283,24 @@ function upstreamMessage(error: unknown): string | undefined {
   return undefined;
 }
 
+/**
+ * A personal-device model that none of the caller's devices could answer and that has no fallback (the enterprise
+ * device router's error). Recognised by shape, so this module stays free of enterprise code.
+ */
+function asDeviceUnavailable(error: unknown): { message: string; code: string } | undefined {
+  if (!(error instanceof Error)) return undefined;
+  const candidate = error as Error & { type?: unknown; status?: unknown; code?: unknown };
+  if (candidate.type !== 'device_unavailable' || candidate.status !== 503 || typeof candidate.code !== 'string') return undefined;
+  return { message: candidate.message, code: candidate.code };
+}
+
 export function normalizeInferenceError(error: unknown): NormalizedOpenAIError {
+  // A 503 `device_unavailable` with the reason as its code, for chat (stream or not) and every other model route.
+  const deviceUnavailable = asDeviceUnavailable(error);
+  if (deviceUnavailable) {
+    return normalized(503, deviceUnavailable.message, 'device_unavailable', deviceUnavailable.code);
+  }
+
   if (error instanceof OutputTokenLimitError) {
     return normalized(
       422,
@@ -297,6 +314,11 @@ export function normalizeInferenceError(error: unknown): NormalizedOpenAIError {
   // The provider's own error finish is its fault, not the caller's: a 502 with the code its raw reason names.
   if (error instanceof UpstreamFinishError) {
     return normalized(error.status, error.message, 'server_error', error.code);
+  }
+
+  // An unknown model key is the caller's: a 404 before any reading of the message, which quotes the key.
+  if (error instanceof ModelNotFoundError) {
+    return normalized(404, error.message, 'not_found_error', error.code, 'model');
   }
 
   // A plan-limit refusal (credits, plan feature, ...) keeps its own status and code.

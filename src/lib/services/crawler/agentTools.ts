@@ -9,6 +9,7 @@
 import { z } from 'zod';
 import { createTool } from '@cognipeer/agent-sdk';
 import { currentTurnSignal } from '@/lib/core/turnSignal';
+import { citeSource, snippetOf } from '@/lib/services/agents/citations';
 import { fetchPageWithCrawler } from './singlePage';
 
 interface WebFetchToolBindCtx {
@@ -34,7 +35,15 @@ export function buildWebFetchAgentTools(ctx: WebFetchToolBindCtx) {
           url,
           currentTurnSignal(),
         );
-        return { ok: true, ...page };
+        // In a turn that cites (or lists what it retrieved), the page is a source: its title carries the label.
+        const label = citeSource({
+          kind: 'url',
+          title: page.title || page.url || url,
+          url: page.url || url,
+          tool: 'web_fetch',
+          retrieval: { from: 'web_fetch', ...(snippetOf(page.description || page.content) ? { snippet: snippetOf(page.description || page.content) } : {}) },
+        });
+        return { ok: true, ...page, ...(label ? { title: `${label}${page.title || page.url || url}` } : {}) };
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
       }

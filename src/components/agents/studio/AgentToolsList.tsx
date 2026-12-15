@@ -1,22 +1,27 @@
 'use client';
 
 /**
- * Configure → Tools: everything the agent can call, one row per source.
+ * Configure → Tools: everything connected to the agent that it can call, one row per source. The built-in
+ * capabilities (web search, web page fetch, browser) are bindings too, but have Build sections of their own
+ * (`agentCapabilities.ts`): they are not listed here, and every change here keeps them as they are.
  *
  * "This agent" lists the MCP servers that belong to the agent (`IAgentResourceOwner`), bound or not: created here,
  * managed in a drawer that shows the same screen as a hub server, deleted here (and with the agent); no other agent
- * can use them. "Shared" lists what the agent uses from the project: hub MCP servers, custom tools, system tools,
- * flows; a row's remove button takes it off the agent. A row's tool count opens the picker on that source alone.
- * "+ Add" creates an MCP server for the agent, adds from the hub and the library, or creates a custom tool; whatever
- * is created is bound with all its tools.
+ * can use them. "Shared" lists what the agent uses from the project: hub MCP servers, custom tools, channel tools,
+ * flows; a row's remove button takes it off the agent. A row's tool count ("All tools · 14", "4/7 tools") opens the
+ * source's tools drawer, where it is narrowed or widened. "+ Add" creates an MCP server for the agent, adds from the
+ * hub and the library (the source catalog: several sources at once, each with all its tools unless narrowed), or
+ * creates a custom tool; whatever is created is bound with all its tools (`*`: the ones it gains later too).
  */
 
 import { useState } from 'react';
-import { ActionIcon, Badge, Button, Drawer, Group, Loader, Menu, Paper, Stack, Text, Tooltip } from '@mantine/core';
+import { ActionIcon, Alert, Anchor, Badge, Button, Drawer, Group, Loader, Menu, Paper, Stack, Text, Tooltip } from '@mantine/core';
 import { notifications } from '@mantine/notifications';
 import {
   IconBooks,
   IconChevronDown,
+  IconInfinity,
+  IconInfoCircle,
   IconPlus,
   IconRoute,
   IconServer,
@@ -30,10 +35,23 @@ import McpDetailView from '@/components/mcp/McpDetailView';
 import CreateToolModal from '@/components/tools/CreateToolModal';
 import { useDeleteResource } from '@/components/common/confirm/useDeleteResource';
 import { useCanWriteService } from '@/components/layout/launcher/LauncherContext';
+import { useFlowToolSource } from '@/components/enterprise/EnterpriseFlowAgentUi';
 import { useTranslations } from '@/lib/i18n';
+import { apiDelete } from '@/lib/api/client';
 import type { ToolView } from '@/lib/services/tools';
-import { ToolSelectorModal } from '../ToolSelectorModal';
-import { sourceIdOf, systemToolFor, useToolSources, type ToolBinding, type ToolSourceGroup } from '../toolSources';
+import ToolSourceCatalog from '../catalog/ToolSourceCatalog';
+import SourceToolsDrawer from '../catalog/SourceToolsDrawer';
+import { sourceIdOf, useToolSources, type ToolBinding, type ToolSourceGroup } from '../toolSources';
+import {
+  ALL_SOURCE_TOOLS,
+  bindingFor,
+  bindsAllTools,
+  selectionOf,
+  usedToolNames,
+  withBinding,
+  type SourceSelection,
+} from '../toolBindingModel';
+import { capabilityOfBinding, isCapabilityBinding } from '@/lib/services/agents/agentCapabilities';
 
 export interface AgentToolsListProps {
   agentId: string;
@@ -44,13 +62,13 @@ export interface AgentToolsListProps {
   /** One of the agent's own servers was created, changed or deleted: the page reloads what it knows of them. */
   onServersChanged?: () => void;
   readOnly?: boolean;
+  /** Scrolls to a Build section (the built-in capability sections the hint points at). */
+  onGoToSection?: (section: string) => void;
 }
 
-/** What `CreateMcpModal` hands back: enough to bind the server's tools. */
+/** What `CreateMcpModal` hands back: enough to bind the server. */
 interface CreatedServer {
   key: string;
-  tools?: Array<{ name: string }>;
-  disabledTools?: string[];
 }
 
 type SourceRef = { source: ToolBinding['source']; sourceKey: string };
@@ -62,19 +80,12 @@ interface Row {
   binding?: ToolBinding;
 }
 
-/** How many of the source's tools the binding uses. */
+/** How many of the source's tools the binding uses (all of them for "All tools"). */
 function usedCount(row: Row): number {
-  const { group, binding } = row;
-  if (!binding) return 0;
-  if (!group) return binding.toolNames.length;
-  if (systemToolFor(group.source, group.sourceKey)) return 1;
-  const names = new Set(binding.toolNames);
-  return group.tools.filter((tool) => names.has(tool.name)).length;
+  return usedToolNames(row.binding, row.group).length;
 }
 
 function iconFor(row: Row) {
-  const system = systemToolFor(row.ref.source, row.ref.sourceKey);
-  if (system) return system.icon;
   if (row.ref.source === 'mcp') return IconServer;
   if (row.ref.source === 'flow') return IconRoute;
   return IconTool;
@@ -89,27 +100,31 @@ export default function AgentToolsList({
   onBindingsChange,
   onServersChanged,
   readOnly = false,
+  onGoToSection,
 }: AgentToolsListProps) {
   const t = useTranslations('agents');
+  const tc = useTranslations('agentToolCatalog');
   const tNouns = useTranslations('common.confirm.nouns');
   const canWriteMcp = useCanWriteService('mcp') && !readOnly;
   const canWriteTools = useCanWriteService('tools') && !readOnly;
   const deleteResource = useDeleteResource();
+  const flowTools = useFlowToolSource();
 
-  // Reloaded when the set of bound sources changes: the picker can bind one this list has not loaded yet.
+  // Reloaded when the set of bound sources changes: the catalog can bind one this list has not loaded yet.
   const boundIds = bindings.map(sourceIdOf).sort().join('|');
-  const { sources, loaded, reload } = useToolSources({ agentId, bindings, enabled: true, reloadKey: boundIds });
+  const { sources, flowsByKey, loaded, reload } = useToolSources({ agentId, bindings, enabled: true, reloadKey: boundIds });
 
-  const [pickerOpen, setPickerOpen] = useState(false);
-  // Kept while the picker closes, so its content does not switch during the animation.
-  const [pickerMode, setPickerMode] = useState<{ focus: SourceRef | null; sharedOnly: boolean }>({ focus: null, sharedOnly: true });
+  const [catalogOpen, setCatalogOpen] = useState(false);
+  // The source whose tools drawer is open; kept while it closes, so its content does not switch during the animation.
+  const [drawerRef, setDrawerRef] = useState<SourceRef | null>(null);
+  const [drawerOpen, setDrawerOpen] = useState(false);
   const [creatingMcp, setCreatingMcp] = useState(false);
   const [creatingTool, setCreatingTool] = useState(false);
   const [managing, setManaging] = useState<{ id: string; ref: SourceRef } | null>(null);
 
-  const openPicker = (focus: SourceRef | null) => {
-    setPickerMode({ focus, sharedOnly: focus === null });
-    setPickerOpen(true);
+  const openDrawer = (ref: SourceRef) => {
+    setDrawerRef(ref);
+    setDrawerOpen(true);
   };
 
   // ── Rows ────────────────────────────────────────────────────────
@@ -120,29 +135,48 @@ export default function AgentToolsList({
     .filter((g) => g.source === 'mcp' && g.ownedByAgent)
     .map((g) => ({ ref: { source: g.source, sourceKey: g.sourceKey }, group: g, binding: bindingById.get(sourceIdOf(g)) }));
   const ownIds = new Set(ownRows.map((row) => sourceIdOf(row.ref)));
+  // Web search, web page fetch and the browser are the agent's built-in capabilities, set in their own sections.
+  const capabilityIds = [...new Set(bindings.map((b) => capabilityOfBinding(b)?.id).filter((id): id is NonNullable<typeof id> => Boolean(id)))];
   const sharedRows: Row[] = bindings
-    .filter((b) => !ownIds.has(sourceIdOf(b)))
+    .filter((b) => !ownIds.has(sourceIdOf(b)) && !isCapabilityBinding(b))
     .map((b) => ({ ref: { source: b.source, sourceKey: b.sourceKey }, group: groupById.get(sourceIdOf(b)), binding: b }));
+  const drawerGroup = drawerRef ? groupById.get(sourceIdOf(drawerRef)) ?? null : null;
+  const drawerBinding = drawerRef ? bindingById.get(sourceIdOf(drawerRef)) : undefined;
 
   // ── Actions ─────────────────────────────────────────────────────
 
   const handleMcpCreated = async (server: CreatedServer) => {
     setCreatingMcp(false);
-    // Made from inside the agent so the agent can use it: all its tools are bound right away.
-    const disabled = new Set(server.disabledTools ?? []);
-    const toolNames = (server.tools ?? []).map((tool) => tool.name).filter((name) => !disabled.has(name));
+    // Made from inside the agent so the agent can use it: all its tools are bound right away, the ones the server
+    // lists only later (after a sign-in) too.
     const ref: SourceRef = { source: 'mcp', sourceKey: server.key };
-    if (toolNames.length > 0) await onBindingsChange([...without(bindings, ref), { ...ref, toolNames }]);
+    await onBindingsChange([...without(bindings, ref), { ...ref, toolNames: [ALL_SOURCE_TOOLS] }]);
     void reload();
     onServersChanged?.();
   };
 
   const handleToolCreated = async (tool: ToolView) => {
     setCreatingTool(false);
-    const toolNames = (tool.actions ?? []).map((action) => action.key);
     const ref: SourceRef = { source: 'tool', sourceKey: tool.key };
-    if (toolNames.length > 0) await onBindingsChange([...without(bindings, ref), { ...ref, toolNames }]);
+    if ((tool.actions ?? []).length > 0) await onBindingsChange([...without(bindings, ref), { ...ref, toolNames: [ALL_SOURCE_TOOLS] }]);
     void reload();
+  };
+
+  /** The tools drawer of a row saved: the source's binding as chosen (a flow keeps what the Flows tab set). */
+  const handleDrawerSave = async (selection: SourceSelection) => {
+    const group = drawerRef ? groupById.get(sourceIdOf(drawerRef)) : undefined;
+    setDrawerOpen(false);
+    if (!group) return;
+    const previous = bindingById.get(sourceIdOf(group));
+    const binding = bindingFor(group, selection, previous);
+    if (!binding) return;
+    const finished = binding.source === 'flow' && flowTools ? flowTools.rebuildBinding(binding, bindings, flowsByKey) : binding;
+    await onBindingsChange(withBinding(bindings, finished));
+  };
+
+  const handleDrawerRemove = async () => {
+    setDrawerOpen(false);
+    if (drawerRef) await onBindingsChange(without(bindings, drawerRef));
   };
 
   const afterServerDeleted = async (ref: SourceRef) => {
@@ -162,8 +196,11 @@ export default function AgentToolsList({
       id: group.recordId,
       extraWarning: t('config.toolsDeleteServerWarning'),
       action: async () => {
-        const res = await fetch(`/api/mcp/${encodeURIComponent(group.recordId!)}`, { method: 'DELETE' });
-        if (!res.ok) throw new Error('The MCP server could not be deleted.');
+        try {
+          await apiDelete(`/api/mcp/${encodeURIComponent(group.recordId!)}`);
+        } catch {
+          throw new Error('The MCP server could not be deleted.');
+        }
       },
     });
     if (!deleted) return;
@@ -188,13 +225,14 @@ export default function AgentToolsList({
     const { group, binding } = row;
     const Icon = iconFor(row);
     const used = usedCount(row);
-    const system = systemToolFor(row.ref.source, row.ref.sourceKey);
-    const countLabel = system
-      ? null
+    const all = bindsAllTools(binding);
+    const countLabel = all
+      ? (group ? tc('row.allTools', { count: used }) : tc('row.allToolsUnknown'))
       : group
         ? t('config.toolsCount', { used, total: group.tools.length })
         : t('config.toolsCountBound', { count: binding?.toolNames.length ?? 0 });
-    const canPick = !readOnly && Boolean(group) && (Boolean(system) || (group?.tools.length ?? 0) > 1 || used === 0);
+    const canPick = !readOnly && Boolean(group);
+    const countIcon = all ? <IconInfinity size={12} /> : undefined;
 
     return (
       <Paper key={sourceIdOf(row.ref)} withBorder radius="sm" px="xs" py={6} data-testid={`agent-tool-row-${sourceIdOf(row.ref)}`}>
@@ -214,20 +252,24 @@ export default function AgentToolsList({
 
           <Group gap={4} wrap="nowrap">
             {canPick ? (
-              <Tooltip label={t('config.toolsChoose')} withArrow>
+              <Tooltip label={all ? tc('row.allToolsHint') : tc('row.pickHint')} withArrow multiline w={260}>
                 <Button
                   size="compact-xs"
                   variant="light"
-                  color={used > 0 ? 'blue' : 'gray'}
+                  color={used > 0 || all ? (all ? 'teal' : 'blue') : 'gray'}
+                  leftSection={countIcon}
                   rightSection={<IconChevronDown size={12} />}
-                  onClick={() => openPicker(row.ref)}
+                  onClick={() => openDrawer(row.ref)}
+                  data-testid={`agent-tool-count-${sourceIdOf(row.ref)}`}
                 >
-                  {countLabel ?? t('config.toolsChange')}
+                  {countLabel}
                 </Button>
               </Tooltip>
-            ) : countLabel ? (
-              <Badge size="sm" variant="light" color={used > 0 ? 'blue' : 'gray'}>{countLabel}</Badge>
-            ) : null}
+            ) : (
+              <Badge size="sm" variant="light" color={used > 0 || all ? (all ? 'teal' : 'blue') : 'gray'} leftSection={countIcon} style={{ textTransform: 'none' }}>
+                {countLabel}
+              </Badge>
+            )}
 
             {own ? (
               <>
@@ -309,7 +351,7 @@ export default function AgentToolsList({
               ) : null}
               <Menu.Item
                 leftSection={<IconBooks size={14} />}
-                onClick={() => openPicker(null)}
+                onClick={() => setCatalogOpen(true)}
                 data-testid="agent-tools-from-library"
               >
                 {t('config.toolsAddFromLibrary')}
@@ -349,14 +391,41 @@ export default function AgentToolsList({
         </>
       )}
 
-      <ToolSelectorModal
-        opened={pickerOpen}
-        onClose={() => setPickerOpen(false)}
-        value={bindings}
-        onChange={(next) => void onBindingsChange(next)}
-        agentId={agentId}
-        focus={pickerMode.focus}
-        sharedOnly={pickerMode.sharedOnly}
+      {capabilityIds.length > 0 ? (
+        <Alert variant="light" color="gray" p="xs" icon={<IconInfoCircle size={16} />} data-testid="agent-tools-capabilities-moved">
+          <Group gap={6} wrap="wrap">
+            <Text size="xs">{t('capabilities.movedHint')}</Text>
+            {onGoToSection ? (
+              <Anchor component="button" type="button" size="xs" onClick={() => onGoToSection(capabilityIds[0]!)}>
+                {t('capabilities.movedGo')}
+              </Anchor>
+            ) : null}
+          </Group>
+        </Alert>
+      ) : null}
+
+      {readOnly ? null : (
+        <ToolSourceCatalog
+          opened={catalogOpen}
+          onClose={() => setCatalogOpen(false)}
+          bindings={bindings}
+          sources={sources}
+          loaded={loaded}
+          flowsByKey={flowsByKey}
+          onSave={onBindingsChange}
+          onOpen={() => void reload()}
+        />
+      )}
+
+      <SourceToolsDrawer
+        opened={drawerOpen && drawerGroup !== null}
+        onClose={() => setDrawerOpen(false)}
+        group={drawerGroup}
+        // A source not bound yet (one of the agent's own servers) opens on "All tools", as the catalog adds one.
+        value={drawerGroup ? (drawerBinding ? selectionOf(drawerBinding, drawerGroup) : { mode: 'all' }) : null}
+        onSave={(selection) => void handleDrawerSave(selection)}
+        onRemove={drawerBinding ? () => void handleDrawerRemove() : undefined}
+        readOnly={readOnly}
       />
 
       {canWriteMcp ? (

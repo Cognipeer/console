@@ -67,7 +67,7 @@ export const AzureBlobFileProviderContract: ProviderContract<
             name: 'prefix',
             label: 'Blob prefix',
             type: 'text',
-            placeholder: 'cognipeer-console/files',
+            placeholder: 'cognipeer/files',
             description: 'Optional prefix prepended to all stored blobs.',
             scope: 'settings',
           },

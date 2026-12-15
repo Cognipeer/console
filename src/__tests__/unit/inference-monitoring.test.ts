@@ -178,6 +178,33 @@ describe('InferenceMonitoringService', () => {
       const call = (db.updateInferenceServer as ReturnType<typeof vi.fn>).mock.calls[0][1];
       expect(call.name).toBeUndefined();
     });
+
+    it('drops the stored API key when the address moves to another origin without a new key', async () => {
+      db.findInferenceServerByKey.mockResolvedValue({ ...mockServer, apiKeySealed: 'sealed' });
+      db.updateInferenceServer.mockResolvedValue(mockServer);
+      await InferenceMonitoringService.updateServer(DB_NAME, TENANT_ID, 'my-vllm-server', { baseUrl: 'https://other.example.net' }, USER_ID);
+      const call = (db.updateInferenceServer as ReturnType<typeof vi.fn>).mock.calls[0][1];
+      expect(call.apiKeySealed).toBeNull();
+      expect(call.apiKey).toBeNull();
+    });
+
+    it('keeps the stored API key on a path change on the same origin, and on edits that leave the address alone', async () => {
+      db.findInferenceServerByKey.mockResolvedValue({ ...mockServer, apiKeySealed: 'sealed' });
+      db.updateInferenceServer.mockResolvedValue(mockServer);
+      await InferenceMonitoringService.updateServer(DB_NAME, TENANT_ID, 'my-vllm-server', { baseUrl: 'http://localhost:8000/v2' }, USER_ID);
+      await InferenceMonitoringService.updateServer(DB_NAME, TENANT_ID, 'my-vllm-server', { name: 'Renamed' }, USER_ID);
+      for (const [, update] of (db.updateInferenceServer as ReturnType<typeof vi.fn>).mock.calls) {
+        expect('apiKeySealed' in update).toBe(false);
+      }
+    });
+
+    it('stores a new key sent together with a new origin', async () => {
+      db.findInferenceServerByKey.mockResolvedValue({ ...mockServer, apiKeySealed: 'sealed' });
+      db.updateInferenceServer.mockResolvedValue(mockServer);
+      await InferenceMonitoringService.updateServer(DB_NAME, TENANT_ID, 'my-vllm-server', { baseUrl: 'https://other.example.net', apiKey: 'new-key' }, USER_ID);
+      const call = (db.updateInferenceServer as ReturnType<typeof vi.fn>).mock.calls[0][1];
+      expect(typeof call.apiKeySealed).toBe('string');
+    });
   });
 
   // ─── deleteServer ───────────────────────────────────────────────────

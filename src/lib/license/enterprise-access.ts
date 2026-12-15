@@ -1,19 +1,20 @@
 /**
- * Enterprise API access guard (runtime gate, layer 2).
+ * Package module API access guard (runtime gate, layer 2).
  *
- * Maps an incoming API path to the enterprise module that owns it and decides
- * whether the caller's effective license may use it. This lives in the
- * COMMUNITY core on purpose: the enterprise overlay inherits it unchanged, so a
- * single place enforces per-tenant licensing in BOTH editions.
+ * Maps an incoming API path to the package module that owns it (the modules a
+ * license package must name, see `isPackageModule`) and decides whether the
+ * caller's license package includes it. This lives in the COMMUNITY core on
+ * purpose, so a single place enforces per-tenant licensing in BOTH editions.
  *
- * In the community edition the enterprise routes do not exist (they were
+ * In the community edition the module routes do not exist (they were
  * extracted), so this guard is effectively a no-op there — the routes 404
- * before any handler runs. In the enterprise edition it turns a FREE tenant
- * hitting an enterprise route into a clean 402, instead of silently serving it.
+ * before any handler runs. In the enterprise edition it turns a tenant whose
+ * package leaves the module out into a clean 402, instead of serving it.
  *
- * Adding a newly-split module = add ONE entry to ENTERPRISE_API_RULES.
+ * Adding a module = add ONE entry to ENTERPRISE_API_RULES (the name predates
+ * packages; the modules are no longer tied to an Enterprise license type).
  */
-import { LicenseManager, type LicenseType } from './license-manager';
+import { modulePackageUpgradeMessage } from './packageMessages';
 
 export interface EnterpriseApiRule {
   /** Enterprise module id (matches platform-services.json `enterpriseModule`). */
@@ -42,15 +43,22 @@ export interface EnterpriseApiRule {
 /**
  * Source of truth for which session/admin API surface is enterprise-gated.
  * Keep prefixes coarse — every gpu-pool / gpu-terminal route lives under
- * `/api/gpu-fleet/`, every cluster admin route under `/api/cluster/`, etc.
+ * `/api/device-center/`, every cluster admin route under `/api/cluster/`, etc.
  */
 export const ENTERPRISE_API_RULES: EnterpriseApiRule[] = [
   {
-    module: 'gpu-fleet',
-    prefixes: ['/api/gpu-fleet/'],
+    // Personal-device models (people's own Macs serve Model Hub models): the admin API. Sold separately (see
+    // OPT_IN_SERVICES). The device's own routes are portal-host native routes (/api/portal-host/native/device/),
+    // which check the licence in-handler.
+    module: 'device-models',
+    prefixes: ['/api/device-models/'],
+  },
+  {
+    module: 'device-center',
+    prefixes: ['/api/device-center/'],
     // installer.sh + agent-bundle are public (handled in plugin.ts), agents
-    // self-auth under /api/gpu/agent/. Belt-and-suspenders:
-    exemptPrefixes: ['/api/gpu-fleet/installer.sh', '/api/gpu-fleet/agent-bundle/'],
+    // self-auth under /api/device-center/agent/ (and the pre-rename /api/gpu/agent/). Belt-and-suspenders:
+    exemptPrefixes: ['/api/device-center/installer.sh', '/api/device-center/agent-bundle/', '/api/device-center/agent/'],
   },
   {
     module: 'sandbox',
@@ -103,11 +111,10 @@ export const ENTERPRISE_API_RULES: EnterpriseApiRule[] = [
     module: 'reports',
     prefixes: ['/api/reports/'],
   },
-  // NOTE: there is deliberately NO rule for the guardrail hook plane (the old
-  // 'aegis' enforcement module, whose `/api/aegis/*` prefixes lived here). The
+  // NOTE: there is deliberately NO rule for the guardrail hook plane. The
   // whole enforcement surface — hooks, tool policy, webhook checks, streaming
   // gates — is COMMUNITY, so a FREE tenant must reach it. Re-adding an entry
-  // for `/api/guardrails/` or `/api/aegis/` would 402 every free tenant on
+  // for `/api/guardrails/` would 402 every free tenant on
   // functionality they are entitled to; RBAC (the `guardrails` service) is the
   // only gate that applies.
   {
@@ -179,6 +186,81 @@ export const ENTERPRISE_API_RULES: EnterpriseApiRule[] = [
     module: 'flows',
     prefixes: ['/api/flows/', '/api/client/v1/flows/'],
   },
+  {
+    // Session rooms: an agent's sessions shared by scope, messages written into a session while its agent works,
+    // the people of a session. Sold separately: on only when the license names it (see OPT_IN_SERVICES). Gates the
+    // rooms admin API (/api/agent-rooms); the agent runtime asks the module, which checks the license itself.
+    module: 'agent-rooms',
+    prefixes: ['/api/agent-rooms/'],
+    // Whether the module is on for the caller's workspace: answered (true / false) instead of refused, so the agent
+    // screens can leave the room parts out without a 402 on every page. The waiting messages of a person's own
+    // conversation (`/conversations/`) are not part of the module: those routes check what they need themselves.
+    exemptPrefixes: ['/api/agent-rooms/status', '/api/agent-rooms/conversations/'],
+  },
+  {
+    // Canvases: documents, code, HTML pages and SVG images an agent writes next to the chat, edited and versioned by
+    // the person in a portal. A package module: on when the license package names it (or an ENTERPRISE license without
+    // an allow list keeps it), and the environment can switch it off. Not behind this guard: the console's
+    // /api/canvas/status answers for a workspace without canvases too, the portal's canvas routes are portal runtime
+    // routes, and the agent runtime asks the module, which checks the service itself.
+    module: 'canvas',
+    prefixes: [],
+  },
+  {
+    // Cowork: a person's own Mac runs file and shell tools for the agents they talk to (the agent runs on the server, the
+    // Mac only executes the call over its Device Center connection). Sold separately: on only when the license names it
+    // (see OPT_IN_SERVICES), since it reaches people's computers. Gates the console API (/api/cowork); the agent runtime
+    // asks the module, which checks the service itself.
+    module: 'cowork',
+    prefixes: ['/api/cowork/'],
+    // Whether Cowork is on for the caller's workspace: answered (available or why not) instead of refused, so the agent
+    // screens can show the Cowork section, or say why it is locked, without a 402 on every page.
+    exemptPrefixes: ['/api/cowork/status'],
+  },
+  {
+    // Governance: AI use across the company in one place. It monitors only: findings, pending work, agents, MCP
+    // servers and rules from the platform's own signals, AI App Gateway and the vendor compliance APIs. Sold
+    // separately: on only when the license names it (see OPT_IN_SERVICES); the source scheduler asks the same licence
+    // check, so a workspace without it pulls nothing. Gates the console API (/api/governance); the trailing slash also
+    // gates the bare collection path.
+    module: 'governance',
+    prefixes: ['/api/governance/'],
+  },
+  {
+    // Personal agents: the people of a portal make their own agents there (and may ask the workspace to publish one).
+    // Sold separately: on only when the license names it (see OPT_IN_SERVICES). No console route of its own: the
+    // portal's personal routes and the portal settings check the service themselves.
+    module: 'personal-agents',
+    prefixes: [],
+  },
+  {
+    // The Mac app: a person signs in to their portals from the native Mac app. Sold separately: on only when the
+    // license names it (see OPT_IN_SERVICES); without it the app signs nobody in and an app that is signed in already stops
+    // working. No console route of its own: the native sign-in routes (/api/portal-host/native/) and the device bearer
+    // check the service themselves (portals/lib/native/appLicence.ts).
+    module: 'mac-app',
+    prefixes: [],
+  },
+  {
+    // The iPhone and iPad app: the same, for the native iOS/iPadOS app.
+    module: 'ios-app',
+    prefixes: [],
+  },
+  {
+    // Cognipeer Tunnel, the AI App Gateway's device agent. Opened to chosen workspaces only: on only when the
+    // license names it (see OPT_IN_SERVICES). Its routes carry the gateway key or id in the middle of the path (the data
+    // plane's /device/v1/*, the admin device routes) or sit on the public native prefix (enrolment), so the handlers and
+    // the tunnel's sign-in check the service themselves.
+    module: 'device-agent',
+    prefixes: [],
+  },
+  {
+    // Apps: ready-made solutions a workspace adds to a project (agents, a screen, a link), built in or uploaded by the
+    // workspace. Sold separately: on only when the license names `apps` (see OPT_IN_SERVICES); a licensed app also needs
+    // its own grant `apps.<app id>` (src/lib/license/appGrants.ts), which the module checks itself.
+    module: 'apps',
+    prefixes: ['/api/apps/'],
+  },
 ];
 
 export interface EnterpriseDenial {
@@ -186,6 +268,7 @@ export interface EnterpriseDenial {
   body: {
     error: string;
     message: string;
+    code: 'module_not_licensed' | 'module_requires_on_prem';
     module: string;
   } & ({ requiresEnterprise: true } | { requiresOnPrem: true });
 }
@@ -219,17 +302,20 @@ export function getEnterpriseModuleForPath(pathname: string): string | null {
 /**
  * The per-request decision. Returns a denial when the path is gated and
  * either (a) the deployment mode doesn't match the module's `requiresOnPrem`
- * requirement, or (b) the effective license is not an active ENTERPRISE
- * license; returns null when the request may proceed.
+ * requirement, or (b) the tenant's license package does not include the
+ * module (`moduleLicensed`, see `isTenantModuleLicensed`); returns null when
+ * the request may proceed.
  *
  * Always enforced. In the community edition the gated routes do not exist
  * (404 before this guard), so this only ever bites in the enterprise edition,
- * where a tenant unlocks the modules via /dashboard/license.
+ * where a tenant gets the modules its license package names.
+ *
+ * `requiresEnterprise` in the 402 body is a wire flag the dashboard reads as
+ * "not included in the license package"; it says nothing about a license type.
  */
 export function checkEnterpriseApiAccess(
   pathname: string,
-  effectiveLicenseType: LicenseType | string | undefined,
-  expiresAt?: Date | string | number | null,
+  moduleLicensed: boolean,
   isOnPrem?: boolean,
 ): EnterpriseDenial | null {
   const rule = getEnterpriseRuleForPath(pathname);
@@ -242,20 +328,21 @@ export function checkEnterpriseApiAccess(
       body: {
         error: 'Not Found',
         message: `The "${rule.module}" module is only available on a self-hosted (on-premises) deployment.`,
+        code: 'module_requires_on_prem',
         module: rule.module,
         requiresOnPrem: true,
       },
     };
   }
-  // Expiry + grace are re-checked when the caller passes an expiry; without one this is a type check.
-  if (LicenseManager.isEnterpriseActive(effectiveLicenseType, expiresAt)) {
+  if (moduleLicensed) {
     return null;
   }
   return {
     status: 402,
     body: {
       error: 'Payment Required',
-      message: `The "${rule.module}" module requires an active ENTERPRISE license.`,
+      message: modulePackageUpgradeMessage(rule.module),
+      code: 'module_not_licensed',
       module: rule.module,
       requiresEnterprise: true,
     },

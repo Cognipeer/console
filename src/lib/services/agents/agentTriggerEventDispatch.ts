@@ -561,6 +561,12 @@ async function answerFire(
         { outcome: 'accepted', runId: String(fired.run._id) },
         { status: 202, body: { accepted: true, run_id: publicAgentRunId(fired.run), status: fired.run.status } },
       );
+    case 'queued':
+      // The agent's room was busy: the event waits in its inbox and the running turn takes it in.
+      return finish(
+        { outcome: 'accepted', runId: null, reason: 'queued in a busy session' },
+        { status: 202, body: { accepted: true, status: 'queued' } },
+      );
     case 'duplicate':
       return finish(
         {

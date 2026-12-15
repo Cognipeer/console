@@ -20,7 +20,11 @@
  *     serving (market prices drift slowly; stale beats unavailable).
  *   - Only chat/completion/responses/embedding entries with at least one
  *     nonzero token cost are kept; the `sample_spec` documentation entry is
- *     skipped.
+ *     skipped. The entries of the other model categories (image, speech-to-text,
+ *     text-to-speech, OCR, rerank, moderation) are kept apart, in the units the
+ *     console prices them in (`parseCategoryCatalogJson`): they are matched only
+ *     when a caller names the category (`suggestPricing(names, { category })`),
+ *     so the chat and embedding matching stays what it was.
  *   - `suggestPricing()` matches observed model names against catalog keys at
  *     three confidence tiers: 'exact' (raw equality), 'normalized' (equality
  *     after `normalizeModelName`), 'fuzzy' (normalized prefix/suffix overlap
@@ -45,6 +49,22 @@ const FETCH_TIMEOUT_MS = 60_000;
 const MIN_FUZZY_LENGTH = 4;
 
 const INCLUDED_MODES = new Set(['chat', 'completion', 'responses', 'embedding']);
+
+/** The model categories priced from entries of their own modes, apart from the chat/embedding catalog. */
+export type CatalogPricedCategory = 'image' | 'stt' | 'tts' | 'ocr' | 'rerank' | 'moderation';
+
+const CATEGORY_MODES: Readonly<Record<CatalogPricedCategory, readonly string[]>> = {
+  image: ['image_generation', 'image_edit'],
+  stt: ['audio_transcription'],
+  tts: ['audio_speech'],
+  ocr: ['ocr'],
+  rerank: ['rerank'],
+  moderation: ['moderation'],
+};
+
+export function isCatalogPricedCategory(value: unknown): value is CatalogPricedCategory {
+  return typeof value === 'string' && Object.prototype.hasOwnProperty.call(CATEGORY_MODES, value);
+}
 
 export interface ModelPriceCatalogEntry {
   /** Raw catalog key, e.g. 'gpt-4o', 'azure/gpt-4o', 'anthropic.claude-…'. */
@@ -104,6 +124,8 @@ export interface CatalogEntryMatch {
 
 interface CatalogCache extends ModelPriceCatalogIndex {
   entries: ModelPriceCatalogEntry[];
+  /** The other categories' entries and their own matching tables (`parseCategoryCatalogJson`). */
+  byCategory: ReadonlyMap<CatalogPricedCategory, ModelPriceCatalogIndex>;
   fetchedAt: Date;
 }
 
@@ -150,6 +172,14 @@ export {
 interface RawCatalogEntry {
   input_cost_per_token?: number;
   output_cost_per_token?: number;
+  input_cost_per_image_token?: number;
+  output_cost_per_image_token?: number;
+  output_cost_per_image?: number;
+  input_cost_per_audio_token?: number;
+  input_cost_per_second?: number;
+  output_cost_per_second?: number;
+  input_cost_per_character?: number;
+  ocr_cost_per_page?: number;
   cache_read_input_token_cost?: number;
   /** 5-minute cache-write price; the *_above_1hr variant is deliberately ignored. */
   cache_creation_input_token_cost?: number;
@@ -207,6 +237,97 @@ export function parseCatalogJson(raw: Record<string, unknown>): ModelPriceCatalo
   return entries;
 }
 
+/** Per-unit USD → USD per `per` units, rounded like `perTokenToPerMillion`. */
+function perUnitTo(costPerUnit: unknown, per: number): number {
+  const value = Number(costPerUnit ?? 0);
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  return Math.round(value * per * 1_000_000) / 1_000_000;
+}
+
+/**
+ * The price of one entry of a non-chat category in the console's units, or null when it has none the console can bill.
+ * One unit per entry where the feed gives several for the same thing, since the usage of a call carries both and
+ * both would be billed:
+ *  - image: per token (text and picture tokens apart) when the feed has picture-token prices, else per image. A price
+ *    per pixel (a size-specific entry) is not taken;
+ *  - stt: per token when the feed has token prices (the audio-token price is the input price: the audio is nearly all
+ *    of the input), else per second of audio;
+ *  - tts: per character, else per second of audio (a call's usage has no tokens);
+ *  - ocr: per page; rerank and moderation: per token.
+ */
+function categoryPricing(category: CatalogPricedCategory, spec: RawCatalogEntry): IModelPricing | null {
+  const pricing: IModelPricing = { currency: 'USD', inputTokenPer1M: 0, outputTokenPer1M: 0 };
+  const cachedTokenPer1M = perTokenToPerMillion(spec.cache_read_input_token_cost);
+  switch (category) {
+    case 'image': {
+      const imageInputTokenPer1M = perTokenToPerMillion(spec.input_cost_per_image_token);
+      const imageOutputTokenPer1M = perTokenToPerMillion(spec.output_cost_per_image_token);
+      if (imageOutputTokenPer1M > 0 || imageInputTokenPer1M > 0) {
+        pricing.inputTokenPer1M = perTokenToPerMillion(spec.input_cost_per_token);
+        pricing.outputTokenPer1M = perTokenToPerMillion(spec.output_cost_per_token);
+        if (cachedTokenPer1M > 0) pricing.cachedTokenPer1M = cachedTokenPer1M;
+        if (imageInputTokenPer1M > 0) pricing.imageInputTokenPer1M = imageInputTokenPer1M;
+        if (imageOutputTokenPer1M > 0) pricing.imageOutputTokenPer1M = imageOutputTokenPer1M;
+        return pricing;
+      }
+      const imagePer1K = perUnitTo(spec.output_cost_per_image, 1_000);
+      return imagePer1K > 0 ? { ...pricing, imagePer1K } : null;
+    }
+    case 'stt': {
+      const input = perTokenToPerMillion(spec.input_cost_per_audio_token) || perTokenToPerMillion(spec.input_cost_per_token);
+      const output = perTokenToPerMillion(spec.output_cost_per_token);
+      if (input > 0 || output > 0) return { ...pricing, inputTokenPer1M: input, outputTokenPer1M: output };
+      const inputSecondPer1K = perUnitTo(spec.input_cost_per_second, 1_000);
+      return inputSecondPer1K > 0 ? { ...pricing, inputSecondPer1K } : null;
+    }
+    case 'tts': {
+      const inputCharacterPer1M = perUnitTo(spec.input_cost_per_character, 1_000_000);
+      if (inputCharacterPer1M > 0) return { ...pricing, inputCharacterPer1M };
+      const outputSecondPer1K = perUnitTo(spec.output_cost_per_second, 1_000);
+      return outputSecondPer1K > 0 ? { ...pricing, outputSecondPer1K } : null;
+    }
+    case 'ocr': {
+      const pagePer1K = perUnitTo(spec.ocr_cost_per_page, 1_000);
+      return pagePer1K > 0 ? { ...pricing, pagePer1K } : null;
+    }
+    case 'rerank':
+    case 'moderation': {
+      const input = perTokenToPerMillion(spec.input_cost_per_token);
+      const output = perTokenToPerMillion(spec.output_cost_per_token);
+      return input > 0 || output > 0 ? { ...pricing, inputTokenPer1M: input, outputTokenPer1M: output } : null;
+    }
+  }
+}
+
+/**
+ * The entries of the non-chat categories (`CATEGORY_MODES`), each priced in the console's units (`categoryPricing`).
+ * Pure — exported for tests. An entry with no price the console can bill is skipped.
+ */
+export function parseCategoryCatalogJson(raw: Record<string, unknown>): Map<CatalogPricedCategory, ModelPriceCatalogEntry[]> {
+  const modeCategory = new Map<string, CatalogPricedCategory>();
+  for (const [category, modes] of Object.entries(CATEGORY_MODES) as Array<[CatalogPricedCategory, readonly string[]]>) {
+    for (const mode of modes) modeCategory.set(mode, category);
+  }
+  const out = new Map<CatalogPricedCategory, ModelPriceCatalogEntry[]>();
+  for (const [key, value] of Object.entries(raw)) {
+    if (key === 'sample_spec' || !value || typeof value !== 'object') continue;
+    const spec = value as RawCatalogEntry;
+    const category = spec.mode ? modeCategory.get(spec.mode) : undefined;
+    if (!category) continue;
+    const pricing = categoryPricing(category, spec);
+    if (!pricing) continue;
+    const list = out.get(category) ?? [];
+    list.push({
+      key,
+      ...(typeof spec.litellm_provider === 'string' ? { provider: spec.litellm_provider } : {}),
+      mode: spec.mode,
+      pricing,
+    });
+    out.set(category, list);
+  }
+  return out;
+}
+
 /** Index per entries array: the catalog array lives for a day and is matched against on every model listing. */
 const indexes = new WeakMap<readonly ModelPriceCatalogEntry[], ModelPriceCatalogIndex>();
 
@@ -224,11 +345,17 @@ function buildIndex(entries: readonly ModelPriceCatalogEntry[]): ModelPriceCatal
   return { byKey, byNormalized };
 }
 
-function buildCache(entries: ModelPriceCatalogEntry[], fetchedAt: Date): CatalogCache {
+function buildCache(
+  entries: ModelPriceCatalogEntry[],
+  fetchedAt: Date,
+  categories: ReadonlyMap<CatalogPricedCategory, ModelPriceCatalogEntry[]> = new Map(),
+): CatalogCache {
   const index = buildIndex(entries);
   // The loaded array maps to its own tables, so a caller that indexes what `getCatalogEntries` returned reuses them.
   indexes.set(entries, index);
-  return { entries, ...index, fetchedAt };
+  const byCategory = new Map<CatalogPricedCategory, ModelPriceCatalogIndex>();
+  for (const [category, list] of categories) byCategory.set(category, indexCatalogEntries(list));
+  return { entries, ...index, byCategory, fetchedAt };
 }
 
 /**
@@ -257,7 +384,7 @@ async function fetchCatalog(): Promise<CatalogCache> {
   if (!raw || typeof raw !== 'object') {
     throw new Error('Model price catalog fetch failed: unexpected payload');
   }
-  return buildCache(parseCatalogJson(raw), new Date());
+  return buildCache(parseCatalogJson(raw), new Date(), parseCategoryCatalogJson(raw));
 }
 
 /**
@@ -424,11 +551,21 @@ export function matchCatalogEntry(
  * `matchCatalogEntry`. Names that resolve ambiguously get NO match rather
  * than a guess.
  */
-export async function suggestPricing(names: string[]): Promise<PricingSuggestion[]> {
+export async function suggestPricing(
+  names: string[],
+  options: {
+    /** The models' category: an image, speech, OCR, rerank or moderation model is matched against its own category's
+     *  entries; any other (or none) against the chat and embedding catalog. */
+    category?: string;
+  } = {},
+): Promise<PricingSuggestion[]> {
   const loaded = await ensureCatalog();
+  const index: ModelPriceCatalogIndex = isCatalogPricedCategory(options.category)
+    ? loaded.byCategory.get(options.category) ?? { byKey: new Map(), byNormalized: new Map() }
+    : loaded;
 
   return names.map((name): PricingSuggestion => {
-    const match = matchCatalogEntry(loaded, name);
+    const match = matchCatalogEntry(index, name);
     return match ? { name, match: toMatch(match.entry, match.confidence) } : { name };
   });
 }

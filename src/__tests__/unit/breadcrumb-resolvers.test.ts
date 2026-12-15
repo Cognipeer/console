@@ -132,7 +132,7 @@ describe('the breadcrumb of a portal page', () => {
     expect(text()).toContain('Portals');
     expect(text()).toContain('Branch assistant');
     expect(text()).not.toContain('Vn25zpgz');
-    expect(document.title).toBe('Branch assistant · Portals - Cognipeer Console');
+    expect(document.title).toBe('Branch assistant · Portals - Cognipeer');
   });
 
   it('shows the translated "Portals" crumb', async () => {
@@ -140,14 +140,14 @@ describe('the breadcrumb of a portal page', () => {
     await render(`/dashboard/portals/${PORTAL_ID}`, 'tr');
     expect(text()).toContain('Portallar');
     expect(text()).toContain('Şube asistanı');
-    expect(document.title).toBe('Şube asistanı · Portallar - Cognipeer Console');
+    expect(document.title).toBe('Şube asistanı · Portallar - Cognipeer');
   });
 
   it('shows the segment itself when the name cannot be had', async () => {
     await render(`/dashboard/portals/${PORTAL_ID}`);
     expect(text()).toContain('Portals');
     expect(text()).toContain('Vn25zpgz');
-    expect(document.title).toBe('Vn25zpgz · Portals - Cognipeer Console');
+    expect(document.title).toBe('Vn25zpgz · Portals - Cognipeer');
   });
 
   it('shows "New" on the new-portal page without asking for a portal', async () => {
@@ -178,11 +178,6 @@ describe('the connectors resolver', () => {
     answers[CONNECTOR_URL] = { ok: true, body: { connector: { id: CONNECTOR_ID, key: 'support-desk', name: 'Support desk' } } };
     expect(await connectorsResolver().resolve(contextFor(`/dashboard/connectors/${CONNECTOR_ID}`))).toEqual([{ index: 2, label: 'Support desk' }]);
     expect(fetched).toEqual([CONNECTOR_URL]);
-  });
-
-  it('leaves the OAuth apps page alone and asks for nothing', async () => {
-    expect(await connectorsResolver().resolve(contextFor('/dashboard/connectors/oauth-apps'))).toEqual([]);
-    expect(fetched).toEqual([]);
   });
 
   it('leaves the Catalog page alone and asks for nothing', async () => {
@@ -224,7 +219,7 @@ describe('the breadcrumb of a connectors page', () => {
     await render(`/dashboard/connectors/${CONNECTOR_ID}`);
     expect(text()).toContain('Connectors');
     expect(text()).toContain('Support desk');
-    expect(document.title).toBe('Support desk · Connectors - Cognipeer Console');
+    expect(document.title).toBe('Support desk · Connectors - Cognipeer');
   });
 
   it('shows the translated "Connectors" crumb', async () => {
@@ -232,15 +227,7 @@ describe('the breadcrumb of a connectors page', () => {
     await render(`/dashboard/connectors/${CONNECTOR_ID}`, 'tr');
     expect(text()).toContain('Bağlayıcılar');
     expect(text()).toContain('Destek masası');
-    expect(document.title).toBe('Destek masası · Bağlayıcılar - Cognipeer Console');
-  });
-
-  it('names the OAuth apps page properly, without looking for a connector', async () => {
-    await render('/dashboard/connectors/oauth-apps');
-    expect(text()).toContain('OAuth Apps');
-    expect(text()).not.toContain('Oauth Apps');
-    expect(document.title).toBe('OAuth Apps · Connectors - Cognipeer Console');
-    expect(fetched).toEqual([]);
+    expect(document.title).toBe('Destek masası · Bağlayıcılar - Cognipeer');
   });
 });
 

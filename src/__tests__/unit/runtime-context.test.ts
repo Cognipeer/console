@@ -100,12 +100,12 @@ describe('resolveRuntimeHeaders (per-target policy)', () => {
   });
 
   it('scoped headers win over global when the target opts in', () => {
-    const applied = resolveRuntimeHeaders(ctx, 'tool', 'crm', { allow: true });
+    const applied = resolveRuntimeHeaders(ctx, 'tool', 'crm', { allow: true, allowedNames: ['Authorization', 'X-Crm'] });
     expect(applied).toEqual({ Authorization: 'Bearer scoped', 'X-Crm': '1' });
   });
 
   it('falls back to global headers for targets without a scoped entry', () => {
-    expect(resolveRuntimeHeaders(ctx, 'tool', 'other', { allow: true }))
+    expect(resolveRuntimeHeaders(ctx, 'tool', 'other', { allow: true, allowedNames: ['Authorization'] }))
       .toEqual({ Authorization: 'Bearer global' });
     expect(resolveRuntimeHeaders(ctx, 'mcp', 'other', { allow: true, allowedNames: ['Authorization'] }))
       .toEqual({ Authorization: 'Bearer global' });
@@ -125,7 +125,7 @@ describe('resolveRuntimeHeaders (per-target policy)', () => {
 
   it('resolves bare (unprefixed) connection keys too', () => {
     const bare = { connections: { crm: { headers: { 'X-Only': 'v' } } } };
-    expect(resolveRuntimeHeaders(bare, 'tool', 'crm', { allow: true }))
+    expect(resolveRuntimeHeaders(bare, 'tool', 'crm', { allow: true, allowedNames: ['X-Only'] }))
       .toEqual({ 'X-Only': 'v' });
   });
 });

@@ -15,6 +15,7 @@ import type {
   IAnalysisConversation,
   IAnalysisTranscriptMessage,
   IAnalysisRun,
+  AnalysisRunUpdate,
   IAnalysisItemResult,
   IAnalysisRunAggregate,
   IAnalysisRunTarget,
@@ -36,8 +37,17 @@ function toIso(value: Date | string | undefined | null): string | null {
   return Number.isFinite(d.getTime()) ? d.toISOString() : null;
 }
 
+import type { AlertAverage, AlertMetricWindow, AnalysisRunAggregateField } from '../provider/alertMetrics';
+import { clampLimit, clampSkip, sqlLimit } from '../provider/paging';
+import { sqliteRunAggregateAverage } from './alertRunAggregate';
+
 export function AnalysisMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: TBase) {
   return class AnalysisOps extends Base {
+    /** Average of a completed run's `aggregate.<field>` over the window (alert metrics). */
+    async averageAnalysisRunAggregate(field: AnalysisRunAggregateField, window: AlertMetricWindow): Promise<AlertAverage> {
+      return sqliteRunAggregateAverage(this.getTenantDb(), TABLES.analysisRuns, field, window);
+    }
+
     // ── Definitions ──────────────────────────────────────────────────
 
     async createAnalysisDefinition(
@@ -229,8 +239,8 @@ export function AnalysisMixin<TBase extends Constructor<SQLiteProviderBase>>(Bas
       if (filters?.tag) { clauses.push(this.likeAny(['tags'], '@tag')); params.tag = this.likePattern(JSON.stringify(filters.tag)); }
       if (filters?.search) { clauses.push(this.likeAny(['name', 'description', 'key'], '@search')); params.search = this.likePattern(filters.search); }
       const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
-      const limit = filters?.limit ?? 100;
-      const skip = filters?.skip ?? 0;
+      const limit = sqlLimit(filters?.limit, 100);
+      const skip = clampSkip(filters?.skip);
       const rows = db.prepare(
         `SELECT * FROM ${TABLES.analysisConversations} ${where} ORDER BY createdAt DESC LIMIT ${limit} OFFSET ${skip}`,
       ).all(params) as SqliteRow[];
@@ -272,10 +282,7 @@ export function AnalysisMixin<TBase extends Constructor<SQLiteProviderBase>>(Bas
       return { ...run, _id: id, createdAt: new Date(now), updatedAt: new Date(now) };
     }
 
-    async updateAnalysisRun(
-      id: string,
-      data: Partial<Omit<IAnalysisRun, 'tenantId' | 'definitionKey' | 'createdBy'>>,
-    ): Promise<IAnalysisRun | null> {
+    async updateAnalysisRun(id: string, data: AnalysisRunUpdate): Promise<IAnalysisRun | null> {
       const db = this.getTenantDb();
       const sets: string[] = ['updatedAt = @updatedAt'];
       const params: Record<string, unknown> = { id, updatedAt: this.now() };
@@ -293,6 +300,28 @@ export function AnalysisMixin<TBase extends Constructor<SQLiteProviderBase>>(Bas
       return this.findAnalysisRunById(id);
     }
 
+    async failStoppedAnalysisRun(
+      id: string,
+      expected: { status: 'pending' | 'running'; staleBefore: Date },
+      failure: { error: string; finishedAt: Date },
+    ): Promise<IAnalysisRun | null> {
+      const db = this.getTenantDb();
+      // ISO-8601 UTC strings sort chronologically, so text comparison is safe.
+      const changed = db.prepare(
+        `UPDATE ${TABLES.analysisRuns}
+         SET status = 'failed', error = @error, finishedAt = @finishedAt, updatedAt = @now
+         WHERE id = @id AND status = @status AND COALESCE(updatedAt, createdAt) < @cutoff`,
+      ).run({
+        id,
+        status: expected.status,
+        error: failure.error,
+        finishedAt: toIso(failure.finishedAt),
+        now: this.now(),
+        cutoff: expected.staleBefore.toISOString(),
+      }).changes;
+      return changed ? this.findAnalysisRunById(id) : null;
+    }
+
     async findAnalysisRunById(id: string): Promise<IAnalysisRun | null> {
       const db = this.getTenantDb();
       const row = db.prepare(`SELECT * FROM ${TABLES.analysisRuns} WHERE id = @id`).get({ id }) as SqliteRow | undefined;
@@ -307,8 +336,8 @@ export function AnalysisMixin<TBase extends Constructor<SQLiteProviderBase>>(Bas
       if (filters?.definitionKey !== undefined) { clauses.push('definitionKey = @definitionKey'); params.definitionKey = filters.definitionKey; }
       if (filters?.status !== undefined) { clauses.push('status = @status'); params.status = filters.status; }
       const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
-      const limit = filters?.limit ?? 50;
-      const skip = filters?.skip ?? 0;
+      const limit = sqlLimit(filters?.limit, 50);
+      const skip = clampSkip(filters?.skip);
       const rows = db.prepare(
         `SELECT * FROM ${TABLES.analysisRuns} ${where} ORDER BY createdAt DESC LIMIT ${limit} OFFSET ${skip}`,
       ).all(params) as SqliteRow[];
@@ -394,8 +423,8 @@ export function AnalysisMixin<TBase extends Constructor<SQLiteProviderBase>>(Bas
     ): Promise<IAnalysisResult[]> {
       const built = this.buildAnalysisResultWhere(filters);
       if (!built) return [];
-      const limit = Math.min(5000, Math.max(1, Math.floor(filters.limit ?? 50)));
-      const skip = Math.max(0, Math.floor(filters.skip ?? 0));
+      const limit = clampLimit(filters.limit, 50, 5000);
+      const skip = clampSkip(filters.skip);
       // id breaks ties so paging is stable.
       const order = filters.sort === 'confidence'
         ? 'minConfidence ASC, analyzedAt DESC, id DESC'

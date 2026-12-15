@@ -7,6 +7,7 @@ import {
   deleteModel,
   getModelById,
   getModelUsageBreakdown,
+  getModelUsageRetentionLine,
   getUsageAggregate,
   listModelProviders,
   listModels,
@@ -34,6 +35,7 @@ import { checkResourceQuota, type QuotaContext } from '@/lib/quota';
 import { providerRegistry } from '@/lib/providers';
 import { PlatformModelSelectionError } from '@/lib/services/providers/managedProviderErrors';
 import { ManagedProviderError, redactPlatformProvider, type ProviderStatus } from '@/lib/services/providers/providerService';
+import { withDerivedProviderSettings } from '@/lib/services/providers/derivedProviderSettings';
 import {
   ProjectContextError,
 } from '@/lib/services/projects/projectContext';
@@ -41,6 +43,7 @@ import {
   isDateInDashboardRange,
   parseDashboardDateFilterFromSearchParams,
 } from '@/lib/utils/dashboardDateFilter';
+import { dateOf, parseDateQueryRange } from '@/lib/utils/dateQueryParam';
 import { createLogger } from '@/lib/core/logger';
 import { authz } from '@/lib/iam/routeAuthz';
 import {
@@ -55,6 +58,8 @@ import {
   withApiRequestContext,
 } from '../fastify-utils';
 import { sendProviderConfigError } from '../providerConfigErrors';
+import { DEVICE_MODEL_DRIVER } from '@/enterprise/device-models';
+import { queryLimit, querySkip } from '../utils/pagingQuery';
 import { rowsWithHiddenContent } from '../restrictedKnowledgeRequest';
 import { mergeSettings, sanitizeModel, type ModelQuery } from './models-shared';
 import {
@@ -100,10 +105,6 @@ function sendProjectError(reply: { code: (statusCode: number) => { send: (payloa
   }
 
   return null;
-}
-
-function buildDate(value?: string): Date | undefined {
-  return value ? new Date(value) : undefined;
 }
 
 const MAX_PROVIDER_KEY_LENGTH = 200;
@@ -218,8 +219,10 @@ export const modelsApiPlugin: FastifyPluginAsync = async (app) => {
           status: query.status,
         },
       );
+      // The model form says what a call does: a server type the call derives is listed as derived.
+      const listed = await withDerivedProviderSettings(session.tenantDbName, session.tenantId, providers);
 
-      return reply.code(200).send({ providers: providers.map(redactPlatformProvider) });
+      return reply.code(200).send({ providers: listed.map(redactPlatformProvider) });
     } catch (error) {
       logger.error('List model providers error', { error });
       return sendProjectError(reply, error)
@@ -327,9 +330,11 @@ export const modelsApiPlugin: FastifyPluginAsync = async (app) => {
       );
       const filter = parseDashboardDateFilterFromSearchParams(searchParams);
 
-      const [models, providers] = await Promise.all([
+      const [models, providers, line] = await Promise.all([
         listModels(session.tenantDbName, projectId, {}),
         listModelProviders(session.tenantDbName, session.tenantId, projectId, {}),
+        // One retention line for every model of the project (each aggregate would read the same policy).
+        getModelUsageRetentionLine(session.tenantDbName, projectId).catch(() => undefined),
       ]);
 
       const aggregates = await Promise.all(
@@ -343,6 +348,8 @@ export const modelsApiPlugin: FastifyPluginAsync = async (app) => {
                 from: filter.from,
                 groupBy: 'day',
                 to: filter.to,
+                currency: model.pricing?.currency,
+                line,
               },
             );
             return { agg, model };
@@ -510,7 +517,8 @@ export const modelsApiPlugin: FastifyPluginAsync = async (app) => {
           projectId,
           {},
         );
-        payload.providers = providers.map(redactPlatformProvider);
+        payload.providers = (await withDerivedProviderSettings(session.tenantDbName, session.tenantId, providers))
+          .map(redactPlatformProvider);
 
         if (query.includePlatform === 'true') {
           // Every platform provider of the tenant that can back a model, for the one that is not assigned here too.
@@ -708,16 +716,18 @@ export const modelsApiPlugin: FastifyPluginAsync = async (app) => {
       const parsedFilter = parseDashboardDateFilterFromSearchParams(
         new URLSearchParams(query as Record<string, string>),
       );
-      const limit = Math.min(Number.parseInt(query.limit || '50', 10), MAX_LIMIT);
-      const skip = Number.parseInt(query.skip || '0', 10);
-      const from = query.from || parsedFilter.from?.toISOString();
-      const to = query.to || parsedFilter.to?.toISOString();
+      const limit = queryLimit(query.limit, 50, MAX_LIMIT);
+      const skip = querySkip(query.skip);
+      const range = parseDateQueryRange(query);
+      if ('error' in range) return reply.code(400).send({ error: range.error });
 
       const logs = await listUsageLogs(session.tenantDbName, model.key, projectId, {
-        from: from ? new Date(from) : undefined,
+        from: dateOf(range.from) ?? parsedFilter.from,
         limit,
         skip,
-        to: to ? new Date(to) : undefined,
+        to: dateOf(range.to) ?? parsedFilter.to,
+        // A device model's Logs tab also lists the calls its fallback model answered for it.
+        ...(model.providerDriver === DEVICE_MODEL_DRIVER ? { includeServedFor: true } : {}),
       });
       // A call that carried passages of knowledge base documents not open to everyone: its numbers, not its text,
       // unless the viewer made it (or the agent session it belongs to) or reads those knowledge bases anyway.
@@ -759,14 +769,17 @@ export const modelsApiPlugin: FastifyPluginAsync = async (app) => {
       const parsedFilter = parseDashboardDateFilterFromSearchParams(
         new URLSearchParams(query as Record<string, string>),
       );
+      const range = parseDateQueryRange(query);
+      if ('error' in range) return reply.code(400).send({ error: range.error });
       const aggregate = await getUsageAggregate(
         session.tenantDbName,
         model.key,
         projectId,
         {
-          from: buildDate(query.from || parsedFilter.from?.toISOString()),
+          from: dateOf(range.from) ?? parsedFilter.from,
           groupBy: query.groupBy || 'day',
-          to: buildDate(query.to || parsedFilter.to?.toISOString()),
+          to: dateOf(range.to) ?? parsedFilter.to,
+          currency: model.pricing?.currency,
         },
       );
 
@@ -840,8 +853,10 @@ export const modelsApiPlugin: FastifyPluginAsync = async (app) => {
       const groupBy: UsageBreakdownGroupBy = metadataKey
         ? (query.groupBy as UsageBreakdownGroupBy)
         : ((query.groupBy as 'user' | undefined) ?? 'user');
-      const to = buildDate(query.to) ?? new Date();
-      const from = buildDate(query.from)
+      const range = parseDateQueryRange(query);
+      if ('error' in range) return reply.code(400).send({ error: range.error });
+      const to = dateOf(range.to) ?? new Date();
+      const from = dateOf(range.from)
         ?? new Date(to.getTime() - 30 * 24 * 60 * 60 * 1000);
 
       const breakdown = await getModelUsageBreakdown(

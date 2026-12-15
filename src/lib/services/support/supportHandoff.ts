@@ -86,7 +86,7 @@ async function createDiagnosticDraft(
     issuer: 'console',
     requesterEmail: input.userEmail,
     externalInstallationId: tenantId,
-    summary: input.summary?.trim().slice(0, 500) || 'Console application error',
+    summary: input.summary?.trim().slice(0, 500) || 'Cognipeer application error',
     diagnostics: input.diagnostics,
   });
 

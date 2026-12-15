@@ -60,6 +60,7 @@ vi.mock('@/lib/database', async (importOriginal) => {
 import { getDatabase } from '@/lib/database';
 import type { IAgentConfig, IAgentConversation } from '@/lib/database';
 import { SQLiteProvider } from '@/lib/database/sqlite.provider';
+import { readConversation } from '../helpers/conversationMessages';
 import { reloadConfig } from '@/lib/core/config';
 import { executeAgentChatLocal, executePlaygroundChatLocal, type AgentToolCallEvent } from '@/lib/services/agents/agentService';
 import type { AgentSubagentEvent } from '@/lib/shared/agentTurnFlow';
@@ -123,7 +124,6 @@ async function newConversation(extra: Partial<IAgentConversation> = {}, agentKey
     projectId: PROJECT_ID,
     agentKey,
     title: 'New conversation',
-    messages: [],
     metadata: { source: 'console' },
     createdBy: OWNER,
     ...extra,
@@ -138,7 +138,7 @@ const playground = (conversationId: string, userMessage: string, extra: Record<s
   tenantDbName: DB_NAME, tenantId, projectId: PROJECT_ID, agentKey: AGENT_KEY, conversationId, userMessage, ...extra,
 });
 
-const stored = async (id: string) => (await db.findAgentConversationById(id))!;
+const stored = async (id: string) => readConversation(db, id);
 const events = async (id: string) => db.listAgentSessionEvents(id);
 
 describe.skipIf(!SDK_HAS_DELEGATION_HARDENING)('delegation at run time', () => {
@@ -177,7 +177,7 @@ describe.skipIf(!SDK_HAS_DELEGATION_HARDENING)('delegation at run time', () => {
     rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  describe('usage and cost of a turn that delegated (CON-14)', () => {
+  describe('usage and cost of a turn that delegated', () => {
     // The parent asks for one delegation (100 + 20 tokens), the child answers (1000 + 500), the parent finishes (150 + 30).
     const ASK = { input: 100, output: 20 };
     const CHILD = { input: 1000, output: 500 };
@@ -291,7 +291,7 @@ describe.skipIf(!SDK_HAS_DELEGATION_HARDENING)('delegation at run time', () => {
       expect(logged.some((event) => event.type === 'budget.reached')).toBe(true);
     });
   });
-  describe('what a sub-agent streams while it works (CON-3)', () => {
+  describe('what a sub-agent streams while it works', () => {
     const thought = (text: string) => ({ type: 'reasoning', reasoning_content: text });
 
     /** A parent that thinks, delegates, thinks again and answers; a child that thinks and writes. All of it streams. */
@@ -346,7 +346,7 @@ describe.skipIf(!SDK_HAS_DELEGATION_HARDENING)('delegation at run time', () => {
       expect(result.reasoning).toBe('Parent plans.\n\nParent concludes.');
     });
   });
-  describe('a roster that cannot run costs nothing (CON-5)', () => {
+  describe('a roster that cannot run costs nothing', () => {
     const modelsLookedUp = () => hoisted.getModelByKey.mock.calls.map((call) => call[1]);
     const modelsBuilt = () => hoisted.buildGatewayChatModel.mock.calls.map((call) => (call[0] as { model: { key: string } }).model.key);
 
@@ -388,7 +388,7 @@ describe.skipIf(!SDK_HAS_DELEGATION_HARDENING)('delegation at run time', () => {
     });
   });
 
-  describe('a sub-agent that is another agent (CON-10)', () => {
+  describe('a sub-agent that is another agent', () => {
     const REF = { kind: 'ref', name: 'writer', header: 'Writes the copy', agentKey: 'writer-agent', enabled: true } as Subagent;
 
     it('is priced at the model that agent runs on', async () => {
@@ -425,7 +425,7 @@ describe.skipIf(!SDK_HAS_DELEGATION_HARDENING)('delegation at run time', () => {
       expect(message.usage?.costUsd).toBeCloseTo(price({ input: 1250, output: 550 }, MAIN_PRICING), 8);
     });
   });
-  describe('what a sub-agent is told (CON-1)', () => {
+  describe('what a sub-agent is told', () => {
     const REF = { kind: 'ref', name: 'writer', header: 'Writes the copy', agentKey: 'writer-agent', enabled: true } as Subagent;
 
     /** The parent delegates once to `name`; the worker model answers. Returns the worker, whose prompts are what the child was told. */
@@ -549,7 +549,7 @@ describe.skipIf(!SDK_HAS_DELEGATION_HARDENING)('delegation at run time', () => {
       expect(await warningsOf(id)).toEqual([expect.stringContaining('"writer-agent" has no system prompt, or its prompt could not be found')]);
     });
   });
-  describe('a child that cannot run, or runs degraded, says so (CON-6, CON-7)', () => {
+  describe('a child that cannot run, or runs degraded, says so', () => {
     const REF = { kind: 'ref', name: 'writer', header: 'Writes the copy', agentKey: 'writer-agent', enabled: true } as Subagent;
     const warningsOf = async (id: string) => (await stored(id)).messages.at(-1)!.warnings ?? [];
     const modelsBuilt = () => hoisted.buildGatewayChatModel.mock.calls.map((call) => (call[0] as { model: { key: string } }).model.key);
@@ -708,7 +708,7 @@ describe.skipIf(!SDK_HAS_DELEGATION_HARDENING)('delegation at run time', () => {
       ]);
     });
   });
-  describe('approvals through delegation (CON-2)', () => {
+  describe('approvals through delegation', () => {
     const asking = { toolApproval: { enabled: true, defaultPolicy: 'always' as const } };
     const withTool = (extra: Partial<Subagent> = {}) => inlineHelper({
       toolBindings: [{ source: 'tool', sourceKey: 'crm', toolNames: ['lookup'] }],

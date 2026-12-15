@@ -25,9 +25,10 @@ vi.mock('@/lib/license/tenantLicense', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/license/tenantLicense')>();
   return {
     ...actual,
+    // A license issued before packages: every package module (sandbox included) is on, so only the switches decide.
     resolveLiveLicenseForTenant: async () => {
       hoisted.licenseLookups += 1;
-      return { licenseType: 'STARTER' };
+      return { licenseType: 'ENTERPRISE' };
     },
   };
 });

@@ -14,12 +14,14 @@
  *     separate community file (NOT replaced by the overlay), so the `registry.ts` seam shape and
  *     SEAM_CONTRACT_VERSION do not change because of it.
  *   - Licensing is the host's job: it throws `FlowsUnavailableError('license')` for a tenant
- *     without an Enterprise license.
+ *     whose license package does not include Flows.
  *
- * Leaf module on purpose: no runtime imports, so the overlay registry can import it at load time
- * without creating a cycle. Shapes are structural, not imports of the module's own types.
+ * Leaf module on purpose: no runtime imports (except packageMessages, which imports nothing), so the
+ * overlay registry can import it at load time without creating a cycle. Shapes are structural, not
+ * imports of the module's own types.
  */
 import type { IAgentConversationStep, IAgentTurnSubagentRun } from '@/lib/database/provider/types.domain';
+import { modulePackageUpgradeMessage, notInInstallationMessage } from '@/lib/license/packageMessages';
 
 /** Which tenant database and project a call is about. */
 export interface FlowsScope {
@@ -122,6 +124,48 @@ export interface FlowToolBuildResult {
   definitions: Array<{ name: string; description?: string; parameters?: Record<string, unknown> }>;
 }
 
+/** A Copilot Studio topic an agent import hands to Flows (see `importTopicFlows`). */
+export interface ImportedTopic {
+  /** Schema name, unique per Copilot Studio agent; re-importing the same topic finds the flow made from it. */
+  ref: string;
+  name: string;
+  /** What the topic is for; becomes the flow (tool) description. */
+  description?: string;
+  /** The topic's `AdaptiveDialog`, as parsed. */
+  dialog: unknown;
+}
+
+export interface TopicFlowImportInput extends FlowsScope {
+  userId: string;
+  agentKey: string;
+  agentName: string;
+  topics: ImportedTopic[];
+  /** Map and report only (the import preview). */
+  dryRun?: boolean;
+  /** Whether the caller may publish flows (Flows admin, what the publish route asks). Without it every new flow stays a draft. */
+  mayPublish: boolean;
+}
+
+export interface TopicFlowImportResult {
+  flows: Array<{
+    ref: string;
+    /** Absent on a dry run for a flow that would be created. */
+    id?: string;
+    key: string;
+    name: string;
+    /** Made now, or found from an earlier import of the same topic (left as it is). */
+    status: 'created' | 'existing' | 'planned';
+    /** The tool name to bind it under. */
+    toolName: string;
+    description: string;
+    /** Steps that became placeholders to rebuild before the flow can be published. */
+    unsupported: string[];
+    /** Published by the import (every step converted), so the agent can use it at once; on a dry run, whether it will be. */
+    published?: boolean;
+    notes: string[];
+  }>;
+}
+
 export interface FlowsHost {
   /** One turn of a FlowBase agent. */
   runAgentTurn(input: FlowAgentTurnInput): Promise<FlowAgentTurnResult>;
@@ -131,17 +175,17 @@ export interface FlowsHost {
   describeFlow(scope: FlowsScope, ref: { id?: string; key?: string }): Promise<FlowRef | null>;
   /** A flow step waiting on an agent session's answer continues now. */
   wakeAgentActionWaits(scope: FlowsScope, target: { flowId: string; sessionId: string }): Promise<void>;
+  /** Copilot Studio topics → draft headless flows, one per topic (agent import). Throws `FlowsUnavailableError` without a license. */
+  importTopicFlows?(input: TopicFlowImportInput): Promise<TopicFlowImportResult>;
+  /** Removes flows an import created, when the rest of the import failed. */
+  deleteImportedFlows?(scope: FlowsScope, ids: string[]): Promise<void>;
 }
 
-/** Why Flows cannot be used: the build has no Flows module, or the tenant has no Enterprise license. */
+/** Why Flows cannot be used: the build has no Flows module, or the workspace's package does not include it. */
 export class FlowsUnavailableError extends Error {
   readonly code = 'flows_unavailable';
   constructor(readonly reason: 'edition' | 'license') {
-    super(
-      reason === 'license'
-        ? 'Flows need an Enterprise license for this workspace.'
-        : 'Flows are part of the Enterprise edition.',
-    );
+    super(reason === 'license' ? modulePackageUpgradeMessage('flows') : notInInstallationMessage('Flows'));
     this.name = 'FlowsUnavailableError';
   }
 }

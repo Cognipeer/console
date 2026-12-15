@@ -55,8 +55,16 @@ export function toProviderEndpointError(field: string, error: unknown): unknown 
   return error;
 }
 
-/** Provider domains whose endpoints are user-supplied: the inference services, OCR, web search and the file stores (S3-compatible, Azure Blob). */
-const GUARDED_DOMAINS = new Set(['model', 'embedding', 'image', 'stt', 'tts', 'moderation', 'decision', 'file', 'ocr', 'websearch']);
+/**
+ * Provider domains whose endpoints are user-supplied: the inference services, OCR, web search, the file stores
+ * (S3-compatible, Azure Blob), the vector databases and the data sources.
+ */
+const GUARDED_DOMAINS = new Set(['model', 'embedding', 'image', 'stt', 'tts', 'moderation', 'decision', 'file', 'ocr', 'websearch', 'vector', 'datasource']);
+/**
+ * The guarded domains whose settings name a server in several forms (a URL, `host[:port]`, a connection string, an
+ * Elastic Cloud ID) under driver-specific field names; see `assertServerFields`.
+ */
+const SERVER_DOMAINS = new Set(['vector', 'datasource']);
 const URL_FIELDS = new Set(['baseUrl', 'baseURL', 'endpoint', 'apiBase', 'apiUrl', 'url', 'authorityHost']);
 const HAS_SCHEME = /^[a-z][a-z0-9+.-]*:\/\//i;
 const AZURE_RESOURCE_LABEL = /^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$/i;
@@ -67,7 +75,7 @@ const AZURE_RESOURCE_LABEL = /^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$/i;
  * SaaS: the outbound guard is always enforced (private, loopback and link-local
  * targets are rejected). On-prem: private and loopback endpoints are allowed by
  * default, since operators point providers at in-network servers (vLLM, Ollama,
- * LM Studio, GPU Fleet, MinIO, Azurite). They are blocked only when
+ * LM Studio, Device Center, MinIO, Azurite). They are blocked only when
  * OUTBOUND_HTTP_BLOCK_PRIVATE_NETWORK is explicitly set to true, in which case
  * OUTBOUND_HTTP_ALLOWED_HOSTS still exempts listed hosts. The raw env value is
  * read here on purpose; the global outbound default is unchanged.
@@ -84,6 +92,11 @@ const AZURE_RESOURCE_LABEL = /^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$/i;
  *
  * Where private targets are blocked, a private address is still reachable when the operator has opened a network
  * that holds it for this organization (`scope.tenantId`, `PROVIDER_PRIVATE_NETWORKS`); see `endpointGuardOptions`.
+ *
+ * Vector databases and data sources name their server in the driver's own fields (`baseUrl`, `node`, `cloudId`,
+ * `address`, `host`, `uri`, `connectionString`, ...): every URL, host and connection string among them is vetted
+ * (`assertServerFields`). Where private targets are not blocked (the self-hosted default) these two domains are not
+ * looked at, as before.
  */
 export async function assertProviderEndpointsAllowed(
   type: ProviderDomain | string | undefined,
@@ -101,6 +114,10 @@ async function assertEndpointFields(
   sources: ReadonlyArray<Record<string, unknown> | undefined>,
   srvVetted: SrvVetted,
 ): Promise<void> {
+  if (SERVER_DOMAINS.has(type)) {
+    await assertServerFields(guardOptions, sources, srvVetted);
+    return;
+  }
   for (const source of sources) {
     if (!source) continue;
     for (const [field, value] of Object.entries(source)) {
@@ -132,6 +149,73 @@ function parsesAsHttpUrl(value: string): boolean {
   } catch {
     return false;
   }
+}
+
+/** Fields of a vector database or data source that carry a server address, besides the host fields and the URL fields. */
+const SERVER_ONLY_FIELDS = new Set(['uri', 'connectionString', 'foundryProjectEndpoint']);
+const HTTP_SCHEME = /^https?:\/\//i;
+
+/**
+ * Vets what a vector database or data source dials, whatever the driver calls its fields: every http(s) URL (in any
+ * field), every entry of a host field, the hosts of a connection string and the host an Elastic Cloud ID names. A
+ * value in an address field that none of these can read (`tcp://`, `dns:///`, a bare name where a URL is due) is
+ * refused, since it could name a server this check cannot see. Does nothing where private targets are not blocked, so
+ * self-hosted installs keep every form their drivers take; only the deployments that block private targets (SaaS, or
+ * `OUTBOUND_HTTP_BLOCK_PRIVATE_NETWORK`) are held to a readable address.
+ */
+async function assertServerFields(
+  guardOptions: OutboundGuardOptions | undefined,
+  sources: ReadonlyArray<Record<string, unknown> | undefined>,
+  srvVetted: SrvVetted,
+): Promise<void> {
+  if (!privateNetworkBlockApplies('', guardOptions)) return;
+  for (const source of sources) {
+    if (!source) continue;
+    for (const [field, value] of Object.entries(source)) {
+      if (typeof value !== 'string' || value.trim() === '') continue;
+      const candidate = value.trim();
+      if (field === 'cloudId') {
+        await assertCloudIdTarget(field, candidate, guardOptions);
+        continue;
+      }
+      if (scanConnectionString(candidate)?.known) {
+        await assertConnectionStringTargets(field, candidate, guardOptions, srvVetted);
+        continue;
+      }
+      const readable = HTTP_SCHEME.test(candidate) || (HOST_FIELDS.has(field) && !HAS_SCHEME.test(candidate));
+      if (!readable && (SERVER_ONLY_FIELDS.has(field) || URL_FIELDS.has(field) || HOST_FIELDS.has(field))) {
+        // Refused by the outbound guard: not an http(s) URL (a one-slash `http:/host` is vetted as the URL it parses as).
+        await assertEndpoint(field, candidate, guardOptions);
+        continue;
+      }
+      await assertValueTargets(field, candidate, guardOptions, srvVetted);
+    }
+  }
+}
+
+/** The Elastic Cloud IDs among `sources`, vetted where private targets are blocked (see `assertCloudIdTarget`). */
+async function assertCloudIdFields(
+  guardOptions: OutboundGuardOptions | undefined,
+  sources: ReadonlyArray<Record<string, unknown> | undefined>,
+): Promise<void> {
+  if (!privateNetworkBlockApplies('', guardOptions)) return;
+  for (const source of sources) {
+    const id = source?.cloudId;
+    if (typeof id === 'string' && id.trim() !== '') await assertCloudIdTarget('cloudId', id.trim(), guardOptions);
+  }
+}
+
+/**
+ * The host an Elastic Cloud ID names: `<name>:<base64 of host$instance$kibana>`, which the client dials as
+ * `https://<instance>.<host>`. An ID that cannot be read this way is refused, since the host it names is not known.
+ */
+async function assertCloudIdTarget(field: string, cloudId: string, guardOptions: OutboundGuardOptions | undefined): Promise<void> {
+  const parts = cloudId.split(':');
+  const [host, instance] = parts.length === 2 && parts[1] ? Buffer.from(parts[1], 'base64').toString('utf8').split('$') : [];
+  if (!host || !instance) {
+    throw new ProviderEndpointError(field, 'is not a Cloud ID that can be read, so the host it names cannot be checked');
+  }
+  await assertEndpoint(field, `https://${instance}.${host}`, guardOptions);
 }
 
 /** The hosts of a known connection-string scheme, vetted; see `assertProviderEndpointsAllowed`. Any other value is not looked at. */
@@ -166,6 +250,18 @@ export function refusesUnvettableEndpoints(scope: ProviderEndpointScope): boolea
  */
 export async function assertProviderUrlAllowed(field: string, url: string, scope: ProviderEndpointScope): Promise<void> {
   await assertEndpoint(field, url.trim(), endpointGuardOptions(scope.tenantId));
+}
+
+/**
+ * Vets the hosts a connection string names (`postgresql://...`), for a driver whose client reads the string itself.
+ * Where private targets are blocked, a string of a form this guard does not read is refused: its hosts cannot be
+ * checked. Throws `ProviderEndpointError` naming `field`; the string is never part of the message.
+ */
+export async function assertConnectionStringAllowed(field: string, value: string, scope: ProviderEndpointScope): Promise<void> {
+  if (!scanConnectionString(value)?.known && refusesUnvettableEndpoints(scope)) {
+    throw new ProviderEndpointError(field, 'the connection string must start with its scheme and list the hosts it connects to');
+  }
+  await assertConnectionStringTargets(field, value, endpointGuardOptions(scope.tenantId), new Map());
 }
 
 /**
@@ -405,31 +501,46 @@ export async function assertProviderTestEndpointsAllowed(
 ): Promise<void> {
   const guardOptions = endpointGuardOptions(scope.tenantId);
   const srvVetted: SrvVetted = new Map();
-  // The inference domains keep their own, stricter field rules (instance names, URL fields).
-  if (type && GUARDED_DOMAINS.has(type)) await assertEndpointFields(type, guardOptions, sources, srvVetted);
+  // The inference domains keep their own, stricter field rules (instance names, URL fields). A vector database or
+  // data source is vetted by the scan below, which reads every address form; the one it cannot read is an Elastic
+  // Cloud ID, and a form nothing can read is not dialled (`hasUnvettableEndpoint`, see `providerConnectionTest`).
+  if (type && SERVER_DOMAINS.has(type)) await assertCloudIdFields(guardOptions, sources);
+  else if (type && GUARDED_DOMAINS.has(type)) await assertEndpointFields(type, guardOptions, sources, srvVetted);
   for (const source of sources) {
     if (!source) continue;
     for (const [field, value] of Object.entries(source)) {
       if (typeof value !== 'string' || value.trim() === '') continue;
-      const trimmed = value.trim();
-      if (/^https?:\/\//i.test(trimmed)) {
-        await assertEndpoint(field, trimmed, guardOptions);
-        continue;
-      }
-      if (HOST_FIELDS.has(field) && !HAS_SCHEME.test(trimmed)) {
-        // a list of `host[:port]`; one that parses as an http URL (`http:/host:9000`) is vetted as that, too
-        for (const entry of trimmed.split(',').map((part) => part.trim())) {
-          const host = entry.replace(/:\d+$/, '');
-          if (host) await assertEndpoint(field, `https://${host}`, guardOptions);
-          if (parsesAsHttpUrl(entry)) await assertEndpoint(field, entry, guardOptions);
-        }
-        continue;
-      }
-      const scan = scanConnectionString(trimmed);
-      for (const host of scan?.hosts ?? []) {
-        await assertEndpoint(field, `https://${host}`, guardOptions);
-      }
-      if (scan?.srv) await assertSrvTargets(field, scan.srv, guardOptions, srvVetted);
+      await assertValueTargets(field, value.trim(), guardOptions, srvVetted);
     }
   }
+}
+
+/**
+ * The targets one provider value names, vetted: an http(s) URL (whatever the field is called), the entries of a host
+ * field, or the hosts of a connection string. Any other value is not looked at.
+ */
+async function assertValueTargets(
+  field: string,
+  trimmed: string,
+  guardOptions: OutboundGuardOptions | undefined,
+  srvVetted: SrvVetted,
+): Promise<void> {
+  if (HTTP_SCHEME.test(trimmed)) {
+    await assertEndpoint(field, trimmed, guardOptions);
+    return;
+  }
+  if (HOST_FIELDS.has(field) && !HAS_SCHEME.test(trimmed)) {
+    // a list of `host[:port]`; one that parses as an http URL (`http:/host:9000`) is vetted as that, too
+    for (const entry of trimmed.split(',').map((part) => part.trim())) {
+      const host = entry.replace(/:\d+$/, '');
+      if (host) await assertEndpoint(field, `https://${host}`, guardOptions);
+      if (parsesAsHttpUrl(entry)) await assertEndpoint(field, entry, guardOptions);
+    }
+    return;
+  }
+  const scan = scanConnectionString(trimmed);
+  for (const host of scan?.hosts ?? []) {
+    await assertEndpoint(field, `https://${host}`, guardOptions);
+  }
+  if (scan?.srv) await assertSrvTargets(field, scan.srv, guardOptions, srvVetted);
 }

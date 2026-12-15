@@ -58,10 +58,12 @@ import type {
   UnifiedMessage,
 } from '@cognipeer/agent-sdk';
 import { modelDefaultReasoning, normalizeNativeReasoning, resolveNativeCall, withPromptCaching } from '@/lib/providers/contracts/nativeClients';
+import { ModelNotFoundError } from '@/lib/providers/contracts/upstreamError';
 import { azureApiVersion, predatesAzureResponses } from '@/lib/providers/contracts/azureApiVersion';
 import { openAiResponseFormatToNative } from '@/lib/services/models/openaiAdapter';
 import { modelMaxOutputTokens } from '@/lib/services/models/outputLimits';
-import { resolveUpstreamApi } from '@/lib/services/models/upstreamApi';
+import { resolveUnsupportedParamNames } from '@/lib/providers/unsupportedParams';
+import { resolveUpstreamApi, upstreamTargetOf } from '@/lib/services/models/upstreamApi';
 import { primaryReplicaModel } from '@/lib/services/models/replicaPool';
 import { ManagedProviderError } from '@/lib/services/providers/managedProviderErrors';
 import { assertProviderEnabled, loadProviderRuntimeData } from '@/lib/services/providers/providerService';
@@ -92,6 +94,19 @@ export class SdkProviderMappingError extends Error {
 export interface SdkInvokeContext {
   tenantDbName: string;
   projectId: string;
+}
+
+/**
+ * Sampling parameters a target pins through its `defaultParams` (R9). OPT-IN: absent keys leave
+ * the hub model's own settings in force, so other callers of `invokeChatViaSdk` are unchanged.
+ */
+export interface SdkSamplingParams {
+  temperature?: number;
+  topP?: number;
+  seed?: number;
+  stop?: string[];
+  presencePenalty?: number;
+  frequencyPenalty?: number;
 }
 
 /** Usage snapshot in the shape the adapter's `toEvalUsage` pricing path takes. */
@@ -197,7 +212,7 @@ export async function resolveSdkProviderConfig(
         provider: 'openai',
         apiKey: require(nonEmptyString(creds.apiKey), 'apiKey'),
         ...(organization ? { organization } : {}),
-        api: resolveUpstreamApi(model.settings),
+        api: resolveUpstreamApi(model.settings, upstreamTargetOf('openai', settings, primaryReplicaModel(model).modelId)),
       };
     }
     case 'openai-compatible':
@@ -219,13 +234,19 @@ export async function resolveSdkProviderConfig(
       const apiVersion = azureApiVersion(require(nonEmptyString(settings.apiVersion), 'apiVersion'), model.settings);
       // The Responses route exists on Azure from api-version 2025-03-01-preview; an older dated version has none.
       const hasResponsesRoute = !predatesAzureResponses(apiVersion);
+      // One deployment, resolved as the gateway does (`deploymentFor`): the one the model names, else the provider's
+      // default. The call goes to it and the API is chosen for it, so the two can never name different deployments.
+      const deploymentName = nonEmptyString(primaryReplicaModel(model).modelId)?.trim()
+        ?? require(nonEmptyString(settings.deploymentName), 'deploymentName').trim();
       return {
         provider: 'azure',
         apiKey: require(nonEmptyString(creds.apiKey), 'apiKey'),
         endpoint: `https://${instanceName}.openai.azure.com`,
-        deploymentName: require(nonEmptyString(settings.deploymentName), 'deploymentName'),
+        deploymentName,
         apiVersion,
-        api: hasResponsesRoute ? resolveUpstreamApi(model.settings) : 'chat',
+        api: hasResponsesRoute
+          ? resolveUpstreamApi(model.settings, upstreamTargetOf('azure', settings, deploymentName))
+          : 'chat',
       };
     }
     case 'bedrock': {
@@ -254,8 +275,8 @@ export async function resolveSdkProviderConfig(
 
 /**
  * Resolve model + provider config once per invoker so per-item invocations
- * avoid a DB read + decrypt each. Model-not-found deliberately mirrors the
- * gateway's error text (it is a runtime error, not a mapping failure).
+ * avoid a DB read + decrypt each. Model-not-found deliberately throws the
+ * gateway's own error (it is a runtime error, not a mapping failure).
  */
 export async function prepareSdkInvocation(
   ctx: SdkInvokeContext,
@@ -263,7 +284,7 @@ export async function prepareSdkInvocation(
 ): Promise<PreparedSdkInvocation> {
   const model = await getModelByKey(ctx.tenantDbName, modelKey, ctx.projectId);
   if (!model) {
-    throw new Error(`Model with key ${modelKey} not found`);
+    throw new ModelNotFoundError(modelKey);
   }
   const config = await resolveSdkProviderConfig(ctx.tenantDbName, model, ctx.projectId);
   return { model, config };
@@ -344,7 +365,13 @@ export function normalizeSdkToolCalls(calls: unknown): NormalizedToolCall[] {
   return normalized;
 }
 
-function parseToolArguments(raw: unknown): Record<string, unknown> {
+/**
+ * The ONE convention for tool-call arguments across every evaluation producer on the
+ * adapter side: an object stays as is, an empty/absent value is `{}`, a JSON object
+ * string is parsed, and anything else (invalid JSON, a JSON array/scalar) is kept
+ * verbatim as `{ __raw: <string> }` so it is visible and never throws.
+ */
+export function parseToolArguments(raw: unknown): Record<string, unknown> {
   if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw as Record<string, unknown>;
   if (typeof raw !== 'string' || raw.trim() === '') return {};
   try {
@@ -427,6 +454,10 @@ export async function invokeChatViaSdk(
     reasoning?: unknown;
     /** Pre-resolved config (from `prepareSdkInvocation`) to skip re-resolution. */
     config?: ProviderConfig;
+    /** Target-pinned sampling parameters; `temperature` here beats the model record's. */
+    params?: SdkSamplingParams;
+    /** Cancels the HTTP request (the evaluation timeout). */
+    signal?: AbortSignal;
   },
 ): Promise<SdkChatResult> {
   const config =
@@ -464,15 +495,39 @@ export async function invokeChatViaSdk(
     modelMax: modelMaxOutputTokens(served),
   });
 
+  // The same as the gateway's native client: a Responses call to OpenAI asks it to store nothing. Not Azure: its
+  // provider replays reasoning and function-call items by id, which a response that was not stored cannot resolve.
+  // The operator's own `store` wins, and a model whose rules list `store` as unsupported (detected, or its
+  // `unsupportedParams`) sends none at all, as the native client strips it.
+  const requestExtra: Record<string, unknown> =
+    config.provider === 'openai' && config.api === 'responses'
+      ? { store: false, ...extra }
+      : { ...extra };
+  const storeUnsupported = resolveUnsupportedParamNames({
+    driver: config.provider,
+    modelId: served.modelId,
+    manual: settings.unsupportedParams,
+    autoDetect: settings.autoDropUnsupportedParams,
+  }).params.some((name) => name.toLowerCase() === 'store');
+  if (storeUnsupported) delete requestExtra.store;
+
   const request: ChatCompletionRequest = {
     model: served.modelId,
     messages: toUnifiedMessages(wireMessages),
-    ...(typeof settings.temperature === 'number' ? { temperature: settings.temperature } : {}),
+    ...(typeof (opts?.params?.temperature ?? settings.temperature) === 'number'
+      ? { temperature: (opts?.params?.temperature ?? settings.temperature) as number }
+      : {}),
+    ...(opts?.params?.topP !== undefined ? { topP: opts.params.topP } : {}),
+    ...(opts?.params?.seed !== undefined ? { seed: opts.params.seed } : {}),
+    ...(opts?.params?.stop ? { stop: opts.params.stop } : {}),
+    ...(opts?.params?.presencePenalty !== undefined ? { presencePenalty: opts.params.presencePenalty } : {}),
+    ...(opts?.params?.frequencyPenalty !== undefined ? { frequencyPenalty: opts.params.frequencyPenalty } : {}),
+    ...(opts?.signal ? { signal: opts.signal } : {}),
     ...(maxTokens !== undefined ? { maxTokens } : {}),
     ...(reasoning ? { reasoning } : {}),
     ...(responseFormat ? { responseFormat } : {}),
     ...(tools ? { tools, toolChoice: opts?.toolChoice ?? 'auto' } : {}),
-    ...(Object.keys(extra).length > 0 ? { extra } : {}),
+    ...(Object.keys(requestExtra).length > 0 ? { extra: requestExtra } : {}),
   };
 
   const started = Date.now();

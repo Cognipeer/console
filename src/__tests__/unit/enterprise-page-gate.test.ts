@@ -8,8 +8,8 @@ import { enterpriseModuleForPath } from '@/lib/utils/dashboardServices';
 
 describe('enterpriseModuleForPath', () => {
   it('names the module of an enterprise service page and the pages below it', () => {
-    expect(enterpriseModuleForPath('/dashboard/gpu-fleet')).toBe('gpu-fleet');
-    expect(enterpriseModuleForPath('/dashboard/gpu-fleet/pools/a100')).toBe('gpu-fleet');
+    expect(enterpriseModuleForPath('/dashboard/device-center')).toBe('device-center');
+    expect(enterpriseModuleForPath('/dashboard/device-center/pools/a100')).toBe('device-center');
     expect(enterpriseModuleForPath('/dashboard/cost/pricing')).toBe('cost');
     expect(enterpriseModuleForPath('/dashboard/sandbox/instances')).toBe('sandbox');
     expect(enterpriseModuleForPath('/dashboard/realtime/sessions/abc')).toBe('realtime');

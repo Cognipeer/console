@@ -19,11 +19,20 @@ import { collectApiRoutes } from '../helpers/routeDeclarations';
 const PUBLIC_ROUTE_SERVICES: Record<string, string> = {
   '/api/public/mcp/:tenantId/:endpointSlug/message': 'mcp',
   '/api/public/mcp/:tenantId/:endpointSlug/sse': 'mcp',
+  // The connector URLs of a header-authenticated server: the same service, asked in the admission hook
+  // (server/api/mcpConnectorAdmission.ts) before anything else of the server is read.
+  '/api/public/mcp/connect/:tenantId/:serverId/message': 'mcp',
+  '/api/public/mcp/connect/:tenantId/:serverId/sse': 'mcp',
   '/api/public/a2a/:tenantId/:endpointSlug': 'agents',
   '/api/public/a2a/:tenantId/:endpointSlug/.well-known/agent-card.json': 'agents',
   '/api/public/hooks/:tenantId/:hookId': 'agents',
   '/api/public/identity/:tenantId/.well-known/jwks.json': 'exempt: public signing keys only; tokens already issued must stay verifiable',
   '/api/public/identity/:tenantId/.well-known/openid-configuration': 'exempt: public signing keys only; tokens already issued must stay verifiable',
+  // Workload authorization grants: the token endpoint only exchanges a grant for an API token's access; every call made
+  // with the access token goes through the client API, whose gate checks the service it uses.
+  '/api/public/oauth/:tenantId/token': 'exempt: issues access to the client API only; each call made with it passes the service gate there',
+  '/api/public/oauth/:tenantId/.well-known/oauth-authorization-server': 'exempt: public authorization server metadata only',
+  '/api/public/oauth/:tenantId/.well-known/openid-configuration': 'exempt: public authorization server metadata only',
   '/api/auth/login': 'exempt: sign-in is administration, never switched off',
   '/api/auth/register': 'exempt: sign-up is administration, never switched off',
   '/api/auth/register/options': 'exempt: sign-up is administration, never switched off',
@@ -31,6 +40,10 @@ const PUBLIC_ROUTE_SERVICES: Record<string, string> = {
   '/api/auth/reset-password': 'exempt: account recovery is administration, never switched off',
   '/api/health/live': 'exempt: process liveness, no tenant',
   '/api/health/ready': 'exempt: process readiness, no tenant',
+  '/api/mcp/oauth/done': 'exempt: a fixed page that shows the outcome of a sign-in; it reads no account and grants nothing',
+  // A sign-in for an MCP server (from MCP Hub, a person's own connections or a portal, which has no Console session
+  // here) checks MCP before anything is stored: plugins/mcp-oauth.ts `mcpOAuthCallback.gate`.
+  '/api/oauth/callback': 'exempt: OAuth apps are always on (ALWAYS_ON_SERVICES); a sign-in for an MCP server checks the mcp service in its consumer gate',
 };
 
 /** The plugin file that serves a checked route, so the claim "its handler checks" is verified, not only written. */

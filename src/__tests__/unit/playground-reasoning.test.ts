@@ -6,7 +6,7 @@
  *    a model with a Model Hub default shows it locked and sends nothing, because that default wins);
  *  - the hint under an answer that billed reasoning tokens but returned no reasoning text;
  *  - no show/hide switch: reasoning text is on screen as soon as it streams;
- *  - the model page's Reasoning "Edit" opens the edit overlay at that section.
+ *  - the model page's Reasoning summary, and the edit form's Reasoning section taking focus when opened on its own.
  * (createElement, not JSX: the suite only collects `.test.ts`.)
  */
 
@@ -175,7 +175,10 @@ describe('the hint under an answer without reasoning text', () => {
   const base = { hasReasoningText: false, reasoningTokens: 120 };
 
   it('OpenAI / Azure on Chat Completions: reasoning text needs the Responses upstream', () => {
-    expect(playgroundReasoningHint({ ...base, driver: 'openai', modelId: 'gpt-5' })).toBe('responsesOnly');
+    expect(playgroundReasoningHint({ ...base, driver: 'openai', modelId: 'gpt-5', settings: { upstreamApi: 'chat' } }))
+      .toBe('responsesOnly');
+    // OpenAI's own default is Responses: nothing to explain.
+    expect(playgroundReasoningHint({ ...base, driver: 'openai', modelId: 'gpt-5' })).toBeNull();
     expect(playgroundReasoningHint({ ...base, driver: 'azure', modelId: 'gpt-5', settings: { upstreamApi: 'chat' } }))
       .toBe('responsesOnly');
     expect(playgroundReasoningHint({ ...base, driver: 'openai', settings: { upstreamApi: 'responses' } })).toBeNull();
@@ -261,7 +264,7 @@ describe('model playground', () => {
   it('explains an answer that billed reasoning tokens but showed no reasoning', async () => {
     stubChat([delta({ content: 'Done.' }), usageFrame(64)]);
     const openai = mount(h(ModelPlayground, {
-      modelKey: 'm', defaultUser: 'hi', modelInfo: { driver: 'openai', modelId: 'gpt-5.1', settings: {} },
+      modelKey: 'm', defaultUser: 'hi', modelInfo: { driver: 'openai', modelId: 'gpt-5.1', settings: { upstreamApi: 'chat' } },
     }));
     expect(openai.querySelector('[data-testid="playground-reasoning-hint"]')).toBeNull();
     await clickRun(openai);
@@ -320,19 +323,17 @@ describe('general playground (a model chat with a model picker, used for prompt 
   });
 });
 
-describe('model page: Reasoning "Edit"', () => {
-  it('shows an Edit action that opens the edit overlay, and none for a model without that editor', () => {
-    const onEdit = vi.fn();
-    const withEdit = mount(h(ReasoningSummary, { settings: {}, driver: 'openai', modelId: 'gpt-5', onEdit }));
-    const button = withEdit.querySelector<HTMLButtonElement>('[data-testid="model-reasoning-edit"]')!;
-    expect(button.textContent).toBe('Edit');
-    act(() => button.click());
-    expect(onEdit).toHaveBeenCalledTimes(1);
+describe('model page: Reasoning', () => {
+  // The section of the Settings tab around it carries the title and the "Edit" (model-detail-settings-ui.test.ts).
+  it('the summary reads the effective default and has no Edit of its own', () => {
+    const set = mount(h(ReasoningSummary, { settings: { reasoning: { effort: 'high' } }, driver: 'openai', modelId: 'gpt-5' }));
+    expect(set.querySelector('[data-testid="model-reasoning-summary"]')?.textContent).toContain('high');
+    expect(set.querySelector('button')).toBeNull();
     act(() => root?.unmount());
-    withEdit.remove();
+    set.remove();
 
-    const without = mount(h(ReasoningSummary, { settings: {}, driver: 'openai', modelId: 'gpt-5' }));
-    expect(without.querySelector('[data-testid="model-reasoning-edit"]')).toBeNull();
+    const unset = mount(h(ReasoningSummary, { settings: {}, driver: 'openai', modelId: 'gpt-5' }));
+    expect(unset.textContent).toContain(en.modelReasoning.detail.notSet);
   });
 
   // (A driver with no reasoning knob renders no Mantine Select, which jsdom renders very slowly;

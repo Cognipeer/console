@@ -13,6 +13,7 @@ import type {
   VectorListResult,
 } from '../domains/vector';
 import { FULL_FILTER_OPERATORS } from '../domains/vectorFilter';
+import { assertMongoUriAllowed, connectProviderMongoClient, validateMongoUriCredential } from './mongoEndpoint';
 import { toMongoQueryFilter } from './vectorFilterTranslators';
 
 /** Server-side evaluation operators that are not accepted inside a vector filter. */
@@ -253,6 +254,10 @@ export const MongoCommunityVectorProviderContract: ProviderContract<
     shared: true,
   },
 
+  async validateSettings({ credentials, isOnPrem, tenantId }) {
+    await validateMongoUriCredential(credentials?.uri, isOnPrem, tenantId);
+  },
+
   async createRuntime({ tenantId, providerKey, credentials, settings, logger }) {
     const uri = resolveUri(credentials);
 
@@ -280,8 +285,13 @@ export const MongoCommunityVectorProviderContract: ProviderContract<
       defaultDbName,
     );
 
-    const client = new MongoClient(uri);
-    await client.connect();
+    // A URI someone typed in follows the deployment's network policy, here as well as when it was saved: rows saved
+    // before the check, and a name that now answers differently, are not covered by the save-time one. The app's own
+    // connection is not subject to it.
+    if (!usingAppConnection) await assertMongoUriAllowed(uri, cfg.deployment.isOnPrem, tenantId);
+    const client = usingAppConnection
+      ? await new MongoClient(uri).connect()
+      : await connectProviderMongoClient(uri, tenantId);
     const db: Db = client.db(dbName);
     const indexes: Collection<IndexDoc> = db.collection(indexesCollection);
     const entries: Collection<EntryDoc> = db.collection(entriesCollection);

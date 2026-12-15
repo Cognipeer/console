@@ -30,6 +30,7 @@ import type {
 import type { Constructor, SqliteRow } from './types';
 import { SQLiteProviderBase, TABLES } from './base';
 import { identitySql, type IdentitySql } from './userIdentity';
+import { REMOVED_PERSON_NAME } from '../provider/userGuard';
 
 const MAX_PAGE = 200;
 const MAX_IDS = 500;
@@ -93,9 +94,27 @@ function userFilter(query: IamUserFilter, params: Record<string, unknown>, ident
     const asked = `(accessRequest IS NOT NULL AND accessRequest != '' AND accessRequest != 'null')`;
     where.push(query.accessRequested ? asked : `NOT ${asked}`);
   }
+  // (timestamps are stored as ISO strings, which order like the moments they name)
+  if (query.lastSeenBefore) {
+    params.lastSeenBefore = query.lastSeenBefore.toISOString();
+    where.push(`COALESCE(${identity.lastSeen}, ${TABLES.users}.createdAt) < @lastSeenBefore`);
+  }
+  if (query.disabledBefore) {
+    params.disabledBefore = query.disabledBefore.toISOString();
+    where.push('(disabledAt IS NOT NULL AND disabledAt < @disabledBefore)');
+  }
+  if (query.profileRemoved !== undefined) {
+    params.removedPersonName = REMOVED_PERSON_NAME;
+    const removed = `((email IS NULL OR email = '') AND name = @removedPersonName)`;
+    where.push(query.profileRemoved ? removed : `NOT ${removed}`);
+  }
   if (query.groupId) {
     params.memberGroupId = query.groupId;
     where.push(`id IN (SELECT userId FROM ${TABLES.groupMembers} WHERE tenantId = @tenantId AND groupId = @memberGroupId)`);
+  }
+  if (query.groupIds) {
+    if (query.groupIds.length === 0) return null;
+    where.push(`id IN (SELECT userId FROM ${TABLES.groupMembers} WHERE tenantId = @tenantId AND groupId IN (${inList('mgroup', query.groupIds, params)}))`);
   }
   if (query.projectId) {
     params.memberProjectId = query.projectId;

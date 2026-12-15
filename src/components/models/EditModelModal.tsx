@@ -1,7 +1,12 @@
 'use client';
 
-import { resolveUpstreamApi, supportsUpstreamApiChoice, type UpstreamApi } from '@/lib/services/models/upstreamApi';
-import { useEffect, useMemo, useState, useCallback } from 'react';
+import {
+  defaultUpstreamApi,
+  explicitUpstreamApi,
+  supportsUpstreamApiChoice,
+  upstreamTargetOf,
+} from '@/lib/services/models/upstreamApi';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { Badge, Button, Group, NumberInput, Select, Text } from '@mantine/core';
 import ModelFormLayout from '@/components/models/ModelFormLayout';
@@ -26,10 +31,21 @@ import {
   RequestParamsSection,
   UpstreamApiSection,
 } from '@/components/models/modelFormSections';
+import UnitPriceFields, { unitPriceFieldsFor } from '@/components/models/modelFormSections/UnitPriceFields';
 import { useForm } from '@mantine/form';
 import { notifications } from '@mantine/notifications';
 import { IconBrain, IconDeviceFloppy, IconShield } from '@tabler/icons-react';
 import { useTranslations } from '@/lib/i18n';
+import {
+  NO_MODEL_OPTIONS,
+  useGuardrailPickerRows,
+  useModelOptions,
+  useModelProviders,
+  useModelRecord,
+  useUpdateModel,
+  useVectorIndexPickerRows,
+  useVectorProviderPickerRows,
+} from '@/lib/api/queries/models';
 import { normalizePromptCaching } from '@/components/models/promptCachingForm';
 import { useCatalogCachePrices } from '@/components/models/useCatalogCachePrices';
 import { promptCachingSupport } from '@/lib/services/models/promptCaching';
@@ -41,26 +57,28 @@ import {
   detectUnsupportedParams,
   formatRequestDefaults,
   limitWarnings,
-  numberSettingOrNull,
-  parseRequestDefaults,
   toStringArray,
   validateRequestDefaults,
 } from '@/components/models/requestParams';
 import {
-  getDefaultModelOutputModalities,
   limitsFromCatalogFill,
   type ModelInputModality,
 } from '@/lib/services/models/modelCapabilities';
 import {
   inferredInputModalities,
-  inputModalitiesPayload,
-  isMultimodalFor,
-  shownInputModalities,
   storedInputModalities,
 } from '@/components/models/inputModalities';
+import { modelFeatureKeysFor, storedModelFeatures } from '@/components/models/modelFeatures';
 import ModelGuardrailModal from '@/components/models/ModelGuardrailModal';
 import PiiProtectionField from '@/components/pii/PiiProtectionField';
-import { piiPolicyKeyOf, piiProtectionPayload } from '@/components/pii/piiProtectionForm';
+import { piiPolicyKeyOf } from '@/components/pii/piiProtectionForm';
+import {
+  buildModelUpdate,
+  changedFields,
+  type ModelEditSection,
+  type ModelFormValues,
+  type ModelUpdateContext,
+} from '@/components/models/modelUpdateBody';
 import type { GuardrailBindingRow } from '@/components/guardrails/GuardrailBindingList';
 import { modelIdSuggestionCategories } from '@/components/models/catalog/catalogPrefill';
 import { useProviderModelCatalog } from '@/components/models/catalog/useProviderModelCatalog';
@@ -72,6 +90,14 @@ interface ModelProviderOption {
   label: string;
   status: string;
   driver: string;
+  /** An OpenAI-compatible provider's server type: whether reasoning Off / On can reach a self-hosted model. */
+  serverType?: unknown;
+  /** The provider's own settings (base URL, Azure api-version): the default Upstream API of a model depends on them. */
+  settings?: unknown;
+  /** What a call derives for the settings the provider leaves unset (the provider list's `derivedSettings`). */
+  derivedSettings?: { settings?: Record<string, unknown>; source?: string; conflicts?: Record<string, unknown> };
+  /** The driver's capability flags: what "Provider default" of a model feature is. */
+  driverCapabilities?: Record<string, unknown>;
 }
 
 interface ModelPricing {
@@ -80,13 +106,15 @@ interface ModelPricing {
   outputTokenPer1M: number;
   cachedTokenPer1M?: number;
   cacheWriteTokenPer1M?: number;
-  // Per-second / character / page / image prices: not editable here, but sent
-  // back unchanged because a save replaces the whole pricing object.
+  // Per-second / character / page / image prices: those of the model's category are edited here (`UnitPriceFields`),
+  // the others sent back unchanged because a save replaces the whole pricing object.
   inputSecondPer1K?: number;
   outputSecondPer1K?: number;
   inputCharacterPer1M?: number;
   pagePer1K?: number;
   imagePer1K?: number;
+  imageInputTokenPer1M?: number;
+  imageOutputTokenPer1M?: number;
 }
 
 interface SemanticCacheConfig {
@@ -154,35 +182,7 @@ function slugify(value: string) {
     .slice(0, 64);
 }
 
-interface FormValues {
-  name: string;
-  description?: string;
-  key: string;
-  providerKey: string;
-  modelId: string;
-  pricing: {
-    currency: string;
-    inputTokenPer1M: number;
-    outputTokenPer1M: number;
-    cachedTokenPer1M: number | '';
-    cacheWriteTokenPer1M: number | '';
-  };
-  settings: Record<string, unknown>;
-  isMultimodal: boolean;
-  supportsToolCalls: boolean;
-  contextWindow: number | '';
-  maxOutputTokens: number | '';
-  supportsReasoning: boolean;
-  supportsStructuredOutputs: boolean;
-  semanticCacheEnabled: boolean;
-  semanticCacheVectorProviderKey: string;
-  semanticCacheVectorIndexKey: string;
-  semanticCacheEmbeddingModelKey: string;
-  semanticCacheSimilarityThreshold: number;
-  semanticCacheTtlSeconds: number;
-  /** The PII protection policy key; '' = off. */
-  piiPolicyKey: string;
-}
+type FormValues = ModelFormValues;
 
 interface VectorProviderOption {
   key: string;
@@ -206,25 +206,84 @@ interface EditModelModalProps {
   onClose: () => void;
   /** Called after a successful save (the caller refreshes its list / detail). */
   onSaved: () => void;
-  /** Open scrolled to this section with its first control focused (a shortcut from the model page). */
-  initialSection?: 'reasoning' | 'promptCaching';
+  /**
+   * Edit only this section (the "Edit" of a section on the model page's Settings tab): the form shows that section
+   * alone and the save sends only its fields. Absent = every section, and the save sends the whole form.
+   */
+  section?: ModelEditSection;
 }
 
-export default function EditModelModal({ modelId: editModelId, opened, onClose, onSaved, initialSection }: EditModelModalProps) {
+/** What a field path of the update body is called in the "Changes" list of a one-section edit. */
+function changeValueText(value: unknown): string {
+  if (value === undefined || value === null || value === '') return '—';
+  if (typeof value === 'string') return value;
+  return JSON.stringify(value);
+}
+
+/**
+ * Mounted only while open, so every opening reads the model and the lists it picks from afresh and starts from a
+ * clean form.
+ */
+export default function EditModelModal(props: EditModelModalProps) {
+  if (!props.opened || !props.modelId) return null;
+  return <EditModelModalBody {...props} />;
+}
+
+function EditModelModalBody({ modelId: editModelId, opened, onClose, onSaved, section }: EditModelModalProps) {
   const t = useTranslations('modelEdit');
+  const tSections = useTranslations('modelDetail.settingsTab.sections');
+  /**
+   * Whether a section is on screen: every one in the full form, only `section` in a one-section edit. Prompt caching
+   * brings Pricing along: its cache prices, "Fill from catalog" and "Edit in Pricing" live there.
+   */
+  const shows = (id: ModelEditSection) =>
+    !section || section === id || (section === 'promptCaching' && id === 'pricing');
   const tPii = useTranslations('piiProtection');
   const tWizard = useTranslations('modelWizard');
   const tNouns = useTranslations('common.confirm.nouns');
   const confirmKeyChange = useConfirmKeyChange();
-  const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [, setRefreshing] = useState(false);
+  const updateModel = useUpdateModel();
+  const modelQuery = useModelRecord<ModelDetailDto>(editModelId);
+  const loading = modelQuery.isPending;
+  // The editable copy: it starts from the record and follows a guardrail save made from this form.
   const [model, setModel] = useState<ModelDetailDto | null>(null);
-  const [modelProviders, setModelProviders] = useState<ModelProviderOption[]>([]);
-  const [vectorProviders, setVectorProviders] = useState<VectorProviderOption[]>([]);
-  const [vectorIndexes, setVectorIndexes] = useState<VectorIndexOption[]>([]);
-  const [embeddingModels, setEmbeddingModels] = useState<EmbeddingModelOption[]>([]);
-  const [guardrails, setGuardrails] = useState<GuardrailOption[]>([]);
+  const providerRows = useModelProviders().data;
+  const vectorProviderRows = useVectorProviderPickerRows<VectorProviderOption>(true).data;
+  const embeddingModels: EmbeddingModelOption[] = useModelOptions('embedding').data ?? NO_MODEL_OPTIONS;
+  const guardrailRows = useGuardrailPickerRows<GuardrailOption>(true).data;
+  // Platform providers are not offered: the server refuses models and replicas on them.
+  const modelProviders = useMemo<ModelProviderOption[]>(
+    () =>
+      (providerRows ?? [])
+        .filter((p) => p.platform !== true)
+        .map((p) => ({
+          key: p.key,
+          label: p.label || p.key,
+          status: p.status || 'active',
+          driver: p.driver || '',
+          serverType: (p as { settings?: { serverType?: unknown } }).settings?.serverType,
+          settings: (p as { settings?: unknown }).settings,
+          derivedSettings: (p as { derivedSettings?: ModelProviderOption['derivedSettings'] }).derivedSettings,
+          driverCapabilities: (p as { driverCapabilities?: Record<string, unknown> }).driverCapabilities,
+        })),
+    [providerRows],
+  );
+  const vectorProviders = useMemo<VectorProviderOption[]>(
+    () => (vectorProviderRows ?? []).map((p) => ({ key: p.key, label: p.label })),
+    [vectorProviderRows],
+  );
+  const guardrails = useMemo<GuardrailOption[]>(
+    () =>
+      (guardrailRows ?? []).map((g) => ({
+        key: g.key,
+        name: g.name,
+        type: g.type,
+        action: g.action,
+        enabled: g.enabled,
+      })),
+    [guardrailRows],
+  );
   const [guardrailModalOpen, setGuardrailModalOpen] = useState(false);
   // Held as text so a half-typed JSON object doesn't get thrown away on rerender.
   const [requestDefaultsText, setRequestDefaultsText] = useState('');
@@ -255,6 +314,7 @@ export default function EditModelModal({ modelId: editModelId, opened, onClose, 
       maxOutputTokens: '',
       supportsReasoning: false,
       supportsStructuredOutputs: false,
+      features: {},
       semanticCacheEnabled: false,
       semanticCacheVectorProviderKey: '',
       semanticCacheVectorIndexKey: '',
@@ -362,180 +422,89 @@ export default function EditModelModal({ modelId: editModelId, opened, onClose, 
     ],
   );
 
-  const loadVectorIndexes = useCallback(async (providerKey: string) => {
-    if (!providerKey) {
-      setVectorIndexes([]);
-      return;
-    }
-    try {
-      const res = await fetch(`/api/vector/indexes?providerKey=${encodeURIComponent(providerKey)}`);
-      if (res.ok) {
-        const data = await res.json();
-        setVectorIndexes(
-          (data.indexes ?? []).map((idx: { key: string; name: string }) => ({
-            key: idx.key,
-            name: idx.name,
-          })),
-        );
-      }
-    } catch {
-      setVectorIndexes([]);
-    }
-  }, []);
+  const vectorIndexRows = useVectorIndexPickerRows<VectorIndexOption>(form.values.semanticCacheVectorProviderKey).data;
+  const vectorIndexes = useMemo<VectorIndexOption[]>(
+    () => (vectorIndexRows ?? []).map((idx) => ({ key: idx.key, name: idx.name })),
+    [vectorIndexRows],
+  );
 
-  const loadModel = async (silenceNotification = false) => {
-    const modelId = editModelId;
-    if (!modelId) return;
+  // The form fills itself once, from the record read when it opened.
+  const filledRef = useRef(false);
+  useEffect(() => {
+    const nextModel = modelQuery.data;
+    if (!nextModel || filledRef.current) return;
+    filledRef.current = true;
+    setModel(nextModel);
 
-    setRefreshing(!loading);
-    try {
-      const [modelResponse, providerResponse, vectorProviderResponse, embeddingModelsResponse, guardrailsResponse] = await Promise.all([
-        fetch(`/api/models/${modelId}`),
-        fetch('/api/models/providers'),
-        fetch('/api/vector/providers'),
-        fetch('/api/models?category=embedding'),
-        // Unfiltered on purpose: a guardrail disabled AFTER it was bound still
-        // has to resolve to its name here, or an attached binding renders as
-        // "unknown" and reads as deleted when it is merely switched off.
-        fetch('/api/guardrails'),
-      ]);
+    const settings = { ...nextModel.settings };
+    setRequestDefaultsText(formatRequestDefaults(settings.requestDefaults));
+    setInputModalities(storedInputModalities(nextModel.metadata, nextModel));
 
-      if (!modelResponse.ok) {
-        throw new Error('failed');
-      }
+    const cache = nextModel.semanticCache;
 
-      const modelData = await modelResponse.json();
-      const nextModel: ModelDetailDto = modelData.model;
-      setModel(nextModel);
-
-      const settings = { ...nextModel.settings };
-      setRequestDefaultsText(formatRequestDefaults(settings.requestDefaults));
-      setInputModalities(storedInputModalities(nextModel.metadata, nextModel));
-
-      const cache = nextModel.semanticCache;
-
-      form.setValues({
-        name: nextModel.name,
-        description: nextModel.description,
-        key: nextModel.key,
-        providerKey: nextModel.providerKey || '',
-        modelId: nextModel.modelId,
-        pricing: {
-          currency: nextModel.pricing.currency || 'USD',
-          inputTokenPer1M: nextModel.pricing.inputTokenPer1M,
-          outputTokenPer1M: nextModel.pricing.outputTokenPer1M,
-          // A stored 0 means "not entered" (billed at the input price): show it blank.
-          cachedTokenPer1M: nextModel.pricing.cachedTokenPer1M || '',
-          cacheWriteTokenPer1M: nextModel.pricing.cacheWriteTokenPer1M || '',
-        },
-        settings,
-        isMultimodal: Boolean(nextModel.isMultimodal),
-        supportsToolCalls: Boolean(nextModel.supportsToolCalls),
-        contextWindow: nextModel.capabilities?.contextWindow ?? '',
-        maxOutputTokens: nextModel.capabilities?.maxOutputTokens ?? '',
-        supportsReasoning: Boolean(nextModel.capabilities?.supportsReasoning),
-        supportsStructuredOutputs: Boolean(
-          nextModel.capabilities?.supportsStructuredOutputs,
-        ),
-        semanticCacheEnabled: Boolean(cache?.enabled),
-        semanticCacheVectorProviderKey: cache?.vectorProviderKey || '',
-        semanticCacheVectorIndexKey: cache?.vectorIndexKey || '',
-        semanticCacheEmbeddingModelKey: cache?.embeddingModelKey || '',
-        semanticCacheSimilarityThreshold: cache?.similarityThreshold ?? 0.92,
-        semanticCacheTtlSeconds: cache?.ttlSeconds ?? 3600,
-        piiPolicyKey: piiPolicyKeyOf(nextModel.piiProtection) ?? '',
-      });
-      setLoadVersion((v) => v + 1);
-
-      if (providerResponse.ok) {
-        const providerData = await providerResponse.json();
-        // Platform providers are not offered: the server refuses models and replicas on them.
-        const rawProviders = ((providerData.providers ?? []) as Array<Record<string, string> & { platform?: boolean }>)
-          .filter((p) => p.platform !== true);
-        setModelProviders(
-          rawProviders.map((p: Record<string, string>) => ({
-            key: p.key,
-            label: p.label || p.key,
-            status: p.status || 'active',
-            driver: p.driver || '',
-          }))
-        );
-      }
-
-      if (vectorProviderResponse.ok) {
-        const vpData = await vectorProviderResponse.json();
-        setVectorProviders(
-          (vpData.providers ?? []).map((p: { key: string; label: string }) => ({
-            key: p.key,
-            label: p.label,
-          })),
-        );
-      }
-
-      if (embeddingModelsResponse.ok) {
-        const emData = await embeddingModelsResponse.json();
-        setEmbeddingModels(
-          (emData.models ?? []).map((m: { key: string; name: string }) => ({
-            key: m.key,
-            name: m.name,
-          })),
-        );
-      }
-
-      if (guardrailsResponse.ok) {
-        const gData = await guardrailsResponse.json();
-        setGuardrails(
-          (gData.guardrails ?? []).map(
-            (g: {
-              key: string;
-              name: string;
-              type: 'preset' | 'custom';
-              action: string;
-              enabled?: boolean;
-            }) => ({
-              key: g.key,
-              name: g.name,
-              type: g.type,
-              action: g.action,
-              enabled: g.enabled,
-            }),
-          ),
-        );
-      }
-
-      // Load vector indexes for current provider if set
-      if (cache?.vectorProviderKey) {
-        await loadVectorIndexes(cache.vectorProviderKey);
-      }
-
-      if (!silenceNotification) {
-        notifications.show({
-          title: t('notifications.loadedTitle'),
-          message: t('notifications.loadedMessage'),
-          color: 'teal',
-        });
-      }
-    } catch (error) {
-      console.error('Failed to load model', error);
-      notifications.show({
-        title: t('notifications.errorTitle'),
-        message: t('notifications.errorMessage'),
-        color: 'red',
-      });
-    } finally {
-      setLoading(false);
-      setRefreshing(false);
-    }
-  };
+    form.setValues({
+      name: nextModel.name,
+      description: nextModel.description,
+      key: nextModel.key,
+      providerKey: nextModel.providerKey || '',
+      modelId: nextModel.modelId,
+      pricing: {
+        currency: nextModel.pricing.currency || 'USD',
+        inputTokenPer1M: nextModel.pricing.inputTokenPer1M,
+        outputTokenPer1M: nextModel.pricing.outputTokenPer1M,
+        // A stored 0 means "not entered" (billed at the input price): show it blank.
+        cachedTokenPer1M: nextModel.pricing.cachedTokenPer1M || '',
+        cacheWriteTokenPer1M: nextModel.pricing.cacheWriteTokenPer1M || '',
+        // The unit prices of the model's category, blank when not entered.
+        ...Object.fromEntries(unitPriceFieldsFor(nextModel.category).map(({ key }) => [key, nextModel.pricing[key] || ''])),
+      },
+      settings,
+      isMultimodal: Boolean(nextModel.isMultimodal),
+      supportsToolCalls: Boolean(nextModel.supportsToolCalls),
+      contextWindow: nextModel.capabilities?.contextWindow ?? '',
+      maxOutputTokens: nextModel.capabilities?.maxOutputTokens ?? '',
+      supportsReasoning: Boolean(nextModel.capabilities?.supportsReasoning),
+      supportsStructuredOutputs: Boolean(
+        nextModel.capabilities?.supportsStructuredOutputs,
+      ),
+      features: storedModelFeatures(nextModel.metadata),
+      semanticCacheEnabled: Boolean(cache?.enabled),
+      semanticCacheVectorProviderKey: cache?.vectorProviderKey || '',
+      semanticCacheVectorIndexKey: cache?.vectorIndexKey || '',
+      semanticCacheEmbeddingModelKey: cache?.embeddingModelKey || '',
+      semanticCacheSimilarityThreshold: cache?.similarityThreshold ?? 0.92,
+      semanticCacheTtlSeconds: cache?.ttlSeconds ?? 3600,
+      piiPolicyKey: piiPolicyKeyOf(nextModel.piiProtection) ?? '',
+    });
+    setLoadVersion((v) => v + 1);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [modelQuery.data]);
 
   useEffect(() => {
-    if (!opened || !editModelId) return;
-    setLoading(true);
-    setModel(null);
-    setBaseline(null);
-    void loadModel(true);
+    if (!modelQuery.isError) return;
+    console.error('Failed to load model', modelQuery.error);
+    notifications.show({
+      title: t('notifications.errorTitle'),
+      message: t('notifications.errorMessage'),
+      color: 'red',
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [opened, editModelId]);
+  }, [modelQuery.isError]);
+
+  /** What the update body is built from besides the form values (the record, and state kept outside the form). */
+  const updateContext = (
+    current: ModelDetailDto,
+    text: string,
+    modalities: ModelInputModality[] | null,
+  ): ModelUpdateContext => ({
+    category: current.category,
+    storedPricing: current.pricing as unknown as Record<string, unknown>,
+    storedPiiProtection: current.piiProtection,
+    driver: selectedProvider?.driver,
+    requestDefaultsText: text,
+    inputModalities: modalities,
+    inferredModalities,
+  });
 
   const handleSubmit = async (values: FormValues) => {
     if (!model || saving) return;
@@ -549,7 +518,7 @@ export default function EditModelModal({ modelId: editModelId, opened, onClose, 
     // here. Without this, a typo fell through to `parseRequestDefaults` returning
     // undefined, which the payload below turns into `null` — i.e. a delete — and
     // the save reported success while wiping the stored defaults.
-    const requestDefaultsError = validateRequestDefaults(requestDefaultsText);
+    const requestDefaultsError = shows('requestParams') ? validateRequestDefaults(requestDefaultsText) : null;
     if (requestDefaultsError) {
       notifications.show({
         color: 'red',
@@ -559,7 +528,8 @@ export default function EditModelModal({ modelId: editModelId, opened, onClose, 
       return;
     }
     if (
-      values.contextWindow !== ''
+      shows('capabilities')
+      && values.contextWindow !== ''
       && values.maxOutputTokens !== ''
       && values.maxOutputTokens > values.contextWindow
     ) {
@@ -575,112 +545,28 @@ export default function EditModelModal({ modelId: editModelId, opened, onClose, 
     // Busy from the usage lookup on: the button shows progress and a second
     // click cannot queue a second rename dialog.
     setSaving(true);
-    let proceed = false;
-    try {
-      proceed = await confirmKeyChange({
-        type: 'model',
-        id: String(model._id),
-        noun: tNouns('model'),
-        originalKey: model.key,
-        nextKey: values.key,
-      });
-    } finally {
-      if (!proceed) setSaving(false);
+    let proceed = !shows('general');
+    if (!proceed) {
+      try {
+        proceed = await confirmKeyChange({
+          type: 'model',
+          id: String(model._id),
+          noun: tNouns('model'),
+          originalKey: model.key,
+          nextKey: values.key,
+        });
+      } finally {
+        if (!proceed) setSaving(false);
+      }
     }
     if (!proceed) return;
 
     try {
-      const response = await fetch(`/api/models/${model._id}`, {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          name: values.name,
-          description: values.description,
-          key: values.key,
-          providerKey: values.providerKey || undefined,
-          modelId: values.modelId,
-          pricing: {
-            ...model.pricing,
-            currency: values.pricing.currency,
-            inputTokenPer1M: values.pricing.inputTokenPer1M,
-            outputTokenPer1M: values.pricing.outputTokenPer1M,
-            // Blank cache prices are omitted (not sent as 0): billed at the input price.
-            cachedTokenPer1M: values.pricing.cachedTokenPer1M === '' ? undefined : values.pricing.cachedTokenPer1M,
-            cacheWriteTokenPer1M:
-              values.pricing.cacheWriteTokenPer1M === '' ? undefined : values.pricing.cacheWriteTokenPer1M,
-          },
-          settings: {
-            ...values.settings,
-            // A cleared "Default max tokens" is `null` too: the key is removed instead of being stored as ''.
-            maxTokens: numberSettingOrNull(values.settings.maxTokens),
-            // `null` clears the key server-side, so emptying the editor removes
-            // the defaults rather than persisting an empty object. Reached only
-            // when the text is genuinely empty — invalid JSON is rejected above.
-            requestDefaults: requestDefaultsText.trim()
-              ? parseRequestDefaults(requestDefaultsText) ?? null
-              : null,
-            unsupportedParams: toStringArray(values.settings.unsupportedParams).length
-              ? toStringArray(values.settings.unsupportedParams)
-              : null,
-            // `null` removes the key: "Not set" must stop sending anything.
-            ...(model.category === 'llm'
-              ? reasoningSettingsPatch(reasoningFormFromSettings(values.settings), null, values.settings)
-              : {}),
-            // Only a change from the provider's default is stored; `null` removes the key (back to the default).
-            ...(model.category === 'llm'
-              ? {
-                  promptCaching:
-                    normalizePromptCaching(values.settings.promptCaching, selectedProvider?.driver, values.modelId) ?? null,
-                }
-              : {}),
-          },
-          isMultimodal: isMultimodalFor(shownInputModalities(inputModalities, inferredModalities)),
-          supportsToolCalls: values.supportsToolCalls,
-          capabilities: {
-            ...(values.contextWindow !== ''
-              ? { contextWindow: values.contextWindow }
-              : {}),
-            ...(values.maxOutputTokens !== ''
-              ? { maxOutputTokens: values.maxOutputTokens }
-              : {}),
-            // Only an explicit choice is stored. Writing the category default
-            // back here pinned every edited model to "text only" whether or not
-            // it ever took images.
-            ...inputModalitiesPayload(inputModalities),
-            outputModalities: getDefaultModelOutputModalities(model.category),
-            supportsReasoning: values.supportsReasoning,
-            supportsStructuredOutputs: values.supportsStructuredOutputs,
-            supportsToolCalls: values.supportsToolCalls,
-          },
-          semanticCache: {
-            enabled: values.semanticCacheEnabled,
-            vectorProviderKey: values.semanticCacheVectorProviderKey,
-            vectorIndexKey: values.semanticCacheVectorIndexKey,
-            embeddingModelKey: values.semanticCacheEmbeddingModelKey,
-            similarityThreshold: values.semanticCacheSimilarityThreshold,
-            ttlSeconds: values.semanticCacheTtlSeconds,
-          },
-          // Sent only when it changed (absent = unchanged): the API checks the key against the project's PII
-          // policies, so echoing back a policy deleted since would refuse an unrelated edit.
-          ...(values.piiPolicyKey !== (piiPolicyKeyOf(model.piiProtection) ?? '')
-            ? { piiProtection: piiProtectionPayload(values.piiPolicyKey) }
-            : {}),
-          // No guardrail field of any kind. The bindings are written by the
-          // editor overlay (which sends `guardrails`, and lets the API derive
-          // the two deprecated columns from it); resending the legacy keys from
-          // here would either be a stale echo of columns the API now owns, or —
-          // on a model whose bindings moved into the list — the exact write the
-          // API rejects with "send the full `guardrails` array instead". An
-          // update that omits them leaves both columns untouched.
-        }),
+      await updateModel.mutateAsync({
+        id: String(model._id),
+        // The whole form, or only the fields of the section being edited (see `buildModelUpdate`).
+        body: buildModelUpdate(section ?? 'all', values, updateContext(model, requestDefaultsText, inputModalities)),
       });
-
-      if (!response.ok) {
-        const data = await response.json().catch(() => ({}));
-        throw new Error(data.error || 'Failed to update model');
-      }
 
       notifications.show({
         title: t('notifications.savedTitle'),
@@ -729,17 +615,65 @@ export default function EditModelModal({ modelId: editModelId, opened, onClose, 
   const patchSettings = (patch: Record<string, unknown>) =>
     form.setFieldValue('settings', { ...form.values.settings, ...patch });
 
+  const sectionTitle = section ? tSections(`${section}.title`) : '';
+  // A one-section edit lists what its save will change: the section's update built from the values loaded and from
+  // the current ones, field by field.
+  const changes = (() => {
+    if (!section || !baseline) return [];
+    try {
+      const [loadedValues, loadedText, loadedModalities] = JSON.parse(baseline) as [
+        FormValues,
+        string,
+        ModelInputModality[] | null,
+      ];
+      return changedFields(
+        buildModelUpdate(section, loadedValues, updateContext(model, loadedText, loadedModalities)),
+        buildModelUpdate(section, form.values, updateContext(model, requestDefaultsText, inputModalities)),
+      );
+    } catch {
+      return [];
+    }
+  })();
+
   return (
     <>
       <ModelFormLayout
         open
         onClose={onClose}
         icon={<IconBrain size={16} />}
-        title={t('title', { name: model.name })}
-        subtitle={t('subtitle')}
+        title={section ? t('scoped.title', { section: sectionTitle, name: model.name }) : t('title', { name: model.name })}
+        subtitle={section ? t('scoped.subtitle') : t('subtitle')}
         dirty={dirty}
         footerStatus={model.key}
-        summary={
+        summary={section ? (
+          <>
+            <SummaryGroup title={t('scoped.model')}>
+              <SummaryKV label="Name" value={model.name} />
+              <SummaryKV label="Key" value={model.key} mono />
+              <SummaryKV label="Provider" value={selectedProvider?.label ?? (model.providerKey || '—')} />
+              <SummaryKV label="Model ID" value={model.modelId} mono />
+            </SummaryGroup>
+            <SummaryGroup title={t('scoped.changes')}>
+              {changes.length === 0 ? (
+                <Text size="xs" c="dimmed" data-testid="model-edit-no-changes">{t('scoped.noChanges')}</Text>
+              ) : (
+                changes.slice(0, 12).map((change) => (
+                  <SummaryKV
+                    key={change.path}
+                    label={change.path}
+                    mono
+                    value={(
+                      <span data-testid="model-edit-change">
+                        <s className="ds-faint">{changeValueText(change.before)}</s> → {changeValueText(change.after)}
+                      </span>
+                    )}
+                  />
+                ))
+              )}
+              <Text size="xs" c="dimmed">{t('scoped.onlyThis')}</Text>
+            </SummaryGroup>
+          </>
+        ) : (
           <>
             <SummaryGroup title="Model">
               <SummaryKV label="Name" value={form.values.name || '—'} />
@@ -775,15 +709,16 @@ export default function EditModelModal({ modelId: editModelId, opened, onClose, 
               </SummaryGroup>
             ) : null}
           </>
-        }
+        )}
         primaryAction={{
-          label: t('actions.save'),
+          label: section ? t('scoped.save', { section: sectionTitle }) : t('actions.save'),
           icon: <IconDeviceFloppy size={13} />,
           loading: saving,
           disabled: !dirty,
           onClick: () => void form.onSubmit(handleSubmit)(),
         }}
       >
+        {shows('general') ? (
         <GeneralSection
           number={sectionNumber()}
           done={Boolean(form.values.name)}
@@ -806,7 +741,9 @@ export default function EditModelModal({ modelId: editModelId, opened, onClose, 
           keyPlaceholder={tWizard('fields.key.placeholder')}
           descriptionPlaceholder={tWizard('fields.description.placeholder')}
         />
+        ) : null}
 
+        {shows('provider') ? (
         <ProviderSection
           number={sectionNumber()}
           done={Boolean(form.values.providerKey && form.values.modelId)}
@@ -824,7 +761,9 @@ export default function EditModelModal({ modelId: editModelId, opened, onClose, 
           modelIdSuggestions={modelIdSuggestions}
           modelIdLoading={modelCatalog.loading || modelCatalog.refreshing}
         />
+        ) : null}
 
+        {shows('capabilities') ? (
         <CapabilitiesSection
           number={sectionNumber()}
           toolCalls={{
@@ -852,13 +791,24 @@ export default function EditModelModal({ modelId: editModelId, opened, onClose, 
             inferred: inferredModalities,
             onChange: setInputModalities,
           }}
+          features={{
+            label: tWizard('fields.features.label'),
+            hint: tWizard('fields.features.description'),
+            keys: modelFeatureKeysFor(model.category),
+            value: form.values.features ?? {},
+            providerFlags: selectedProvider?.driverCapabilities,
+            onChange: (next) => form.setFieldValue('features', next),
+          }}
         />
+        ) : null}
 
+        {shows('pricing') ? (
         <PricingSection
           number={sectionNumber()}
           done={validIdentity}
           description="Per-million-token pricing for accounting and routing decisions."
           modelId={form.values.modelId}
+          category={model.category}
           currencyProps={{
             value: form.values.pricing.currency,
             onChange: (event: { currentTarget: { value: string } }) =>
@@ -877,15 +827,25 @@ export default function EditModelModal({ modelId: editModelId, opened, onClose, 
             // 0 = the catalog has no such price; keep the field blank.
             form.setFieldValue('pricing.cachedTokenPer1M', pricing.cachedTokenPer1M || '');
             form.setFieldValue('pricing.cacheWriteTokenPer1M', pricing.cacheWriteTokenPer1M || '');
-            // Token limits of the entry fill the (chat model) limit fields only while they are empty.
-            if (isLlm) {
+            // The category's unit prices: what the catalog has, the others cleared (one unit is billed, not two).
+            for (const { key } of unitPriceFieldsFor(model.category)) form.setFieldValue(`pricing.${key}`, pricing[key] ?? '');
+            // Token limits of the entry fill the (chat model) limit fields only while they are empty, and only where
+            // the save carries them: a one-section Pricing edit does not save limits.
+            if (isLlm && shows('capabilities')) {
               const limits = limitsFromCatalogFill(form.values, meta);
               if (limits.contextWindow !== undefined) form.setFieldValue('contextWindow', limits.contextWindow);
               if (limits.maxOutputTokens !== undefined) form.setFieldValue('maxOutputTokens', limits.maxOutputTokens);
             }
           }}
-        />
+        >
+          <UnitPriceFields
+            category={model.category}
+            inputProps={(key) => ({ value: form.values.pricing[key] ?? '', onChange: setOptionalPrice(`pricing.${key}`) })}
+          />
+        </PricingSection>
+        ) : null}
 
+        {shows('capabilities') ? (
         <LimitsSection
           number={sectionNumber()}
           contextWindow={{
@@ -906,14 +866,18 @@ export default function EditModelModal({ modelId: editModelId, opened, onClose, 
           }}
           warnings={limitNotes}
         />
+        ) : null}
 
-        {isLlm ? (
+        {isLlm && shows('reasoning') ? (
           <ReasoningSection
             number={sectionNumber()}
             driver={selectedProvider?.driver}
+            serverType={selectedProvider?.serverType}
+            derivedSettings={selectedProvider?.derivedSettings}
+            upstreamTarget={upstreamTargetOf(selectedProvider?.driver, selectedProvider?.settings, form.values.modelId)}
             modelId={form.values.modelId ?? undefined}
             settings={form.values.settings}
-            focusOnMount={initialSection === 'reasoning'}
+            focusOnMount={section === 'reasoning'}
             value={reasoningFormFromSettings(form.values.settings)}
             onChange={(patch) => {
               const next = { ...reasoningFormFromSettings(form.values.settings), ...patch };
@@ -926,7 +890,7 @@ export default function EditModelModal({ modelId: editModelId, opened, onClose, 
           />
         ) : null}
 
-        {isLlm ? (
+        {isLlm && shows('promptCaching') ? (
           <PromptCachingSection
             number={sectionNumber()}
             driver={selectedProvider?.driver}
@@ -942,7 +906,7 @@ export default function EditModelModal({ modelId: editModelId, opened, onClose, 
               cached: form.values.pricing.cachedTokenPer1M,
               cacheWrite: form.values.pricing.cacheWriteTokenPer1M,
             }}
-            focusOnMount={initialSection === 'promptCaching'}
+            focusOnMount={section === 'promptCaching'}
             catalogPrices={catalogCachePrices}
             onFillCatalog={(prices) => {
               if (prices.cachedTokenPer1M > 0 && !(Number(form.values.pricing.cachedTokenPer1M) > 0)) {
@@ -955,19 +919,24 @@ export default function EditModelModal({ modelId: editModelId, opened, onClose, 
           />
         ) : null}
 
-        {isLlm && supportsUpstreamApiChoice(selectedProvider?.driver) ? (
+        {isLlm && shows('upstreamApi') && supportsUpstreamApiChoice(selectedProvider?.driver) ? (
           <UpstreamApiSection
             number={sectionNumber()}
-            value={resolveUpstreamApi(form.values.settings)}
+            value={explicitUpstreamApi(form.values.settings) ?? 'default'}
+            defaultApi={defaultUpstreamApi(
+              upstreamTargetOf(selectedProvider?.driver, selectedProvider?.settings, form.values.modelId),
+              form.values.settings,
+            )}
             onChange={(next) => {
               const settings = { ...form.values.settings };
-              if (next === 'responses') settings.upstreamApi = 'responses'; else delete settings.upstreamApi;
+              // The provider's default applies unless a choice was made; only an explicit pick is stored.
+              if (next === 'default') delete settings.upstreamApi; else settings.upstreamApi = next;
               form.setFieldValue('settings', settings);
             }}
           />
         ) : null}
 
-        {isLlm ? (
+        {isLlm && shows('requestParams') ? (
           <RequestParamsSection
             number={sectionNumber()}
             driver={selectedProvider?.driver}
@@ -992,7 +961,7 @@ export default function EditModelModal({ modelId: editModelId, opened, onClose, 
           />
         ) : null}
 
-        {isLlm ? (
+        {isLlm && shows('semanticCache') ? (
           <FormSection
             number={sectionNumber()}
             title={t('sections.semanticCache')}
@@ -1018,11 +987,6 @@ export default function EditModelModal({ modelId: editModelId, opened, onClose, 
                         onChange={(val) => {
                           form.setFieldValue('semanticCacheVectorProviderKey', val || '');
                           form.setFieldValue('semanticCacheVectorIndexKey', '');
-                          if (val) {
-                            void loadVectorIndexes(val);
-                          } else {
-                            setVectorIndexes([]);
-                          }
                         }}
                       />
                     ) : (
@@ -1091,7 +1055,8 @@ export default function EditModelModal({ modelId: editModelId, opened, onClose, 
           * place where per-hook warnings are worded. This section only says
           * what is attached and opens it.
           */}
-        {isLlm ? (
+        {/* Not in a one-section edit: the Settings tab opens the bindings overlay for that section directly. */}
+        {isLlm && !section ? (
           <FormSection
             number={sectionNumber()}
             title="Guardrails"
@@ -1152,7 +1117,7 @@ export default function EditModelModal({ modelId: editModelId, opened, onClose, 
           * PII protection: only WHICH policy is chosen here. What to look for (categories, engine, custom
           * patterns) is configured on the policy itself, under PII.
           */}
-        {isLlm ? (
+        {isLlm && shows('pii') ? (
           <FormSection
             number={sectionNumber()}
             title={tPii('title')}

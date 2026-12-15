@@ -21,11 +21,22 @@ import FormShell, {
   FormSection,
 } from '@/components/common/ui/FormShell';
 import ConsoleIdentityNote, { type ConsoleIdentityIssuerInfo } from '@/components/iam/ConsoleIdentityNote';
+import WorkloadGrantFields, {
+  emptyWorkloadGrantValues,
+  workloadGrantPayload,
+  workloadGrantValuesFrom,
+  workloadGrantValuesValid,
+  type WorkloadGrantFormValues,
+} from '@/components/iam/WorkloadGrantFields';
 import { useTranslations } from '@/lib/i18n';
+import { serverErrorOr, useConsoleIdentityInfo, useSaveAgent } from '@/lib/api/queries/agents';
 
 type Protocol = 'a2a' | 'openai-chat' | 'openai-responses';
-/** `console_identity`: a token Console signs for the person behind each call, instead of a stored key. */
-type AuthMode = 'key' | 'console_identity';
+/**
+ * `console_identity`: a token Console signs for the person behind each call, instead of a stored key.
+ * `workload_grant`: an access token the agent's authorization server issues for a grant Console signs for the agent.
+ */
+type AuthMode = 'key' | 'console_identity' | 'workload_grant';
 
 interface ProviderOption {
   key: string;
@@ -45,6 +56,7 @@ interface EditAgent {
       credentialProviderKey?: string;
       hasApiKey?: boolean;
       authType?: string;
+      workloadGrant?: { authorizationServer?: string; resource?: string; scope?: string; audTenant?: string };
       headers?: Record<string, string>;
       runtimeHeaders?: { allow?: boolean; allowedNames?: string[] };
     };
@@ -72,6 +84,7 @@ interface FormValues {
   url: string;
   model: string;
   authMode: AuthMode;
+  workloadGrant: WorkloadGrantFormValues;
   apiKey: string;
   credentialProviderKey: string;
   responsePath: string;
@@ -88,9 +101,10 @@ export default function ConnectAgentModal({
 }: ConnectAgentModalProps) {
   const t = useTranslations('agents');
   const tIdentity = useTranslations('consoleIdentity');
+  const tWorkload = useTranslations('workloadGrant');
   const [submitting, setSubmitting] = useState(false);
   const isEdit = Boolean(editAgent);
-  const [identityInfo, setIdentityInfo] = useState<ConsoleIdentityIssuerInfo | null>(null);
+  const saveAgent = useSaveAgent();
   const hasExistingKey = Boolean(editAgent?.config?.connection?.hasApiKey);
 
   const form = useForm<FormValues>({
@@ -101,6 +115,7 @@ export default function ConnectAgentModal({
       url: '',
       model: '',
       authMode: 'key',
+      workloadGrant: emptyWorkloadGrantValues(),
       apiKey: '',
       credentialProviderKey: '',
       responsePath: '',
@@ -130,7 +145,8 @@ export default function ConnectAgentModal({
         protocol: (c.protocol as Protocol) ?? 'openai-chat',
         url: c.url ?? '',
         model: c.model ?? '',
-        authMode: c.authType === 'console_identity' ? 'console_identity' : 'key',
+        authMode: c.authType === 'console_identity' || c.authType === 'workload_grant' ? c.authType : 'key',
+        workloadGrant: workloadGrantValuesFrom(c.workloadGrant),
         apiKey: '',
         credentialProviderKey: c.credentialProviderKey ?? '',
         responsePath: c.responsePath ?? '',
@@ -146,14 +162,8 @@ export default function ConnectAgentModal({
   }, [opened, editAgent]);
 
   // Issuer details for the Console identity option, read once it is chosen.
-  const consoleIdentityChosen = opened && form.values.authMode === 'console_identity';
-  useEffect(() => {
-    if (!consoleIdentityChosen || identityInfo) return;
-    fetch('/api/agents/console-identity', { cache: 'no-store' })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data) => { if (data?.issuer && data?.jwksUri) setIdentityInfo(data); })
-      .catch(() => undefined);
-  }, [consoleIdentityChosen, identityInfo]);
+  const consoleIdentityChosen = opened && (form.values.authMode === 'console_identity' || form.values.authMode === 'workload_grant');
+  const identityInfo: ConsoleIdentityIssuerInfo | null = useConsoleIdentityInfo(consoleIdentityChosen).data ?? null;
 
   const handleClose = () => {
     form.reset();
@@ -163,6 +173,7 @@ export default function ConnectAgentModal({
   const submit = async () => {
     const validation = form.validate();
     if (validation.hasErrors || submitting) return;
+    if (form.values.authMode === 'workload_grant' && !workloadGrantValuesValid(form.values.workloadGrant)) return;
     setSubmitting(true);
     const v = form.values;
 
@@ -174,12 +185,11 @@ export default function ConnectAgentModal({
       }, {});
 
     try {
-      const res = await fetch(
-        isEdit ? `/api/agents/${editAgent!._id}` : '/api/agents',
-        {
-          method: isEdit ? 'PATCH' : 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
+      let data: { agent: { _id: string } };
+      try {
+        data = await saveAgent.mutateAsync({
+          id: isEdit ? editAgent!._id : undefined,
+          body: {
             name: v.name,
             description: v.description || undefined,
             config: {
@@ -190,7 +200,14 @@ export default function ConnectAgentModal({
                 model: isOpenAi ? v.model.trim() : undefined,
                 ...(v.authMode === 'console_identity'
                   ? { authType: 'console_identity' }
-                  : {
+                  : v.authMode === 'workload_grant'
+                    ? {
+                      authType: 'workload_grant',
+                      ...(Object.keys(workloadGrantPayload(v.workloadGrant)).length
+                        ? { workloadGrant: workloadGrantPayload(v.workloadGrant) }
+                        : {}),
+                    }
+                    : {
                     apiKey: v.apiKey.trim() || undefined,
                     credentialProviderKey: v.credentialProviderKey || undefined,
                   }),
@@ -199,14 +216,11 @@ export default function ConnectAgentModal({
                 runtimeHeaders: v.allowRuntimeHeaders ? { allow: true } : undefined,
               },
             },
-          }),
-        },
-      );
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err.error || t('notifications.createFailed'));
+          },
+        });
+      } catch (error) {
+        throw new Error(serverErrorOr(error, t('notifications.createFailed')));
       }
-      const data = await res.json();
       notifications.show({
         title: isEdit ? t('notifications.saved') : t('notifications.created'),
         message: isEdit
@@ -321,6 +335,7 @@ export default function ConnectAgentModal({
             options={[
               { value: 'key', label: t('connectModal.authModeKey') },
               { value: 'console_identity', label: tIdentity('optionLabel') },
+              { value: 'workload_grant', label: tWorkload('optionLabel') },
             ]}
             value={form.values.authMode}
             onChange={(v) => form.setFieldValue('authMode', v as AuthMode)}
@@ -328,6 +343,12 @@ export default function ConnectAgentModal({
         </FormField>
         {form.values.authMode === 'console_identity' ? (
           <ConsoleIdentityNote info={identityInfo} />
+        ) : form.values.authMode === 'workload_grant' ? (
+          <WorkloadGrantFields
+            values={form.values.workloadGrant}
+            onChange={(next) => form.setFieldValue('workloadGrant', next)}
+            info={identityInfo}
+          />
         ) : (
           <>
             <FormField

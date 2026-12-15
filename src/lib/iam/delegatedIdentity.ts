@@ -41,10 +41,15 @@ import { getRequestContext } from '@/lib/core/requestContext';
 import { createLogger } from '@/lib/core/logger';
 import { getDatabase, runWithTenantScope, type DatabaseProvider, type IUser } from '@/lib/database';
 import { checkResourceQuota } from '@/lib/quota/quotaGuard';
+import { isPlanLimitError } from '@/lib/limits/errors';
+import { withPortalAdmission, type PortalAdmissionScope } from '@/lib/limits/admission';
+import { assertSeats, noteSeatsAfterChange } from '@/lib/limits/seats';
 import { lookupDefaultProjectId } from './projectNarrowing';
+import { ExternalSeatRefusal, LAST_SEEN_TOUCH_MS, reviveInactiveExternal } from './externalLifecycle';
 import { recordPeopleAudit } from '@/lib/services/users/peopleAudit';
 import { MAX_EXTERNAL_ISSUER_LENGTH, MAX_EXTERNAL_SUBJECT_LENGTH } from '@/lib/database/provider/externalIds';
 import { DELEGATED_PASSWORD_PLACEHOLDER, createExternalAccount, delegatedAccountBase } from './externalAccount';
+import { withdrawAdmittedAccount } from '@/lib/limits/admittedAccounts';
 import { syncDelegatedGroups, validateGroupMap, type DelegatedGroupMapEntry, type GroupSyncResult } from './delegatedGroups';
 
 const logger = createLogger('iam:delegated-identity');
@@ -280,6 +285,8 @@ const kindOf = (user: Pick<IUser, 'kind'>): DelegatedPrincipalKind => (isExterna
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+$/;
 const MAX_NAME_LENGTH = 200;
 const MAX_EMAIL_LENGTH = 320;
+/** How many times one sign-in judges an account that is disabled under it again (each time from what it is then). */
+const SIGN_IN_ATTEMPTS = 3;
 
 function cleanText(value: unknown, max: number): string | undefined {
   if (typeof value !== 'string') return undefined;
@@ -427,9 +434,26 @@ async function resolve(input: ResolveDelegatedPrincipalInput): Promise<Delegated
     // 3. a matched account must be a person who may be let in
     if (user) {
       if (isServiceAccount(user)) throw new DelegatedIdentityError('unknown_principal', 'No person of this workspace matches the assertion');
-      if (user.status === 'disabled') throw new DelegatedIdentityError('disabled', 'This account is disabled');
-      await guardAccount(user); // before its profile or its groups follow the assertion
-      const synced = await followProfile(db, user, { name, email });
+      let account: IUser = user;
+      let synced: IUser | null = null;
+      for (let attempt = 1; !synced; attempt += 1) {
+        if (account.status === 'disabled') {
+          // An external person the system disabled for inactivity comes back; whoever else is disabled stays refused.
+          const revived = await reviveExternal({ tenantDbName, tenantId }, account);
+          if (!revived) throw new DelegatedIdentityError('disabled', 'This account is disabled');
+          account = revived;
+        }
+        await guardAccount(account); // before its profile or its groups follow the assertion
+        synced = await followProfile(db, account, { name, email });
+        if (synced) break;
+        // Not written: the account was disabled after this sign-in read it (the inactivity sweep got there first, or an
+        // administrator). It is judged again from what it is now, as if it had been read so: a system disable is brought back
+        // through the seat check above, any other stays refused.
+        const current = await db.findUserById(String(account._id));
+        if (!current) throw new DelegatedIdentityError('unknown_principal', 'No person of this workspace matches the assertion');
+        if (attempt >= SIGN_IN_ATTEMPTS) throw new DelegatedIdentityError('disabled', 'This account is disabled');
+        account = current;
+      }
       const groups = await syncDelegatedGroups({ db, tenantDbName, tenantId, user: synced, issuer, claimGroups, groupMap: mapping.groupMap, hint: identityHints.get(key) });
       rememberHint(key, { userId: String(synced._id), ...groupsHint(groups, identityHints.get(key)) });
       return { user: synced, kind: kindOf(synced), issuer, subject, created: false, matchedBy, groups: groups.result };
@@ -449,14 +473,31 @@ async function resolve(input: ResolveDelegatedPrincipalInput): Promise<Delegated
   });
 }
 
-/** An external account's profile follows the assertion; anybody else's is their own. */
-async function followProfile(db: DatabaseProvider, user: IUser, claims: { name?: string; email?: string }): Promise<IUser> {
+/** An external person the inactivity sweep disabled, brought back (null: the account is disabled for another reason). */
+async function reviveExternal(context: { tenantDbName: string; tenantId: string }, user: IUser): Promise<IUser | null> {
+  try {
+    return await reviveInactiveExternal(context, user);
+  } catch (error) {
+    if (error instanceof ExternalSeatRefusal) throw new DelegatedIdentityError('seat_limit', error.message);
+    throw error;
+  }
+}
+
+/**
+ * An external account's profile follows the assertion; anybody else's is their own. A sign-in also notes when the person was
+ * last seen (an hour at a time: the sweep that disables people who stopped coming reads it). Written only while the account is
+ * active: null when it was disabled since it was read (or is gone), and nothing was written - the caller judges it again. (An
+ * account with nothing to write is returned as it was read: a person seen within the hour is not one the sweep disables.)
+ */
+async function followProfile(db: DatabaseProvider, user: IUser, claims: { name?: string; email?: string }): Promise<IUser | null> {
   if (!isExternal(user)) return user;
   const patch: Partial<IUser> = {};
   if (claims.name && claims.name !== user.name) patch.name = claims.name;
   if (claims.email && claims.email.toLowerCase() !== String(user.email ?? '').toLowerCase()) patch.email = claims.email;
+  const seenAt = user.lastSeenAt instanceof Date ? user.lastSeenAt.getTime() : 0;
+  if (Date.now() - seenAt >= LAST_SEEN_TOUCH_MS) patch.lastSeenAt = new Date();
   if (Object.keys(patch).length === 0) return user;
-  return (await db.updateUser(String(user._id), patch)) ?? user;
+  return db.updateUser(String(user._id), patch, { status: 'active' });
 }
 
 interface ProvisionInput {
@@ -471,7 +512,7 @@ interface ProvisionInput {
 }
 
 async function provision(db: DatabaseProvider, input: ProvisionInput): Promise<{ user: IUser; created: boolean }> {
-  const { tenantDbName, tenantId, issuer, subject, email, emailVerified, name, jit } = input;
+  const { tenantDbName, tenantId, email, emailVerified, jit } = input;
 
   if (jit === 'person') {
     // An ordinary person account needs an address nobody else holds, and the issuer must stand behind it.
@@ -483,17 +524,47 @@ async function provision(db: DatabaseProvider, input: ProvisionInput): Promise<{
     }
   }
 
-  // The licence's user limit counts every account of the workspace, the ones created here included - the same check, in the
-  // same (default project) context, that inviting a person makes.
+  if (jit === 'external') {
+    // An external person takes a PORTAL seat (soft: over the limit is allowed and reported, a refusal only at the licence's
+    // ceiling, and never when it names none). The workspace's own `maxUsers` quota is about its people, not these. The seat
+    // check and the account are ONE admission: two people arriving at once never both pass the ceiling.
+    // (Another admission may get in while this one runs: the account is then taken back out of the pool - disabled, never deleted,
+    // for a request may hold it already - and the person is told to try again; see limits/admission.ts.)
+    const admitted = await withPortalAdmission(tenantId, async (scope) => {
+      try {
+        await assertSeats({ tenantId, kind: 'portal', source: { type: 'portal' } });
+      } catch (error) {
+        if (isPlanLimitError(error)) throw new DelegatedIdentityError('seat_limit', error.message);
+        throw error;
+      }
+      return createAccount(db, input, scope);
+    });
+    if (admitted.created) await recordCreated(input, admitted.user);
+    return admitted;
+  }
+
+  // A person account counts toward the workspace's user limit like every other member (external accounts are not counted
+  // there) - the same check, in the same (default project) context, that inviting a person makes.
   const quota = await checkResourceQuota(
     { domain: 'global', tenantDbName, tenantId, projectId: (await lookupDefaultProjectId(tenantDbName, tenantId)) ?? '' },
     'users',
-    await db.iamCountUsers({ tenantId }),
+    await db.iamCountUsers({ tenantId, external: false }),
   );
   if (!quota.allowed) {
     throw new DelegatedIdentityError('seat_limit', quota.reason || 'The licence user limit has been reached');
   }
+  const made = await createAccount(db, input);
+  if (made.created) await recordCreated(input, made.user);
+  return made;
+}
 
+/**
+ * The account of a verified identity that has none yet (the seat check has been made by the caller), and the settling of a
+ * concurrent twin. Writes the account only: what is recorded about it ({@link recordCreated}) is written once it is certain
+ * to stay.
+ */
+async function createAccount(db: DatabaseProvider, input: ProvisionInput, scope?: PortalAdmissionScope): Promise<{ user: IUser; created: boolean }> {
+  const { tenantId, issuer, subject, email, name, jit } = input;
   const tenant = await (await getDatabase()).findTenantById(tenantId);
   const licenseId = tenant?.licenseType ?? 'FREE';
   const user = jit === 'person'
@@ -506,6 +577,8 @@ async function provision(db: DatabaseProvider, input: ProvisionInput): Promise<{
       canLogin: true,
     })
     : await createExternalAccount(db, { tenantId, issuer, subject, licenseId, email, name });
+  // (before anything else that can fail: the account takes a seat from here on)
+  scope?.written(() => withdrawAdmittedAccount(db, input.tenantDbName, String(user._id)));
 
   // No unique index (by design): of the accounts that now hold the identity, the OLDEST wins; a later one removes itself.
   const holders = await db.findUsersByExternalIdentity(issuer, subject);
@@ -516,7 +589,12 @@ async function provision(db: DatabaseProvider, input: ProvisionInput): Promise<{
     });
     return { user: winner, created: false };
   }
+  return { user, created: true };
+}
 
+/** The audit row, the log line and the portal pool sample of an account that was just created and stays. */
+async function recordCreated(input: ProvisionInput, user: IUser): Promise<void> {
+  const { tenantDbName, tenantId, issuer, jit } = input;
   recordPeopleAudit({ tenantDbName, tenantId }, auditActor(issuer), {
     event: 'user.jit.create',
     resourceType: 'user',
@@ -524,5 +602,6 @@ async function provision(db: DatabaseProvider, input: ProvisionInput): Promise<{
     metadata: { issuer, kind: jit },
   });
   logger.info('Created an account for a verified identity', { tenantDbName, issuer, kind: jit, userId: String(user._id) });
-  return { user, created: true };
+  // the portal pool now holds this person (the seat check before the write saw it without them)
+  if (jit === 'external') await noteSeatsAfterChange(tenantId, 'portal');
 }

@@ -54,11 +54,14 @@ vi.mock('@/lib/services/alerts/channels', () => ({
 
 import type { FastifyPluginAsync } from 'fastify';
 import { reloadConfig } from '@/lib/core/config';
+import * as alertExtensions from '@/enterprise/alert-extensions';
+import * as tenantLicense from '@/lib/license/tenantLicense';
 import { getMetricDef } from '@/lib/services/alerts/metricCatalog';
 import { disconnectDatabase, getDatabase, getTenantDatabase } from '@/lib/database';
 import { AlertService } from '@/lib/services/alerts';
 import { resetAlertEmailUserCache } from '@/lib/services/alerts/channels/emailChannel';
 import {
+  activeTemplates,
   ALERT_TEMPLATES,
   DEFAULT_ALERT_TEMPLATE_KEYS,
   AlertTemplateService,
@@ -184,35 +187,56 @@ afterEach(() => {
 
 describe('GET /alerts/templates', () => {
   it('lists the whole catalog of a project without rules, with what adding each creates', async () => {
-    const res = await call('GET', '/alerts/templates');
+    // Baseline and SLO-burn templates need the enterprise providers (registered through the alert extension seam) and
+    // an enterprise licence for the tenant; the reason they cannot be added says which of the two is missing. The
+    // enterprise edition registers the providers and the community edition does not, so all three answers are pinned
+    // here with the seam and the licence check stubbed, whichever edition runs the test.
+    const cases = [
+      { providers: false, licensed: false, enterpriseMode: { available: false, reason: 'not_enterprise_build' } },
+      { providers: true, licensed: false, enterpriseMode: { available: false, reason: 'license_required' } },
+      { providers: true, licensed: true, enterpriseMode: { available: true } },
+    ];
+    for (const edition of cases) {
+      const label = JSON.stringify({ providers: edition.providers, licensed: edition.licensed });
+      const spies = [
+        vi.spyOn(alertExtensions, 'getEntityBaselineProvider').mockReturnValue(edition.providers ? ({} as never) : null),
+        vi.spyOn(alertExtensions, 'getSloBurnEvaluator').mockReturnValue(edition.providers ? ({} as never) : null),
+        vi.spyOn(tenantLicense, 'isTenantModuleLicensed').mockResolvedValue(edition.licensed),
+      ];
+      try {
+        const res = await call('GET', '/alerts/templates');
 
-    expect(res.status).toBe(200);
-    expect(res.body).toMatchObject({ version: 1, projectAdminRecipients: 0, defaultRulesOnNewProjects: true });
-    expect(res.body.items.map((item: Json) => item.key)).toEqual(ALERT_TEMPLATES.map((def) => def.key));
-    expect(res.body.items.filter((item: Json) => item.default).map((item: Json) => item.key)).toEqual([...DEFAULT_ALERT_TEMPLATE_KEYS]);
-    for (const [index, item] of res.body.items.entries()) {
-      const def = ALERT_TEMPLATES[index];
-      expect(item).toMatchObject({
-        key: def.key,
-        version: 1,
-        category: def.category,
-        module: def.module,
-        metric: def.metric,
-        mode: def.condition.mode,
-        default: def.default === true,
-        name: def.name,
-        description: def.description,
-        state: 'available',
-      });
-      // Enterprise modes are listed too, with the reason they cannot be added here
-      expect(item.availability).toEqual(
-        def.condition.mode === 'baseline' || def.condition.mode === 'slo_burn'
-          ? { available: false, reason: 'not_enterprise_build' }
-          : { available: true },
-      );
-      expect(item.rule).toBeUndefined();
-      // the prefill the rule form takes, exactly as the service defines it
-      expect(item.input).toEqual(JSON.parse(JSON.stringify(templateRuleInput(def))));
+        expect(res.status, label).toBe(200);
+        expect(res.body).toMatchObject({ version: 1, projectAdminRecipients: 0, defaultRulesOnNewProjects: true });
+        expect(res.body.items.map((item: Json) => item.key)).toEqual(activeTemplates().map((def) => def.key));
+        expect(res.body.items.filter((item: Json) => item.default).map((item: Json) => item.key)).toEqual([...DEFAULT_ALERT_TEMPLATE_KEYS]);
+        for (const [index, item] of res.body.items.entries()) {
+          const def = activeTemplates()[index];
+          expect(item).toMatchObject({
+            key: def.key,
+            version: 1,
+            category: def.category,
+            module: def.module,
+            metric: def.metric,
+            mode: def.condition.mode,
+            default: def.default === true,
+            name: def.name,
+            description: def.description,
+            state: 'available',
+          });
+          // Enterprise modes are listed too, with the reason they cannot be added here
+          expect(item.availability, `${label} ${def.key}`).toEqual(
+            def.condition.mode === 'baseline' || def.condition.mode === 'slo_burn'
+              ? edition.enterpriseMode
+              : { available: true },
+          );
+          expect(item.rule).toBeUndefined();
+          // the prefill the rule form takes, exactly as the service defines it
+          expect(item.input).toEqual(JSON.parse(JSON.stringify(templateRuleInput(def))));
+        }
+      } finally {
+        for (const spy of spies) spy.mockRestore();
+      }
     }
   });
 
@@ -232,7 +256,7 @@ describe('GET /alerts/templates', () => {
       state: 'added',
       rule: { id: ruleId, name: 'Model error rate above 20%', enabled: true },
     });
-    expect(list.items.filter((item: Json) => item.state === 'available')).toHaveLength(ALERT_TEMPLATES.length - 1);
+    expect(list.items.filter((item: Json) => item.state === 'available')).toHaveLength(activeTemplates().length - 1);
 
     currentProjectId = `${currentProjectId}-other`;
     expect((await templates()).items.every((item: Json) => item.state === 'available')).toBe(true);
@@ -377,7 +401,7 @@ describe('POST /alerts/templates', () => {
     const list = await templates();
     expect(list.items.filter((item: Json) => item.state === 'added').map((item: Json) => item.key).sort())
       .toEqual(['agent-errors', 'tool-errors']);
-    expect(list.items.filter((item: Json) => item.state === 'available')).toHaveLength(ALERT_TEMPLATES.length - 2);
+    expect(list.items.filter((item: Json) => item.state === 'available')).toHaveLength(activeTemplates().length - 2);
   });
 
   it('never adds a template twice: asking for one that exists answers 200 with it skipped', async () => {
@@ -485,7 +509,7 @@ describe('POST /alerts/templates', () => {
       ['a string instead of a list', { keys: 'agent-errors' }],
       ['an object instead of a list', { keys: { 0: 'agent-errors' } }],
       ['a key that is not a string', { keys: [1] }],
-      ['more keys than there are templates', { keys: [...ALERT_TEMPLATES.map((def) => def.key), 'agent-errors'] }],
+      ['more keys than there are templates', { keys: [...activeTemplates().map((def) => def.key), 'agent-errors'] }],
     ])('answers 400 invalid_value for %s', async (_label, body) => {
       const res = await rejected(body);
       expect(res.status).toBe(400);
@@ -811,7 +835,7 @@ describe('who may use the template routes', () => {
   it('lets a person with read access to alerts list the templates, not add them', async () => {
     const list = await callAs('viewer', 'GET', '/alerts/templates');
     expect(list.status).toBe(200);
-    expect(list.body.items).toHaveLength(ALERT_TEMPLATES.length);
+    expect(list.body.items).toHaveLength(activeTemplates().length);
 
     const add = await callAs('viewer', 'POST', '/alerts/templates');
     expect(add.status).toBe(403);

@@ -30,17 +30,17 @@
  * the collapse toggle, and closing when a link in it is followed (`onNavigate`).
  */
 
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from 'react';
 import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
-import { Menu, Tooltip } from '@mantine/core';
+import { Menu, Tooltip, type MenuProps } from '@mantine/core';
 import { useMediaQuery } from '@mantine/hooks';
 import {
   IconArrowLeft,
-  IconBook,
   IconChartBar,
   IconChevronDown,
   IconChevronRight,
+  IconHelpCircle,
   IconLayoutDashboard,
   IconLayoutSidebarLeftCollapse,
   IconLayoutSidebarLeftExpand,
@@ -50,12 +50,14 @@ import {
   type Icon,
 } from '@tabler/icons-react';
 import { useTranslations } from '@/lib/i18n';
+import type { DocTarget } from '@/lib/docs/docsLinks';
 import type { DashboardServiceDefinition } from '@/lib/utils/dashboardServices';
 import {
   useIntentPrefetch,
   usePendingNavigationKey,
 } from '@/components/common/navigation/useNavigationFeedback';
 import { isNavigationPendingFor } from '@/lib/navigation/navigationProgress';
+import HelpMenu from './HelpMenu';
 import type { SubNavItem } from './ServiceSubNav';
 import {
   REPORTS_HREF,
@@ -190,6 +192,12 @@ export interface SidebarProps {
   onTogglePin?: (id: string) => void;
   /** Opens the docs panel on the page of the service in view. */
   onHelpClick: () => void;
+  /** Opens Cognipeer Support. Without it (Support is not set up) the Help menu offers no Support item. */
+  onSupportClick?: () => void;
+  /** The Diagnostics page, when the person may open it. Without it the Help menu offers no Diagnostics item. */
+  diagnosticsHref?: string;
+  /** Opens a docs page in the panel: the "What to do" of a recent failure in the Help menu. */
+  onOpenDocs?: (target: DocTarget) => void;
   pathname: string;
   /** `drawer`: inside the phone's menu drawer, always labelled and without the collapse toggle. */
   variant?: 'side' | 'drawer';
@@ -212,6 +220,9 @@ export default function Sidebar({
   pinnedIds = NO_PINS,
   onTogglePin,
   onHelpClick,
+  onSupportClick,
+  diagnosticsHref,
+  onOpenDocs,
   pathname,
   variant = 'side',
   onNavigate,
@@ -219,6 +230,7 @@ export default function Sidebar({
 }: SidebarProps) {
   const drawer = variant === 'drawer';
   const tNav = useTranslations('navigation');
+  const tHelp = useTranslations('help');
   const rawSearchParams = useSearchParams();
   const searchParams = useMemo(() => new URLSearchParams(rawSearchParams?.toString() ?? ''), [rawSearchParams]);
   const pendingKey = usePendingNavigationKey();
@@ -231,6 +243,32 @@ export default function Sidebar({
     onNavigate?.();
     onHelpClick();
   };
+  const askSupport = onSupportClick
+    ? () => {
+        onNavigate?.();
+        onSupportClick();
+      }
+    : undefined;
+  // Documentation, Diagnostics, Support and the recent failures: one menu around the trigger it is given.
+  const helpMenu = (trigger: ReactElement, position: MenuProps['position']) => (
+    <HelpMenu
+      onDocsClick={openHelp}
+      onSupportClick={askSupport}
+      diagnosticsHref={diagnosticsHref}
+      onOpenDocs={
+        onOpenDocs
+          ? (target) => {
+              onNavigate?.();
+              onOpenDocs(target);
+            }
+          : undefined
+      }
+      onNavigate={onNavigate}
+      position={position}
+    >
+      {trigger}
+    </HelpMenu>
+  );
 
   const style: SidebarStyle = menuStyle ?? SIDEBAR_STYLE;
   const drill = style === 'drill';
@@ -289,8 +327,9 @@ export default function Sidebar({
   // arrive after the first render (from the reports API), the favorites once the browser's pins are read, and the
   // services once the engine has answered.
   const scrollRef = useRef<HTMLDivElement>(null);
-  // The icon strip's Favorites button, for its tooltip.
+  // The icon strip's Favorites and Help buttons, for their tooltips.
   const favoritesButton = useRef<HTMLButtonElement>(null);
+  const helpButton = useRef<HTMLButtonElement>(null);
   const reportsCount = reports.length;
   const favoritesCount = favorites.length;
   const listedCount = listed.length;
@@ -470,11 +509,27 @@ export default function Sidebar({
           ) : null}
         </div>
         <div className={classes.footer}>
-          <Tooltip label={tNav('sidebarHelp')} position="right" withArrow offset={8} openDelay={120}>
-            <button type="button" className={classes.iconBtn} aria-label={tNav('sidebarHelp')} onClick={openHelp}>
-              <IconBook size={17} stroke={1.7} />
-            </button>
-          </Tooltip>
+          {helpMenu(
+            <button
+              ref={helpButton}
+              type="button"
+              className={classes.iconBtn}
+              aria-label={tHelp('menuLabel')}
+              data-testid="sidebar-help"
+            >
+              <IconHelpCircle size={17} stroke={1.7} />
+            </button>,
+            'right-end',
+          )}
+          {/* Pointed at the button, not wrapped around it: wrapped, the menu's aria-* would land on the tooltip. */}
+          <Tooltip
+            label={tHelp('menuLabel')}
+            target={helpButton}
+            position="right"
+            withArrow
+            offset={8}
+            openDelay={120}
+          />
           <Tooltip label={tNav('sidebarExpand')} position="right" withArrow offset={8} openDelay={120}>
             <button
               type="button"
@@ -977,10 +1032,13 @@ export default function Sidebar({
       </div>
 
       <div className={classes.footer}>
-        <button type="button" className={classes.item} onClick={openHelp} data-testid="sidebar-help">
-          <IconBook size={16} stroke={1.7} />
-          <span className={classes.label}>{tNav('sidebarHelp')}</span>
-        </button>
+        {helpMenu(
+          <button type="button" className={classes.item} data-testid="sidebar-help">
+            <IconHelpCircle size={16} stroke={1.7} />
+            <span className={classes.label}>{tHelp('menuLabel')}</span>
+          </button>,
+          drawer ? 'top-start' : 'right-end',
+        )}
         {drawer ? null : (
           <button
             type="button"

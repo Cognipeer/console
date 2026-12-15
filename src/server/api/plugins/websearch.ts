@@ -52,6 +52,7 @@ import {
   sendProjectContextError,
   withApiRequestContext,
 } from '../fastify-utils';
+import { queryLimit, querySkip } from '../utils/pagingQuery';
 
 const logger = createLogger('api:websearch');
 
@@ -100,8 +101,8 @@ export const websearchApiPlugin: FastifyPluginAsync = async (app) => {
   ) => {
     const query = (request.query ?? {}) as { limit?: string; skip?: string; from?: string; to?: string };
     const logs = await listWebSearchRunLogs(tenantDbName, searchKey, {
-      limit: query.limit ? Math.min(Number(query.limit) || 50, 200) : 50,
-      skip: query.skip ? Number(query.skip) || 0 : 0,
+      limit: queryLimit(query.limit, 50, 200),
+      skip: querySkip(query.skip),
       from: parseDate(query.from),
       to: parseDate(query.to),
     });

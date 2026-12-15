@@ -86,8 +86,8 @@ export interface AgentExportPanelProps {
 }
 
 const TARGET_DESCRIPTIONS: Record<CodegenTarget, string> = {
-    server: 'Fastify service with POST /chat, /health and an A2A agent card — the console can register it back as a connected agent.',
-    cli: 'One-shot command: `npm start -- "your question"`. The quickest way to see the agent run outside the console.',
+    server: 'Fastify service with POST /chat, /health and an A2A agent card — Cognipeer can register it back as a connected agent.',
+    cli: 'One-shot command: `npm start -- "your question"`. The quickest way to see the agent run outside Cognipeer.',
     worker: 'Queue-consumer skeleton with the agent built once outside the loop and an idempotency key per job.',
     lambda: 'AWS Lambda handler. The agent is built at module scope so a warm container skips tool discovery.',
 };
@@ -333,7 +333,7 @@ export default function AgentExportPanel({
                         <Text size="sm">
                             The generated project calls the model through <Code>/api/client/v1</Code> and reaches
                             tools and MCP servers through <Code>@cognipeer/console-sdk</Code>. It holds one
-                            credential — a console API key — so an exported agent still spends against this
+                            credential — a Cognipeer API key — so an exported agent still spends against this
                             tenant&apos;s quota and still shows up in tracing.
                         </Text>
                     </Alert>

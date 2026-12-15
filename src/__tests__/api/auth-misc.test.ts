@@ -113,6 +113,12 @@ describe('auth misc routes', () => {
       expect(body).toHaveProperty('effectiveProjectId');
     });
 
+    it('names the workspace of the session, so /login can tell a session of another workspace from the one a sign-in is for', async () => {
+      const res = await session(validHeaders);
+      expect(res.statusCode).toBe(200);
+      expect(parseJsonBody<{ tenantSlug?: string }>(res.body).tenantSlug).toBe('acme');
+    });
+
     it('still answers when the engine cannot say what the user may do: the levels are null', async () => {
       // the levels are a hint for the menu; they must never cost the user the session itself
       db.listProjects.mockRejectedValue(new Error('projects unavailable'));

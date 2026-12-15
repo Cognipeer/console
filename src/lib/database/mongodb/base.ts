@@ -9,7 +9,11 @@ import { createLogger } from '@/lib/core/logger';
 import { Db, MongoClient, type MongoClientOptions } from 'mongodb';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { handleTenantScopeMismatch, warnGlobalTenantFallback } from '../tenantScopeGuard';
+import { assertTenantOpen } from '../tenantClosure';
+import { tenantWriteGate } from './tenantWriteGate';
 import { ensureMainDbIndexes, ensureTenantDbIndexes } from './indexManifest';
+import { isValidMongoId } from '../ids';
+import { assertTenantScopeOpen } from '@/lib/core/queue/jobTenantScope';
 import type { OwnedResourceListFilter } from '../provider/types.domain';
 
 export const logger = createLogger('mongodb');
@@ -17,6 +21,10 @@ export const logger = createLogger('mongodb');
 // ── Collection-name constants ────────────────────────────────────────────
 
 export const COLLECTIONS = {
+  canvases: 'canvases',
+  canvasVersions: 'canvas_versions',
+  canvasLinks: 'canvas_links',
+  canvasShares: 'canvas_shares',
   tenantUserDirectory: 'tenant_user_directory',
   auditLogs: 'audit_logs',
   providers: 'providers',
@@ -36,6 +44,7 @@ export const COLLECTIONS = {
   agentTracingThreads: 'agent_tracing_threads',
   agentTracingSessions: 'agent_tracing_sessions',
   agentTracingEvents: 'agent_tracing_events',
+  agentTracingDaily: 'agent_tracing_daily',
   inferenceServers: 'inference_servers',
   inferenceServerMetrics: 'inference_server_metrics',
   guardrails: 'guardrails',
@@ -55,6 +64,7 @@ export const COLLECTIONS = {
   analysisRuns: 'analysis_runs',
   analysisResults: 'analysis_results',
   piiPolicies: 'pii_policies',
+  piiScanLogs: 'pii_scan_logs',
   alertRules: 'alert_rules',
   alertEvents: 'alert_events',
   alertDeliveries: 'alert_deliveries',
@@ -93,6 +103,7 @@ export const COLLECTIONS = {
   agents: 'agents',
   agentVersions: 'agent_versions',
   agentConversations: 'agent_conversations',
+  agentConversationMessages: 'agent_conversation_messages',
   agentConversationStates: 'agent_conversation_states',
   agentSessionEvents: 'agent_session_events',
   agentPendingActions: 'agent_pending_actions',
@@ -122,6 +133,8 @@ export const COLLECTIONS = {
   batchJobItems: 'batch_job_items',
   agentRuns: 'agent_runs',
   agentRunLocks: 'agent_run_locks',
+  agentRunCheckpoints: 'agent_run_checkpoints',
+  agentRunCheckpointSegments: 'agent_run_checkpoint_segments',
   realtimeModels: 'realtime_models',
   realtimeSessions: 'realtime_sessions',
   // ── Project membership & future groups ──────────────────────────────
@@ -138,13 +151,13 @@ export const COLLECTIONS = {
   planUsageMonthly: 'plan_usage_monthly',
   planLimitEvents: 'plan_limit_events',
   planUsagePeaks: 'plan_usage_peaks',
-  // ── GPU fleet (tenant database) ───────────────────────────────────
+  // ── Device Center (tenant database) ───────────────────────────────────
   gpuHosts: 'gpu_hosts',
   gpuSlices: 'gpu_slices',
   llmDeployments: 'llm_deployments',
-  gpuFleetCommands: 'gpu_fleet_commands',
-  gpuFleetEvents: 'gpu_fleet_events',
-  gpuFleetSettings: 'gpu_fleet_settings',
+  deviceCenterCommands: 'gpu_fleet_commands',
+  deviceCenterEvents: 'gpu_fleet_events',
+  deviceCenterSettings: 'gpu_fleet_settings',
   gpuHostMetrics: 'gpu_host_metrics',
   llmPools: 'llm_pools',
 } as const;
@@ -173,6 +186,12 @@ export function ownedResourceCondition(filter?: OwnedResourceListFilter): Record
     return filter?.owned === 'include'
       ? { $or: [{ owner: null }, { 'owner.agentId': agentId }] }
       : { 'owner.agentId': agentId };
+  }
+  // A person's own records (`IPersonResourceOwner`).
+  const userId = filter?.ownerUserId;
+  if (userId) {
+    const mine = { 'owner.kind': 'person', 'owner.userId': userId };
+    return filter?.owned === 'include' ? { $or: [{ owner: null }, mine] } : mine;
   }
   if (filter?.owned === 'include') return null;
   return filter?.owned === 'only' ? { owner: { $ne: null } } : { owner: null };
@@ -246,16 +265,30 @@ export class MongoDBProviderBase {
     return this.client;
   }
 
+  /** Round trip to the server (`ping` on the admin database). */
+  async ping(): Promise<void> {
+    if (!this.client) throw new Error('No client');
+    await this.client.db('admin').command({ ping: 1 });
+  }
+
+  isValidId(id: unknown): id is string {
+    return isValidMongoId(id);
+  }
+
   async switchToTenant(tenantDbName: string): Promise<void> {
     if (!this.client) {
       throw new Error('Database client not connected. Call connect() first.');
     }
+    // Inside a queue job, a suspended tenant's database stays shut (jobTenantScope.ts).
+    assertTenantScopeOpen(tenantDbName);
     // Inside a runWithTenant scope the scope's handle serves every query, so a
     // switch to another tenant would not take effect for this caller.
     const scopeTenant = this.tenantRunScope.getStore();
     if (scopeTenant !== undefined && scopeTenant !== tenantDbName) {
       handleTenantScopeMismatch(scopeTenant, tenantDbName);
     }
+    // A closed tenant's database is never bound (a write would re-create it): see ../tenantClosure.
+    assertTenantOpen(tenantDbName);
     // Single-database mode: the tenant handle IS the main DB. `tenantDbName`
     // is kept only as the logical label (assertTenantContext, audit/logging) —
     // it no longer names a distinct physical database.
@@ -285,6 +318,8 @@ export class MongoDBProviderBase {
     if (!this.client) {
       throw new Error('Database client not connected. Call connect() first.');
     }
+    assertTenantScopeOpen(tenantDbName);
+    assertTenantOpen(tenantDbName);
     // See switchToTenant: single-database mode binds the main DB handle.
     const tenantDb = this.singleDatabase ? this.getMainDb() : this.client.db(tenantDbName);
     void ensureTenantDbIndexes(tenantDb, tenantDbName);
@@ -332,7 +367,7 @@ export class MongoDBProviderBase {
 
   protected getTenantDb(): Db {
     const scoped = this.tenantContext.getStore();
-    if (scoped) return scoped;
+    if (scoped) return this.writeGated(scoped);
     if (!this.tenantDb) {
       throw new Error('Tenant database not set. Call switchToTenant() first.');
     }
@@ -342,7 +377,17 @@ export class MongoDBProviderBase {
     // last bound. Surface it (rate-limited) so stragglers show up in logs;
     // TENANT_SCOPE_STRICT=1 turns it into a hard error for dev/CI.
     warnGlobalTenantFallback(this.tenantDb.databaseName);
-    return this.tenantDb;
+    return this.writeGated(this.tenantDb);
+  }
+
+  /**
+   * Every tenant query gets its handle here, so every tenant write goes through the view handed out here
+   * (./tenantWriteGate): each write checks, when it runs, that the tenant is not closed (../tenantClosure). A handle or
+   * collection kept from before the closure is refused too.
+   */
+  private writeGated(db: Db): Db {
+    const name = this.singleDatabase ? this.tenantNameContext.getStore() : db.databaseName;
+    return name === undefined ? db : tenantWriteGate(db, name);
   }
 
   protected normalizeEmail(email: string): string {

@@ -1041,15 +1041,12 @@ export const TENANT_SCHEMA_SQL = `
     enabled INTEGER NOT NULL DEFAULT 1,
     failMode TEXT NOT NULL DEFAULT 'open',
     modelKey TEXT,
-    policy TEXT DEFAULT '{}',
-    customPrompt TEXT,
     metadata TEXT DEFAULT '{}',
-    -- v2 hook plane, ONE JSON blob (checks + bindings + stream + message +
-    -- visibility). '{}' is the "no authored config" sentinel: the row mapper
-    -- turns it into undefined so ensureHooks() re-derives from the legacy
-    -- columns above, which stay populated for older readers.
+    -- The guardrail's configuration, ONE JSON blob (policies + bindings +
+    -- stream + message + visibility). '{}' is the "no config" sentinel: the row
+    -- mapper turns it into undefined, which enforces nothing.
     hooks TEXT DEFAULT '{}',
-    -- 0 = derived (re-derive on every read); >= 1 = operator-authored.
+    -- The contract version the hooks blob was written under. Informational.
     hooksVersion INTEGER NOT NULL DEFAULT 0,
     mode TEXT NOT NULL DEFAULT 'enforce',
     createdBy TEXT NOT NULL,
@@ -1139,7 +1136,9 @@ export const TENANT_SCHEMA_SQL = `
     createdAt TEXT NOT NULL,
     updatedAt TEXT NOT NULL
   );
-  CREATE UNIQUE INDEX IF NOT EXISTS idx_eval_targets_key ON evaluation_targets(key);
+  -- Plain key lookup index. Uniqueness is per (projectId, key) and is created in
+  -- applyTenantIndexes (expression index; also replaces the old GLOBAL unique one).
+  CREATE INDEX IF NOT EXISTS idx_eval_targets_key ON evaluation_targets(key);
 
   CREATE TABLE IF NOT EXISTS evaluation_datasets (
     id TEXT PRIMARY KEY,
@@ -1156,7 +1155,9 @@ export const TENANT_SCHEMA_SQL = `
     createdAt TEXT NOT NULL,
     updatedAt TEXT NOT NULL
   );
-  CREATE UNIQUE INDEX IF NOT EXISTS idx_eval_datasets_key ON evaluation_datasets(key);
+  -- Plain key lookup index. Uniqueness is per (projectId, key) and is created in
+  -- applyTenantIndexes (expression index; also replaces the old GLOBAL unique one).
+  CREATE INDEX IF NOT EXISTS idx_eval_datasets_key ON evaluation_datasets(key);
 
   -- One row per dataset item (a dataset is not bounded by a single row).
   CREATE TABLE IF NOT EXISTS evaluation_dataset_items (
@@ -1199,7 +1200,9 @@ export const TENANT_SCHEMA_SQL = `
     createdAt TEXT NOT NULL,
     updatedAt TEXT NOT NULL
   );
-  CREATE UNIQUE INDEX IF NOT EXISTS idx_eval_suites_key ON evaluation_suites(key);
+  -- Plain key lookup index. Uniqueness is per (projectId, key) and is created in
+  -- applyTenantIndexes (expression index; also replaces the old GLOBAL unique one).
+  CREATE INDEX IF NOT EXISTS idx_eval_suites_key ON evaluation_suites(key);
 
   CREATE TABLE IF NOT EXISTS evaluation_runs (
     id TEXT PRIMARY KEY,
@@ -1217,11 +1220,17 @@ export const TENANT_SCHEMA_SQL = `
     error TEXT,
     startedAt TEXT,
     finishedAt TEXT,
+    cancelRequestedAt TEXT,
+    heartbeatAt TEXT,
+    itemsTruncated INTEGER,
+    actorType TEXT,
+    apiTokenId TEXT,
     createdBy TEXT NOT NULL,
     createdAt TEXT NOT NULL,
     updatedAt TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_eval_runs_suiteKey ON evaluation_runs(suiteKey);
+  CREATE INDEX IF NOT EXISTS idx_eval_runs_status_createdAt ON evaluation_runs(status, createdAt);
   CREATE INDEX IF NOT EXISTS idx_eval_runs_createdAt ON evaluation_runs(createdAt);
 
   -- Red-team service (adversarial agent/model testing)
@@ -1305,6 +1314,7 @@ export const TENANT_SCHEMA_SQL = `
     partial INTEGER,
     review TEXT,
     kbRestricted TEXT,
+    polarity TEXT,
     createdAt TEXT NOT NULL,
     updatedAt TEXT NOT NULL,
     UNIQUE(runId, attemptKey)
@@ -1325,6 +1335,10 @@ export const TENANT_SCHEMA_SQL = `
     attempts TEXT DEFAULT '[]',
     detectors TEXT DEFAULT '{}',
     enabled INTEGER NOT NULL DEFAULT 1,
+    polarity TEXT,
+    origin TEXT,
+    clonedFrom TEXT,
+    source TEXT,
     createdBy TEXT NOT NULL,
     updatedBy TEXT,
     createdAt TEXT NOT NULL,
@@ -2024,6 +2038,27 @@ export const TENANT_SCHEMA_SQL = `
   CREATE INDEX IF NOT EXISTS idx_aconv_agent_creator ON agent_conversations(agentKey, createdBy, updatedAt);
 
   -- Agent runtime state per conversation (see IAgentConversationState)
+  -- Durable-run checkpoints (see IAgentRunCheckpoint): one row per running run,
+  -- deleted when the run ends or the reconciler gives it up (SQLite has no TTL).
+  CREATE TABLE IF NOT EXISTS agent_run_checkpoints (
+    id TEXT PRIMARY KEY,
+    tenantId TEXT NOT NULL,
+    conversationId TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    schema INTEGER NOT NULL,
+    head TEXT NOT NULL,
+    messageChunks TEXT NOT NULL,
+    toolHistoryChunks TEXT NOT NULL,
+    messageCount INTEGER NOT NULL DEFAULT 0,
+    toolHistoryCount INTEGER NOT NULL DEFAULT 0,
+    sizeBytes INTEGER NOT NULL DEFAULT 0,
+    sealed TEXT,
+    createdAt TEXT NOT NULL,
+    updatedAt TEXT NOT NULL,
+    expiresAt TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_agent_run_checkpoints_expiresAt ON agent_run_checkpoints(expiresAt);
+
   CREATE TABLE IF NOT EXISTS agent_conversation_states (
     id TEXT PRIMARY KEY,
     conversationId TEXT NOT NULL UNIQUE,
@@ -2310,9 +2345,6 @@ export const TENANT_SCHEMA_SQL = `
     upstreamBaseUrl TEXT,
     upstreamAuth TEXT DEFAULT '{}',
     exposure TEXT,
-    -- @deprecated, still written and still read: every stored row carries it
-    -- and the read-time normaliser folds it into the guardrail column.
-    aegis TEXT,
     guardrail TEXT,
     access TEXT,
     owner TEXT,
@@ -2744,6 +2776,13 @@ export const TENANT_SCHEMA_SQL = `
     resumeApiTokenId TEXT,
     accountableUserId TEXT,
     accountableTokenId TEXT,
+    -- Durable runs: times continued on another node, and the last such move.
+    recoveryCount INTEGER,
+    lastRecoveredAt TEXT,
+    lastRecoveryReason TEXT,
+    recoveryDeadlineAt TEXT,
+    -- Durable runs: the execution holding the run checkpoints its turn (1).
+    durable INTEGER,
     createdAt TEXT NOT NULL,
     startedAt TEXT,
     completedAt TEXT,
@@ -3191,4 +3230,61 @@ export const TENANT_SCHEMA_SQL = `
     updatedAt TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_sandbox_settings_tenant ON sandbox_settings(tenantId);
+`;
+
+/**
+ * Tenant migration 10: the daily rollup of tracing sessions (services/tracing/tracingDailyRollup.ts), and the
+ * `createdAt` index of the sessions its compactor scans a day of (the same index, by name, as the retention time
+ * indexes create: whichever runs second does nothing).
+ */
+export const SQLITE_AGENT_TRACING_DAILY_SQL = `
+  CREATE TABLE IF NOT EXISTS agent_tracing_daily (
+    id TEXT PRIMARY KEY,
+    tenantId TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    day TEXT NOT NULL,
+    dayDate TEXT NOT NULL,
+    projectId TEXT NOT NULL DEFAULT '',
+    startDay TEXT NOT NULL DEFAULT '',
+    agentName TEXT NOT NULL DEFAULT '',
+    agentVersion TEXT NOT NULL DEFAULT '',
+    agentModel TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT '',
+    key TEXT NOT NULL DEFAULT '',
+    flowOwned INTEGER NOT NULL DEFAULT 0,
+    sessions REAL NOT NULL DEFAULT 0,
+    events REAL NOT NULL DEFAULT 0,
+    inputTokens REAL NOT NULL DEFAULT 0,
+    outputTokens REAL NOT NULL DEFAULT 0,
+    cachedInputTokens REAL NOT NULL DEFAULT 0,
+    reasoningTokens REAL NOT NULL DEFAULT 0,
+    durationMsSum REAL NOT NULL DEFAULT 0,
+    durationCount REAL NOT NULL DEFAULT 0,
+    errorEvents REAL NOT NULL DEFAULT 0,
+    toolErrors REAL NOT NULL DEFAULT 0,
+    aiErrors REAL NOT NULL DEFAULT 0,
+    truncatedEvents REAL NOT NULL DEFAULT 0,
+    lat0 REAL NOT NULL DEFAULT 0,
+    lat1 REAL NOT NULL DEFAULT 0,
+    lat2 REAL NOT NULL DEFAULT 0,
+    lat3 REAL NOT NULL DEFAULT 0,
+    lat4 REAL NOT NULL DEFAULT 0,
+    lat5 REAL NOT NULL DEFAULT 0,
+    lat6 REAL NOT NULL DEFAULT 0,
+    lat7 REAL NOT NULL DEFAULT 0,
+    lat8 REAL NOT NULL DEFAULT 0,
+    lat9 REAL NOT NULL DEFAULT 0,
+    lat10 REAL NOT NULL DEFAULT 0,
+    lat11 REAL NOT NULL DEFAULT 0,
+    lat12 REAL NOT NULL DEFAULT 0,
+    lat13 REAL NOT NULL DEFAULT 0,
+    lat14 REAL NOT NULL DEFAULT 0,
+    lastActivityMs REAL NOT NULL DEFAULT 0,
+    compactedAtMs REAL NOT NULL DEFAULT 0
+  );
+  CREATE INDEX IF NOT EXISTS idx_agent_tracing_daily_day ON agent_tracing_daily(day);
+  CREATE INDEX IF NOT EXISTS idx_agent_tracing_daily_kind_startDay ON agent_tracing_daily(kind, startDay);
+  CREATE INDEX IF NOT EXISTS idx_agent_tracing_daily_dayDate ON agent_tracing_daily(dayDate);
+  CREATE INDEX IF NOT EXISTS idx_agent_tracing_sessions_retention ON agent_tracing_sessions("createdAt");
 `;

@@ -76,6 +76,7 @@ import { clientTracingApiPlugin } from '@/server/api/plugins/client-tracing';
 import { filesApiPlugin } from '@/server/api/plugins/files';
 import { tracingApiPlugin } from '@/server/api/plugins/tracing';
 import { createFastifyApiTestApp, parseJsonBody } from '../helpers/fastify-api';
+import { createConversationWithMessages, readConversationOrNull } from '../helpers/conversationMessages';
 
 let db: SQLiteProvider;
 let tmpDir: string;
@@ -161,7 +162,7 @@ beforeEach(async () => {
   const agent = await db.createAgent({ tenantId, projectId: p1, key: 'support', name: 'Support', config: { modelKey: 'm' }, status: 'active', createdBy: 'x' } as never);
   agentId = String(agent._id);
 
-  const conversation = (createdBy: string, over: Partial<IAgentConversation> = {}) => db.createAgentConversation({
+  const conversation = (createdBy: string, over: Partial<IAgentConversation> = {}) => createConversationWithMessages(db, {
     tenantId, projectId: p1, agentKey: 'support', title: `by ${createdBy}`, messages: [{ role: 'user', content: `secret of ${createdBy}` }], metadata: { source: 'console' }, createdBy, ...over,
   } as never);
   sessions.starters = await conversation(String(users.starter._id));
@@ -218,7 +219,7 @@ describe('the Sessions list of an agent', () => {
     await deny('agent.session_view_others', 'other');
     // a lot of other people's sessions, newer than theirs: the list limit must not push theirs off the page
     for (let i = 0; i < 120; i++) {
-      await db.createAgentConversation({ tenantId, projectId: p1, agentKey: 'support', messages: [], metadata: { source: 'console' }, createdBy: String(users.starter._id) } as never);
+      await db.createAgentConversation({ tenantId, projectId: p1, agentKey: 'support', metadata: { source: 'console' }, createdBy: String(users.starter._id) } as never);
     }
     const mine = await dash('other', 'GET', `/agents/${agentId}/sessions`);
     expect(mine.statusCode).toBe(200);
@@ -263,8 +264,13 @@ describe('one session of an agent', () => {
     expect((await dash('other', 'GET', `/agents/${agentId}/sessions/${idOf('others')}`)).statusCode).toBe(200);
   });
 
+  /** A session of the starter with no messages yet (the plan tests write their own transcript). */
+  const emptySession = async () => String((await db.createAgentConversation({
+    tenantId, projectId: p1, agentKey: 'support', title: 'plan', metadata: { source: 'console' }, createdBy: String(users.starter._id),
+  } as never))._id);
+
   it('carries the newest plan version the turns recorded, and never reads the carried state for it', async () => {
-    const id = idOf('starters');
+    const id = await emptySession();
     // No planning on the agent and no plan on any message: nothing to read.
     expect(json(await dash('starter', 'GET', `/agents/${agentId}/sessions/${id}`)).plan).toBeNull();
 
@@ -282,7 +288,7 @@ describe('one session of an agent', () => {
       { role: 'user', content: 'how far are you', timestamp: new Date() },
       { role: 'assistant', content: 'half way', timestamp: new Date(), plans: [] },
     ];
-    await db.updateAgentConversation(id, { messages } as never);
+    await db.appendAgentConversationMessages(id, messages as never);
     // A state that disagrees on purpose: were it read, the plan would be version 9.
     await db.saveAgentConversationState({
       conversationId: id, tenantId, projectId: p1, agentKey: 'support',
@@ -300,14 +306,14 @@ describe('one session of an agent', () => {
     expect(readState).not.toHaveBeenCalled();
 
     // Even a transcript that moved on since: the recorded plan is the agent's latest word.
-    await db.updateAgentConversation(id, { messages: [...messages, { role: 'user', content: 'more', timestamp: new Date() }] } as never);
+    await db.appendAgentConversationMessages(id, [{ role: 'user', content: 'more', timestamp: new Date() }] as never);
     expect(json(await dash('starter', 'GET', `/agents/${agentId}/sessions/${id}`)).plan).toMatchObject({ version: 2 });
     expect(readState).not.toHaveBeenCalled();
     readState.mockRestore();
   });
 
   it('falls back to the plan the carried state holds for turns stored before versions were recorded, or null: a state behind the transcript', async () => {
-    const id = idOf('starters');
+    const id = await emptySession();
     const plan = {
       version: 3,
       steps: [
@@ -325,7 +331,7 @@ describe('one session of an agent', () => {
       { role: 'user', content: 'plan it', timestamp: new Date() },
       { role: 'assistant', content: 'ok', timestamp: new Date(), plans: [{ version: 3, operation: 'update', steps: [], at: 'now' }] },
     ];
-    await db.updateAgentConversation(id, { messages } as never);
+    await db.appendAgentConversationMessages(id, messages as never);
     await db.saveAgentConversationState({
       conversationId: id, tenantId, projectId: p1, agentKey: 'support',
       snapshot: JSON.stringify({ messages: [], plan, planVersion: 3 }), messageCount: messages.length, sizeBytes: 10,
@@ -340,7 +346,7 @@ describe('one session of an agent', () => {
     expect(res.session.messages).toHaveLength(2);
 
     // The transcript moved on without the state: the plan is unknown, the page still opens.
-    await db.updateAgentConversation(id, { messages: [...messages, { role: 'user', content: 'more', timestamp: new Date() }] } as never);
+    await db.appendAgentConversationMessages(id, [{ role: 'user', content: 'more', timestamp: new Date() }] as never);
     const behind = await dash('starter', 'GET', `/agents/${agentId}/sessions/${id}`);
     expect(behind.statusCode).toBe(200);
     expect(json(behind).plan).toBeNull();
@@ -388,6 +394,18 @@ describe('one session of an agent', () => {
     // the owner deletes theirs without being asked
     expect((await dash('starter', 'DELETE', `/agents/${agentId}/sessions/${idOf('starters')}`)).statusCode).toBe(200);
     expect(await db.findAgentConversationById(idOf('starters'))).toBeNull();
+  });
+
+  it('says, for a room only, whether the viewer may stop, budget or delete it (the room\'s own rule never gives that)', async () => {
+    const room = await db.createAgentConversation({
+      tenantId, projectId: p1, agentKey: 'support', title: 'room', metadata: { source: 'room' }, createdBy: String(users.starter._id), scopeKind: 'workspace',
+    } as never);
+    const roomId = String(room._id);
+    await deny('agent.session_manage_others', 'padmin');
+    expect(json(await dash('starter', 'GET', `/agents/${agentId}/sessions/${roomId}`)).canManage).toBe(true);
+    expect(json(await dash('padmin', 'GET', `/agents/${agentId}/sessions/${roomId}`)).canManage).toBe(false);
+    // an ordinary session says nothing: the page offers what it always did
+    expect(json(await dash('padmin', 'GET', `/agents/${agentId}/sessions/${idOf('starters')}`))).not.toHaveProperty('canManage');
   });
 
   it('answers 404 for a session of another agent or project, before any permission is asked', async () => {
@@ -485,7 +503,7 @@ describe('the client API sessions', () => {
   it('list: a caller a rule stops from viewing others\' sessions gets only their own, across agents and for one agent', async () => {
     const second = await db.createAgent({ tenantId, projectId: p1, key: 'second', name: 'Second', config: { modelKey: 'm' }, status: 'active', createdBy: 'x' } as never);
     expect(second).toBeTruthy();
-    await db.createAgentConversation({ tenantId, projectId: p1, agentKey: 'second', messages: [], metadata: { source: 'api' }, createdBy: String(users.starter._id) } as never);
+    await db.createAgentConversation({ tenantId, projectId: p1, agentKey: 'second', metadata: { source: 'api' }, createdBy: String(users.starter._id) } as never);
     await tokenOf('other');
     expect(json(await viaToken('GET', '/client/v1/agents/sessions?limit=100')).data).toHaveLength(6);
 
@@ -501,7 +519,7 @@ describe('the client API sessions', () => {
 
   it('list: a rule about ONE agent narrows that agent only (the per-agent decision is applied before the page)', async () => {
     const second = await db.createAgent({ tenantId, projectId: p1, key: 'second', name: 'Second', config: { modelKey: 'm' }, status: 'active', createdBy: 'x' } as never);
-    await db.createAgentConversation({ tenantId, projectId: p1, agentKey: 'second', messages: [], metadata: { source: 'api' }, createdBy: String(users.starter._id) } as never);
+    await db.createAgentConversation({ tenantId, projectId: p1, agentKey: 'second', metadata: { source: 'api' }, createdBy: String(users.starter._id) } as never);
     const compiled = await compileSpec({
       effect: 'forbid', principals: { users: [String(users.other._id)] }, actions: ['agent.session_view_others'],
       resources: { resources: [{ type: 'agent', id: String(second._id) }] },
@@ -606,7 +624,7 @@ describe('a new turn in somebody else\'s session needs viewing it as well as cha
     expect(body.error.message).toContain('not allowed to view');
     expect(JSON.stringify(body)).not.toContain('secret');
   };
-  const transcriptOf = async (id: keyof typeof sessions) => (await db.findAgentConversationById(idOf(id)))?.messages ?? [];
+  const transcriptOf = async (id: keyof typeof sessions) => (await readConversationOrNull(db, idOf(id)))?.messages ?? [];
 
   it('the Responses API: by session_id, conversation and previous_response_id, on both routes', async () => {
     await deny('agent.session_view_others', 'other');

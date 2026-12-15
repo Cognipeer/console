@@ -22,6 +22,8 @@
  */
 
 import { SENSITIVE_KEY_PATTERN } from '@/lib/core/logger';
+import { API_TOKEN_PREFIX, createApiTokenScanPattern } from '@/lib/services/apiTokens/tokenShape';
+import { MCP_SECRET_PREFIX, createMcpSecretScanPattern } from '@/lib/services/mcp/headerSecretPolicy';
 import { isMediaPayloadRecord, redactMediaPayloads } from '@/lib/services/tools/toolOutput';
 
 export const LOG_SECRET_MASK = '••••••';
@@ -87,10 +89,30 @@ export function redactDataUrls(str: string): string {
   return str.replace(DATA_URL_PATTERN, REDACTED_DATA_URL);
 }
 
+/** The shortest text a credential shape can match: the prefix plus the 16 characters both patterns require. */
+const MIN_CREDENTIAL_SHAPE_CHARS = Math.min(API_TOKEN_PREFIX.length, MCP_SECRET_PREFIX.length) + 16;
+
+/**
+ * Hide a Cognipeer credential by its SHAPE (an API token `cpeer_...`, a generated MCP header secret `cpmcp_...`) in a
+ * persisted text, whatever key or header name it sits under and whether or not the caller listed it as a secret value:
+ * the name of an MCP server's credential header is the admin's choice, so no key list can know it. The constant prefix
+ * stays, none of the secret does. Runs of fewer than 16 characters after a prefix are ordinary text and stay. Linear:
+ * a prefix test, then one pass of a pattern with no nested quantifier. The same rule as `maskCredentialShapes` in
+ * `core/logger.ts`, kept here on its own so a test that replaces the logger module with a partial one still reaches
+ * it; a test pins that the two agree. A typed header secret has no shape and is not found here.
+ */
+function maskCredentialShapes(text: string): string {
+  if (text.length < MIN_CREDENTIAL_SHAPE_CHARS) return text;
+  let out = text;
+  if (out.includes(API_TOKEN_PREFIX)) out = out.replace(createApiTokenScanPattern(), `${API_TOKEN_PREFIX}${LOG_SECRET_MASK}`);
+  if (out.includes(MCP_SECRET_PREFIX)) out = out.replace(createMcpSecretScanPattern(), `${MCP_SECRET_PREFIX}${LOG_SECRET_MASK}`);
+  return out;
+}
+
 function scrubString(str: string, secrets: string[]): string {
   let out = redactDataUrls(str);
   for (const secret of secrets) out = out.replaceAll(secret, LOG_SECRET_MASK);
-  return out;
+  return maskCredentialShapes(out);
 }
 
 /**
@@ -101,6 +123,8 @@ const STORE_MAX_DEPTH = 32;
 const TOO_DEEP_MARKER = '[nested too deep]';
 
 function truncateDeep(value: unknown, depth: number, seen: WeakSet<object>): unknown {
+  // The depth cut below is also the last walk of a deep payload: a credential shape in it is masked here.
+  if (typeof value === 'string') return maskCredentialShapes(value);
   if (value === null || typeof value !== 'object') return value;
   if (value instanceof Error || value instanceof Date || Buffer.isBuffer(value)) return value;
   if (depth > STORE_MAX_DEPTH) return TOO_DEEP_MARKER;
@@ -109,7 +133,7 @@ function truncateDeep(value: unknown, depth: number, seen: WeakSet<object>): unk
   if (Array.isArray(value)) return value.map((item) => truncateDeep(item, depth + 1, seen));
   const out: Record<string, unknown> = {};
   for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
-    out[key] = truncateDeep(val, depth + 1, seen);
+    out[maskCredentialShapes(key)] = truncateDeep(val, depth + 1, seen);
   }
   return out;
 }
@@ -136,7 +160,8 @@ function scrubValue(value: unknown, secrets: string[], depth: number, seen: Weak
 
   const out: Record<string, unknown> = {};
   for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
-    out[key] = SENSITIVE_KEY_PATTERN.test(key)
+    // A key can carry a credential too (a map keyed by token): its text is masked like a value.
+    out[maskCredentialShapes(key)] = SENSITIVE_KEY_PATTERN.test(key)
       ? LOG_SECRET_MASK
       : scrubValue(val, secrets, depth + 1, seen);
   }

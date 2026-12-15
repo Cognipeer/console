@@ -55,7 +55,7 @@ let dir = '';
 function stdioConfig(mode: 'image' | 'text'): IMcpStdioConfig {
   return {
     runtime: 'npx',
-    packageName: 'media-test-server',
+    packageName: 'media-test-server@1.0.0',
     executionMode: 'subprocess',
     env: { MEDIA_MODE: mode },
   } as IMcpStdioConfig;
@@ -64,7 +64,7 @@ function stdioConfig(mode: 'image' | 'text'): IMcpStdioConfig {
 async function loadRunner() {
   vi.resetModules();
   const config = await import('@/lib/core/config');
-  config.setConfigSource({ name: 'test', get: (key) => (key === 'MCP_STDIO_ENABLED' ? 'true' : undefined) });
+  config.setConfigSource({ name: 'test', get: (key) => (({ MCP_STDIO_ENABLED: 'true', MCP_STDIO_ISOLATE_HOME: 'false' }) as Record<string, string>)[key] });
   return import('@/lib/services/mcp/stdioRunner');
 }
 

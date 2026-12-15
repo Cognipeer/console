@@ -12,7 +12,7 @@
  */
 
 import { FlowOverviewBadge } from '@/components/enterprise/EnterpriseFlowAgentUi';
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
     ActionIcon,
     Badge,
@@ -46,10 +46,12 @@ import SectionCard from '@/components/common/SectionCard';
 import type { ResourceEdgeView } from '@/components/resources/ResourceUsagePanel';
 import { tryTranslate } from '@/components/resources/i18nLookup';
 import { useTranslations } from '@/lib/i18n';
+import { useAgentTracingOverview } from '@/lib/api/queries/agents';
 import type { IAgentVariable } from '@/lib/database/provider/types.domain';
 import { formatDuration, formatNumber } from '@/lib/utils/tracingUtils';
 import { chatCompletionsCurl, sampleVariables } from '../agentUsageSnippets';
 import { formatCompactTokens } from '../session/sessionUsage';
+import { boundToolSummary } from '../toolBindingModel';
 import classes from './AgentOverviewPanel.module.css';
 
 interface OverviewAgent {
@@ -63,7 +65,7 @@ interface OverviewAgent {
         kind?: 'native' | 'external' | 'flow';
         toolBindings?: Array<{ toolNames?: string[] }>;
         knowledgeEngineKey?: string;
-        memory?: { enabled?: boolean };
+        memory?: { enabled?: boolean; history?: { enabled?: boolean } };
         subagents?: unknown[];
         skills?: unknown[];
     };
@@ -82,6 +84,8 @@ interface TracingOverview {
         statuses: Array<{ status: string; count: number }>;
         models: Array<{ model: string; sessionsCount: number }>;
         daily: Array<{ date: string; sessionsCount: number; totalTokens: number }>;
+        /** Only when asked for by the hour (the one-day window). */
+        hourly?: Array<{ hour: string; sessionsCount: number; totalTokens: number }>;
     };
     agent: { latestSessionAt: string | null };
 }
@@ -94,6 +98,11 @@ export interface AgentOverviewPanelProps {
     variablesLoading?: boolean;
     isConnected: boolean;
     sessionCount: number;
+    /**
+     * How many tools the agent binds, an "All tools" source counted by the tools it has now (the page knows the
+     * sources). Without it, the tools the bindings name.
+     */
+    boundToolCount?: number;
     onStartSession: () => void;
     onGoToTab: (tab: string) => void;
     /** Saved-but-unpublished sections (their headings), for "Needs attention". Empty when nothing differs. */
@@ -160,7 +169,34 @@ function AttentionCard({ items, title }: { items: AttentionItem[]; title: string
     );
 }
 
-type WindowDays = '7' | '30';
+type WindowDays = '1' | '7' | '30';
+
+/** "last day" / "last 7 days", for the English captions of this panel. */
+function windowLabel(windowDays: WindowDays) {
+    return windowDays === '1' ? 'last day' : `last ${windowDays} days`;
+}
+
+/**
+ * Every UTC hour the last 24 hours touch, zero-filled. A rolling 24h range starts mid-hour, so it meets 25 hourly
+ * buckets (the earliest one partial); the response's own earliest hour also counts, in case the clock moved on
+ * between the request and this render.
+ */
+function fillHours(hourly: Array<{ hour: string; sessionsCount: number; totalTokens: number }>) {
+    const HOUR = 3_600_000;
+    const byHour = new Map(hourly.map((h) => [h.hour, h]));
+    const end = Math.floor(Date.now() / HOUR) * HOUR;
+    const earliest = Math.min(
+        end - 24 * HOUR,
+        ...hourly.map((h) => Date.parse(h.hour)).filter((ms) => Number.isFinite(ms)),
+    );
+    const out: Array<{ date: string; runs: number; tokens: number }> = [];
+    for (let at = earliest; at <= end; at += HOUR) {
+        const key = new Date(at).toISOString();
+        const hit = byHour.get(key);
+        out.push({ date: key, runs: hit?.sessionsCount ?? 0, tokens: hit?.totalTokens ?? 0 });
+    }
+    return out;
+}
 
 /** Stat tiles by the width of the column they sit in (Overview has a right column), not by the window's. */
 const STAT_COLS = { base: 1, '420px': 2, '620px': 3, '960px': 5 };
@@ -212,6 +248,7 @@ export default function AgentOverviewPanel({
     variablesLoading,
     isConnected,
     sessionCount,
+    boundToolCount,
     onStartSession,
     onGoToTab,
     unpublishedSections = [],
@@ -219,23 +256,10 @@ export default function AgentOverviewPanel({
 }: AgentOverviewPanelProps) {
     const t = useTranslations('agents.overview.attention');
     const tResources = useTranslations('resources');
-    const [windowDays, setWindowDays] = useState<WindowDays>('30');
-    const [overview, setOverview] = useState<TracingOverview | null>(null);
-    const [loading, setLoading] = useState(true);
-
-    useEffect(() => {
-        let cancelled = false;
-        setLoading(true);
-        const from = new Date(Date.now() - Number(windowDays) * 24 * 60 * 60 * 1000).toISOString();
-        fetch(`/api/tracing/agents/${encodeURIComponent(agent.name)}/overview?from=${encodeURIComponent(from)}`, {
-            cache: 'no-store',
-        })
-            .then((res) => (res.ok ? res.json() : null))
-            .then((data) => { if (!cancelled) setOverview(data); })
-            .catch(() => { if (!cancelled) setOverview(null); })
-            .finally(() => { if (!cancelled) setLoading(false); });
-        return () => { cancelled = true; };
-    }, [agent.name, windowDays]);
+    const [windowDays, setWindowDays] = useState<WindowDays>('1');
+    const overviewQuery = useAgentTracingOverview<TracingOverview>(agent.name, Number(windowDays));
+    const overview = overviewQuery.data ?? null;
+    const loading = overviewQuery.isPending;
 
     const totals = overview?.analytics.totals;
     const runs = totals?.sessionsCount ?? 0;
@@ -244,14 +268,16 @@ export default function AgentOverviewPanel({
         .reduce((sum, s) => sum + s.count, 0);
     const successRate = runs > 0 ? (runs - failed) / runs : null;
     const days = useMemo(
-        () => fillDays(overview?.analytics.daily ?? [], Number(windowDays)),
+        () => (windowDays === '1'
+            ? fillHours(overview?.analytics.hourly ?? [])
+            : fillDays(overview?.analytics.daily ?? [], Number(windowDays))),
         [overview, windowDays],
     );
     const peak = Math.max(1, ...days.map((d) => d.runs));
     const tools = (overview?.analytics.tools.items ?? []).slice(0, 6);
     const models = (overview?.analytics.models ?? []).slice(0, 4);
 
-    const boundTools = (agent.config?.toolBindings ?? []).reduce((sum, b) => sum + (b.toolNames?.length ?? 0), 0);
+    const boundTools = boundToolCount ?? boundToolSummary(agent.config?.toolBindings).named;
 
     const attention: AttentionItem[] = [];
     if (!isConnected && agent.config?.kind !== 'flow' && !agent.publishedVersion) {
@@ -286,7 +312,7 @@ export default function AgentOverviewPanel({
                 title: tool.errorCalls === 1
                     ? t('toolFailedOnce', { tool: tool.toolName })
                     : t('toolFailed', { tool: tool.toolName, count: tool.errorCalls }),
-                hint: t('lastDays', { days: windowDays }),
+                hint: windowDays === '1' ? t('lastDay') : t('lastDays', { days: windowDays }),
                 action: t('openTools'),
                 onAction: () => onGoToTab('tools'),
             }));
@@ -295,7 +321,7 @@ export default function AgentOverviewPanel({
                 key: 'runs-failed',
                 tone: 'error',
                 title: failed === 1 ? t('runsFailedOne') : t('runsFailedMany', { count: failed }),
-                hint: t('lastDays', { days: windowDays }),
+                hint: windowDays === '1' ? t('lastDay') : t('lastDays', { days: windowDays }),
                 action: t('openSessions'),
                 onAction: () => onGoToTab('sessions'),
             });
@@ -335,7 +361,7 @@ export default function AgentOverviewPanel({
                     size="xs"
                     value={windowDays}
                     onChange={(v) => setWindowDays(v as WindowDays)}
-                    data={[{ value: '7', label: '7 days' }, { value: '30', label: '30 days' }]}
+                    data={[{ value: '1', label: '1 day' }, { value: '7', label: '7 days' }, { value: '30', label: '30 days' }]}
                 />
             </Group>
 
@@ -349,7 +375,7 @@ export default function AgentOverviewPanel({
                         icon={<IconActivity size={17} />}
                         label="Runs"
                         value={formatNumber(runs)}
-                        hint={`last ${windowDays} days`}
+                        hint={windowLabel(windowDays)}
                         onClick={() => onGoToTab('sessions')}
                     />
                     <StatCard
@@ -383,7 +409,7 @@ export default function AgentOverviewPanel({
                 </SimpleGrid>
             )}
 
-            <SectionCard title="Activity" description={`Runs per day, last ${windowDays} days.`}>
+            <SectionCard title="Activity" description={windowDays === '1' ? 'Runs per hour, last day.' : `Runs per day, ${windowLabel(windowDays)}.`}>
                 {loading ? (
                     <Skeleton height={96} />
                 ) : runs === 0 ? (
@@ -452,7 +478,7 @@ export default function AgentOverviewPanel({
 
                 <SectionCard
                     title="Tools in use"
-                    description={`Runs that called each tool, last ${windowDays} days.`}
+                    description={`Runs that called each tool, ${windowLabel(windowDays)}.`}
                     actions={
                         <Button size="compact-xs" variant="subtle" onClick={() => onGoToTab('settings')}>
                             {boundTools} bound
@@ -499,7 +525,7 @@ export default function AgentOverviewPanel({
             ) : !isConnected ? (
                 <Group gap="xs">
                     {agent.config?.knowledgeEngineKey ? <Badge variant="outline" color="blue">knowledge engine</Badge> : null}
-                    {agent.config?.memory?.enabled ? <Badge variant="outline" color="grape">memory</Badge> : null}
+                    {agent.config?.memory?.enabled || agent.config?.memory?.history?.enabled ? <Badge variant="outline" color="grape">memory</Badge> : null}
                     {agent.config?.subagents?.length ? (
                         <Badge variant="outline" color="violet">{agent.config.subagents.length} sub-agents</Badge>
                     ) : null}

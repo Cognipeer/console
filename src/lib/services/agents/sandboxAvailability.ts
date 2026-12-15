@@ -2,13 +2,13 @@
  * Whether this deployment and tenant can use the sandbox module at all — the one rule an agent's sandbox tools
  * and the internal MCP sandbox providers share.
  *
- * Enterprise only: the module ships in the enterprise overlay (`agentSandboxRunner` seam) AND the tenant needs an
- * active Enterprise license, checked on every use. Kept apart from `agentSandboxTools.ts` so the MCP providers can
- * ask without importing the agent run path.
+ * The module ships in the enterprise edition (`agentSandboxRunner` seam) AND the tenant's license package must
+ * include `sandbox`, checked on every use. Kept apart from `agentSandboxTools.ts` so the MCP providers can ask
+ * without importing the agent run path.
  */
 
 import { agentSandboxRunner, type AgentSandboxRunner } from '@/enterprise/registry';
-import { isTenantEnterpriseLicensed } from '@/lib/license/tenantLicense';
+import { isTenantModuleLicensed } from '@/lib/license/tenantLicense';
 
 export type SandboxAvailability =
     | { available: true; runner: AgentSandboxRunner }
@@ -21,6 +21,6 @@ export async function resolveSandboxAvailability(tenantId: string): Promise<Sand
     // that mismatch must read as "no sandbox module", not crash every agent.
     const runner = agentSandboxRunner?.current;
     if (!runner) return { available: false, reason: 'edition' };
-    if (!(await isTenantEnterpriseLicensed(tenantId))) return { available: false, reason: 'license' };
+    if (!(await isTenantModuleLicensed(tenantId, 'sandbox'))) return { available: false, reason: 'license' };
     return { available: true, runner };
 }

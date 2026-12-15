@@ -21,24 +21,68 @@ The gateway supports two authentication mechanisms: JWT-based session auth for t
 6. Returns user profile
 
 Without a slug the account is found through the cross-tenant user directory
-(every account write keeps it current). By default (`AUTH_LOGIN_TENANT_SCAN=true`) an
-address the directory does not know is also looked up in every tenant database, and an
-account found that way is added to the directory. This legacy lookup stays on for this
+(every account write keeps it current). By default (`AUTH_LOGIN_TENANT_SCAN=true`) the
+address is also looked up in every tenant database the directory does not list for it
+(unless the workspace the sign-in is for has already opened), and an account found that
+way is added to the directory. This legacy lookup stays on for this
 release because the directory can be incomplete for older accounts; it will default to
 off in a later release. Set `AUTH_LOGIN_TENANT_SCAN=false` to turn it off now.
+
+An address can have accounts in more than one workspace. The password is tried in
+each of them, and `workspace` (a slug: the login page passes `/login?workspace=`, which
+a portal's own address and a failed single sign-on set) names the workspace the sign-in
+is for:
+
+- When the password opens that workspace, it is opened. The named workspace is looked
+  up by its slug, also when the directory does not list it.
+- When the password opens exactly one workspace, the address has no account in the
+  named one (or none is named) and every workspace could be read, that workspace is
+  opened. A workspace that could not be read (a database error) never lets another one
+  open on its own.
+- Otherwise nothing is opened: the answer is `409` with `code: "workspace_choice_required"`
+  and `workspaces` (`slug` and `name`) listing **only** the workspaces this password opens.
+  The client sends the same email and password again with the chosen slug as `workspace`.
+  A wrong password is always a plain `401` that names no workspace.
+
+A single sign-on that fails sends the person back to
+`/login?ssoError=<code>&returnTo=…&workspace=…`, keeping the page they were going to and
+the workspace the sign-in was for (the connection's workspace once the identity provider
+has vouched for the person, otherwise the login page's own hint), and `prompt=login` when
+the login page had it.
+
+`/login` passes straight on when the browser already has a session, unless the sign-in is
+for another workspace: with `prompt=login`, or a `workspace` other than the session's
+(`GET /api/auth/session` returns it as `tenantSlug`), it shows the form for that workspace
+instead.
+
+Sign-ins and sign-ups are logged with an outcome code (`Sign-in finished` / `Sign-in
+refused` / `Sign-in needs a workspace choice` / `Sign-up finished` on `api:auth`,
+`SSO sign-in refused` on `api:sso`), the authenticator, and workspace and account ids:
+never an email address, a password or a token.
 
 The body fields (`email`, `password`, `slug`, `workspace`) must be strings of a
 bounded length; anything else is answered with `400` (`invalid_body`). Sign-in
 attempts are limited per client address and, in addition, per account and
 client address (`AUTH_LOGIN_ACCOUNT_MAX_ATTEMPTS` failed sign-ins, 20 in 15 minutes by
 default, counted across replicas when `RATE_LIMIT_PROVIDER=redis`). Successful
-sign-ins do not count.
+sign-ins do not count. The per-address limits of sign-in, sign-up, password reset and
+session issuance are counted across replicas the same way; without
+`RATE_LIMIT_PROVIDER=redis` each replica counts on its own. Password-reset requests are
+also limited per account (3 an hour, whatever the client address): past that the answer
+stays the same generic one and no mail is sent.
 
 Changing or resetting a password ends every session issued before the change:
 the next request of such a session is answered with `401` (`session_expired`) and
 its cookies are cleared. The session that changed the password receives a new
 cookie and carries on. `AUTH_PASSWORD_CHANGE_ENDS_SESSIONS=false` keeps earlier
 sessions valid until they expire (a startup warning is logged).
+
+An account that single sign-on (OIDC) or LDAP signs in does not sign in with a
+password here, and has no password to change or reset. When such a sign-in takes
+over an account that had a password (a sign-up, an invitation), that password is
+retired and the sessions issued before end, as for a password change. The
+workspace owner is the exception: the owner keeps a password, and can change and
+reset it, so the workspace can still be reached when the identity provider cannot.
 
 ### Registration Flow
 
@@ -65,7 +109,24 @@ sessions valid until they expire (a startup warning is logged).
 }
 ```
 
-The JWT is signed using the `jose` library (Edge Runtime compatible) with `JWT_SECRET`.
+The JWT is signed using the `jose` library (Edge Runtime compatible) with `JWT_SECRET`, algorithm `HS256`, and only `HS256` is accepted when it is verified. The password-reset, invitation and SSO state tokens are signed with the same secret and carry a `purpose` claim; a token with a `purpose` is never accepted as a session. Sessions, reset links and SSO state issued before this check was added keep working.
+
+### Cross-site requests
+
+The session is a cookie, and a browser attaches a cookie to a request that any page starts. A state-changing request
+(`POST`, `PUT`, `PATCH`, `DELETE`) to the console API that only the session cookie vouches for is therefore refused
+with `403` and `"code": "cross_site_request"` when the browser says it comes from another site:
+`Sec-Fetch-Site: cross-site`, or an `Origin` that is not the host the console is served from (`Host`,
+`X-Forwarded-Host`), the host of `APP_URL`, or an entry of `CORS_ALLOWED_ORIGINS` (the opaque `Origin: null` never
+is). `Sec-Fetch-Site: same-origin` always passes, since a page cannot set it.
+
+Not affected: reads (`GET`, `HEAD`, `OPTIONS`); a request that carries an `Authorization` header or an API key; a
+request that sends neither `Origin` nor `Sec-Fetch-Site` (curl, SDKs, servers); a request without a session cookie;
+and the routes that need no session (sign-in and password reset, single sign-on, webhooks, the public and the client
+APIs, whose browser access is governed by CORS). If the console is reached under a second hostname, add it to
+`APP_URL` or `CORS_ALLOWED_ORIGINS`. The cookie-authenticated WebSockets follow the same rule. The console API still
+accepts `text/plain` bodies, because file uploads send the file's own type (a `.txt` file is `text/plain`); the
+cross-site check is what stops a form post, not the body parser.
 
 ### Middleware Processing
 
@@ -309,6 +370,15 @@ Set `requireUserToken: true` on a token (when creating it, through `PUT /api/tok
 - Switching the flag takes effect at once on the node that saved it and within a minute on the others (the token record is cached for up to 60 seconds); the change is written to the audit trail.
 - Keep the user token short-lived (`maxTokenAgeSeconds` on the delegation) and the audience specific to this application.
 
+### Header credential for MCP servers
+
+A client that cannot send `Authorization: Bearer <token>` can authenticate to an MCP server in a custom header instead. Claude's custom connectors are the usual case: they take one "API key" and send it in a header. An MCP server switches this on for itself (off by default), names the header, and takes either of two credentials:
+
+- **An API token in the header.** The value is the raw token with no `Bearer`, on the three MCP protocol routes of the client API (`POST …/message`, `POST …/sse`, `GET …/sse`). The token must be **limited to exactly that server** (`allowedMcpServerIds`) **and to the MCP service** (`servicePermissions` is set and grants nothing on any service other than `mcp`; a token without a scope inherits everything its owner may do and is not accepted here). A token that may use the server but is broader than that is refused with `403` and `code: "mcp_header_token_not_scoped"`. A token limited to another server, or one that cannot reach this server, gets the usual `401 Invalid API token`, as does every other refusal (the setting is off, another header name, an unknown server), so the answer never says whether a server exists. Everything else about the token applies as for a Bearer call: expiry, [IP allowlist](#ip-allowlists), project, scope and the owner's permissions. `Authorization: Bearer` wins when both are sent.
+- **A connector secret** of the server's own, on a separate address (`/api/public/mcp/connect/<tenantId>/<serverId>/…`). It is not an API token: it belongs to one server, runs as a connector with no person behind it, and is stored only as a keyed hash.
+
+Everyone who uses a connector shares its credential, so calls cannot be told apart by person: with an API token they are attributed to the token's owner. Create a dedicated token for each connector, limited to its server and to the MCP service, with an expiry. Names that HTTP or the platform uses (`Authorization`, `Cookie`, `X-Forwarded-*`, …) cannot be chosen as the header, and the header is never forwarded or logged. See [Connecting Claude and other single-header clients](/api/mcp#connecting-claude-and-other-single-header-clients) for the setting, the addresses, rotation and the audit trail.
+
 ### Permission denials
 
 A call that the permission gate refuses (the caller's level on the route's
@@ -399,5 +469,5 @@ is in [Authorization](/guide/authorization#the-settings-you-maintain).
 | `PROVIDER_ENCRYPTION_SECRET` | — | **Required**. Key that encrypts stored provider credentials at rest. Min 32 chars, must differ from `JWT_SECRET` |
 | `AUTH_LOGIN_ACCOUNT_MAX_ATTEMPTS` | `20` | Failed sign-ins one account may have from one client address in 15 minutes. `0` turns the per-account limit off |
 | `AUTH_PASSWORD_CHANGE_ENDS_SESSIONS` | `true` | Changing or resetting a password ends the sessions issued before it. `false` keeps them valid until they expire and logs a startup warning |
-| `AUTH_LOGIN_TENANT_SCAN` | `true` | Legacy: a sign-in without a workspace for an address the user directory does not know also searches every tenant database (and adds the account to the directory). Will default to `false` in a later release; a startup note is logged while it is on |
+| `AUTH_LOGIN_TENANT_SCAN` | `true` | Legacy: a sign-in without a slug also searches every tenant database the user directory does not list for the address (and adds an account found there to the directory). Will default to `false` in a later release; a startup note is logged while it is on |
 | `TRUSTED_PROXIES` | — (unset: forwarded headers are not used for authorization) | Comma-separated IPs / CIDRs of the reverse proxies or load balancers allowed to set `X-Forwarded-For`. Set it whenever the console runs behind one: the client address that token IP allowlists, the IP condition of policies, rate limits and audit logs use depends on it. In production a startup warning is logged while it is unset. See [Authorization](/guide/authorization#client-address-and-trusted-proxies). |

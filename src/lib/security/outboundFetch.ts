@@ -9,6 +9,9 @@
  *  - allows only http/https URLs,
  *  - resolves hostnames via DNS and rejects anything that maps to loopback,
  *    private, link-local, CGNAT, or cloud-metadata address space,
+ *  - pins the connection to the addresses it validated, and refuses the request
+ *    when that connection-time lookup fails or answers with nothing (it is never
+ *    sent unpinned),
  *  - re-validates every redirect hop (a public host redirecting to a private
  *    one is the classic bypass),
  *  - enforces a timeout via AbortController.
@@ -281,21 +284,29 @@ async function resolveForGuard(
  * exact address the SSRF guard just validated. Deliberately NOT the cached
  * lookup above: this runs immediately before the connection it protects, so
  * an attacker controlling DNS cannot answer differently between "checked"
- * and "connected" — there is no gap left to rebind into. Returns null for a
- * hostname that fails to resolve here (the caller falls back to plain
- * `fetch`, which will fail with its own DNS error) or resolves to a private
- * address on this fresh lookup (caller re-runs the guard, which will reject
- * it the normal way).
+ * and "connected" — there is no gap left to rebind into.
+ *
+ * Returns `[]` only for a literal address (nothing to pin: the destination
+ * already is the address). For a NAME it returns at least one address or it
+ * throws `OutboundDnsError`: a lookup that fails or answers with nothing must
+ * never end in a request that is sent unpinned, because `fetch` would then
+ * resolve the name a third time and could be answered differently. The guard
+ * fails closed. The message is generic (no resolver text). A resolved private
+ * address is left to the caller, which re-runs the guard on the answer.
  */
 async function resolvePinnedAddresses(host: string): Promise<ResolvedAddress[]> {
   const bare = host.replace(/^\[|\]$/g, '');
   if (isIP(bare)) return []; // nothing to pin -- the destination already is the address
+  let records: Array<{ address: string; family: number }>;
   try {
-    const records = await lookup(bare, { all: true, verbatim: true });
-    return records.map((record) => ({ address: record.address, family: record.family as 4 | 6 }));
+    records = await lookup(bare, { all: true, verbatim: true });
   } catch {
-    return [];
+    throw new OutboundDnsError(`Could not resolve host: ${host}`);
   }
+  if (!Array.isArray(records) || records.length === 0) {
+    throw new OutboundDnsError(`Could not resolve host: ${host}`);
+  }
+  return records.map((record) => ({ address: record.address, family: record.family as 4 | 6 }));
 }
 
 /**
@@ -546,6 +557,13 @@ export interface SafeFetchOptions extends OutboundGuardOptions {
    * that are always dropped; a same-origin redirect keeps them.
    */
   sensitiveHeaders?: readonly string[];
+
+  /**
+   * Called right before a request is handed to `fetch`, once its target has been validated and pinned, and only while
+   * the request's signal is live. It is not called when the call ends earlier: a refused target, a failed lookup, or a
+   * cancel or timeout during those checks. Each redirect hop that is fetched calls it again.
+   */
+  onDispatch?: () => void;
 }
 
 /**
@@ -626,6 +644,27 @@ export async function readResponseText(
   }
 }
 
+/** `readResponseText` for bytes: the body as a Buffer, refused (`ResponseTooLargeError`) past `maxBytes`. */
+export async function readResponseBytes(response: Response, options: { maxBytes: number }): Promise<Buffer> {
+  if (!response.body) return Buffer.alloc(0);
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let received = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      received += value.byteLength;
+      if (received > options.maxBytes) throw new ResponseTooLargeError(options.maxBytes);
+      chunks.push(value);
+    }
+    return Buffer.concat(chunks);
+  } catch (error) {
+    reader.cancel().catch(() => { /* already closed */ });
+    throw error;
+  }
+}
+
 /**
  * `fetch` with SSRF protection and a timeout. Redirects are followed manually
  * (up to 5 hops) so each hop is re-validated against the private-network
@@ -674,6 +713,7 @@ export async function safeFetch(
       discardDispatcher(liveDispatcher); // previous hop's, now unread
       liveDispatcher = dispatcher;
 
+      if (options?.onDispatch && !controller.signal.aborted) options.onDispatch();
       let response: Response;
       try {
         response = await fetch(url, {

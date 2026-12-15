@@ -6,6 +6,9 @@
  *   - `cognipeer`             — the console's own manifest (export/import).
  *   - `claude-managed-agent`  — Claude Managed Agents (JSON body, YAML, or
  *                               the CLI's Markdown-with-front-matter file).
+ *   - `copilot-studio`        — a Microsoft Copilot Studio agent snapshot; its
+ *                               custom topics become flows bound as tools (published when fully converted)
+ *                               (through the Flows seam, Enterprise).
  * A document no adapter recognises comes back with `format: null`; the UI
  * then asks which format it is, and the caller passes it explicitly.
  *
@@ -17,8 +20,19 @@
  */
 
 import { createLogger } from '@/lib/core/logger';
+import { FlowsUnavailableError, getFlowsHost, type TopicFlowImportResult } from '@/enterprise/flows';
 import { runWithTenantScope, type IAgent, type IAgentConfig, type IAgentToolBinding, type IMcpServer, type IAgentSkill } from '@/lib/database';
 import { createMcpServer, deleteMcpServer, listMcpServers } from '@/lib/services/mcp/mcpService';
+import { hasLocatorMask, hasMaskedOpenApiSpecServers } from '@/lib/services/mcp/locatorSecrets';
+import {
+    assertLaunchCapabilities,
+    isMcpCapabilityForbiddenError,
+    launchRequirementsForCreate,
+    memoizedCapabilities,
+    type McpCapabilities,
+    type McpLaunchInput,
+} from '@/lib/services/mcp/capabilityGate';
+import { isMcpStoredSecretsMoveForbiddenError } from '@/lib/services/mcp/storedSecretsGuard';
 import { createSkill, listSkills } from '@/lib/services/agents/skillService';
 import { createPrompt, deletePrompt } from '@/lib/services/prompts/promptService';
 import { createTool, deleteTool } from '@/lib/services/tools/toolService';
@@ -27,6 +41,7 @@ import {
     AGENT_MANIFEST_API_VERSION,
     AgentManifestError,
     applyAgentManifest,
+    findImportTarget,
     previewAgentImport,
     validateAgentManifest,
     type AgentManifest,
@@ -41,6 +56,7 @@ import {
     type ManifestResources,
 } from '../manifestResources';
 import { resolveSandboxAvailability } from '../agentSandboxTools';
+import { listAttachmentBuckets } from '../sessionFilesBucket';
 import { parseAgentDocument, type ParsedAgentDocument } from './document';
 import {
     applyToolFilter,
@@ -48,10 +64,11 @@ import {
     planClaudeManagedAgent,
     type ClaudeAgentPlan,
 } from './claudeManagedAgent';
+import { detectCopilotStudio, planCopilotStudio, replaceTopicReferences, type CopilotStudioPlan } from './copilotStudio';
 
 const logger = createLogger('agent-import');
 
-export type AgentImportFormatId = 'cognipeer' | 'claude-managed-agent';
+export type AgentImportFormatId = 'cognipeer' | 'claude-managed-agent' | 'copilot-studio';
 
 export const AGENT_IMPORT_FORMATS: Array<{ id: AgentImportFormatId; label: string; detect: (doc: ParsedAgentDocument) => number }> = [
     {
@@ -61,6 +78,7 @@ export const AGENT_IMPORT_FORMATS: Array<{ id: AgentImportFormatId; label: strin
             : typeof doc.data.apiVersion === 'string' && String(doc.data.apiVersion).startsWith('cognipeer') ? 70 : 0),
     },
     { id: 'claude-managed-agent', label: 'Claude Managed Agent', detect: detectClaudeManagedAgent },
+    { id: 'copilot-studio', label: 'Microsoft Copilot Studio', detect: detectCopilotStudio },
 ];
 
 /** Below this, a format is a candidate but not a decision — the UI asks. */
@@ -73,11 +91,40 @@ export class AgentImportError extends Error {
     }
 }
 
+/** Thrown when an import would create an MCP server for a caller without write access to MCP (the route answers 403). */
+export class McpWriteRequiredForImportError extends Error {
+    readonly field = 'resources';
+
+    constructor() {
+        super('Importing a document that creates MCP servers needs write access to MCP in this project. Reuse or skip those servers, or ask someone with MCP access to import it.');
+        this.name = 'McpWriteRequiredForImportError';
+    }
+}
+
 export interface ImportContext {
     tenantDbName: string;
     tenantId: string;
     projectId: string;
     userId: string;
+    /** May the caller name this bucket? Asked by a preview too, so it shows the Files setting the import will save. */
+    canNameBucket?: CanNameBucket;
+    /** Copilot Studio topics become flows, which takes write access to Flows; without it (or this question) they are left out. */
+    canWriteFlows?: () => Promise<boolean>;
+    /** Publishing those flows takes admin access to Flows, as on the publish route; without it they stay drafts. */
+    canPublishFlows?: () => Promise<boolean>;
+    /**
+     * An import that creates MCP servers (the servers a cognipeer manifest embeds, or those a Claude document names)
+     * needs write access to MCP exactly as creating one does (`POST /mcp`). Asked by a preview too, so it warns about
+     * a server that would be refused. Without it (or with a "no") no server is created: the caller reuses or skips them.
+     */
+    canWriteMcp?: () => Promise<boolean>;
+    /**
+     * What the caller may do beyond reaching another host (see `services/mcp/capabilityGate.ts`): an embedded stdio
+     * server in the default execution mode needs `stdioSubprocess`, one that runs in a sandbox needs
+     * `sandboxServing`. The same questions the MCP routes ask, so an import is no way around them. Asked by a preview
+     * too. A missing answer is a refusal (fails closed).
+     */
+    mcpCapabilities?: McpCapabilities;
 }
 
 /**
@@ -90,6 +137,19 @@ export interface ImportWriteContext extends ImportContext {
     canNameBucket: CanNameBucket;
     /** Same for Config: pointing the sandbox at a config item or group takes read access to Config (see `applyAgentManifest`). */
     canReferenceConfig?: () => Promise<boolean>;
+    /** Same for provider credentials of a connected agent (see `applyAgentManifest`). */
+    canUseProviderCredentials?: () => Promise<boolean>;
+    /**
+     * May the caller choose where Console's workload grants go: an MCP server (MCP admin) or a connected agent (Agents
+     * admin) set to `workload_grant`? Absent = such a resource is refused (fails closed).
+     */
+    canUseWorkloadGrant?: (service: 'mcp' | 'agents') => Promise<boolean>;
+}
+
+/** The workload-grant question of an import, for one service. */
+function workloadGrantQuestion(ctx: ImportWriteContext, service: 'mcp' | 'agents'): (() => Promise<boolean>) | undefined {
+    const ask = ctx.canUseWorkloadGrant;
+    return ask ? () => ask(service) : undefined;
 }
 
 // ── Preview ─────────────────────────────────────────────────────────────
@@ -135,6 +195,14 @@ export interface AgentImportPreview {
     resources: EmbeddedResourceRow[];
     /** Cognipeer manifests: dependencies the project does not have (and the manifest does not embed). */
     missing?: Array<{ type: string; key: string; usedBy: string }>;
+    /**
+     * Copilot Studio: what happens to each topic. `flow` = a new flow bound as a tool (`published` when every step was
+     * converted, a draft otherwise), `existing` = the flow an
+     * earlier import made from it (kept as it is), `skipped` = left out (`reason`). `unsupported` = steps to rebuild.
+     */
+    topics?: Array<{ name: string; status: 'flow' | 'existing' | 'skipped'; flowKey?: string; toolName?: string; reason?: string; unsupported?: number; published?: boolean }>;
+    /** Copilot Studio: the agent settings the import switches on (Sandbox, Web Search, Files, sub-agents, …). */
+    enables?: string[];
     warnings: Array<{ code: string; message: string }>;
 }
 
@@ -149,6 +217,8 @@ export interface EmbeddedResourceRow {
     auth?: ManifestAuthShape | ManifestMcpAuthShape;
     /** stdio MCP: env var names whose values have to be supplied. */
     envKeys?: string[];
+    /** The address or launch arguments were masked when the manifest was exported: the definition cannot be created from it (reuse or skip). */
+    maskedLocator?: true;
 }
 
 /** `resources` choice id — `type:key`, e.g. `mcpServers:github`. */
@@ -184,9 +254,12 @@ async function embeddedResourceRows(ctx: ImportContext, resources: ManifestResou
                     name: server.name,
                     detail: server.remoteConfig?.url ?? (server.stdioConfig ? `${server.stdioConfig.runtime} ${server.stdioConfig.packageName}` : server.upstreamBaseUrl ?? server.sourceType),
                     ...(found ? { existing: { key: found.key, name: found.name } } : {}),
-                    // Console identity asks for no credential: the importing workspace signs its own tokens.
-                    ...(server.auth.type !== 'none' && server.auth.type !== 'console_identity' ? { auth: server.auth } : {}),
+                    // Console identity and workload grants ask for no credential: the importing workspace signs its own.
+                    ...(server.auth.type !== 'none' && server.auth.type !== 'console_identity' && server.auth.type !== 'workload_grant'
+                        ? { auth: server.auth }
+                        : {}),
                     ...(server.stdioConfig?.envKeys?.length ? { envKeys: server.stdioConfig.envKeys } : {}),
+                    ...(maskedServerLocator(server) ? { maskedLocator: true as const } : {}),
                 });
             }
         }
@@ -199,10 +272,110 @@ async function embeddedResourceRows(ctx: ImportContext, resources: ManifestResou
                 detail: tool.mcpEndpoint ?? tool.upstreamBaseUrl ?? tool.type,
                 ...(found ? { existing: { key: found.key, name: found.name } } : {}),
                 ...(tool.auth.type !== 'none' ? { auth: tool.auth } : {}),
+                ...(maskedToolLocator(tool) ? { maskedLocator: true as const } : {}),
             });
         }
         return rows;
     });
+}
+
+type EmbeddedMcpServer = NonNullable<ManifestResources['mcpServers']>[number];
+type EmbeddedTool = NonNullable<ManifestResources['tools']>[number];
+
+/**
+ * What of an embedded definition still carries the placeholder a manifest export puts over the credential parts of
+ * an address or of launch arguments. The placeholder is a display value: a server or tool created with it would
+ * call (or start) something that cannot work, so such a definition is never created from the document.
+ */
+function maskedServerLocator(server: EmbeddedMcpServer): 'address' | 'launch arguments' | undefined {
+    // The OpenAPI document counts too: a server created from one takes its base URL from the document's own `servers`.
+    if (hasLocatorMask(server.remoteConfig?.url) || hasLocatorMask(server.upstreamBaseUrl) || hasMaskedOpenApiSpecServers(server.openApiSpec)) return 'address';
+    return hasLocatorMask(server.stdioConfig?.args) ? 'launch arguments' : undefined;
+}
+
+function maskedToolLocator(tool: EmbeddedTool): 'address' | undefined {
+    return hasLocatorMask(tool.mcpEndpoint) || hasLocatorMask(tool.upstreamBaseUrl) || hasMaskedOpenApiSpecServers(tool.openApiSpec) ? 'address' : undefined;
+}
+
+const maskedLocatorMessage = (kind: 'MCP server' | 'Tool', name: string, what: string) =>
+    `${kind} "${name}" cannot be created from this document: its ${what} was masked when the manifest was exported. `
+    + `Reuse an existing one or skip it, then add it with its full ${what}.`;
+
+/** Before anything is created: no definition about to be created may carry a masked address or argument list. */
+function assertNoMaskedLocators(servers: readonly EmbeddedMcpServer[], tools: readonly EmbeddedTool[]): void {
+    for (const server of servers) {
+        const what = maskedServerLocator(server);
+        if (what) throw new AgentImportError(maskedLocatorMessage('MCP server', server.name, what), 422, { resource: resourceRef('mcpServers', server.key) });
+    }
+    for (const tool of tools) {
+        const what = maskedToolLocator(tool);
+        if (what) throw new AgentImportError(maskedLocatorMessage('Tool', tool.name, what), 422, { resource: resourceRef('tools', tool.key) });
+    }
+}
+
+/** What a preview says about definitions that were exported with a masked address or argument list. */
+function maskedLocatorWarnings(
+    servers: readonly EmbeddedMcpServer[],
+    tools: readonly EmbeddedTool[],
+): Array<{ code: string; message: string }> {
+    return [
+        ...servers.flatMap((server) => {
+            const what = maskedServerLocator(server);
+            return what ? [{ code: 'locator_masked', message: maskedLocatorMessage('MCP server', server.name, what) }] : [];
+        }),
+        ...tools.flatMap((tool) => {
+            const what = maskedToolLocator(tool);
+            return what ? [{ code: 'locator_masked', message: maskedLocatorMessage('Tool', tool.name, what) }] : [];
+        }),
+    ];
+}
+
+/** An MCP server an import is about to create: its name for the messages, the settings that decide how it runs. */
+type CreatableMcpServer = { name: string } & McpLaunchInput;
+
+/**
+ * Before anything is created: the caller must hold what creating each of these MCP servers takes (a manifest's
+ * embedded servers, or the servers a Claude document names), exactly as the MCP routes ask it (write access to MCP,
+ * then the capability of the server's launch: MCP admin for a stdio subprocess, Sandbox write for one that runs in a
+ * sandbox). A refusal leaves no library record behind. Each question is asked of the caller once (`capabilities`).
+ */
+async function assertMayCreateEmbeddedMcpServers(
+    ctx: ImportContext,
+    capabilities: McpCapabilities,
+    servers: readonly CreatableMcpServer[],
+): Promise<void> {
+    if (servers.length === 0) return;
+    if (!ctx.canWriteMcp || !(await ctx.canWriteMcp())) throw new McpWriteRequiredForImportError();
+    for (const server of servers) await assertLaunchCapabilities(launchRequirementsForCreate(server), capabilities);
+}
+
+/** What a preview says about the MCP servers the caller could not create (the import would refuse them). */
+async function embeddedMcpServerWarnings(
+    ctx: ImportContext,
+    servers: readonly CreatableMcpServer[],
+): Promise<Array<{ code: string; message: string }>> {
+    if (servers.length === 0) return [];
+    const capabilities = memoizedCapabilities(ctx.mcpCapabilities);
+    const mayWrite = Boolean(ctx.canWriteMcp && await ctx.canWriteMcp());
+    const warnings: Array<{ code: string; message: string }> = [];
+    for (const server of servers) {
+        const lead = `MCP server "${server.name}" cannot be created by this account:`;
+        if (!mayWrite) {
+            warnings.push({ code: 'mcp_write_required', message: `${lead} creating an MCP server needs write access to MCP in this project. Reuse an existing server or skip it.` });
+            continue;
+        }
+        try {
+            await assertLaunchCapabilities(launchRequirementsForCreate(server), capabilities);
+        } catch (error) {
+            if (!isMcpCapabilityForbiddenError(error)) throw error;
+            warnings.push(error.code === 'sandbox_serving'
+                ? { code: 'mcp_sandbox_write_required', message: `${lead} running a server in a sandbox needs write access to Sandbox in this project. Reuse an existing server or skip it.` }
+                : error.field === 'internalConfig'
+                    ? { code: 'mcp_admin_required', message: `${lead} serving a browser needs admin access to MCP. Reuse an existing server or skip it.` }
+                    : { code: 'mcp_stdio_subprocess_forbidden', message: `${lead} starting a stdio server as a process of the gateway needs admin access to MCP. Reuse an existing server or skip it.` });
+        }
+    }
+    return warnings;
 }
 
 function slugify(value: string): string {
@@ -244,10 +417,9 @@ function suggestModel(requested: string | undefined, options: Array<{ key: strin
     return options.find((o) => normalizeModelId(o.modelId).includes(wanted) || wanted.includes(normalizeModelId(o.modelId)))?.key;
 }
 
-async function agentKeyExists(tenantDbName: string, projectId: string, key: string): Promise<boolean> {
-    return runWithTenantScope(tenantDbName, async (db) => {
-        return Boolean(await db.findAgentByKey(key, projectId));
-    });
+/** The agent an import addresses by key, as the dashboard sees it (a person's own agent is none, its key is taken: `findImportTarget`). */
+async function importTarget(tenantDbName: string, projectId: string, key: string): ReturnType<typeof findImportTarget> {
+    return runWithTenantScope(tenantDbName, (db) => findImportTarget(db, key, projectId));
 }
 
 export async function previewAgentDocumentImport(
@@ -283,9 +455,19 @@ export async function previewAgentDocumentImport(
         const manifest = doc.data as unknown as AgentManifest;
         const issues = validateAgentManifest(manifest);
         if (issues.length > 0) throw new AgentImportError('Manifest failed validation', 400, { issues });
+        assertEmbeddedResourcesWellFormed(manifest.resources);
         const preview = await previewAgentImport(ctx.tenantDbName, ctx.projectId, manifest);
         const resources = await embeddedResourceRows(ctx, manifest.resources);
         const embedded = new Set(resources.map((r) => resourceRef(r.type, r.key)));
+        // A server the project has already is reused by default; the others would be created.
+        const newServers = (manifest.resources?.mcpServers ?? [])
+            .filter((server) => !resources.find((r) => r.type === 'mcpServers' && r.key === server.key)?.existing);
+        const newTools = (manifest.resources?.tools ?? [])
+            .filter((tool) => !resources.find((r) => r.type === 'tools' && r.key === tool.key)?.existing);
+        const mcpWarnings = [
+            ...await embeddedMcpServerWarnings(ctx, newServers),
+            ...maskedLocatorWarnings(newServers, newTools),
+        ];
         // A dependency the manifest embeds is not "missing": the import creates it.
         const missing = preview.missing.filter((dep) => {
             const type = DEPENDENCY_RESOURCE_TYPE[dep.type];
@@ -306,12 +488,17 @@ export async function previewAgentDocumentImport(
             },
             resources,
             missing,
-            warnings: missing.map((dep) => ({
-                code: 'missing_dependency',
-                message: `${dep.type} "${dep.key}" (used by ${dep.usedBy}) does not exist in this project.`,
-            })),
+            warnings: [
+                ...missing.map((dep) => ({
+                    code: 'missing_dependency',
+                    message: `${dep.type} "${dep.key}" (used by ${dep.usedBy}) does not exist in this project.`,
+                })),
+                ...mcpWarnings,
+            ],
         };
     }
+
+    if (format.id === 'copilot-studio') return previewCopilotStudio(ctx, doc, base, models);
 
     // claude-managed-agent
     const plan = planClaudeManagedAgent(doc);
@@ -338,13 +525,17 @@ export async function previewAgentDocumentImport(
     }
     for (const skill of plan.skills) {
         if (skill.kind === 'anthropic') {
-            warnings.push({ code: 'anthropic_skill', message: `"${skill.skillId}" is an Anthropic pre-built skill; its content is not in the file. Map it to a console skill or skip it.` });
+            warnings.push({ code: 'anthropic_skill', message: `"${skill.skillId}" is an Anthropic pre-built skill; its content is not in the file. Map it to a Cognipeer skill or skip it.` });
         }
     }
     const modelSuggestion = suggestModel(plan.model, models);
     if (plan.model && !modelSuggestion) {
         warnings.push({ code: 'model_unmatched', message: `No model in this project matches "${plan.model}". Pick one before importing.` });
     }
+    // A server the project already has is reused; the others would be created, which takes write access to MCP.
+    warnings.push(...await embeddedMcpServerWarnings(ctx, plan.mcpServers
+        .filter((server) => !servers.some((s: IMcpServer) => s.remoteConfig?.url === server.url && s.status !== 'disabled'))
+        .map((server) => ({ name: server.ref, sourceType: 'remote' as const }))));
 
     return {
         ...base,
@@ -352,7 +543,7 @@ export async function previewAgentDocumentImport(
             name: plan.name,
             key,
             ...(plan.description ? { description: plan.description } : {}),
-            exists: await agentKeyExists(ctx.tenantDbName, ctx.projectId, key),
+            exists: Boolean((await importTarget(ctx.tenantDbName, ctx.projectId, key)).agent),
         },
         model: { requested: plan.model, suggestedKey: modelSuggestion, options: models },
         mcpServers: plan.mcpServers.map((server) => {
@@ -428,6 +619,45 @@ export interface ApplyAgentDocumentImportInput {
     overwrite?: boolean;
 }
 
+// What the caller chose for each definition an import could create. The request body is not typed at run time, so the
+// choices are checked once at the entry of an import, read from their own entries only, and ONE test (`choiceCreates`)
+// decides whether a choice creates a record: the checks that run before anything is written and the loops that write
+// use it alike, so they can never disagree about which servers (or tools) are about to be created.
+
+const MCP_CHOICE_ACTIONS: readonly string[] = ['reuse', 'create', 'skip'];
+const SKILL_CHOICE_ACTIONS: readonly string[] = ['map', 'create', 'skip'];
+const RESOURCE_CHOICE_ACTIONS: readonly string[] = ['reuse', 'create', 'skip'];
+
+/** The choice stored under `ref` in the caller's own entries: a reference such as `constructor` finds nothing. */
+function ownChoice<T>(choices: Record<string, T> | undefined, ref: string): T | undefined {
+    return choices && Object.hasOwn(choices, ref) ? choices[ref] : undefined;
+}
+
+/** Does this choice make the import create a record? Only an explicit "create" does (unknown actions are refused at the entry). */
+function choiceCreates<C extends { action: string }>(choice: C): choice is Extract<C, { action: 'create' }> {
+    return choice.action === 'create';
+}
+
+/** What a Claude document does with a server it names when the caller says nothing: create it. */
+const mcpChoiceFor = (input: ApplyAgentDocumentImportInput, ref: string): McpImportChoice =>
+    ownChoice(input.mcp, ref) ?? { action: 'create' };
+
+/** Refuses (400) a choice map that is not an object of choices, or a choice whose action is not one this kind knows. */
+function assertValidChoices(kind: string, choices: unknown, allowed: readonly string[]): void {
+    if (choices === undefined || choices === null) return;
+    if (typeof choices !== 'object' || Array.isArray(choices)) {
+        throw new AgentImportError(`The ${kind} choices must be an object keyed by reference.`);
+    }
+    for (const [ref, choice] of Object.entries(choices)) {
+        if (choice === undefined || choice === null) continue; // not chosen: the default applies
+        // Text, numbers and lists carry no `action`, so they fail the same test as an unknown action.
+        const action = (choice as { action?: unknown }).action;
+        if (typeof action !== 'string' || !allowed.includes(action)) {
+            throw new AgentImportError(`The ${kind} choice for "${ref}" is not valid: its action must be one of ${allowed.join(', ')}.`, 400, { choice: ref });
+        }
+    }
+}
+
 export interface AgentImportApplyResult {
     agent: IAgent;
     action: 'created' | 'updated';
@@ -436,6 +666,7 @@ export interface AgentImportApplyResult {
         skills: Array<{ key: string; title: string }>;
         prompts?: Array<{ key: string; name: string }>;
         tools?: Array<{ key: string; name: string }>;
+        flows?: Array<{ key: string; name: string }>;
     };
     warnings: Array<{ code: string; message: string }>;
 }
@@ -446,11 +677,12 @@ interface CreatedRecords {
     skills: Array<{ key: string; title: string; id: string }>;
     prompts: Array<{ key: string; name: string; id: string }>;
     tools: Array<{ key: string; name: string; id: string }>;
+    flows: Array<{ key: string; name: string; id: string }>;
 }
 
 const withoutIds = <T extends { id: string }>(list: T[]) => list.map(({ id: _id, ...rest }) => { void _id; return rest; });
 
-type RollbackKind = 'MCP server' | 'tool' | 'prompt' | 'skill' | 'skills';
+type RollbackKind = 'MCP server' | 'tool' | 'prompt' | 'skill' | 'skills' | 'flows';
 /** Logs a rollback delete that failed; `key` is absent when the skills DB switch itself failed. */
 type RollbackReporter = (kind: RollbackKind, key: string | undefined, error: string) => void;
 
@@ -488,6 +720,10 @@ async function withImportRollback<T>(
         for (const server of created.mcpServers) await attempt('MCP server', server.key, () => deleteMcpServer(ctx.tenantDbName, server.id));
         for (const tool of created.tools) await attempt('tool', tool.key, () => deleteTool(ctx.tenantDbName, tool.id));
         for (const prompt of created.prompts) await attempt('prompt', prompt.key, () => deletePrompt(ctx.tenantDbName, ctx.projectId, prompt.id));
+        if (created.flows.length > 0) {
+            const scope = { tenantDbName: ctx.tenantDbName, tenantId: ctx.tenantId, projectId: ctx.projectId };
+            await attempt('flows', created.flows.map((f) => f.key).join(', '), async () => getFlowsHost()?.deleteImportedFlows?.(scope, created.flows.map((f) => f.id)));
+        }
         if (created.skills.length > 0) {
             await attempt('skills', undefined, async () => {
                 await runWithTenantScope(ctx.tenantDbName, async (db) => {
@@ -513,30 +749,44 @@ export async function applyAgentDocumentImport(
     }
 
     if (format.id === 'cognipeer') return applyManifestDocument(ctx, doc.data as unknown as AgentManifest, input);
+    if (format.id === 'copilot-studio') return applyCopilotStudio(ctx, doc, input);
 
     const plan = planClaudeManagedAgent(doc);
+    assertValidChoices('MCP server', input.mcp, MCP_CHOICE_ACTIONS);
+    assertValidChoices('skill', input.skills, SKILL_CHOICE_ACTIONS);
     const modelKey = input.modelKey;
     if (!modelKey) throw new AgentImportError('Choose a model for the agent.');
 
     const key = input.key?.trim() || slugify(plan.name);
-    const keyTaken = await agentKeyExists(ctx.tenantDbName, ctx.projectId, key);
-    if (keyTaken && !input.overwrite) {
+    const target = await importTarget(ctx.tenantDbName, ctx.projectId, key);
+    if (target.taken && !input.overwrite) {
         throw new AgentImportError(`An agent with key "${key}" already exists in this project. Choose another key.`, 409);
     }
-    if (!keyTaken && input.overwrite) {
+    if (!target.agent && input.overwrite) {
         throw new AgentImportError(`Agent "${key}" does not exist, so there is nothing to update.`, 404);
     }
 
-    const created: CreatedRecords = { mcpServers: [], skills: [], prompts: [], tools: [] };
+    // Before anything is created: a server this document would create (the default for each one it names) takes write
+    // access to MCP, as it does in the MCP routes and for a manifest's embedded servers. Reuse and skip ask nothing.
+    await assertMayCreateEmbeddedMcpServers(
+        ctx,
+        memoizedCapabilities(ctx.mcpCapabilities),
+        plan.mcpServers
+            .filter((server) => choiceCreates(mcpChoiceFor(input, server.ref)))
+            .map((server) => ({ name: server.ref, sourceType: 'remote' as const })),
+    );
+
+    const created: CreatedRecords = { mcpServers: [], skills: [], prompts: [], tools: [], flows: [] };
     return withImportRollback(ctx, created, reportClaudeRollbackFailure, async () => {
         const toolBindings: IAgentToolBinding[] = [];
         const existingServers = await listMcpServers(ctx.tenantDbName, { projectId: ctx.projectId });
 
         for (const server of plan.mcpServers) {
-            const choice: McpImportChoice = input.mcp?.[server.ref] ?? { action: 'create' };
-            if (choice.action === 'skip') continue;
+            const choice = mcpChoiceFor(input, server.ref);
             let resolved: IMcpServer | undefined;
-            if (choice.action === 'reuse') {
+            if (!choiceCreates(choice)) {
+                // Skipped (or an action nobody recognises, which the entry refuses): nothing is created.
+                if (choice.action !== 'reuse') continue;
                 resolved = existingServers.find((s) => s.key === choice.key);
                 if (!resolved) throw new AgentImportError(`MCP server "${choice.key}" (for "${server.ref}") was not found.`);
             } else {
@@ -552,8 +802,10 @@ export async function applyAgentDocumentImport(
                             ...(choice.auth?.headerName ? { headerName: choice.auth.headerName } : {}),
                             ...(choice.auth?.headerValue ? { headerValue: choice.auth.headerValue } : {}),
                         },
-                    });
+                    }, undefined, { canUseWorkloadGrant: workloadGrantQuestion(ctx, 'mcp') });
                 } catch (error) {
+                    // A refusal of the caller's rights is answered as one (403), not as a server that failed.
+                    if (isMcpStoredSecretsMoveForbiddenError(error)) throw error;
                     throw new AgentImportError(
                         `MCP server "${server.ref}" (${server.url}) could not be connected: ${(error as Error).message}`,
                         422,
@@ -569,10 +821,9 @@ export async function applyAgentDocumentImport(
 
         const skillKeys: string[] = [];
         for (const skill of plan.skills) {
-            const choice: SkillImportChoice = input.skills?.[skill.ref] ?? { action: 'skip' };
-            if (choice.action === 'skip') continue;
-            if (choice.action === 'map') {
-                skillKeys.push(choice.key);
+            const choice: SkillImportChoice = ownChoice(input.skills, skill.ref) ?? { action: 'skip' };
+            if (!choiceCreates(choice)) {
+                if (choice.action === 'map') skillKeys.push(choice.key);
                 continue;
             }
             if (!choice.title?.trim() || !choice.header?.trim()) {
@@ -612,68 +863,361 @@ export async function applyAgentDocumentImport(
             warnings.push({ code: 'sandbox_unavailable', message: 'Imported without the Sandbox — it needs the Enterprise sandbox module.' });
         }
 
-        const validation = await validateAgentConfig({
-            tenantDbName: ctx.tenantDbName,
-            tenantId: ctx.tenantId,
-            projectId: ctx.projectId,
+        const saved = await saveImportedAgent(ctx, input, {
+            key,
+            name: input.name?.trim() || plan.name,
+            description: plan.description,
             config,
-            agentKey: key,
-        });
-        if (validation.errors.length > 0) {
-            throw new AgentImportError('The imported configuration is not valid', 400, { issues: validation.errors });
-        }
-
-        const manifest: AgentManifest = {
-            apiVersion: AGENT_MANIFEST_API_VERSION,
-            kind: 'Agent',
-            metadata: {
-                key,
-                name: input.name?.trim() || plan.name,
-                ...(plan.description ? { description: plan.description } : {}),
-                exportedAt: new Date().toISOString(),
+            imported: {
+                format: 'claude-managed-agent',
+                ...(plan.source ?? {}),
+                ...(plan.model ? { requestedModel: plan.model } : {}),
+                ...(plan.metadata ? { metadata: plan.metadata } : {}),
             },
-            spec: config,
-            dependencies: [],
-        } as AgentManifest;
-        const result = await applyAgentManifest(ctx.tenantDbName, ctx.tenantId, ctx.projectId, ctx.userId, manifest, {
-            mode: input.overwrite ? 'update' : 'create',
-            canNameBucket: ctx.canNameBucket,
-            canReferenceConfig: ctx.canReferenceConfig,
         });
+        return {
+            ...saved,
+            created: { mcpServers: withoutIds(created.mcpServers), skills: withoutIds(created.skills) },
+            warnings: [...warnings, ...saved.warnings],
+        };
+    });
+}
 
-        // Provenance: where this agent came from, for whoever opens it next.
-        return runWithTenantScope(ctx.tenantDbName, async (db) => {
-            await db.updateAgent(String(result.agent._id), {
-                metadata: {
-                    ...(result.agent.metadata ?? {}),
-                    imported: {
-                        format: 'claude-managed-agent',
-                        at: new Date().toISOString(),
-                        ...(plan.source ?? {}),
-                        ...(plan.model ? { requestedModel: plan.model } : {}),
-                        ...(plan.metadata ? { metadata: plan.metadata } : {}),
-                    },
-                },
-            }).catch(() => undefined);
+/**
+ * The last step of a Claude or Copilot Studio import: checks the planned config, writes it through the manifest path
+ * (create, or update when overwriting) and records where the agent came from on `metadata.imported`, for whoever
+ * opens it next. Returns the config warnings.
+ */
+async function saveImportedAgent(
+    ctx: ImportWriteContext,
+    input: ApplyAgentDocumentImportInput,
+    agent: { key: string; name: string; description?: string; config: IAgentConfig; imported: Record<string, unknown> },
+): Promise<Pick<AgentImportApplyResult, 'agent' | 'action' | 'warnings'>> {
+    const validation = await validateAgentConfig({
+        tenantDbName: ctx.tenantDbName,
+        tenantId: ctx.tenantId,
+        projectId: ctx.projectId,
+        config: agent.config,
+        agentKey: agent.key,
+    });
+    if (validation.errors.length > 0) {
+        throw new AgentImportError('The imported configuration is not valid', 400, { issues: validation.errors });
+    }
 
-            return {
-                agent: result.agent,
-                action: result.action,
-                created: { mcpServers: withoutIds(created.mcpServers), skills: withoutIds(created.skills) },
-                warnings: [...warnings, ...validation.warnings.map((w) => ({ code: 'config_warning', message: `${w.field}: ${w.message}` }))],
-            };
+    const manifest: AgentManifest = {
+        apiVersion: AGENT_MANIFEST_API_VERSION,
+        kind: 'Agent',
+        metadata: {
+            key: agent.key,
+            name: agent.name,
+            ...(agent.description ? { description: agent.description } : {}),
+            exportedAt: new Date().toISOString(),
+        },
+        spec: agent.config,
+        dependencies: [],
+    } as AgentManifest;
+    const result = await applyAgentManifest(ctx.tenantDbName, ctx.tenantId, ctx.projectId, ctx.userId, manifest, {
+        mode: input.overwrite ? 'update' : 'create',
+        canNameBucket: ctx.canNameBucket,
+        canReferenceConfig: ctx.canReferenceConfig,
+        canUseProviderCredentials: ctx.canUseProviderCredentials,
+        canUseWorkloadGrant: workloadGrantQuestion(ctx, 'agents'),
+        // Copilot Studio: the flows were made by this import, in this project, and checked above.
+        flowTools: agent.config.toolBindings?.some((b) => b.source === 'flow'),
+    });
+
+    return runWithTenantScope(ctx.tenantDbName, async (db) => {
+        await db.updateAgent(String(result.agent._id), {
+            metadata: {
+                ...(result.agent.metadata ?? {}),
+                imported: { ...agent.imported, at: new Date().toISOString() },
+            },
+        }).catch(() => undefined);
+        return {
+            agent: result.agent,
+            action: result.action,
+            warnings: validation.warnings.map((w) => ({ code: 'config_warning', message: `${w.field}: ${w.message}` })),
+        };
+    });
+}
+
+// ── Microsoft Copilot Studio ────────────────────────────────────────────
+
+/**
+ * Hands the plan's custom topics to Flows (flows, published when every step converted; or a dry run for the preview). When Flows cannot take them
+ * (community edition, no licence, no write access to Flows) the topics are left out with a warning and the agent is
+ * imported without them. Preview and import ask the caller's Flows access the same way, so the preview shows what
+ * the import does.
+ */
+async function importCopilotTopics(
+    ctx: ImportContext,
+    plan: CopilotStudioPlan,
+    agent: { key: string; name: string },
+    opts: { dryRun: boolean },
+): Promise<{ result?: TopicFlowImportResult; skipped?: string; mayPublish?: boolean }> {
+    if (plan.topics.length === 0) return {};
+    const host = getFlowsHost();
+    if (!host?.importTopicFlows) return { skipped: 'Flows is not part of this installation' };
+    if (!ctx.canWriteFlows || !(await ctx.canWriteFlows())) return { skipped: 'topics become flows, which needs write access to Flows in this project' };
+    const mayPublish = Boolean(ctx.canPublishFlows && (await ctx.canPublishFlows()));
+    try {
+        return {
+            mayPublish,
+            result: await host.importTopicFlows({
+                tenantDbName: ctx.tenantDbName,
+                tenantId: ctx.tenantId,
+                projectId: ctx.projectId,
+                userId: ctx.userId,
+                agentKey: agent.key,
+                agentName: agent.name,
+                topics: plan.topics,
+                dryRun: opts.dryRun,
+                mayPublish,
+            }),
+        };
+    } catch (error) {
+        if (error instanceof FlowsUnavailableError) return { skipped: error.message };
+        throw error;
+    }
+}
+
+function copilotTopicWarnings(plan: CopilotStudioPlan, topics: Awaited<ReturnType<typeof importCopilotTopics>>) {
+    const warnings = [...plan.unsupported];
+    if (topics.skipped) {
+        warnings.push({ code: 'topics_skipped', message: `${plan.topics.length} topic(s) were not imported: ${topics.skipped}.` });
+    }
+    const fresh = topics.result?.flows.filter((f) => f.status !== 'existing') ?? [];
+    if (fresh.length > 0) {
+        const steps = fresh.reduce((n, f) => n + f.unsupported.length, 0);
+        const drafts = fresh.filter((f) => !f.published).length;
+        warnings.push({
+            code: 'topics_as_flows',
+            message: `${fresh.length} topic(s) become flows bound to the agent as tools (tag copilot-studio-import). `
+                + (drafts < fresh.length ? `Published now, every step converted: ${fresh.length - drafts}. ` : '')
+                + (drafts
+                    ? `Left as drafts: ${drafts}${steps ? ` (${steps} step(s) have no Cognipeer equivalent yet and are marked in the flows to rebuild)` : ''}`
+                        + (topics.mayPublish ? '' : ', since publishing a flow needs admin access to Flows in this project')
+                        + '; '
+                        + 'the agent cannot use a draft until it is published under Flows.'
+                    : ''),
         });
+    }
+    if (plan.conversationStarters.length > 0) {
+        warnings.push({ code: 'conversation_starters', message: `Conversation starters are not imported: ${plan.conversationStarters.map((s) => `"${s}"`).join(', ')}.` });
+    }
+    return warnings;
+}
+
+/**
+ * The Copilot Studio settings that have a Cognipeer equivalent, as config for this project: what is switched on, and
+ * a warning for each one this project cannot take (no Sandbox, no Web Search provider, no single usable bucket).
+ * Copilot Studio cites its sources and runs topics without asking, so citations are on and each topic tool runs
+ * without approval unless the topic asked for confirmation.
+ */
+async function copilotCapabilitySetup(
+    ctx: ImportContext,
+    plan: CopilotStudioPlan,
+    flows: TopicFlowImportResult['flows'],
+    canNameBucket?: CanNameBucket,
+): Promise<{ config: Partial<IAgentConfig>; enables: string[]; warnings: Array<{ code: string; message: string }> }> {
+    const caps = plan.capabilities;
+    const [sandbox, webSearch, buckets] = await Promise.all([
+        caps.codeInterpreter ? resolveSandboxAvailability(ctx.tenantId) : Promise.resolve(null),
+        caps.webSearch ? hasActiveWebSearch(ctx.tenantDbName, ctx.tenantId, ctx.projectId).catch(() => false) : Promise.resolve(false),
+        caps.fileUploads ? listAttachmentBuckets(ctx.tenantDbName, ctx.tenantId, ctx.projectId) : Promise.resolve([]),
+    ]);
+    const config: Partial<IAgentConfig> = { citations: true };
+    const enables: string[] = [];
+    const warnings: Array<{ code: string; message: string }> = [];
+
+    if (caps.codeInterpreter) {
+        if (sandbox?.available) {
+            // An agent's sandbox needs a template; same pick as agent templates: `multi-base`, else the first one.
+            const templates = await sandbox.runner.listTemplates(ctx.tenantDbName, ctx.tenantId).catch(() => []);
+            const templateKey = templates.find((template) => template.key === 'multi-base')?.key ?? templates[0]?.key;
+            if (templateKey) {
+                config.sandbox = { enabled: true, mode: 'ephemeral', templateKey };
+                enables.push(`Sandbox (code interpreter, template ${templateKey})`);
+            } else {
+                warnings.push({ code: 'sandbox_template_missing', message: 'Code interpreter was on in Copilot Studio. It maps to the Sandbox, but this tenant has no sandbox template yet: add one under Sandbox, then switch the sandbox on for the agent.' });
+            }
+        } else {
+            warnings.push({ code: 'sandbox_unavailable', message: 'Code interpreter was on in Copilot Studio. It maps to the Sandbox (Enterprise), which this installation does not have, so the agent is imported without it.' });
+        }
+    }
+    if (caps.webSearch) {
+        config.toolBindings = [{ source: 'system', sourceKey: 'web_search', toolNames: ['web_search'] }];
+        enables.push('Web Search');
+        if (!webSearch) {
+            warnings.push({ code: 'websearch_unavailable', message: 'Web browsing was on in Copilot Studio, so the Web Search tool is bound, but this project has no active Web Search instance yet. Add one before running the agent.' });
+        }
+    }
+    if (caps.fileUploads) {
+        const usable = buckets.filter((b) => b.usable);
+        // Where users' files are kept is a decision: taken only when the project leaves one choice.
+        const bucket = usable.length === 1 ? usable[0] : undefined;
+        if (bucket && (!canNameBucket || (await canNameBucket(bucket.key)).allowed)) {
+            config.attachments = { enabled: true, bucketKey: bucket.key };
+            enables.push(`Files (bucket ${bucket.name})`);
+        } else {
+            warnings.push({
+                code: 'copilot_files',
+                message: 'File uploads were on in Copilot Studio. ' + (usable.length > 1
+                    ? 'This project has several file buckets: pick the one to keep the files in under the agent\'s Files settings and switch Files on there.'
+                    : usable.length === 0
+                        ? 'This project has no usable file bucket: add one under Files, then switch Files on for the agent.'
+                        : 'You may not choose the project\'s bucket for an agent: ask someone who can to switch Files on for it.'),
+            });
+        }
+    }
+    if (caps.deepReasoning) {
+        config.reasoningEffort = 'high';
+        enables.push('Reasoning effort high (deep reasoning)');
+    }
+    if (plan.childAgents.length > 0) {
+        config.subagents = copilotSubagents(plan.childAgents);
+        enables.push(`${plan.childAgents.length} sub-agent(s) from child agents`);
+    }
+
+    const confirm = new Set(plan.topics.filter((t) => t.confirm).map((t) => t.ref));
+    const approvals = Object.fromEntries(flows.map((f) => [f.toolName, confirm.has(f.ref) ? 'always' as const : 'never' as const]));
+    if (plan.asksUser || flows.length > 0) {
+        config.humanInTheLoop = {
+            ...(plan.asksUser ? { askUser: { enabled: true } } : {}),
+            ...(flows.length > 0 ? { toolApproval: { tools: approvals } } : {}),
+        };
+        if (plan.asksUser) enables.push('Questions to the user');
+    }
+    return { config, enables, warnings };
+}
+
+/** Child agents → inline sub-agents (names in the shape the Studio form gives them). */
+function copilotSubagents(children: CopilotStudioPlan['childAgents']): NonNullable<IAgentConfig['subagents']> {
+    const used = new Set<string>();
+    return children.map((child) => {
+        // NFKD does not decompose the Turkish dotless/dotted i.
+        const base = child.name.replace(/[ıİ]/g, 'i').toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 44) || 'child_agent';
+        let name = base;
+        for (let n = 2; used.has(name); n += 1) name = `${base}_${n}`;
+        used.add(name);
+        return {
+            kind: 'inline' as const,
+            name,
+            title: child.name,
+            header: child.description ?? `Copilot Studio child agent "${child.name}".`,
+            ...(child.instructions ? { systemPrompt: child.instructions } : {}),
+        };
+    });
+}
+
+async function previewCopilotStudio(
+    ctx: ImportContext,
+    doc: ParsedAgentDocument,
+    base: AgentImportPreview,
+    models: Array<{ key: string; name: string; modelId: string }>,
+): Promise<AgentImportPreview> {
+    const plan = planCopilotStudio(doc);
+    const key = slugify(plan.name);
+    const topics = await importCopilotTopics(ctx, plan, { key, name: plan.name }, { dryRun: true });
+    const setup = await copilotCapabilitySetup(ctx, plan, topics.result?.flows ?? [], ctx.canNameBucket);
+    const warnings = [...copilotTopicWarnings(plan, topics), ...setup.warnings];
+    const modelSuggestion = suggestModel(plan.model, models);
+    if (plan.model && !modelSuggestion) {
+        warnings.push({ code: 'model_unmatched', message: `No model in this project matches "${plan.model}". Pick one before importing.` });
+    }
+    return {
+        ...base,
+        agent: {
+            name: plan.name,
+            key,
+            ...(plan.description ? { description: plan.description } : {}),
+            exists: Boolean((await importTarget(ctx.tenantDbName, ctx.projectId, key)).agent),
+        },
+        model: { requested: plan.model, suggestedKey: modelSuggestion, options: models },
+        topics: [
+            ...(topics.result
+                ? topics.result.flows.map((f) => ({
+                    name: f.name,
+                    status: f.status === 'existing' ? 'existing' as const : 'flow' as const,
+                    flowKey: f.key,
+                    toolName: f.toolName,
+                    unsupported: f.unsupported.length,
+                    ...(f.status !== 'existing' ? { published: Boolean(f.published) } : {}),
+                }))
+                : plan.topics.map((t) => ({ name: t.name, status: 'skipped' as const, reason: topics.skipped }))),
+            ...plan.skippedTopics.map((t) => ({ name: t.name, status: 'skipped' as const, reason: t.reason })),
+        ],
+        enables: setup.enables,
+        warnings,
+    };
+}
+
+async function applyCopilotStudio(ctx: ImportWriteContext, doc: ParsedAgentDocument, input: ApplyAgentDocumentImportInput): Promise<AgentImportApplyResult> {
+    const plan = planCopilotStudio(doc);
+    const modelKey = input.modelKey;
+    if (!modelKey) throw new AgentImportError('Choose a model for the agent.');
+    const key = input.key?.trim() || slugify(plan.name);
+    const name = input.name?.trim() || plan.name;
+    const target = await importTarget(ctx.tenantDbName, ctx.projectId, key);
+    if (target.taken && !input.overwrite) {
+        throw new AgentImportError(`An agent with key "${key}" already exists in this project. Choose another key.`, 409);
+    }
+    if (!target.agent && input.overwrite) {
+        throw new AgentImportError(`Agent "${key}" does not exist, so there is nothing to update.`, 404);
+    }
+
+    const created: CreatedRecords = { mcpServers: [], skills: [], prompts: [], tools: [], flows: [] };
+    return withImportRollback(ctx, created, reportManifestRollbackFailure, async () => {
+        const topics = await importCopilotTopics(ctx, plan, { key, name }, { dryRun: false });
+        const flows = topics.result?.flows ?? [];
+        for (const flow of flows) {
+            if (flow.status === 'created' && flow.id) created.flows.push({ key: flow.key, name: flow.name, id: flow.id });
+        }
+        const toolOf = new Map(flows.map((f) => [f.ref, f.toolName]));
+        // "Route to the {…'<topic>'.DisplayName} topic" → the flow tool's name, or the topic's own name when it has none.
+        const systemPrompt = plan.systemPrompt
+            ? replaceTopicReferences(plan.systemPrompt, (ref) => toolOf.get(ref) ?? ref.split('.').pop())
+            : undefined;
+        const setup = await copilotCapabilitySetup(ctx, plan, flows, ctx.canNameBucket);
+        const toolBindings = [
+            ...(setup.config.toolBindings ?? []),
+            ...flows.map((f) => ({ source: 'flow' as const, sourceKey: f.key, toolNames: [f.toolName] })),
+        ];
+        const config: IAgentConfig = {
+            ...setup.config,
+            modelKey,
+            ...(systemPrompt ? { systemPrompt } : {}),
+            ...(toolBindings.length > 0 ? { toolBindings } : {}),
+        };
+        const saved = await saveImportedAgent(ctx, input, {
+            key,
+            name,
+            description: plan.description,
+            config,
+            imported: {
+                format: 'copilot-studio',
+                ...(plan.source ?? {}),
+                ...(plan.model ? { requestedModel: plan.model } : {}),
+                ...(plan.conversationStarters.length ? { conversationStarters: plan.conversationStarters } : {}),
+            },
+        });
+        return {
+            ...saved,
+            created: { mcpServers: [], skills: [], flows: withoutIds(created.flows) },
+            warnings: [...copilotTopicWarnings(plan, topics), ...setup.warnings, ...saved.warnings],
+        };
     });
 }
 
 // ── Cognipeer manifest (with optional embedded definitions) ─────────────
 
 function mergeAuth<T extends ManifestMcpAuthShape['type']>(
-    shape: { type: T; headerName?: string; username?: string },
+    shape: { type: T; headerName?: string; username?: string; workloadGrant?: ManifestMcpAuthShape['workloadGrant'] },
     secret: Extract<ResourceImportChoice, { action: 'create' }>['auth'],
 ) {
     return {
         type: shape.type,
+        ...(shape.type === 'workload_grant' && shape.workloadGrant ? { workloadGrant: shape.workloadGrant } : {}),
         ...(shape.type === 'token' && secret?.token ? { token: secret.token } : {}),
         ...(shape.type === 'header' ? { headerName: secret?.headerName || shape.headerName, ...(secret?.headerValue ? { headerValue: secret.headerValue } : {}) } : {}),
         ...(shape.type === 'basic' ? { username: secret?.username || shape.username, ...(secret?.password ? { password: secret.password } : {}) } : {}),
@@ -687,6 +1231,24 @@ function authIsComplete(auth: ReturnType<typeof mergeAuth>): boolean {
     return true;
 }
 
+/**
+ * A malformed embedded definition is a bad request, not a server error: `validateAgentManifest` does not read
+ * `resources`, and the checks below it read the launch arguments of an embedded stdio server as a list.
+ */
+function assertEmbeddedResourcesWellFormed(resources: ManifestResources | undefined): void {
+    for (const server of resources?.mcpServers ?? []) {
+        const args: unknown = server?.stdioConfig?.args;
+        if (args === undefined || args === null) continue;
+        if (!Array.isArray(args) || args.some((entry) => typeof entry !== 'string')) {
+            throw new AgentImportError(
+                `MCP server "${server.key}" is not valid: its launch arguments must be a list of text values.`,
+                400,
+                { resource: resourceRef('mcpServers', server.key) },
+            );
+        }
+    }
+}
+
 async function applyManifestDocument(
     ctx: ImportWriteContext,
     manifest: AgentManifest,
@@ -694,17 +1256,18 @@ async function applyManifestDocument(
 ): Promise<AgentImportApplyResult> {
     const issues = validateAgentManifest(manifest);
     if (issues.length > 0) throw new AgentImportError('Manifest failed validation', 400, { issues });
+    assertEmbeddedResourcesWellFormed(manifest.resources);
+    assertValidChoices('resource', input.resources, RESOURCE_CHOICE_ACTIONS);
     const key = input.key?.trim() || manifest.metadata.key;
-    // Refuse before creating anything: a key clash must not leave library records behind.
-    if (!input.overwrite && await agentKeyExists(ctx.tenantDbName, ctx.projectId, key)) {
+    // Refuse before creating anything: a key clash must not leave library records behind. Overwriting replaces an agent
+    // the dashboard sees; a person's own agent is none (`findImportTarget`), and its key is taken.
+    const target = await importTarget(ctx.tenantDbName, ctx.projectId, key);
+    if (target.taken && !(input.overwrite && target.agent)) {
         throw new AgentImportError(`An agent with key "${key}" already exists in this project. Choose another key.`, 409);
     }
     // Also before anything is created: a bucket the caller may not name must not leave library records behind.
     if (manifest.spec?.attachments?.bucketKey) {
-        await runWithTenantScope(ctx.tenantDbName, async (db) => {
-            const overwritten = input.overwrite ? await db.findAgentByKey(key, ctx.projectId) : null;
-            await assertMayNameBucket(manifest.spec, overwritten?.config, ctx.canNameBucket);
-        });
+        await assertMayNameBucket(manifest.spec, input.overwrite ? target.agent?.config : undefined, ctx.canNameBucket);
     }
 
     const resources = manifest.resources ?? {};
@@ -712,7 +1275,7 @@ async function applyManifestDocument(
     /** What to do with an embedded definition — by default reuse what the project has, create otherwise. A reuse comes back with the key it resolves to. */
     const choiceFor = (type: ManifestResourceType, resourceKey: string) => {
         const existing = rows.find((r) => r.type === type && r.key === resourceKey)?.existing?.key;
-        const choice: ResourceImportChoice = input.resources?.[resourceRef(type, resourceKey)] ?? (existing ? { action: 'reuse' } : { action: 'create' });
+        const choice: ResourceImportChoice = ownChoice(input.resources, resourceRef(type, resourceKey)) ?? (existing ? { action: 'reuse' } : { action: 'create' });
         if (choice.action !== 'reuse') return choice;
         const target = choice.key || existing;
         if (!target) throw new AgentImportError(`Nothing to reuse for ${type} "${resourceKey}" — create it or skip it.`);
@@ -721,14 +1284,24 @@ async function applyManifestDocument(
 
     const remap: Partial<Record<ManifestResourceType, Record<string, string>>> = {};
     const setKey = (type: ManifestResourceType, from: string, to: string) => { (remap[type] ??= {})[from] = to; };
-    const created: CreatedRecords = { mcpServers: [], skills: [], prompts: [], tools: [] };
+    const created: CreatedRecords = { mcpServers: [], skills: [], prompts: [], tools: [], flows: [] };
     const warnings: Array<{ code: string; message: string }> = [];
+
+    // Also before anything is created: a server the caller may not create (write access to MCP, MCP admin for a stdio
+    // subprocess, Sandbox write for a sandbox) must not leave library records behind. Each question is asked once.
+    const mcpCapabilities = memoizedCapabilities(ctx.mcpCapabilities);
+    const serversToCreate = (resources.mcpServers ?? []).filter((server) => choiceCreates(choiceFor('mcpServers', server.key)));
+    await assertMayCreateEmbeddedMcpServers(ctx, mcpCapabilities, serversToCreate);
+    // And a masked address or argument list is no value to create a server or tool with: reuse or skip it.
+    assertNoMaskedLocators(serversToCreate, (resources.tools ?? []).filter((tool) => choiceCreates(choiceFor('tools', tool.key))));
 
     return withImportRollback(ctx, created, reportManifestRollbackFailure, async () => {
         for (const skill of resources.skills ?? []) {
             const choice = choiceFor('skills', skill.key);
-            if (choice.action === 'skip') continue;
-            if (choice.action === 'reuse') { setKey('skills', skill.key, choice.key); continue; }
+            if (!choiceCreates(choice)) {
+                if (choice.action === 'reuse') setKey('skills', skill.key, choice.key);
+                continue;
+            }
             const record = await createSkill(ctx.tenantDbName, ctx.tenantId, ctx.projectId, ctx.userId, {
                 key: skill.key, title: skill.title, header: skill.header, body: skill.body ?? '',
                 ...(skill.minModelTier ? { minModelTier: skill.minModelTier } : {}),
@@ -739,8 +1312,10 @@ async function applyManifestDocument(
 
         for (const prompt of resources.prompts ?? []) {
             const choice = choiceFor('prompts', prompt.key);
-            if (choice.action === 'skip') continue;
-            if (choice.action === 'reuse') { setKey('prompts', prompt.key, choice.key); continue; }
+            if (!choiceCreates(choice)) {
+                if (choice.action === 'reuse') setKey('prompts', prompt.key, choice.key);
+                continue;
+            }
             const record = await createPrompt(ctx.tenantDbName, ctx.tenantId, ctx.projectId, ctx.userId, {
                 key: prompt.key, name: prompt.name, template: prompt.template,
                 ...(prompt.description ? { description: prompt.description } : {}),
@@ -753,8 +1328,10 @@ async function applyManifestDocument(
 
         for (const tool of resources.tools ?? []) {
             const choice = choiceFor('tools', tool.key);
-            if (choice.action === 'skip') continue;
-            if (choice.action === 'reuse') { setKey('tools', tool.key, choice.key); continue; }
+            if (!choiceCreates(choice)) {
+                if (choice.action === 'reuse') setKey('tools', tool.key, choice.key);
+                continue;
+            }
             const auth = mergeAuth(tool.auth, choice.auth);
             if (!authIsComplete(auth)) {
                 warnings.push({ code: 'credentials_missing', message: `Tool "${tool.name}" was created without its ${auth.type} credential — add it under Tools before running the agent.` });
@@ -778,8 +1355,10 @@ async function applyManifestDocument(
 
         for (const server of resources.mcpServers ?? []) {
             const choice = choiceFor('mcpServers', server.key);
-            if (choice.action === 'skip') continue;
-            if (choice.action === 'reuse') { setKey('mcpServers', server.key, choice.key); continue; }
+            if (!choiceCreates(choice)) {
+                if (choice.action === 'reuse') setKey('mcpServers', server.key, choice.key);
+                continue;
+            }
             const auth = mergeAuth(server.auth, choice.auth);
             if (!authIsComplete(auth) && server.sourceType !== 'remote') {
                 warnings.push({ code: 'credentials_missing', message: `MCP server "${server.name}" was created without its ${auth.type} credential — add it under MCP before running the agent.` });
@@ -808,8 +1387,10 @@ async function applyManifestDocument(
                     ...(server.remoteConfig ? { remoteConfig: server.remoteConfig } : {}),
                     ...(stdioConfig ? { stdioConfig } : {}),
                     upstreamAuth: auth,
-                });
+                }, undefined, { capabilities: mcpCapabilities, canUseWorkloadGrant: workloadGrantQuestion(ctx, 'mcp') });
             } catch (error) {
+                // A refusal of the caller's rights is answered as one (403), not as a server that failed.
+                if (isMcpCapabilityForbiddenError(error) || isMcpStoredSecretsMoveForbiddenError(error)) throw error;
                 throw new AgentImportError(
                     `MCP server "${server.name}" could not be created: ${(error as Error).message}`,
                     422,
@@ -837,6 +1418,8 @@ async function applyManifestDocument(
             name: input.name,
             canNameBucket: ctx.canNameBucket,
             canReferenceConfig: ctx.canReferenceConfig,
+            canUseProviderCredentials: ctx.canUseProviderCredentials,
+            canUseWorkloadGrant: workloadGrantQuestion(ctx, 'agents'),
         });
         return {
             agent: result.agent,

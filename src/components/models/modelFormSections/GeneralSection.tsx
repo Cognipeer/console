@@ -37,7 +37,7 @@ export default function GeneralSection<C extends string>({
     <FormSection
       number={number}
       title="General"
-      description="How this model is identified across the console and SDK."
+      description="How this model is identified across Cognipeer and the SDK."
       done={done}
     >
       <FormRow cols={2}>

@@ -14,6 +14,13 @@
  * - `maskAuthConfig` produces a display-safe config with secrets replaced by
  *   a fixed placeholder, for surfaces that may echo tool config back to a
  *   caller.
+ * - Secrets are bound to the origin (scheme, host, port) of the address they
+ *   are used with: the origin is sealed together with them. A secret typed in
+ *   a request is bound to the tool's address as that request sees it; a kept
+ *   (masked) secret keeps the origin it was stored for. `openAuthConfigFor`
+ *   refuses a secret bound to another origin than the address being called,
+ *   whatever order updates are written in. Secrets sealed before the binding have no origin and
+ *   are used as before; they are bound on their next save.
  *
  * Security note: `sealAuthConfig` NEVER echoes a caller-supplied `sealed`
  * value back out. `createTool` calls this directly on unvalidated
@@ -41,10 +48,39 @@ interface SealedAuthSecrets {
   token?: string;
   headerValue?: string;
   password?: string;
+  /** The origin of the address the secrets were stored for (see `credentialOrigin`). */
+  origin?: string;
+}
+
+/** Raised when a stored secret is about to be used with another origin than the one it was stored for. */
+export class ToolCredentialDestinationError extends Error {
+  constructor() {
+    super('The tool\'s stored credential was saved for another address. Enter the credential again for the current address.');
+    this.name = 'ToolCredentialDestinationError';
+  }
+}
+
+/**
+ * The origin (scheme, host, port) of an HTTP(S) address. Any other address, or one that does not
+ * parse, is compared as written, so two such addresses only match when they are the same text.
+ */
+export function credentialOrigin(address: string | undefined): string | undefined {
+  const value = (address ?? '').trim();
+  if (!value) return undefined;
+  try {
+    const url = new URL(value);
+    return url.protocol === 'http:' || url.protocol === 'https:' ? url.origin : value;
+  } catch {
+    return value;
+  }
 }
 
 function hasPlaintextSecrets(auth: IToolAuthConfig): boolean {
   return Boolean(auth.token || auth.headerValue || auth.password);
+}
+
+function openSealed(sealed: string): SealedAuthSecrets {
+  return decryptObject<SealedAuthSecrets>(sealed);
 }
 
 /** Non-secret fields only — never includes `sealed` or any secret field. */
@@ -56,8 +92,11 @@ function safeFields(auth: IToolAuthConfig): IToolAuthConfig {
   return safe;
 }
 
-/** Encrypt the secret fields of an auth config for storage. */
-export function sealAuthConfig(auth: IToolAuthConfig | undefined): IToolAuthConfig {
+/**
+ * Encrypt the secret fields of an auth config for storage, bound to the origin of `destination`
+ * (the address the tool calls with them).
+ */
+export function sealAuthConfig(auth: IToolAuthConfig | undefined, destination?: string): IToolAuthConfig {
   if (!auth || auth.type === 'none') return { type: 'none' };
   if (!hasPlaintextSecrets(auth)) {
     // No new secret material was supplied in this call. Return only the
@@ -70,6 +109,8 @@ export function sealAuthConfig(auth: IToolAuthConfig | undefined): IToolAuthConf
   if (auth.token) secrets.token = auth.token;
   if (auth.headerValue) secrets.headerValue = auth.headerValue;
   if (auth.password) secrets.password = auth.password;
+  const origin = credentialOrigin(destination);
+  if (origin) secrets.origin = origin;
 
   const sealed = encryptObject(secrets);
   return { ...safeFields(auth), sealed };
@@ -79,9 +120,22 @@ export function sealAuthConfig(auth: IToolAuthConfig | undefined): IToolAuthConf
 export function openAuthConfig(auth: IToolAuthConfig | undefined): IToolAuthConfig {
   if (!auth) return { type: 'none' };
   if (!auth.sealed) return auth;
-  const secrets = decryptObject<SealedAuthSecrets>(auth.sealed);
+  const { origin: _origin, ...secrets } = openSealed(auth.sealed);
   const { sealed: _s, ...rest } = auth;
   return { ...rest, ...secrets };
+}
+
+/**
+ * Decrypt an auth config to call `destination` with it. Throws `ToolCredentialDestinationError`
+ * when its secrets were stored for another origin; secrets sealed before the binding (no origin)
+ * and legacy plaintext ones are returned as `openAuthConfig` returns them.
+ */
+export function openAuthConfigFor(auth: IToolAuthConfig | undefined, destination: string | undefined): IToolAuthConfig {
+  if (auth?.sealed) {
+    const { origin } = openSealed(auth.sealed);
+    if (origin && origin !== credentialOrigin(destination)) throw new ToolCredentialDestinationError();
+  }
+  return openAuthConfig(auth);
 }
 
 /** Redact secrets for API/UI serialization. */
@@ -113,19 +167,26 @@ export function maskAuthConfig(auth: IToolAuthConfig | undefined): IToolAuthConf
  * carried forward across a call — via `opened` (decrypted from the trusted,
  * already-stored `current` config), never via the caller's own `sealed`
  * field, which is always stripped before re-sealing.
+ *
+ * `destination` is the tool's address as this request sees it. A typed secret is bound to it; a
+ * kept secret keeps the origin it was stored for (and is bound to `destination` only when it was
+ * stored before the binding).
  */
 export function mergeAuthConfigUpdate(
   current: IToolAuthConfig | undefined,
   incoming: IToolAuthConfig,
+  destination?: string,
 ): IToolAuthConfig {
   if (incoming.type === 'none') return { type: 'none' };
   const opened = current ? openAuthConfig(current) : { type: 'none' as const };
   const next: IToolAuthConfig = { ...incoming };
-  if (next.token === MASK) next.token = opened.token;
-  if (next.headerValue === MASK) next.headerValue = opened.headerValue;
-  if (next.password === MASK) next.password = opened.password;
+  let kept = false;
+  if (next.token === MASK) { next.token = opened.token; kept = true; }
+  if (next.headerValue === MASK) { next.headerValue = opened.headerValue; kept = true; }
+  if (next.password === MASK) { next.password = opened.password; kept = true; }
   delete next.sealed;
-  return sealAuthConfig(next);
+  const keptOrigin = kept && current?.sealed ? openSealed(current.sealed).origin : undefined;
+  return sealAuthConfig(next, keptOrigin ?? destination);
 }
 
 /** True when the given serialized value is the redaction placeholder. */

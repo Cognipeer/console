@@ -9,7 +9,9 @@
  */
 
 import { AgentTracingService } from '@/lib/services/agentTracing';
+import { McpToolInputError } from '@/lib/services/mcp/errors';
 import { describeMcpTools } from '@/lib/services/mcp/toolAnnotations';
+import { parseDateQueryRange } from '@/lib/utils/dateQueryParam';
 import type { PermissionService } from '@/lib/security/rbac';
 
 export interface ConsoleToolContext {
@@ -166,13 +168,13 @@ export const CONSOLE_MCP_TOOLS: ConsoleToolDefinition[] = [
       additionalProperties: false,
     },
     async handler(args, ctx) {
+      // A `from` / `to` that is not a date is the model's to correct, not a database error.
+      const range = parseDateQueryRange({ from: optionalString(args.from), to: optionalString(args.to) });
+      if ('error' in range) throw new McpToolInputError(range.error);
       const overview = await AgentTracingService.getDashboardOverview(
         ctx.tenantDbName,
         ctx.projectId,
-        {
-          from: optionalString(args.from),
-          to: optionalString(args.to),
-        },
+        { from: range.from, to: range.to },
       );
       return {
         totals: overview.analytics.totals,

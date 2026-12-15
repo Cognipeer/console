@@ -43,7 +43,7 @@ RUN NODE_OPTIONS="--max-old-space-size=${NODE_BUILD_HEAP_MB}" npm run build \
   && rm -rf .next/cache
 
 # --------------------- runner tooling stage ---------------------
-FROM node:22-bookworm-slim@sha256:83f487e0a63425e5b4d146fb5e5be574bcbe1b7b843d3ebafdd95eaf7767a7e5 AS runner-tools
+FROM node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS runner-tools
 
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl gnupg \
    && install -m 0755 -d /etc/apt/keyrings \
@@ -59,7 +59,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
    && rm -rf /var/lib/apt/lists/*
 
 # --------------------- runner stage ---------------------
-FROM node:22-bookworm-slim@sha256:83f487e0a63425e5b4d146fb5e5be574bcbe1b7b843d3ebafdd95eaf7767a7e5 AS runner
+FROM node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS runner
 WORKDIR /app
 ENV NODE_ENV=production
 ENV NEXT_TELEMETRY_DISABLED=1
@@ -73,11 +73,11 @@ RUN npm install --global npm@12.0.2 \
     && npm pack --silent --pack-destination /tmp/npm-patches brace-expansion@5.0.9 \
     && npm pack --silent --pack-destination /tmp/npm-patches ip-address@10.3.1 \
     && npm pack --silent --pack-destination /tmp/npm-patches tar@7.5.21 \
-    && npm pack --silent --pack-destination /tmp/npm-patches undici@6.28.0 \
+    && npm pack --silent --pack-destination /tmp/npm-patches undici@6.29.1 \
     && tar -xzf /tmp/npm-patches/brace-expansion-5.0.9.tgz -C /tmp/npm-patches/brace-expansion \
     && tar -xzf /tmp/npm-patches/ip-address-10.3.1.tgz -C /tmp/npm-patches/ip-address \
     && tar -xzf /tmp/npm-patches/tar-7.5.21.tgz -C /tmp/npm-patches/tar \
-    && tar -xzf /tmp/npm-patches/undici-6.28.0.tgz -C /tmp/npm-patches/undici \
+    && tar -xzf /tmp/npm-patches/undici-6.29.1.tgz -C /tmp/npm-patches/undici \
     && rm -rf /usr/local/lib/node_modules/npm/node_modules/brace-expansion \
       /usr/local/lib/node_modules/npm/node_modules/ip-address \
       /usr/local/lib/node_modules/npm/node_modules/tar \

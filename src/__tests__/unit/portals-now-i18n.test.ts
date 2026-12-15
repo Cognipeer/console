@@ -79,7 +79,8 @@ describe('portalsNow messages', () => {
 
   it('keeps the new top-level sections the portal lane was promised', () => {
     expect(Object.keys(portalsNowEn).sort()).toEqual([
-      'announcements', 'apiErrors', 'audit', 'compliance', 'embed', 'experience', 'gate', 'limits', 'menu', 'meta',
+      // agentShip: the agent's Ship tab, its portals.
+      'agentShip', 'announcements', 'apiErrors', 'audit', 'compliance', 'embed', 'experience', 'gate', 'limits', 'menu', 'meta',
       'network', 'newTabs', 'testMode', 'transfer',
     ]);
   });

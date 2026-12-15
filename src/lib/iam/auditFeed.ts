@@ -10,7 +10,7 @@
 
 import { RBAC_SERVICE_DEFINITIONS } from '@/lib/security/rbac';
 import { runWithTenantScope, type IAuditLog } from '@/lib/database';
-import { TOKEN_DELEGATION_EVENT } from '@/lib/services/apiTokens/delegationAudit';
+import { TOKEN_DELEGATION_EVENT, TOKEN_WORKLOAD_TRUST_EVENT } from '@/lib/services/apiTokens/delegationAudit';
 import { deniedActionOf, IAM_CHANGE_RESOURCE_TYPES } from './audit';
 import { resolvePrincipalLabels } from './labels';
 import { listPolicies } from './store';
@@ -331,6 +331,14 @@ function describeChange(row: IAuditLog): { summary: string; text?: AuditFeedText
         text: { key: 'token.delegation', params: { label, change } },
       };
     }
+    case TOKEN_WORKLOAD_TRUST_EVENT: {
+      const label = str(m.label) ?? String(row.resourceId ?? '');
+      const change = str(m.change) ?? 'updated';
+      return {
+        summary: `${change === 'removed' ? 'Removed' : change === 'created' ? 'Set up' : 'Changed'} the workload identity of token "${label}" (agents of other platforms)`,
+        text: { key: 'token.workloadTrust', params: { label, change } },
+      };
+    }
     case TOKEN_RESTRICTIONS_EVENT: {
       const after = (m.after ?? {}) as { expiresAt?: string | null; allowedIpRanges?: unknown; allowedIpRangeCount?: number; allowedMcpServerIds?: unknown; allowedMcpServerCount?: number; requireUserToken?: boolean };
       const before = (m.before ?? {}) as { expiresAt?: string | null; allowedIpRanges?: unknown; allowedIpRangeCount?: number; allowedMcpServerIds?: unknown; allowedMcpServerCount?: number; requireUserToken?: boolean };
@@ -392,7 +400,7 @@ async function changes(tenant: IamTenant, q: AuditFeedQuery): Promise<AuditFeedP
     service: 'iam',
     outcome: 'success',
     resourceTypes: [...IAM_CHANGE_RESOURCE_TYPES],
-    alsoEvents: [TOKEN_RESTRICTIONS_EVENT, TOKEN_DELEGATION_EVENT],
+    alsoEvents: [TOKEN_RESTRICTIONS_EVENT, TOKEN_DELEGATION_EVENT, TOKEN_WORKLOAD_TRUST_EVENT],
     // for this segment the principal filter means "who made the change"
     actorUserId: q.principalType === 'user' ? q.principalId : undefined,
     limit: q.limit,
@@ -407,7 +415,7 @@ async function changes(tenant: IamTenant, q: AuditFeedQuery): Promise<AuditFeedP
       kind: 'changes',
       principal: null,
       actor: row.actorEmail ?? row.actorUserId,
-      service: row.event === TOKEN_RESTRICTIONS_EVENT || row.event === TOKEN_DELEGATION_EVENT ? 'tokens' : 'iam',
+      service: row.event === TOKEN_RESTRICTIONS_EVENT || row.event === TOKEN_DELEGATION_EVENT || row.event === TOKEN_WORKLOAD_TRUST_EVENT ? 'tokens' : 'iam',
       action: row.event,
       route: row.path,
       method: row.method,

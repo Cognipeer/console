@@ -121,6 +121,19 @@ describe('POST /api/auth/forgot-password: organizations from the email', () => {
     expect(mailedLinks()).toEqual([{ name: 'Globex', slug: 'globex', sub: 'user-of-globex' }]);
   });
 
+  it('leaves out an organization whose directory (SSO, LDAP) signs the account in, but not the owner\'s', async () => {
+    db.listTenantsForUser.mockResolvedValue([entryFor(acme), entryFor(globex)]);
+    usersByDb = {
+      [acme.dbName]: userIn(acme, { authProvider: 'oidc' }),
+      [globex.dbName]: userIn(globex, { authProvider: 'ldap', role: 'owner' }),
+    };
+
+    await forgot();
+
+    // The owner keeps a password (their way in when the directory is down), so it can be reset.
+    expect(mailedLinks()).toEqual([{ name: 'Globex', slug: 'globex', sub: 'user-of-globex' }]);
+  });
+
   it('skips a directory entry whose organization no longer exists', async () => {
     const removed = { _id: 'tenant-gone', slug: 'gone', dbName: 'tenant_gone', companyName: 'Gone' };
     db.listTenantsForUser.mockResolvedValue([entryFor(removed), entryFor(globex)]);

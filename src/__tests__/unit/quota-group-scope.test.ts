@@ -362,7 +362,7 @@ describe('quota guard — group scope', () => {
       const bob = context({ userId: 'bob', groupIds: ['g1'] });
       expect((await checkBudget(alice, { usd: 0.7 })).allowed).toBe(true);
       expect((await checkBudget(bob, { usd: 0.7 })).allowed).toBe(false); // 1.4 of the group's $1
-      const keys = [...counters.keys()];
+      const keys = [...counters.keys()].filter((k) => k.startsWith('budget:'));
       expect(keys.every((k) => k === 'budget:llm:usd_micros:perDay:group:g1')).toBe(true);
     });
   });

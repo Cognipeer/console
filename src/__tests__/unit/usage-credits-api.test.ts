@@ -3,12 +3,14 @@ import {
   creditExportUrl,
   describeCreditEntry,
   fetchCreditMonths,
+  fetchCreditRates,
   fetchCreditSpend,
   fetchCreditSpendGrouped,
   fetchCreditLedger,
   fillDailySpend,
   normalizeTotals,
 } from '@/components/usage/creditsApi';
+import { formatRate } from '@/components/usage/format';
 
 function mockFetch(body: unknown, ok = true, status = 200) {
   const fn = vi.fn(async () => ({
@@ -88,6 +90,25 @@ describe('credits client', () => {
   it('rejects when an endpoint is absent so callers can hide the section', async () => {
     mockFetch({ error: 'Not Found' }, false, 404);
     await expect(fetchCreditMonths()).rejects.toBeDefined();
+  });
+
+  it('loads the credit rates and drops rows of a rule it does not know', async () => {
+    const token = { key: 'cognipeer.a', name: 'A', service: 'chat', rule: 'tokens', inputPer1K: 1, cachedInputPer1K: 0.1, outputPer1K: 4, minimumPerCall: 2 };
+    const search = { key: 'search', service: 'search', rule: 'per_unit', perUnit: 0.5 };
+    const fn = mockFetch({ rates: [token, { key: 'x', rule: 'per_hour' }, search] });
+    expect(await fetchCreditRates()).toEqual([token, search]);
+    expect((fn.mock.calls[0] as unknown[])[0]).toBe('/api/usage/credits/rates');
+    mockFetch({});
+    expect(await fetchCreditRates()).toEqual([]);
+  });
+});
+
+describe('formatRate', () => {
+  it('keeps the small decimals of a rate that formatNumber would round away', () => {
+    expect(formatRate(0.005, 'en-US')).toBe('0.005');
+    expect(formatRate(0.0625, 'en-US')).toBe('0.0625');
+    expect(formatRate(1250, 'en-US')).toBe('1,250');
+    expect(formatRate(0.0625, 'tr-TR')).toBe('0,0625');
   });
 });
 

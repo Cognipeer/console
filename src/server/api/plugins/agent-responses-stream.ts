@@ -38,6 +38,43 @@ export function createResponsesStreamWriter(reply: FastifyReply): ResponsesStrea
   };
 }
 
+/**
+ * A writer that sends nothing until its first event: the stream (headers included) opens then. Until it has, the
+ * route can still answer otherwise (`opened` false); its signal aborts when the client goes away, opened or not.
+ */
+function createDeferredResponsesStreamWriter(reply: FastifyReply): ResponsesStreamWriter & { readonly opened: boolean } {
+  const controller = new AbortController();
+  const raw = reply.raw;
+  const onClose = () => {
+    if (!raw.writableFinished) controller.abort();
+  };
+  raw.on('close', onClose);
+  let writer: ResponsesStreamWriter | null = null;
+  const open = (): ResponsesStreamWriter => {
+    if (!writer) {
+      writer = createResponsesStreamWriter(reply);
+      // (a write that fails aborts the connection's own signal)
+      writer.signal.addEventListener('abort', () => controller.abort(), { once: true });
+    }
+    return writer;
+  };
+  return {
+    signal: controller.signal,
+    get opened() {
+      return writer !== null;
+    },
+    started: (...args) => open().started(...args),
+    text: (...args) => open().text(...args),
+    reasoning: (...args) => open().reasoning(...args),
+    finish: (...args) => open().finish(...args),
+    error: (...args) => open().error(...args),
+    end() {
+      raw.off('close', onClose);
+      writer?.end();
+    },
+  };
+}
+
 /** A run that already exists, as a stream: opened, then closed with the object as it stands. */
 function writeRunSnapshot(writer: ResponsesStreamWriter, run: IAgentRun, object: AgentResponseObjectOptions) {
   writer.started(toAgentResponseObject({ ...run, status: 'running' }, object));
@@ -61,6 +98,10 @@ export function streamRunSnapshot(reply: FastifyReply, run: IAgentRun, object: A
  * reasoning stream as they come, and the closing event carries the full
  * Response object (output files and annotations included, as the non-stream
  * object has them). A refusal (409 / 429) or a failure is an `error` event.
+ *
+ * With `onBusy`, nothing is sent until the run has started: a session another turn holds (the start's own check,
+ * which no earlier read can replace: another caller may take the session at any moment) is answered by `onBusy`
+ * instead of a stream (`session.when_busy`: 202 with the waiting message).
  */
 export async function streamAgentRunAsResponses(
   reply: FastifyReply,
@@ -75,10 +116,13 @@ export async function streamAgentRunAsResponses(
     object: AgentResponseObjectOptions;
     /** The request created the session: a start the engine refuses removes it again. */
     newSession?: boolean;
+    /** How to answer when the session is busy, instead of a stream (see above). */
+    onBusy?: () => Promise<FastifyReply> | FastifyReply;
   },
 ): Promise<FastifyReply> {
-  const writer = createResponsesStreamWriter(reply);
+  const writer = options.onBusy ? createDeferredResponsesStreamWriter(reply) : { ...createResponsesStreamWriter(reply), opened: true };
   let started: IAgentRun | null = null;
+  let busy = false;
   try {
     const outcome = await startRunOnSession({
       ...base,
@@ -100,7 +144,9 @@ export async function streamAgentRunAsResponses(
       },
     }, { tenantDbName: base.tenantDbName, conversationId: base.conversationId, created: options.newSession === true });
     const refusal = runOutcomeRefusal(outcome);
-    if (refusal) {
+    if (outcome.kind === 'conflict' && options.onBusy && !writer.opened) {
+      busy = true;
+    } else if (refusal) {
       writer.error((refusal.body as { error: { message: string; code?: string; type?: string } }).error);
     } else if (outcome.kind === 'completed') {
       const { _conversation_messages, ...response } = outcome.response;
@@ -122,5 +168,5 @@ export async function streamAgentRunAsResponses(
   } finally {
     writer.end();
   }
-  return reply;
+  return busy && options.onBusy ? await options.onBusy() : reply;
 }

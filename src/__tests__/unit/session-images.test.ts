@@ -221,14 +221,14 @@ describe('expandViewedImages', () => {
     expect(expandViewedImages(messages)).toBe(messages);
 
     const many = Array.from({ length: 20 }, (_, i) => `img${i}`);
-    const out = expandViewedImages([attached('shots', many)]) as Array<{ role: string; content: Array<{ type: string }> }>;
+    const out = expandViewedImages([attached('read', many)]) as Array<{ role: string; content: Array<{ type: string }> }>;
     expect(out[1].content.filter((part) => part.type === 'image_url')).toHaveLength(16);
   });
 
   it('keep() leaves out an image that is gone, and adds no message when nothing is left', () => {
     const messages = [
       { role: 'assistant', content: '', tool_calls: [{ id: 't1' }] },
-      attached('shot', ['tm_9_gone00', 'real'], 't1'),
+      attached('read', ['tm_9_gone00', 'real'], 't1'),
     ];
     const kept = expandViewedImages(messages, { keep: (id) => id !== 'tm_9_gone00' }) as Array<{ role: string; content: Array<{ type: string; fileId?: string; text?: string }> }>;
     expect(kept[2].content[0].text).toBe('Here is the image you asked to look at.');
@@ -355,10 +355,10 @@ describe('buildTurnInputState with earlier attachments', () => {
 });
 
 describe('tool media through the model wrapper', () => {
-  const toolTurn = (ids: string[]) => [
+  const toolTurn = (ids: string[], toolName = 'browser_screenshot') => [
     { role: 'user', content: 'screenshot it' },
     { role: 'assistant', content: '', tool_calls: [{ id: 't1' }] },
-    { role: 'tool', name: 'browser_screenshot', tool_call_id: 't1', content: JSON.stringify({ ok: true, attachedImages: ids.map((id) => ({ fileId: id, name: 'shot.png' })) }) },
+    { role: 'tool', name: toolName, tool_call_id: 't1', content: JSON.stringify({ ok: true, attachedImages: ids.map((id) => ({ fileId: id, name: 'shot.png' })) }) },
   ];
 
   it('resolves a tm_ id from the run store through the composite source, and skips one an earlier turn left behind', async () => {
@@ -396,7 +396,7 @@ describe('tool media through the model wrapper', () => {
     const session = source({ file1: { name: 'cat.png', size: 5 } });
     const { model, calls } = fakeModel();
     const wrapped = withSessionImages(model, { ...options(createCompositeImageSource(store, session)), toolMedia: store });
-    await wrapped.invoke(toolTurn(['file1']));
+    await wrapped.invoke(toolTurn(['file1'], 'read'));
     const parts = (calls[0][3] as { content: Array<{ type: string; source?: { data: string } }> }).content;
     expect(parts[2].source?.data).toBe('B64(file1)');
   });

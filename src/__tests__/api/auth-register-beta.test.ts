@@ -175,6 +175,16 @@ describe('registration gating (REGISTRATION_MODE)', () => {
       expect(db.createTenant).not.toHaveBeenCalled();
       expect(db.consumeBetaAccessCode).not.toHaveBeenCalled();
     });
+
+    // Start-up refuses a mode it does not recognise; code that runs without that check reads it as disabled.
+    it.each(['disable', 'closed'])('applies to an unrecognised mode (%s), not open signup', async (mode) => {
+      setMode(mode);
+      const options = await app.inject({ method: 'GET', url: '/api/auth/register/options' });
+      expect(parseJsonBody<{ mode: string }>(options.body).mode).toBe('disabled');
+      const res = await register(validPayload);
+      expect(res.statusCode).toBe(403);
+      expect(db.createTenant).not.toHaveBeenCalled();
+    });
   });
 
   describe('open mode', () => {

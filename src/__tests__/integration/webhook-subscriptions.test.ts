@@ -8,9 +8,6 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import crypto from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
 
 const hoisted = vi.hoisted(() => ({
   getDatabase: vi.fn(),
@@ -40,7 +37,8 @@ vi.mock('@/lib/core/queue', () => ({
 }));
 
 import { getDatabase } from '@/lib/database';
-import { SQLiteProvider } from '@/lib/database/sqlite.provider';
+import type { SQLiteProvider } from '@/lib/database/sqlite.provider';
+import { openTestDatabase, setRowFieldForTests, type TestDatabase } from '@/__tests__/helpers/testDatabase';
 import { reloadConfig } from '@/lib/core/config';
 import { encryptObject } from '@/lib/utils/crypto';
 import {
@@ -55,7 +53,7 @@ import { fireAgentRunCallback, AGENT_RUN_CALLBACK_QUEUE } from '@/lib/services/a
 import { triggerAgentRunReconcilerRun } from '@/lib/services/agents/agentRunReconciler';
 
 let db: SQLiteProvider;
-let tmpDir: string;
+let testDb: TestDatabase<SQLiteProvider>;
 let tenantId: string;
 const dbName = 'tenant_webhooks';
 const PROJECT_ID = 'proj-1';
@@ -66,9 +64,8 @@ beforeEach(async () => {
   process.env.WEBHOOK_RETRY_SCHEDULE_SECONDS = '60,300,1800';
   process.env.WEBHOOK_AUTO_DISABLE_HOURS = '72';
   reloadConfig();
-  tmpDir = mkdtempSync(path.join(tmpdir(), 'webhooks-'));
-  db = new SQLiteProvider(tmpDir, 'test_main');
-  await db.connect();
+  testDb = await openTestDatabase<SQLiteProvider>();
+  db = testDb.db;
   hoisted.getDatabase.mockResolvedValue(db);
   (getDatabase as ReturnType<typeof vi.fn>).mockResolvedValue(db);
   const tenant = await db.createTenant({
@@ -84,8 +81,7 @@ afterEach(async () => {
   delete process.env.WEBHOOK_RETRY_SCHEDULE_SECONDS;
   delete process.env.WEBHOOK_AUTO_DISABLE_HOURS;
   reloadConfig();
-  await db.disconnect();
-  rmSync(tmpDir, { recursive: true, force: true });
+  await testDb.close();
 });
 
 async function makeEndpoint(overrides: Partial<Parameters<SQLiteProvider['createWebhookEndpoint']>[0]> = {}) {
@@ -424,19 +420,14 @@ describe('reconciler durability', () => {
       return run;
     };
     /** Age the row so it is past the grace the reconciler leaves a live retry. */
-    const age = (id: unknown) => {
-      (db as unknown as { getTenantDb(): { prepare(sql: string): { run(...args: unknown[]): unknown } } })
-        .getTenantDb()
-        .prepare('UPDATE agent_runs SET updatedAt = ? WHERE id = ?')
-        .run(new Date(Date.now() - 10 * 60_000).toISOString(), String(id));
-    };
+    const age = (id: unknown) => setRowFieldForTests(db, 'agent_runs', String(id), 'updatedAt', new Date(Date.now() - 10 * 60_000));
     const callbackJobs = () => hoisted.publish.mock.calls.filter(([queue, name]) => queue === AGENT_RUN_CALLBACK_QUEUE && name === 'callback');
 
     it('sends again a finished run whose callback is still pending or failed with attempts to spare', async () => {
       const pending = await callbackRun();
       const failed = await callbackRun({ callbackStatus: 'failed', callbackAttempts: 3, status: 'failed', errorReason: 'agent_error' });
       const waiting = await callbackRun({ status: 'requires_action' });
-      for (const run of [pending, failed, waiting]) age(run._id);
+      for (const run of [pending, failed, waiting]) await age(run._id);
 
       await triggerAgentRunReconcilerRun();
 
@@ -456,7 +447,7 @@ describe('reconciler durability', () => {
       const working = await callbackRun({ status: 'queued' });
       const none = await callbackRun({ callbackUrl: null, callbackStatus: null });
       await callbackRun(); // fresh: a queue retry may be in flight
-      for (const run of [delivered, exhausted, working, none]) age(run._id);
+      for (const run of [delivered, exhausted, working, none]) await age(run._id);
 
       await triggerAgentRunReconcilerRun();
 
@@ -465,7 +456,7 @@ describe('reconciler durability', () => {
 
     it('does not queue the same stuck callback again on the next tick while it is in flight', async () => {
       const run = await callbackRun();
-      age(run._id);
+      await age(run._id);
       await triggerAgentRunReconcilerRun();
       await triggerAgentRunReconcilerRun();
       expect(callbackJobs()).toHaveLength(1);

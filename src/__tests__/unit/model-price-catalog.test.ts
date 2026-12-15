@@ -309,3 +309,93 @@ describe('inferModelTier', () => {
     expect(inferModelTier('grok-pro-mini')).toBe(2);
   });
 });
+
+describe('the prices of the other model categories', () => {
+  // Shapes of the feed's own entries (values as LiteLLM lists them).
+  const FEED: Record<string, unknown> = {
+    'gpt-4o': { input_cost_per_token: 0.0000025, output_cost_per_token: 0.00001, mode: 'chat', litellm_provider: 'openai' },
+    'gpt-image-2': {
+      input_cost_per_token: 0.000005,
+      input_cost_per_image_token: 0.000008,
+      output_cost_per_image_token: 0.00003,
+      cache_read_input_token_cost: 0.00000125,
+      litellm_provider: 'openai',
+      mode: 'image_generation',
+    },
+    'gemini-3-pro-image': {
+      input_cost_per_token: 0.000002,
+      output_cost_per_token: 0.000012,
+      output_cost_per_image: 0.134,
+      output_cost_per_image_token: 0.00012,
+      mode: 'image_generation',
+    },
+    'aiml/flux-pro': { output_cost_per_image: 0.065, mode: 'image_generation', litellm_provider: 'aiml' },
+    'azure/hd/1024-x-1024/dall-e-3': { input_cost_per_pixel: 8.39233e-8, output_cost_per_token: 0, mode: 'image_generation' },
+    'whisper-1': { input_cost_per_second: 0.0001, output_cost_per_second: 0.0001, mode: 'audio_transcription' },
+    'gpt-4o-transcribe': {
+      input_cost_per_audio_token: 0.000006,
+      input_cost_per_token: 0.0000025,
+      output_cost_per_token: 0.00001,
+      input_cost_per_second: 0.0001,
+      mode: 'audio_transcription',
+    },
+    'tts-1': { input_cost_per_character: 0.000015, mode: 'audio_speech' },
+    'gpt-4o-mini-tts': { input_cost_per_token: 6e-7, output_cost_per_second: 0.00025, mode: 'audio_speech' },
+    'mistral-ocr-latest': { ocr_cost_per_page: 0.001, mode: 'ocr' },
+  };
+
+  beforeEach(() => {
+    mockFetchWith(FEED);
+  });
+
+  it('prices a token-priced image model per token, text and picture tokens apart', async () => {
+    const [suggestion] = await suggestPricing(['gpt-image-2'], { category: 'image' });
+    expect(suggestion.match).toMatchObject({ catalogKey: 'gpt-image-2', confidence: 'exact' });
+    expect(suggestion.match?.pricing).toEqual({
+      currency: 'USD',
+      inputTokenPer1M: 5,
+      outputTokenPer1M: 0,
+      cachedTokenPer1M: 1.25,
+      imageInputTokenPer1M: 8,
+      imageOutputTokenPer1M: 30,
+    });
+  });
+
+  it('takes the token prices, not also the per-image one, of a model the feed prices both ways', async () => {
+    const [suggestion] = await suggestPricing(['gemini-3-pro-image'], { category: 'image' });
+    expect(suggestion.match?.pricing).toMatchObject({ inputTokenPer1M: 2, outputTokenPer1M: 12, imageOutputTokenPer1M: 120 });
+    expect(suggestion.match?.pricing.imagePer1K).toBeUndefined();
+  });
+
+  it('prices other image models per picture, from any provider, and skips a price per pixel', async () => {
+    const [flux, dalle] = await suggestPricing(['flux-pro', 'hd/1024-x-1024/dall-e-3'], { category: 'image' });
+    expect(flux.match?.pricing).toMatchObject({ imagePer1K: 65, inputTokenPer1M: 0, outputTokenPer1M: 0 });
+    expect(dalle.match).toBeUndefined();
+  });
+
+  it('prices speech models in one unit each: tokens or seconds for speech-to-text, characters or seconds for text-to-speech', async () => {
+    const [whisper, transcribe] = await suggestPricing(['whisper-1', 'gpt-4o-transcribe'], { category: 'stt' });
+    expect(whisper.match?.pricing).toMatchObject({ inputSecondPer1K: 0.1, inputTokenPer1M: 0 });
+    expect(transcribe.match?.pricing).toMatchObject({ inputTokenPer1M: 6, outputTokenPer1M: 10 });
+    expect(transcribe.match?.pricing.inputSecondPer1K).toBeUndefined();
+
+    const [tts, miniTts] = await suggestPricing(['tts-1', 'gpt-4o-mini-tts'], { category: 'tts' });
+    expect(tts.match?.pricing).toMatchObject({ inputCharacterPer1M: 15 });
+    expect(miniTts.match?.pricing).toMatchObject({ outputSecondPer1K: 0.25 });
+  });
+
+  it('prices OCR models per page', async () => {
+    const [ocr] = await suggestPricing(['mistral-ocr-latest'], { category: 'ocr' });
+    expect(ocr.match?.pricing).toMatchObject({ pagePer1K: 1 });
+  });
+
+  it('keeps them out of the chat and embedding matching', async () => {
+    const [image, chat] = await suggestPricing(['gpt-image-2', 'gpt-4o']);
+    expect(image.match).toBeUndefined();
+    expect(chat.match?.catalogKey).toBe('gpt-4o');
+    // A chat model is not looked up among the image prices either.
+    const [chatAsImage] = await suggestPricing(['gpt-4o'], { category: 'image' });
+    expect(chatAsImage.match).toBeUndefined();
+    expect(getCatalogStatus().entries).toBe(1);
+  });
+});

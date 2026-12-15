@@ -31,7 +31,8 @@ export async function ensureBootstrapOrganization(): Promise<void> {
   }
 
   const db = await getDatabase();
-  const tenants = await db.listTenants();
+  // A deleted tenant counts: its tombstone keeps the slug, so the organization is not created a second time.
+  const tenants = await db.listTenants({ includeClosed: true });
   if (tenants.length > 0) {
     return;
   }

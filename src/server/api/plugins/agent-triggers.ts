@@ -27,7 +27,7 @@ import { getConnectorTriggerHost } from '@/enterprise/connector-triggers';
 import type { ConnectorSubscriptionWire } from '@/lib/shared/connectorTriggers';
 import { createLogger } from '@/lib/core/logger';
 import { runWithTenantScope } from '@/lib/database';
-import type { AgentTriggerConnector, AgentTriggerType, AgentTriggerTypeSettings, AgentRunClass, IAgent, IAgentTrigger } from '@/lib/database';
+import type { AgentTriggerConnector, AgentTriggerType, AgentTriggerTypeSettings, AgentRunClass, IAgent, IAgentSessionOverride, IAgentTrigger } from '@/lib/database';
 import type { LicenseType } from '@/lib/license/license-manager';
 import { getAgentByKey } from '@/lib/services/agents';
 import { AGENT_CALLBACK_SECRET_MASK, sealAgentCallbackConfig } from '@/lib/services/agents/agentCallbackConfig';
@@ -61,6 +61,7 @@ import {
   type TriggerWrite,
 } from '@/lib/services/agents/agentTriggers';
 import { resolveAgentConfig } from '@/lib/services/agents/agentService';
+import { getAgentRoomsHost, validateTriggerSessionOverride } from '@/enterprise/agent-rooms';
 import { DEFAULT_TRIGGER_TIMEZONE, isValidTriggerTimezone, validateTriggerCron } from '@/lib/services/agents/agentTriggerSchedule';
 import {
   CONNECTOR_TRIGGERS_UNAVAILABLE_MESSAGE,
@@ -350,6 +351,12 @@ export async function prepareTriggerWrite(input: {
     const parsed = parseRunVariables(body.variables);
     if (!parsed.ok) errors.push({ field: 'variables', message: parsed.message });
     else shapedVariables = fields.variables = parsed.variables;
+  }
+  // The trigger's session override belongs to the Session Rooms module: a build without it keeps none.
+  if (given('session') && getAgentRoomsHost()) {
+    const issues = validateTriggerSessionOverride(body.session);
+    if (issues.length > 0) errors.push(...issues);
+    else fields.session = body.session === null ? null : body.session as IAgentSessionOverride;
   }
   if (given('callback')) {
     const callback = await prepareTriggerCallback(body.callback, existing?.callback ?? null);
@@ -657,6 +664,9 @@ async function runTriggerNow(request: FastifyRequest, reply: FastifyReply, calle
         : fired.run;
       return isAgentRunActive(run) ? sendRunAccepted(reply, run) : reply.code(200).send(serializeAgentRun(run));
     }
+    case 'queued':
+      // The agent's room was busy: the message waits in its inbox and the running turn takes it in.
+      return reply.code(202).send({ object: 'session.input', id: fired.inputId, session_id: fired.conversationId, status: 'queued' });
     case 'concurrency_limit':
     case 'spend_limit':
     case 'quota_exceeded': {

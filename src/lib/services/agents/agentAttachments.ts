@@ -3,8 +3,8 @@
  * those of earlier turns, and the output files a turn produced.
  */
 
-import { type IAgentConversation, type IAgentConfig, type IFileRecord, getDatabase, type IAgentMessageAttachment } from '@/lib/database';
-import type { AgentRuntimeContext } from '@/lib/services/runtimeContext';
+import { type IAgentConversation, type IAgentConversationWithMessages, type IAgentConfig, type IFileRecord, getDatabase, type IAgentMessageAttachment } from '@/lib/database';
+import { openSessionRuntimeContext, type AgentRuntimeContext } from '@/lib/services/runtimeContext';
 import {
     attachmentsAvailability,
     attachmentsUnavailableMessage,
@@ -20,7 +20,8 @@ import { AgentAttachmentError } from './agentErrors';
 import { resolveModelCapabilities } from '@/lib/services/models/modelCapabilities';
 import { buildTurnInputState } from './agentTurnState';
 import { resolveAgentRuntimeOptions } from './agentRuntimeConfig';
-import { toClientOutputFiles, outputFileEventData } from './clientWire';
+import { toClientAnswerOutputs, outputFileEventData } from './clientWire';
+import type { CanvasStepLike } from '@/enterprise/canvas';
 import { createLogger } from '@/lib/core/logger';
 
 const logger = createLogger('agents');
@@ -34,7 +35,7 @@ export function mergeSessionRuntimeContext(
     conversation: Pick<IAgentConversation, 'metadata'> | null | undefined,
     requestContext: AgentRuntimeContext | undefined,
 ): AgentRuntimeContext | undefined {
-    const sessionContext = conversation?.metadata?.runtimeContext as AgentRuntimeContext | undefined;
+    const sessionContext = openSessionRuntimeContext(conversation?.metadata?.runtimeContext as AgentRuntimeContext | undefined);
     if (!sessionContext) return requestContext;
     return {
         ...sessionContext,
@@ -59,7 +60,7 @@ export async function resolveMessageAttachments(input: {
     tenantDbName: string;
     tenantId: string;
     projectId: string;
-    conversation: IAgentConversation | null;
+    conversation: IAgentConversationWithMessages | null;
     config: IAgentConfig;
     fileIds: string[] | undefined;
 }): Promise<IFileRecord[]> {
@@ -121,7 +122,7 @@ export async function assembleMessageAttachments(input: {
  */
 export async function earlierAttachments(input: {
     db: Awaited<ReturnType<typeof getDatabase>>;
-    conversation: IAgentConversation | null;
+    conversation: IAgentConversationWithMessages | null;
     config: IAgentConfig;
     model: Parameters<typeof resolveModelCapabilities>[0];
 }): Promise<NonNullable<Parameters<typeof buildTurnInputState>[0]['attachments']> | undefined> {
@@ -148,7 +149,14 @@ export async function earlierAttachments(input: {
  * The OpenAI Responses–shaped reply to one exchange. `outcome` is absent for a
  * connected agent, which reports no stop reason at all.
  */
-/** `agent.output_file` event payloads of a turn's output attachments. */
-export function outputFileEvents(conversationId: string, attachments: ReadonlyArray<IAgentMessageAttachment>): Array<Record<string, unknown>> {
-    return toClientOutputFiles(conversationId, attachments).map(outputFileEventData);
+/**
+ * `agent.output_file` event payloads of a turn's output attachments, then of the canvases its stored `steps` wrote
+ * (`type: "canvas"`, one per canvas: its last version).
+ */
+export function outputFileEvents(
+    conversationId: string,
+    attachments: ReadonlyArray<IAgentMessageAttachment>,
+    steps?: ReadonlyArray<CanvasStepLike>,
+): Array<Record<string, unknown>> {
+    return toClientAnswerOutputs(conversationId, { attachments, ...(steps ? { steps } : {}) }).map(outputFileEventData);
 }

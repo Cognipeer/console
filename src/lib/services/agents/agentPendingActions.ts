@@ -20,6 +20,8 @@ import type {
     UserQuestionAnswerSet,
     UserQuestionItem,
 } from '@cognipeer/agent-sdk';
+import { COWORK_APPROVAL_TIMEOUT_MINUTES, isCoworkToolName } from '@/enterprise/cowork';
+import { getConfig } from '@/lib/core/config';
 import { createLogger } from '@/lib/core/logger';
 import type { ConsoleIdentityPerson } from '@/lib/iam/consoleIdentity';
 import type {
@@ -27,6 +29,10 @@ import type {
     DatabaseProvider,
     IAgentApprovalReason,
     IAgentConversation,
+    IAgentConversationMessage,
+    IAgentConversationStoredMessage,
+    IAgentConversationWithMessages,
+    IAgentMcpOAuthRequest,
     IAgentMessagePendingAction,
     IAgentPendingAction,
     IAgentPendingActionResolution,
@@ -35,6 +41,7 @@ import type {
 import { delegationCallIdOf } from '@/lib/shared/agentTurnFlow';
 import { AgentPendingActionError } from './agentErrors';
 import { CLIENT_TOOL_SERVER_GRACE_SECONDS, clientToolMeta } from './agentClientTools';
+import { mcpOAuthPendingMeta } from './agentMcpOAuth';
 import {
     maxStateBytes,
     decodeStoredState,
@@ -80,9 +87,9 @@ export function toPublicPendingAction(action: IAgentPendingAction): PublicPendin
         ...(action.toolName ? { toolName: action.toolName } : {}),
         ...(action.subagent ? { subagent: action.subagent } : {}),
         ...(action.delegationToolCallId ? { delegationToolCallId: action.delegationToolCallId } : {}),
-        ...(action.args !== undefined ? { args: action.args } : {}),
+        ...(action.args != null ? { args: action.args } : {}),
         ...(action.questions ? { questions: action.questions } : {}),
-        ...(action.allowFreeText !== undefined ? { allowFreeText: action.allowFreeText } : {}),
+        ...(action.allowFreeText != null ? { allowFreeText: action.allowFreeText } : {}),
         ...(action.clientTool ? { timeoutSeconds: action.clientTool.timeoutSeconds } : {}),
         status: action.status,
         ...(action.expiresAt ? { expiresAt: new Date(action.expiresAt).toISOString() } : {}),
@@ -99,9 +106,9 @@ export function toMessagePendingAction(action: IAgentPendingAction): IAgentMessa
         ...(action.toolName ? { toolName: action.toolName } : {}),
         ...(action.subagent ? { subagent: action.subagent } : {}),
         ...(action.delegationToolCallId ? { delegationToolCallId: action.delegationToolCallId } : {}),
-        ...(action.args !== undefined ? { args: action.args } : {}),
+        ...(action.args != null ? { args: action.args } : {}),
         ...(action.questions ? { questions: action.questions } : {}),
-        ...(action.allowFreeText !== undefined ? { allowFreeText: action.allowFreeText } : {}),
+        ...(action.allowFreeText != null ? { allowFreeText: action.allowFreeText } : {}),
         ...(action.clientTool ? { timeoutSeconds: action.clientTool.timeoutSeconds } : {}),
         status: action.status,
         ...(action.resolution ? { resolution: action.resolution } : {}),
@@ -117,9 +124,9 @@ export function actionRequiredEventData(action: IAgentPendingAction): Record<str
         ...(action.toolName ? { toolName: action.toolName } : {}),
         ...(action.subagent ? { subagent: action.subagent } : {}),
         ...(action.delegationToolCallId ? { delegationToolCallId: action.delegationToolCallId } : {}),
-        ...(action.args !== undefined ? { args: action.args } : {}),
+        ...(action.args != null ? { args: action.args } : {}),
         ...(action.questions ? { questions: action.questions } : {}),
-        ...(action.allowFreeText !== undefined ? { allowFreeText: action.allowFreeText } : {}),
+        ...(action.allowFreeText != null ? { allowFreeText: action.allowFreeText } : {}),
         ...(action.clientTool ? { timeoutSeconds: action.clientTool.timeoutSeconds } : {}),
         ...(action.expiresAt ? { expiresAt: new Date(action.expiresAt).toISOString() } : {}),
         ...(action.reason ? { reason: action.reason } : {}),
@@ -286,6 +293,24 @@ export function collectPauseEntries(state: AgentSdkSmartState | undefined): Paus
     }
     for (const question of state?.pendingUserQuestions ?? []) {
         if (question.status !== 'pending') continue;
+        // An MCP call that waits for the person to connect their own account.
+        const mcpOAuth = mcpOAuthPendingMeta(question as { metadata?: Record<string, unknown> });
+        if (mcpOAuth) {
+            const request: IAgentMcpOAuthRequest = {
+                serverId: mcpOAuth.serverId,
+                serverKey: mcpOAuth.serverKey,
+                serverName: mcpOAuth.serverName,
+                reason: mcpOAuth.reason,
+            };
+            entries.push({
+                kind: 'mcp_oauth',
+                sdkId: question.id,
+                toolCallId: question.toolCallId,
+                toolName: mcpOAuth.toolName,
+                args: request,
+            });
+            continue;
+        }
         // A tool the embedding page runs: its call, not a question, waits for the answer.
         const clientTool = clientToolMeta(question as { metadata?: Record<string, unknown> });
         if (clientTool) {
@@ -385,6 +410,10 @@ export async function openPause(db: PendingDb, input: OpenPauseInput): Promise<O
     const expiresAt = input.hitl.timeoutMinutes > 0
         ? new Date(now.getTime() + input.hitl.timeoutMinutes * 60_000)
         : null;
+    // A Cowork approval waits at most its own time, however long the agent's approvals wait (the approval is bound to
+    // the device and the policy of the moment it was asked).
+    const coworkEnds = new Date(now.getTime() + COWORK_APPROVAL_TIMEOUT_MINUTES * 60_000);
+    const coworkExpiresAt = expiresAt && expiresAt < coworkEnds ? expiresAt : coworkEnds;
     const actions = await db.createAgentPendingActions(entries.map((entry) => ({
         tenantId: input.tenantId,
         projectId: input.projectId,
@@ -402,10 +431,15 @@ export async function openPause(db: PendingDb, input: OpenPauseInput): Promise<O
         ...(entry.allowFreeText !== undefined ? { allowFreeText: entry.allowFreeText } : {}),
         status: 'pending' as const,
         requestedAt: now,
-        // A page gets its own tool's timeout (plus a little for the round trip), not the approvals' one.
+        // A page gets its own tool's timeout (plus a little for the round trip), not the approvals' one; a sign-in
+        // the deployment's (MCP_OAUTH_AUTHORIZE_TIMEOUT_SECONDS).
         expiresAt: entry.kind === 'client_tool' && entry.timeoutSeconds !== undefined
             ? new Date(now.getTime() + (entry.timeoutSeconds + CLIENT_TOOL_SERVER_GRACE_SECONDS) * 1000)
-            : expiresAt,
+            : entry.kind === 'mcp_oauth'
+                ? new Date(now.getTime() + getConfig().mcp.oauth.authorizeTimeoutSeconds * 1000)
+                : entry.kind === 'tool_approval' && isCoworkToolName(entry.toolName)
+                    ? coworkExpiresAt
+                    : expiresAt,
         ...(entry.kind === 'client_tool' && entry.timeoutSeconds !== undefined ? { clientTool: { timeoutSeconds: entry.timeoutSeconds } } : {}),
         ...(entry.kind === 'tool_approval' ? approvalReasonField(entry, input.approvalLog) : {}),
         agentVersion: input.agentVersion,
@@ -497,10 +531,10 @@ export async function assertNoBlockingPending(
 // ── Message-snapshot + row bookkeeping shared by resolve / cancel / expire ──
 
 /** The assistant messages' `pendingActions` copies, with `id`'s status / resolution updated. */
-export function updateMessageSnapshots(
-    messages: IAgentConversation['messages'],
+export function updateMessageSnapshots<T extends IAgentConversationMessage>(
+    messages: T[],
     updates: Map<string, { status: IAgentPendingAction['status']; resolution?: IAgentPendingActionResolution }>,
-): IAgentConversation['messages'] {
+): T[] {
     return messages.map((message) => {
         if (!message.pendingActions?.some((action) => updates.has(action.id))) return message;
         return {
@@ -513,6 +547,39 @@ export function updateMessageSnapshots(
             }),
         };
     });
+}
+
+/**
+ * `updateMessageSnapshots` written to the message store: only the messages whose copies changed are written back
+ * (each in its place). Returns the transcript as it now reads.
+ */
+export async function storeMessageSnapshots(
+    db: Pick<DatabaseProvider, 'replaceAgentConversationMessage'>,
+    conversationId: string,
+    messages: IAgentConversationStoredMessage[],
+    updates: Map<string, { status: IAgentPendingAction['status']; resolution?: IAgentPendingActionResolution }>,
+): Promise<IAgentConversationStoredMessage[]> {
+    const next = updateMessageSnapshots(messages, updates);
+    for (let index = 0; index < next.length; index += 1) {
+        if (next[index] !== messages[index]) await db.replaceAgentConversationMessage(conversationId, next[index].seq, next[index]);
+    }
+    return next;
+}
+
+/**
+ * How many of a session's latest messages are read for the copies of its actions: the copies ride on the messages of
+ * the turn that paused, which is the last one (a new message while it waits is refused, or cancels the actions first).
+ */
+const ACTION_SNAPSHOT_SCAN = 50;
+
+/** `storeMessageSnapshots` on the session's latest messages, read from the store: for a caller without the transcript. */
+export async function storeLatestMessageSnapshots(
+    db: Pick<DatabaseProvider, 'listAgentConversationMessages' | 'replaceAgentConversationMessage'>,
+    conversationId: string,
+    updates: Map<string, { status: IAgentPendingAction['status']; resolution?: IAgentPendingActionResolution }>,
+): Promise<void> {
+    const latest = await db.listAgentConversationMessages(conversationId, { latest: true, limit: ACTION_SNAPSHOT_SCAN });
+    await storeMessageSnapshots(db, conversationId, latest, updates);
 }
 
 /** Data of an `action.resolved` event. */
@@ -558,14 +625,14 @@ const NEW_MESSAGE_CANCEL = 'system:new_message';
  *
  * Returns the conversation with its messages as they now read.
  */
-export async function cancelPendingForNewMessage(
+export async function cancelPendingForNewMessage<T extends IAgentConversation>(
     db: Pick<DatabaseProvider,
-        'listAgentPendingActions' | 'updateAgentPendingAction' | 'updateAgentConversation'
-        | 'findAgentConversationState' | 'saveAgentConversationState'> & Partial<PausedTraceDb>,
-    conversation: IAgentConversation,
+        'listAgentPendingActions' | 'updateAgentPendingAction' | 'replaceAgentConversationMessage'
+        | 'listAgentConversationMessages' | 'findAgentConversationState' | 'saveAgentConversationState'> & Partial<PausedTraceDb>,
+    conversation: T,
     emit?: SessionEventWriter['emit'],
     resolvedBy: string = NEW_MESSAGE_CANCEL,
-): Promise<IAgentConversation> {
+): Promise<T> {
     if (conversation.runtimeStatus !== 'requires_action') return conversation;
     const conversationId = String(conversation._id);
     const open = await db.listAgentPendingActions(conversationId, { status: 'pending' });
@@ -587,11 +654,16 @@ export async function cancelPendingForNewMessage(
         }));
     }
 
+    // A caller holding the transcript gets it back with the copies updated; one without it has the latest messages
+    // of the store updated.
     let current = conversation;
     if (updates.size > 0) {
-        const messages = updateMessageSnapshots(conversation.messages ?? [], updates);
-        await db.updateAgentConversation(conversationId, { messages });
-        current = { ...conversation, messages };
+        const held = (conversation as Partial<IAgentConversationWithMessages>).messages;
+        if (Array.isArray(held)) {
+            current = { ...conversation, messages: await storeMessageSnapshots(db, conversationId, held, updates) };
+        } else {
+            await storeLatestMessageSnapshots(db, conversationId, updates);
+        }
     }
     await dropPausedSnapshot(db, conversationId, {
         outcome: 'cancelled',

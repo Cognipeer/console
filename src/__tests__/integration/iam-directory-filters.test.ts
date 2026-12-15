@@ -166,6 +166,19 @@ describeForEachProvider('IAM directory filters and counts', (getDb) => {
       expect(await db.iamCountUsers({ tenantId, groupId: groups.empty })).toBe(0);
     });
 
+    it('lists the members of any of several groups (the people search of a room invitation), each once', async () => {
+      expect((await listNames({ groupIds: [groups.local, groups.ldap] })).sort()).toEqual(['Ada Ldap', 'Uma User', 'Una User', 'Uri User']);
+      expect(await listNames({ groupIds: [groups.ldap, groups.empty] })).toEqual(['Uma User']);
+      expect(await listNames({ groupIds: [groups.empty] })).toEqual([]);
+      expect(await listNames({ groupIds: [] })).toEqual([]);
+      // with the other filters of that search: a text, people who sign in themselves, not disabled, leaving some out
+      expect(await listNames({ groupIds: [groups.local, groups.ldap], q: 'u', canLogin: true, status: 'active', external: false, excludeIds: [ids.u1] }))
+        .toEqual(['Uma User', 'Uri User']);
+      expect(await db.iamCountUsers({ tenantId, groupIds: [groups.local, groups.ldap] })).toBe(4);
+      expect(await db.iamCountUsers({ tenantId, groupIds: [] })).toBe(0);
+      expect(await db.iamCountUsers({ tenantId: otherTenantId, groupIds: [groups.local] })).toBe(0);
+    });
+
     it('lists the members of a project: direct, legacy list and through a group; an id that only starts the same does not match', async () => {
       // pa (direct), oidc (legacy list), u1 + u2 + admin2 (their group is assigned to the project)
       expect((await listNames({ projectId: projects.a })).sort()).toEqual(['Ada Ldap', 'Oscar Oidc', 'Paula Pa', 'Una User', 'Uri User']);

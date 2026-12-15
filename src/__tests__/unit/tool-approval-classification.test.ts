@@ -92,16 +92,16 @@ describe('where the markings come from', () => {
 
   it('OpenAPI record saved before the field existed: derived from the method when read, no migration', () => {
     const old = { executionType: 'openapi_http' as const, httpMethod: 'GET' };
-    expect(effectiveActionAnnotations(old)).toEqual({ readOnlyHint: true });
-    expect(effectiveActionAnnotations({ executionType: 'openapi_http', httpMethod: 'PATCH' })).toEqual({ readOnlyHint: false });
+    expect(effectiveActionAnnotations(old, { trustServerHints: true })).toEqual({ readOnlyHint: true });
+    expect(effectiveActionAnnotations({ executionType: 'openapi_http', httpMethod: 'PATCH' }, { trustServerHints: true })).toEqual({ readOnlyHint: false });
     // A marking the record carries is never overridden by the method.
-    expect(effectiveActionAnnotations({ ...old, annotations: { readOnlyHint: false } })).toEqual({ readOnlyHint: false });
+    expect(effectiveActionAnnotations({ ...old, annotations: { readOnlyHint: false } }, { trustServerHints: true })).toEqual({ readOnlyHint: false });
   });
 
   it('MCP and managed actions without markings stay without: nothing is invented', () => {
-    expect(effectiveActionAnnotations({ executionType: 'mcp_call' })).toEqual({});
-    expect(effectiveActionAnnotations({ executionType: 'connector_action' })).toEqual({});
-    expect(effectiveActionAnnotations({ executionType: 'connector_action', annotations: { readOnlyHint: false, destructiveHint: true } }))
+    expect(effectiveActionAnnotations({ executionType: 'mcp_call' }, { trustServerHints: true })).toEqual({});
+    expect(effectiveActionAnnotations({ executionType: 'connector_action' }, { trustServerHints: true })).toEqual({});
+    expect(effectiveActionAnnotations({ executionType: 'connector_action', annotations: { readOnlyHint: false, destructiveHint: true } }, { trustServerHints: true }))
       .toEqual({ readOnlyHint: false, destructiveHint: true });
   });
 
@@ -227,7 +227,7 @@ describe('the settings table', () => {
     },
     { key: 'mail', actions: [{ key: 'send_email', name: 'send_email', executionType: 'connector_action' as const, annotations: { readOnlyHint: false, destructiveHint: false } }] },
   ];
-  const mcp = [{ key: 'web', tools: [{ name: 'fetch' }, { name: 'search', annotations: { readOnlyHint: true } }] }];
+  const mcp = [{ key: 'web', hintsTrusted: true, tools: [{ name: 'fetch' }, { name: 'search', annotations: { readOnlyHint: true } }] }];
 
   it('boundToolKinds classifies every source the way the runtime does', () => {
     expect(boundToolKinds(toolConfig.toolBindings, records, mcp)).toEqual({
@@ -262,14 +262,14 @@ describe('the settings table', () => {
 
 describe('MCP markings: operator overrides, source defaults, proxied methods', () => {
   it('the operator override wins over what the server sent; the source default and the method fill gaps only', () => {
-    expect(mcpToolMarkings({ annotations: { readOnlyHint: true } }, { readOnlyHint: false, destructiveHint: true }, undefined))
+    expect(mcpToolMarkings({ annotations: { readOnlyHint: true } }, { readOnlyHint: false, destructiveHint: true }, undefined, { trustServerHints: true }))
       .toMatchObject({ readOnlyHint: false, destructiveHint: true });
-    expect(classifyTool('t', mcpToolMarkings({}, undefined, { readOnlyHint: true, destructiveHint: false }))).toBe('reads');
-    expect(classifyTool('t', mcpToolMarkings({ annotations: { readOnlyHint: false } }, undefined, { readOnlyHint: true }))).toBe('writes');
-    expect(classifyTool('t', mcpToolMarkings({ httpMethod: 'get' }, undefined, undefined))).toBe('reads');
-    expect(classifyTool('t', mcpToolMarkings({ httpMethod: 'POST' }, undefined, undefined))).toBe('writes');
-    expect(classifyTool('t', mcpToolMarkings({ annotations: { readOnlyHint: false }, httpMethod: 'GET' }, undefined, undefined))).toBe('writes');
-    expect(classifyTool('t', mcpToolMarkings({}, undefined, undefined))).toBe('nohints');
+    expect(classifyTool('t', mcpToolMarkings({}, undefined, { readOnlyHint: true, destructiveHint: false }, { trustServerHints: true }))).toBe('reads');
+    expect(classifyTool('t', mcpToolMarkings({ annotations: { readOnlyHint: false } }, undefined, { readOnlyHint: true }, { trustServerHints: true }))).toBe('writes');
+    expect(classifyTool('t', mcpToolMarkings({ httpMethod: 'get' }, undefined, undefined, { trustServerHints: true }))).toBe('reads');
+    expect(classifyTool('t', mcpToolMarkings({ httpMethod: 'POST' }, undefined, undefined, { trustServerHints: true }))).toBe('writes');
+    expect(classifyTool('t', mcpToolMarkings({ annotations: { readOnlyHint: false }, httpMethod: 'GET' }, undefined, undefined, { trustServerHints: true }))).toBe('writes');
+    expect(classifyTool('t', mcpToolMarkings({}, undefined, undefined, { trustServerHints: true }))).toBe('nohints');
   });
 
   it('the settings table reads the same view the runtime does', () => {

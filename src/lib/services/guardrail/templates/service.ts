@@ -9,7 +9,7 @@
  */
 
 import type { GuardrailHookId, GuardrailHooksConfig } from '@/lib/database/provider/types.domain';
-import { PII_CATEGORIES } from '@/lib/services/pii/categories';
+import { COGNIPEER_PII_CATEGORIES } from '@/lib/services/pii/cognipeerCategories';
 import { createPiiPolicy, listPiiPolicies } from '@/lib/services/pii/piiService';
 import type { PiiServicePolicyView } from '@/lib/services/pii/types';
 import { listGuardrails } from '../guardrailService';
@@ -73,7 +73,7 @@ function presetOf(template: GuardrailTemplateDefinition): GuardrailTemplatePiiPr
 
 function presetCategories(preset: GuardrailTemplatePiiPreset): Record<string, boolean> {
   const on = new Set(preset.categories);
-  return Object.fromEntries(PII_CATEGORIES.map((category) => [category.id, on.has(category.id)]));
+  return Object.fromEntries(COGNIPEER_PII_CATEGORIES.map((category) => [category.id, on.has(category.id)]));
 }
 
 function findPresetPolicy(
@@ -182,7 +182,7 @@ export async function prepareGuardrailTemplate(params: {
         description: preset.description,
         projectId: params.projectId,
         defaultAction: 'mask',
-        engine: 'regex',
+        engine: 'cognipeer',
         categories: presetCategories(preset),
         languages: [...preset.languages],
         enabled: true,

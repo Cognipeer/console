@@ -18,6 +18,8 @@ import type { FastifyPluginAsync, FastifyReply } from 'fastify';
 import type { IAgent, ITenant } from '@/lib/database';
 import { getDatabase, runWithTenantScope } from '@/lib/database';
 import { isServiceEnabled } from '@/lib/services/availability/serviceAvailability';
+import { isTenantSuspended } from '@/enterprise/tenant-access';
+import { getConfig } from '@/lib/core/config';
 import { createLogger } from '@/lib/core/logger';
 import { authz } from '@/lib/iam/routeAuthz';
 import { resolveA2aExposure } from '@/lib/services/agents/a2aExposure';
@@ -66,6 +68,8 @@ async function resolvePublicAgent(
   const db = await getDatabase();
   const tenant = await db.findTenantById(tenantId).catch(() => null);
   if (!tenant?.dbName) return null;
+  // A suspended tenant (hosted) answers like an unknown agent: an unauthenticated caller learns nothing.
+  if (isTenantSuspended(String(tenant._id))) return null;
   // A switched-off agents service answers like an unknown agent.
   if (!(await isServiceEnabled({ tenantId: String(tenant._id) }, 'agents'))) return null;
 
@@ -111,7 +115,9 @@ export const publicA2aApiPlugin: FastifyPluginAsync = async (app) => {
     }
   });
 
-  app.post('/public/a2a/:tenantId/:endpointSlug', { config: PUBLIC_SLUG_AUTHZ }, async (request, reply) => {
+  // Like a public MCP POST, the body is capped by MCP_PUBLIC_BODY_LIMIT_BYTES (1 MB by default), not by the server-wide
+  // limit. A message that carries a file inline (`bytes`, base64) has to fit; a larger file travels as a `uri`.
+  app.post('/public/a2a/:tenantId/:endpointSlug', { config: PUBLIC_SLUG_AUTHZ, bodyLimit: getConfig().mcp.public.bodyLimitBytes }, async (request, reply) => {
     try {
       const { tenantId, endpointSlug } = request.params as { tenantId: string; endpointSlug: string };
       const resolved = await resolvePublicAgent(tenantId, endpointSlug);

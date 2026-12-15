@@ -8,8 +8,9 @@
  * The policy engine decides, i.e. custom forbid policies, the owner's group
  * grants, the token's project narrowing and the token scope as a cap.
  *
- * Real gates, real SQLite database, real engine; only the MCP service calls that
- * would discover tools (and spawn the package) are stubbed.
+ * Real gates, real SQLite database, real engine, and the service's own capability gate; only the parts of the
+ * MCP service that would discover tools (and spawn the package) and store the server are stubbed, and they are
+ * reached only when the gate passed.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -52,13 +53,28 @@ vi.mock('@/lib/services/apiTokenAuth', () => {
   };
 });
 
-// Creating / updating a server discovers its tools (for a subprocess: runs the package). Stubbed.
+// Creating / updating a server discovers its tools (for a subprocess: runs the package) and stores it. Those parts
+// are stubbed (`hoisted.createMcpServer` / `updateMcpServer` stand for them and are reached only after the gate
+// passed); the capability gate the service applies first is the real one, fed by the route's callbacks.
+// This mock stands in for the service's gate call, so THIS file proves the route side (the decision, its 403 and the
+// callbacks handed over); that the real `createMcpServer` / `updateMcpServer` ask the gate is proved, with the real
+// service and engine on SQLite and MongoDB, by mcp-capability-gate-parity.test.ts and mcp-capability-gate-routes.test.ts.
 vi.mock('@/lib/services/mcp', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/services/mcp')>();
+  const gate = await import('@/lib/services/mcp/capabilityGate');
+  const stored = { _id: 'srv-1', key: 'fs', name: 'Fs', sourceType: 'stdio', status: 'active' };
   return {
     ...actual,
-    createMcpServer: hoisted.createMcpServer,
-    updateMcpServer: hoisted.updateMcpServer,
+    createMcpServer: async (...args: Parameters<typeof actual.createMcpServer>) => {
+      const [, , , , input, , options] = args;
+      await gate.assertLaunchCapabilities(gate.launchRequirementsForCreate(input), options?.capabilities);
+      return hoisted.createMcpServer(...args);
+    },
+    updateMcpServer: async (...args: Parameters<typeof actual.updateMcpServer>) => {
+      const [, , , input, , options] = args;
+      await gate.assertLaunchCapabilities(gate.launchRequirementsForUpdate(stored as never, input), options?.capabilities);
+      return hoisted.updateMcpServer(...args);
+    },
     getMcpServerByKey: hoisted.getMcpServerByKey,
   };
 });
@@ -401,5 +417,34 @@ describe('upstreamAuth default', () => {
     expect(hoisted.createMcpServer.mock.calls[0][4]).toMatchObject({ upstreamAuth: { type: 'none' } });
     const openapi = await post('tok-owner', { name: 'Api', sourceType: 'openapi', openApiSpec: 'openapi: 3.0.0' });
     expect(openapi.status).toBe(400);
+  });
+});
+
+describe('trustServerHints: admin turns trust on, write turns it off', () => {
+  it('an admin-capable token may turn trust on', async () => {
+    for (const token of ['tok-owner', 'tok-admin']) {
+      hoisted.updateMcpServer.mockClear();
+      expect((await patch(token, { trustServerHints: true })).status).toBe(200);
+      expect(hoisted.updateMcpServer.mock.calls[0][3]).toMatchObject({ trustServerHints: true });
+    }
+  });
+
+  it('a write-level token, or a token scoped down to write, is refused when turning trust on', async () => {
+    for (const token of ['tok-plain', 'tok-admin-scope-write', 'tok-plain-scope-admin']) {
+      const refused = await patch(token, { trustServerHints: true });
+      expect(refused.status).toBe(403);
+      expect(refused.body).toMatchObject({ error: expect.stringContaining('read-only hints') });
+    }
+    expect(hoisted.updateMcpServer).not.toHaveBeenCalled();
+  });
+
+  it('a write-level token may turn trust off', async () => {
+    expect((await patch('tok-plain', { trustServerHints: false })).status).toBe(200);
+    expect(hoisted.updateMcpServer.mock.calls[0][3]).toMatchObject({ trustServerHints: false });
+  });
+
+  it('a value that is not a boolean is a 400', async () => {
+    expect((await patch('tok-owner', { trustServerHints: 'yes' })).status).toBe(400);
+    expect(hoisted.updateMcpServer).not.toHaveBeenCalled();
   });
 });

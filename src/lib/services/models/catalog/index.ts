@@ -15,6 +15,7 @@ import {
   ProviderCredentialDecryptError,
 } from '@/lib/services/providers/providerService';
 import { listModels } from '@/lib/services/models/modelService';
+import { readPlatformModelCredits, type PlatformModelCredits } from '@/lib/shared/platformCredits';
 import { discoverProviderModels, type DiscoveryDeps, type DiscoveryResult } from './discovery';
 import type { ProviderModelCatalog } from './types';
 
@@ -140,7 +141,7 @@ export interface PlatformProviderModelCatalog {
       supportsReasoning?: boolean;
     };
     /** What a call costs in credits, when the record says so. */
-    credits?: { perCall?: number; perMillionTokens?: number };
+    credits?: PlatformModelCredits;
   }>;
 }
 
@@ -156,7 +157,6 @@ function recordOf(value: unknown): Record<string, unknown> | undefined {
 function platformModelFacts(metadata: unknown): Pick<PlatformProviderModelCatalog['models'][number], 'capabilities' | 'credits'> {
   const meta = recordOf(metadata);
   const caps = recordOf(meta?.capabilities);
-  const credits = recordOf(meta?.credits);
   const capabilities = caps
     ? {
       contextWindow: positiveNumber(caps.contextWindow),
@@ -165,17 +165,14 @@ function platformModelFacts(metadata: unknown): Pick<PlatformProviderModelCatalo
       supportsReasoning: typeof caps.supportsReasoning === 'boolean' ? caps.supportsReasoning : undefined,
     }
     : undefined;
-  const creditFacts = credits
-    ? { perCall: positiveNumber(credits.perCall), perMillionTokens: positiveNumber(credits.perMillionTokens) }
-    : undefined;
   return {
     capabilities: capabilities && Object.values(capabilities).some((v) => v !== undefined) ? capabilities : undefined,
-    credits: creditFacts && Object.values(creditFacts).some((v) => v !== undefined) ? creditFacts : undefined,
+    credits: readPlatformModelCredits(meta?.credits),
   };
 }
 
 /** The credit price of a platform model row (from its metadata), or undefined when it has none. */
-export function platformModelCredits(metadata: unknown): { perCall?: number; perMillionTokens?: number } | undefined {
+export function platformModelCredits(metadata: unknown): PlatformModelCredits | undefined {
   return platformModelFacts(metadata).credits;
 }
 

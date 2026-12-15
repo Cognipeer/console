@@ -54,6 +54,7 @@ vi.mock('@/lib/limits/events', () => ({
   recordLimitEvent: vi.fn(),
 }));
 
+import { setPortalAdmissionTimingForTests } from '@/lib/limits/admission';
 import { requireApiTokenFromHeader } from '@/lib/services/apiTokenAuth';
 import { clientMembersApiPlugin } from '@/server/api/plugins/client-members';
 import { usersApiPlugin } from '@/server/api/plugins/users';
@@ -70,7 +71,7 @@ const USERS: Record<string, Record<string, unknown>> = {
   'on-console': { _id: 'on-console', role: 'user', tenantId: 'tenant-1', email: 'c@acme.com' },
 };
 
-function setPlan(mode: 'on' | 'off', seats: { console?: number; portal?: number }) {
+function setPlan(mode: 'on' | 'off', seats: { console?: number; portal?: number; portalCeiling?: number }) {
   h.plan = { tenantId: 'tenant-1', mode, limits: { concurrency: {}, monthly: {}, seats, credits: {} } };
 }
 
@@ -146,12 +147,23 @@ describe('seats when a disabled account is re-enabled', () => {
       expect(db.updateUser).not.toHaveBeenCalled();
     });
 
-    it('takes a portal seat for a portal user, counted against portal roles', async () => {
-      setPlan('on', { console: 1, portal: 3 });
+    it('takes a portal seat for a portal user, counted against portal roles, and is refused at the ceiling', async () => {
+      // (the mock answers 3 to every count: 3 portal users + 3 external people, past a ceiling of 3)
+      setPlan('on', { console: 1, portal: 3, portalCeiling: 3 });
       const res = await enable('off-portal');
       expect(res.statusCode).toBe(402);
-      expect(parseJsonBody<Record<string, unknown>>(res.body)).toMatchObject({ dimension: 'portal' });
+      expect(parseJsonBody<Record<string, unknown>>(res.body)).toMatchObject({ dimension: 'portal', limit: 3 });
       expect(db.iamCountUsers).toHaveBeenCalledWith(expect.objectContaining({ roles: ['portal_user'] }));
+      expect(db.iamCountUsers).toHaveBeenCalledWith(expect.objectContaining({ external: true }));
+      expect(db.updateUser).not.toHaveBeenCalled();
+    });
+
+    it('lets a portal user back past the portal limit while the licence names no ceiling (soft), and reports the overage', async () => {
+      setPlan('on', { console: 1, portal: 3 });
+      const res = await enable('off-portal');
+      expect(res.statusCode).toBe(200);
+      expect(db.updateUser).toHaveBeenCalled();
+      expect(h.events).toMatchObject([{ outcome: 'overage', dimension: 'portal' }]);
     });
 
     it('is allowed while a seat is free (on)', async () => {
@@ -208,11 +220,52 @@ describe('seats when a disabled account is re-enabled', () => {
     const patchRole = (id: string, role: string) =>
       usersApp.inject({ method: 'PATCH', url: `/api/users/${id}`, headers: SESSION_HEADERS, payload: JSON.stringify({ role }) });
 
-    it('takes a portal seat when a console user becomes a portal user', async () => {
-      setPlan('on', { console: 10, portal: 3 });
+    it('takes a portal seat when a console user becomes a portal user (refused at the ceiling)', async () => {
+      setPlan('on', { console: 10, portal: 3, portalCeiling: 3 });
       const res = await patchRole('on-console', 'portal_user');
       expect(parseJsonBody<Record<string, unknown>>(res.body)).toMatchObject({ code: 'seat_limit_reached', dimension: 'portal' });
       expect(db.updateUser).not.toHaveBeenCalled();
+    });
+
+    it('lets a console user become a portal user past the portal limit with no ceiling', async () => {
+      setPlan('on', { console: 10, portal: 3 });
+      const res = await patchRole('on-console', 'portal_user');
+      expect(res.statusCode).toBe(200);
+      expect(db.updateUser).toHaveBeenCalled();
+      expect(db.claimSchedulerLease).not.toHaveBeenCalled(); // no ceiling: nothing to protect, no admission taken
+    });
+
+    it('checks the portal ceiling and writes the role under the workspace\'s one admission at a time, and frees it', async () => {
+      setPlan('on', { console: 10, portal: 3, portalCeiling: 10 });
+      const res = await patchRole('on-console', 'portal_user');
+      expect(res.statusCode).toBe(200);
+      expect(db.claimSchedulerLease).toHaveBeenCalledWith('portal-admission:tenant-1', expect.any(Date), expect.any(Date));
+      expect(db.releaseSchedulerLease).toHaveBeenCalledTimes(1);
+      expect(db.updateUser).toHaveBeenCalled();
+    });
+
+    it('answers 429 try-again, and writes nothing, when another admission of the workspace does not let go', async () => {
+      setPlan('on', { console: 10, portal: 3, portalCeiling: 5 });
+      setPortalAdmissionTimingForTests({ waitMs: 60, pollMinMs: 2, pollMaxMs: 5 });
+      db.claimSchedulerLease.mockResolvedValue(false as never);
+      try {
+        const res = await patchRole('on-console', 'portal_user');
+        expect(res.statusCode).toBe(429);
+        expect(parseJsonBody<Record<string, unknown>>(res.body)).toMatchObject({ code: 'tenant_concurrency_limited', dimension: 'portal' });
+        expect(db.updateUser).not.toHaveBeenCalled();
+      } finally {
+        setPortalAdmissionTimingForTests();
+      }
+    });
+
+    it('writes the portal role only while the account still has the role the change was decided from (409 when it changed)', async () => {
+      setPlan('on', { console: 10, portal: 3, portalCeiling: 10 });
+      // the guarded write finds another role (somebody changed it since it was read): nothing is written
+      db.updateUser.mockImplementation(async () => null as never);
+      const res = await patchRole('on-console', 'portal_user');
+      expect(db.updateUser).toHaveBeenCalledWith('on-console', expect.objectContaining({ role: 'portal_user' }), { role: 'user' });
+      expect(res.statusCode).toBe(409);
+      expect(parseJsonBody<Record<string, unknown>>(res.body)).toMatchObject({ code: 'user_changed' });
     });
 
     it('takes no seat for a role of the same kind', async () => {

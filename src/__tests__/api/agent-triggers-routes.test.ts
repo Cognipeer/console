@@ -62,7 +62,25 @@ vi.mock('@/lib/services/agents/agentRunService', async (importOriginal) => {
 import { SQLiteProvider } from '@/lib/database/sqlite.provider';
 import type { NewAgentTrigger } from '@/lib/database';
 import { agentTriggersApiPlugin } from '@/server/api/plugins/agent-triggers';
+import { registerAgentRoomsHost, type AgentRoomsHost, type RoomConfigIssue } from '@/enterprise/agent-rooms';
 import { createFastifyApiTestApp, parseJsonBody } from '../helpers/fastify-api';
+
+/**
+ * The Session Rooms module validates a trigger's `session` (the rules live in the Enterprise overlay); here a host that
+ * knows the scopes and refuses what is not an object stands in for it, so the route's hand-off can be checked.
+ */
+const SCOPES = ['conversation', 'user', 'workspace', 'trigger', 'key'];
+const fakeRoomsHost = {
+  validateSessionOverride(value: unknown, field = 'session'): RoomConfigIssue[] {
+    if (value === null || value === undefined) return [];
+    if (typeof value !== 'object' || Array.isArray(value)) return [{ field, message: 'must be an object or null' }];
+    const record = value as Record<string, unknown>;
+    const issues: RoomConfigIssue[] = [];
+    if (record.scope !== undefined && !SCOPES.includes(String(record.scope))) issues.push({ field: `${field}.scope`, message: 'unknown scope' });
+    if (record.rotate !== undefined) issues.push({ field: `${field}.rotate`, message: 'a trigger cannot rotate a room' });
+    return issues;
+  },
+} as unknown as AgentRoomsHost;
 
 const DB_NAME = 'tenant_trigger_routes';
 const PROJECT_ID = 'proj-1';
@@ -116,10 +134,12 @@ beforeEach(async () => {
   hoisted.session.current = {
     projectId: PROJECT_ID, user: { _id: 'user-2', role: 'user' }, session: { tenantDbName: DB_NAME, tenantId, userId: 'user-2', licenseType: 'FREE' },
   };
+  registerAgentRoomsHost(fakeRoomsHost);
   app = await createFastifyApiTestApp(agentTriggersApiPlugin);
 });
 
 afterEach(async () => {
+  registerAgentRoomsHost(null);
   await app?.close();
   await db.disconnect();
   rmSync(tmpDir, { recursive: true, force: true });
@@ -201,6 +221,9 @@ describe('client API: /client/v1/agents/:agentKey/triggers', () => {
     [{ name: 'a', ...SCHEDULE, prompt: 'x', metadata: { 'bad key': 'v' } }, 'metadata'],
     [{ name: 'a', ...SCHEDULE, prompt: 'x', callback: { url: 'https://10.0.0.1/hook' } }, 'callback'],
     [{ name: 'a', ...SCHEDULE, prompt: 'x', response_format: { type: 'xml' } }, 'response_format'],
+    [{ name: 'a', ...SCHEDULE, prompt: 'x', session: { scope: 'galaxy' } }, 'session.scope'],
+    [{ name: 'a', ...SCHEDULE, prompt: 'x', session: { rotate: { mode: 'never' } } }, 'session.rotate'],
+    [{ name: 'a', ...SCHEDULE, prompt: 'x', session: 'workspace' }, 'session'],
   ])('refuses %j (400 invalid_trigger on %s)', async (payload, field) => {
     const res = await client('POST', '', payload);
     expect(res.statusCode).toBe(400);
@@ -208,6 +231,29 @@ describe('client API: /client/v1/agents/:agentKey/triggers', () => {
     expect(error).toMatchObject({ type: 'invalid_request_error', code: 'invalid_trigger' });
     expect(error.errors.map((issue) => issue.field)).toContain(field);
     expect(await db.listAgentTriggers({ tenantId, projectId: PROJECT_ID })).toEqual([]);
+  });
+
+  it('a trigger keeps its own room settings (scope, keyFrom, whenBusy); null hands them back to the agent', async () => {
+    const created = json(await client('POST', '', {
+      name: 'Release', ...SCHEDULE, prompt: 'x', session: { scope: 'key', keyFrom: 'metadata.release_id', whenBusy: 'queue' },
+    }));
+    expect(created.session).toEqual({ scope: 'key', keyFrom: 'metadata.release_id', whenBusy: 'queue' });
+    expect((await db.listAgentTriggers({ tenantId, projectId: PROJECT_ID }))[0].session).toEqual({ scope: 'key', keyFrom: 'metadata.release_id', whenBusy: 'queue' });
+    const cleared = json(await client('PATCH', `/${String(created.id)}`, { session: null }));
+    expect(cleared.session).toBeNull();
+    expect(json(await client('POST', '', { name: 'Plain', ...SCHEDULE, prompt: 'x' })).session).toBeNull();
+  });
+
+  it('without the rooms module a trigger stores no session settings, and says nothing about them', async () => {
+    registerAgentRoomsHost(null);
+    try {
+      const created = json(await client('POST', '', { name: 'Plain room', ...SCHEDULE, prompt: 'x', session: { scope: 'galaxy', junk: true } }));
+      expect(created.session).toBeNull();
+      expect((await db.listAgentTriggers({ tenantId, projectId: PROJECT_ID }))[0].session ?? null).toBeNull();
+      expect(json(await client('PATCH', `/${String(created.id)}`, { session: 'x' })).session).toBeNull();
+    } finally {
+      registerAgentRoomsHost(fakeRoomsHost);
+    }
   });
 
   it('an empty prompt is fine when the trigger gives the variables the agent declares', async () => {

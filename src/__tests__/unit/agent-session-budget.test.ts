@@ -24,10 +24,7 @@ import { conversationRuntimePatch } from '@/lib/services/agents/sessionTurnEvent
 import { toSessionStopReason } from '@/lib/services/agents/sessionEvents';
 import { validateAgentConfigShape } from '@/lib/services/agents/agentConfigValidation';
 
-const message = (costUsd?: number) => ({
-  role: 'assistant' as const, content: 'x', timestamp: new Date(), ...(costUsd !== undefined ? { usage: { costUsd } } : {}),
-});
-const session = (over: Record<string, unknown> = {}) => ({ messages: [], ...over }) as unknown as IAgentConversation;
+const session = (over: Record<string, unknown> = {}) => ({ ...over }) as unknown as IAgentConversation;
 
 describe('reading a budget', () => {
   it('accepts camelCase and snake_case, defaults onReach to pause, and refuses anything else', () => {
@@ -49,18 +46,21 @@ describe('reading a budget', () => {
 });
 
 describe('what a session has spent', () => {
-  it('is the stored total, or the sum of the turns when none was kept, whichever is larger', () => {
-    expect(sessionSpentUsd(session({ messages: [message(0.1), message(0.2), { role: 'user', content: 'q', timestamp: new Date() }] }))).toBeCloseTo(0.3, 8);
-    expect(sessionSpentUsd(session({ spentUsd: 0.5, messages: [message(0.1)] }))).toBe(0.5);
-    // A stored total that fell behind the transcript cannot hide spend.
-    expect(sessionSpentUsd(session({ spentUsd: 0.05, messages: [message(0.1)] }))).toBeCloseTo(0.1, 8);
-    expect(sessionSpentUsd(session({ messages: [message()] }))).toBe(0); // unpriced turns add nothing
+  // The transcript is a separate store: the running total is the conversation's own `spentUsd` (turns add to it as
+  // they end), there is no sum of the messages to fall back on.
+  it('is the stored running total, rounded; none kept is nothing spent', () => {
+    expect(sessionSpentUsd(session({ spentUsd: 0.5 }))).toBe(0.5);
+    expect(sessionSpentUsd(session({ spentUsd: 0.1 + 0.2 }))).toBeCloseTo(0.3, 8);
+    expect(sessionSpentUsd(session())).toBe(0);
+    expect(sessionSpentUsd(session({ spentUsd: Number.NaN }))).toBe(0);
   });
 
-  it('is reported on a session with a budget, backfilled; a session without one is returned untouched', () => {
-    const withBudget = session({ budget: { maxCostUsd: 1, onReach: 'pause' }, messages: [message(0.25)] });
+  it('is reported on a session with a budget, as its running total; a session without one is returned untouched', () => {
+    const withBudget = session({ budget: { maxCostUsd: 1, onReach: 'pause' }, spentUsd: 0.25 });
     expect(withSessionSpend(withBudget).spentUsd).toBeCloseTo(0.25, 8);
-    const without = session({ messages: [message(0.25)] });
+    const withoutTotal = session({ budget: { maxCostUsd: 1, onReach: 'pause' } });
+    expect(withSessionSpend(withoutTotal).spentUsd).toBe(0);
+    const without = session({ spentUsd: 0.25 });
     expect(withSessionSpend(without)).toBe(without);
   });
 });

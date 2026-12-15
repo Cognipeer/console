@@ -41,6 +41,18 @@ export interface LicensePlanMonthlyLimits {
   sandboxHours?: number;
 }
 
+/** The retention classes a plan can cap (`delivery` is not policy-driven). */
+export const PLAN_RETENTION_CLASSES = ['content', 'telemetry', 'trace', 'jobs', 'results', 'alerts', 'metrics', 'usage', 'audit'] as const;
+export type PlanRetentionClass = typeof PLAN_RETENTION_CLASSES[number];
+/** The longest a plan may let a class be kept, in days. */
+export const MAX_PLAN_RETENTION_DAYS = 3650;
+
+/**
+ * The longest each data class may be kept on the plan, in days (src/lib/retention/caps.ts). An absent class has no
+ * plan cap (the class and deployment maxima still apply); a class floor (audit) beats a lower value.
+ */
+export type LicensePlanRetentionLimits = Partial<Record<PlanRetentionClass, number>>;
+
 export interface LicensePlanLimits {
   /** Requests per minute across every API entry point of the tenant. */
   apiRequestsPerMinute?: number;
@@ -52,6 +64,8 @@ export interface LicensePlanLimits {
   realtimeMaxSessionMinutes?: number;
   /** Largest sandbox size. */
   sandboxMaxSize?: { cpu: number; memoryMb: number };
+  /** Retention caps per data class, in days. */
+  retention?: LicensePlanRetentionLimits;
 }
 
 export interface LicensePlanClaim {
@@ -63,8 +77,12 @@ export interface LicensePlanClaim {
   name?: string;
   /** Capacity packs included in the limits below (shown to the tenant; limits are already multiplied). */
   capacityPacks?: number;
-  /** Seats: console members (owner, admin, project_admin, user + pending invites) and portal users. */
-  seats?: { console?: number; portal?: number };
+  /**
+   * Seats: console members (owner, admin, project_admin, user + pending invites) and portal users (invited portal users and
+   * the external people who arrive through a portal's embed). Console seats are a hard limit; portal seats are soft:
+   * `portalCeiling` is the most they may reach while over `portal`. No ceiling = never refused for portal seats.
+   */
+  seats?: { console?: number; portal?: number; portalCeiling?: number };
   limits?: LicensePlanLimits;
   /**
    * Credits granted at the start of every calendar month (UTC), and what one is worth in USD as it was sold
@@ -101,6 +119,25 @@ function section(value: unknown, path: string): Record<string, unknown> | undefi
   if (value === undefined || value === null) return undefined;
   if (!isRecord(value)) throw new PlanClaimError(`License plan.${path} must be an object`);
   return value;
+}
+
+/**
+ * `limits.retention`: whole days from 1 to MAX_PLAN_RETENTION_DAYS per class. Unknown classes are ignored (a newer
+ * issuer may cap classes this release does not have). Where the claim carries it is decided here alone.
+ */
+function retentionLimits(limits: Record<string, unknown>): LicensePlanRetentionLimits | undefined {
+  const retention = section(limits.retention, 'limits.retention');
+  if (!retention) return undefined;
+  const out: LicensePlanRetentionLimits = {};
+  for (const id of PLAN_RETENTION_CLASSES) {
+    const days = limitValue(retention[id], `limits.retention.${id}`);
+    if (days === undefined) continue;
+    if (days < 1 || days > MAX_PLAN_RETENTION_DAYS) {
+      throw new PlanClaimError(`License plan.limits.retention.${id} must be a whole number of days from 1 to ${MAX_PLAN_RETENTION_DAYS}`);
+    }
+    out[id] = days;
+  }
+  return compact(out);
 }
 
 /** Drops keys whose value is undefined, so an empty section reads as absent. */
@@ -142,6 +179,7 @@ export function normalizePlanClaim(value: unknown): LicensePlanClaim | undefined
     const normalized = compact({
       console: limitValue(seats.console, 'seats.console'),
       portal: limitValue(seats.portal, 'seats.portal'),
+      portalCeiling: limitValue(seats.portalCeiling, 'seats.portalCeiling'),
     });
     if (normalized) claim.seats = normalized;
   }
@@ -193,6 +231,9 @@ export function normalizePlanClaim(value: unknown): LicensePlanClaim | undefined
       }
       normalizedLimits.sandboxMaxSize = { cpu, memoryMb };
     }
+
+    const retention = retentionLimits(limits);
+    if (retention) normalizedLimits.retention = retention;
 
     if (Object.keys(normalizedLimits).length > 0) claim.limits = normalizedLimits;
   }

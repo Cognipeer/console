@@ -53,7 +53,7 @@ function headersOf(who: Who) {
 }
 
 interface LogPage {
-  logs: Array<{ query: string; userId?: string }>;
+  logs: Array<{ query: string; userId?: string; userName?: string | null }>;
   scope: 'all' | 'own';
   total?: number;
   zeroMatchCount?: number;
@@ -207,5 +207,49 @@ describe('GET /api/rag/modules/:key/queries', () => {
     const page = await get('kbAdmin', '/queries');
     expect(page.scope).toBe('all');
     expect(queriesOf(page)).toEqual(EVERY_QUERY);
+  });
+
+  it('counts the whole feed beside a page of it', async () => {
+    const page = await get('admin', '/queries?limit=2&skip=1');
+    expect(page.logs.map((log) => log.query)).toEqual(['token question', 'reader question']);
+    expect(page.total).toBe(5);
+  });
+
+  it('searches the text of every query for an administrator, in either case', async () => {
+    const page = await get('admin', '/queries?search=MEMBER&limit=1');
+    expect(page.logs.map((log) => log.query)).toEqual(['member second question']);
+    expect(page.total).toBe(2);
+  });
+
+  it('searches only the member\'s own queries, and counts only those', async () => {
+    const page = await get('member', '/queries?search=question');
+    expect(page.scope).toBe('own');
+    expect(queriesOf(page)).toEqual(['member first question', 'member second question']);
+    expect(page.total).toBe(2);
+
+    const none = await get('member', '/queries?search=admin');
+    expect(none.logs).toEqual([]);
+    expect(none.total).toBe(0);
+  });
+
+  it('combines the search with the misses, and ignores a search of spaces', async () => {
+    const misses = await get('admin', '/queries?search=question&zeroOnly=true');
+    expect(queriesOf(misses)).toEqual(['member first question', 'reader question', 'token question']);
+    expect(misses.total).toBe(3);
+
+    const blank = await get('admin', '/queries?search=%20%20');
+    expect(blank.total).toBe(5);
+  });
+
+  it('names who asked each query in the whole feed, and no one in a member\'s own', async () => {
+    const page = await get('admin', '/queries');
+    const nameOf = (query: string) => page.logs.find((log) => log.query === query)?.userName;
+    expect(nameOf('member second question')).toBe('member');
+    expect(nameOf('admin question')).toBe('admin');
+    // An application's call with no person behind it names nobody.
+    expect(nameOf('token question')).toBeNull();
+
+    const own = await get('member', '/queries');
+    expect(own.logs.every((log) => log.userName === undefined)).toBe(true);
   });
 });

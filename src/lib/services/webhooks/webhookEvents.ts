@@ -21,6 +21,8 @@ export const WEBHOOK_EVENT_CATALOG: readonly WebhookEventDefinition[] = [
   { type: 'session.work_done', group: 'session' },
   { type: 'action.required', group: 'action' },
   { type: 'budget.reached', group: 'budget' },
+  { type: 'spend_budget.threshold_crossed', group: 'budget' },
+  { type: 'spend_budget.limit_reached', group: 'budget' },
   { type: 'feedback.recorded', group: 'feedback' },
   { type: 'agent_run.succeeded', group: 'agent_run' },
   { type: 'agent_run.failed', group: 'agent_run' },

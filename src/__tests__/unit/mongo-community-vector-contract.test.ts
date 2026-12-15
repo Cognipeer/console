@@ -12,7 +12,8 @@ import { createRequire } from 'node:module';
 import { MongoClient } from 'mongodb';
 import { MongoCommunityVectorProviderContract } from '@/lib/providers/contracts/mongoCommunityVector.contract';
 import type { VectorProviderRuntime } from '@/lib/providers/domains/vector';
-import { getConfigSource, setConfigSource, type ConfigSource } from '@/lib/core/config';
+import { setConfigSource, type ConfigSource } from '@/lib/core/config';
+import { ONPREM, restoreDeployment, useDeployment } from '../helpers/providerNetworks';
 
 const MONGO_AVAILABLE: boolean = (() => {
   try {
@@ -31,6 +32,8 @@ describe.runIf(MONGO_AVAILABLE)('MongoCommunityVectorProviderContract', () => {
   let runtime: VectorProviderRuntime;
 
   beforeAll(async () => {
+    // The test server is on this machine, which a hosted deployment does not let a provider connect to.
+    useDeployment(ONPREM);
     const { MongoMemoryServer } = await import('mongodb-memory-server');
     server = await MongoMemoryServer.create({ instance: { launchTimeout: 60_000 } });
 
@@ -43,6 +46,7 @@ describe.runIf(MONGO_AVAILABLE)('MongoCommunityVectorProviderContract', () => {
   });
 
   afterAll(async () => {
+    restoreDeployment();
     await server?.stop();
   });
 
@@ -149,10 +153,8 @@ describe.runIf(MONGO_AVAILABLE)('MongoCommunityVectorProviderContract', () => {
   // ── On-prem single-database mode ────────────────────────────────────
 
   describe('MONGODB_SINGLE_DATABASE mode', () => {
-    const originalSource = getConfigSource();
-
     afterEach(() => {
-      setConfigSource(originalSource);
+      useDeployment(ONPREM);
     });
 
     it('reuses the app main database (as its own collections) when the store reuses the app connection with no explicit database setting', async () => {

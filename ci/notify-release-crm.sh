@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Canonical copy lives in kogniser-crm/release-ci/. Product repos keep a
+# Canonical copy lives in the release tooling repository. Product repos keep a
 # byte-identical copy at ci/notify-release-crm.sh; change it only here.
 #
 # Reports a release step to the CRM release webhook (contract v3). The CRM

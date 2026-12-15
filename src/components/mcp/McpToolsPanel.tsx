@@ -32,9 +32,23 @@ import {
   UnstyledButton,
 } from '@mantine/core';
 import { notifications } from '@mantine/notifications';
+import { errorMessage } from '@/lib/api/client';
+import { useTranslations } from '@/lib/i18n';
+import { adminRequiredHintKey, readMcpAdminRefusalFromError } from '@/components/mcp/useMcpAdmin';
+import { disabledButtonLook } from '@/components/mcp/mcpDisabledLook';
+import { useUpdateMcpServer } from '@/lib/api/queries/mcp';
 import FormShell from '@/components/common/ui/FormShell';
-import { IconAdjustments, IconChevronDown, IconChevronRight, IconSearch } from '@tabler/icons-react';
+import { IconAdjustments, IconChevronDown, IconChevronRight, IconGauge, IconSearch } from '@tabler/icons-react';
 import type { IMcpToolAnnotations, McpSourceType } from '@/lib/database';
+import McpRateLimitRulesEditor, { RATE_LIMIT_NODE_NOTE } from '@/components/mcp/McpRateLimitRulesEditor';
+import {
+  describeRateLimitRule,
+  rateLimitRulesError,
+  shortRateLimitRule,
+  type McpRateLimitRule,
+  type McpRateLimits,
+} from '@/lib/services/mcp/rateLimitRules';
+import { withoutCautionLoweringClaims } from '@/lib/services/tools/actionAnnotations';
 import {
   defaultAnnotationsForSource,
   resolveToolAnnotations,
@@ -55,15 +69,34 @@ interface McpToolsPanelProps {
   tools: McpToolRow[];
   disabledTools: string[];
   sourceType?: McpSourceType;
+  /** Whether the server's own hints are trusted (`serverHintsTrusted`); not trusted, its read-only claims do not count. */
+  hintsTrusted: boolean;
   /** Operator overrides keyed by tool name. */
   toolAnnotations?: Record<string, IMcpToolAnnotations>;
   /** Operator-authored descriptions keyed by tool name. */
   toolDescriptions?: Record<string, string>;
   /** Operator-set exposed names, keyed by the real (discovered) tool name. */
   toolNames?: Record<string, string>;
+  /** The server's rate limits (not for a composite: its members' apply). */
+  rateLimits?: McpRateLimits;
+  /** Whether the limits count across nodes or on each node alone. */
+  rateLimitCounting?: 'cluster' | 'node';
+  /**
+   * Whether the viewer may set the claims that lower caution (read-only, non-destructive, closed-world). Without MCP
+   * admin permission the server refuses them, so the editor offers only what it accepts and says why. Default: yes
+   * (the server still decides).
+   */
+  canLowerCaution?: boolean;
   /** Receives the fresh server payload returned by the PATCH. */
   onServerUpdated: (server: unknown) => void;
 }
+
+/** The value of each flag that lowers caution (kept in step with `CAUTION_LOWERING_CLAIMS` of actionAnnotations.ts). */
+const CAUTION_LOWERING_VALUE: Partial<Record<'readOnlyHint' | 'destructiveHint' | 'idempotentHint' | 'openWorldHint', boolean>> = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  openWorldHint: false,
+};
 
 const ANNOTATION_FLAGS = [
   {
@@ -84,7 +117,7 @@ const ANNOTATION_FLAGS = [
   {
     key: 'openWorldHint' as const,
     label: 'Open world',
-    hint: 'The tool reaches systems outside this console (the public internet).',
+    hint: 'The tool reaches systems outside Cognipeer (the public internet).',
   },
 ];
 
@@ -124,11 +157,16 @@ export default function McpToolsPanel({
   tools,
   disabledTools,
   sourceType,
+  hintsTrusted,
   toolAnnotations,
   toolDescriptions,
   toolNames,
+  rateLimits,
+  rateLimitCounting,
+  canLowerCaution = true,
   onServerUpdated,
 }: McpToolsPanelProps) {
+  const tSecurity = useTranslations('mcpSecurity');
   const savedKey = useMemo(() => [...disabledTools].sort().join('\n'), [disabledTools]);
   const [draft, setDraft] = useState<Set<string>>(() => new Set(disabledTools));
   const [search, setSearch] = useState('');
@@ -140,6 +178,13 @@ export default function McpToolsPanel({
   const [descDraft, setDescDraft] = useState('');
   const [nameDraft, setNameDraft] = useState('');
   const [savingAnn, setSavingAnn] = useState(false);
+  const [limitTool, setLimitTool] = useState<McpToolRow | null>(null);
+  const [limitDraft, setLimitDraft] = useState<McpRateLimitRule[]>([]);
+  const [savingLimits, setSavingLimits] = useState(false);
+  const updateServer = useUpdateMcpServer();
+  // A composite has no limits of its own: a call through it is held to its member's.
+  const limitsEditable = sourceType !== 'composite';
+  const toolLimits = rateLimits?.tools;
 
   const overrides = useMemo(() => toolAnnotations ?? {}, [toolAnnotations]);
   const descOverrides = useMemo(() => toolDescriptions ?? {}, [toolDescriptions]);
@@ -150,7 +195,11 @@ export default function McpToolsPanel({
 
   const effectiveFor = (tool: McpToolRow, override: IMcpToolAnnotations | undefined) =>
     resolveToolAnnotations(
-      { ...tool, annotations: { ...(tool.annotations ?? {}), ...(override ?? {}) } },
+      {
+        ...tool,
+        // Not trusted: what the server sent loses the claims that lower caution; the operator's override still wins.
+        annotations: { ...((hintsTrusted ? tool.annotations : withoutCautionLoweringClaims(tool.annotations)) ?? {}), ...(override ?? {}) },
+      },
       sourceDefaults,
     );
 
@@ -245,6 +294,19 @@ export default function McpToolsPanel({
     });
   };
 
+  // A refusal for missing MCP admin permission is explained in the screen's words (per refused field); any other failure keeps the server's.
+  const failureMessage = (err: unknown): string => {
+    const refusal = readMcpAdminRefusalFromError(err);
+    const hintKey = refusal ? adminRequiredHintKey(refusal.field) : null;
+    return refusal && hintKey ? tSecurity(`adminRequired.${hintKey}`) : errorMessage(err, 'Unknown error');
+  };
+
+  // Does this choice for a flag lower caution, and is it not what the tool already has saved? Those need an admin.
+  const lowersCautionChoice = (tool: McpToolRow | null, key: keyof typeof CAUTION_LOWERING_VALUE, value: boolean): boolean => {
+    if (CAUTION_LOWERING_VALUE[key] !== value) return false;
+    return overrides[tool?.name ?? '']?.[key] !== value;
+  };
+
   const openAnnotationEditor = (tool: McpToolRow) => {
     setEditingTool(tool);
     setAnnDraft({ ...(overrides[tool.name] ?? {}) });
@@ -267,17 +329,12 @@ export default function McpToolsPanel({
       const payload = Object.keys(annDraft).length ? annDraft : null;
       const description = descDraft.trim();
       const name = nameDraftTrimmed;
-      const res = await fetch(`/api/mcp/${serverId}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          toolAnnotations: { [editingTool.name]: payload },
-          toolDescriptions: { [editingTool.name]: description || null },
-          toolNames: { [editingTool.name]: name || null },
-        }),
+      const data = await updateServer.mutateAsync({
+        id: serverId,
+        toolAnnotations: { [editingTool.name]: payload },
+        toolDescriptions: { [editingTool.name]: description || null },
+        toolNames: { [editingTool.name]: name || null },
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || 'Failed to save tool settings');
       onServerUpdated(data.server);
       setEditingTool(null);
       notifications.show({
@@ -290,7 +347,7 @@ export default function McpToolsPanel({
     } catch (err) {
       notifications.show({
         title: 'Save failed',
-        message: err instanceof Error ? err.message : 'Unknown error',
+        message: failureMessage(err),
         color: 'red',
       });
     } finally {
@@ -298,16 +355,63 @@ export default function McpToolsPanel({
     }
   };
 
+  const openLimitEditor = (tool: McpToolRow) => {
+    setLimitTool(tool);
+    setLimitDraft((toolLimits && Object.prototype.hasOwnProperty.call(toolLimits, tool.name) ? toolLimits[tool.name] : []).map((rule) => ({ ...rule })));
+  };
+
+  const handleSaveLimits = async () => {
+    if (!limitTool) return;
+    setSavingLimits(true);
+    try {
+      // The whole `rateLimits` is replaced: this tool's rules in the server's current ones.
+      const tools = { ...(toolLimits ?? {}) };
+      if (limitDraft.length) tools[limitTool.name] = limitDraft;
+      else delete tools[limitTool.name];
+      const next: McpRateLimits = {
+        ...(rateLimits?.server?.length ? { server: rateLimits.server } : {}),
+        ...(Object.keys(tools).length ? { tools } : {}),
+      };
+      const data = await updateServer.mutateAsync({
+        id: serverId,
+        rateLimits: next.server || next.tools ? next : null,
+      });
+      onServerUpdated(data.server);
+      setLimitTool(null);
+      notifications.show({
+        title: 'Rate limits saved',
+        message: limitDraft.length ? `Limits applied to ${limitTool.name}` : `${limitTool.name} has no rate limit`,
+        color: 'teal',
+      });
+    } catch (err) {
+      notifications.show({
+        title: 'Save failed',
+        message: errorMessage(err, 'Unknown error'),
+        color: 'red',
+      });
+    } finally {
+      setSavingLimits(false);
+    }
+  };
+
+  // The server says a tool only reads, but its hints are not trusted: one click makes the operator's own call.
+  const markReadOnly = async (tool: McpToolRow) => {
+    try {
+      const data = await updateServer.mutateAsync({
+        id: serverId,
+        toolAnnotations: { [tool.name]: { ...(overrides[tool.name] ?? {}), readOnlyHint: true } },
+      });
+      onServerUpdated(data.server);
+      notifications.show({ title: 'Marked read-only', message: `${tool.name} is read-only from now on`, color: 'teal' });
+    } catch (err) {
+      notifications.show({ title: 'Save failed', message: failureMessage(err), color: 'red' });
+    }
+  };
+
   const handleSave = async () => {
     setSaving(true);
     try {
-      const res = await fetch(`/api/mcp/${serverId}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ disabledTools: [...draft] }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || 'Failed to save tool selection');
+      const data = await updateServer.mutateAsync({ id: serverId, disabledTools: [...draft] });
       onServerUpdated(data.server);
       const total = data.server?.tools?.length ?? tools.length;
       const disabled = data.server?.disabledTools?.length ?? 0;
@@ -319,7 +423,7 @@ export default function McpToolsPanel({
     } catch (err) {
       notifications.show({
         title: 'Save failed',
-        message: err instanceof Error ? err.message : 'Unknown error',
+        message: errorMessage(err, 'Unknown error'),
         color: 'red',
       });
     } finally {
@@ -368,7 +472,8 @@ export default function McpToolsPanel({
                     </Table.Td>
                   ) : null}
                   <Table.Td>
-                    <Text size="sm" ff="monospace" style={{ wordBreak: 'break-all' }}>
+                    {/* A minimum width: the squeezed column broke a short name in the middle of a word. */}
+                    <Text size="sm" ff="monospace" style={{ wordBreak: 'break-all', minWidth: 170 }}>
                       {tool.httpPath ?? tool.name}
                     </Text>
                     {tool.httpPath ? (
@@ -393,8 +498,22 @@ export default function McpToolsPanel({
                       {descOverrides[tool.name] || tool.description || '—'}
                     </Text>
                   </Table.Td>
-                  <Table.Td width={150}>
+                  <Table.Td width={Math.max(limitsEditable ? 260 : 150, hintsTrusted ? 150 : 230)}>
+                    <Stack gap={4} align="flex-end">
                     <Group gap={6} justify="flex-end" wrap="nowrap">
+                      {(() => {
+                        const rules = toolLimits && Object.prototype.hasOwnProperty.call(toolLimits, tool.name)
+                          ? toolLimits[tool.name]
+                          : undefined;
+                        if (!limitsEditable || !rules?.length) return null;
+                        return (
+                          <Tooltip label={rules.map(describeRateLimitRule).join('; ')}>
+                            <Badge size="sm" variant="light" color="grape">
+                              {rules.map(shortRateLimitRule).join(', ')}
+                            </Badge>
+                          </Tooltip>
+                        );
+                      })()}
                       {(() => {
                         const override = overrides[tool.name];
                         const effective = effectiveFor(tool, override);
@@ -418,7 +537,39 @@ export default function McpToolsPanel({
                           <IconAdjustments size={15} />
                         </ActionIcon>
                       </Tooltip>
+                      {limitsEditable ? (
+                        <Tooltip label="Rate limits…">
+                          <ActionIcon
+                            variant="subtle"
+                            size="sm"
+                            onClick={() => openLimitEditor(tool)}
+                            aria-label={`Rate limits for ${tool.name}`}
+                          >
+                            <IconGauge size={15} />
+                          </ActionIcon>
+                        </Tooltip>
+                      ) : null}
                     </Group>
+                    {!hintsTrusted && tool.annotations?.readOnlyHint === true && overrides[tool.name]?.readOnlyHint === undefined ? (
+                      <Group gap={6} justify="flex-end" wrap="wrap">
+                        <Badge size="xs" variant="outline" color="orange" style={{ flexShrink: 0 }}>Server says read-only (not trusted)</Badge>
+                        <Tooltip label={tSecurity('adminRequired.lowerCaution')} disabled={canLowerCaution} multiline w={260}>
+                          <span>
+                            <Button
+                              size="compact-xs"
+                              variant="default"
+                              disabled={!canLowerCaution}
+                              style={disabledButtonLook(!canLowerCaution)}
+                              data-testid="mark-read-only"
+                              onClick={() => void markReadOnly(tool)}
+                            >
+                              Mark read-only
+                            </Button>
+                          </span>
+                        </Tooltip>
+                      </Group>
+                    ) : null}
+                    </Stack>
                   </Table.Td>
                 </Table.Tr>
               );
@@ -604,7 +755,7 @@ export default function McpToolsPanel({
               What MCP clients see for this tool in <Code>tools/list</Code>. The description
               drives tool selection by the model; the hints tell clients such as OpenAI&apos;s
               connector whether a call needs approval. Leave a hint on <b>Auto</b> to keep the
-              value Console derives from the tool definition.
+              value Cognipeer derives from the tool definition.
             </Text>
 
             <Textarea
@@ -663,12 +814,16 @@ export default function McpToolsPanel({
                   })}
                   data={[
                     { value: 'auto', label: 'Auto' },
-                    { value: 'yes', label: 'Yes' },
-                    { value: 'no', label: 'No' },
+                    { value: 'yes', label: 'Yes', disabled: !canLowerCaution && lowersCautionChoice(editingTool, key, true) },
+                    { value: 'no', label: 'No', disabled: !canLowerCaution && lowersCautionChoice(editingTool, key, false) },
                   ]}
+                  data-testid={`annotation-${key}`}
                 />
               </Group>
             ))}
+            {!canLowerCaution ? (
+              <Text size="xs" c="dimmed" data-testid="lower-caution-hint">{tSecurity('adminRequired.lowerCaution')}</Text>
+            ) : null}
 
             <Paper withBorder radius="md" p="sm">
               <Text size="xs" c="dimmed" mb={6}>Effective response</Text>
@@ -684,6 +839,39 @@ export default function McpToolsPanel({
                 )}
               </Code>
             </Paper>
+          </Stack>
+        ) : null}
+      </FormShell>
+
+      <FormShell
+        open={!!limitTool}
+        onClose={() => { if (!savingLimits) setLimitTool(null); }}
+        title={`Rate limits · ${limitTool?.name ?? ''}`}
+        icon={<IconGauge size={18} />}
+        primaryAction={{
+          label: 'Save',
+          loading: savingLimits,
+          disabled: savingLimits || rateLimitRulesError(limitDraft) !== null,
+          onClick: () => { void handleSaveLimits(); },
+        }}
+        secondaryAction={{ label: 'Cancel', disabled: savingLimits, onClick: () => setLimitTool(null) }}
+      >
+        {limitTool ? (
+          <Stack gap="md">
+            <Text size="sm" c="dimmed">
+              Calls to <Code>{limitTool.name}</Code> are refused once a rule is used up: the caller (or the
+              model, in an agent) is told how long to wait, and the refusal shows in the request log. The
+              limits of the whole server (Security tab) apply as well. Every rule that applies is checked.
+            </Text>
+            <McpRateLimitRulesEditor
+              targetLabel={`tool ${limitTool.name}`}
+              rules={limitDraft}
+              onChange={setLimitDraft}
+              disabled={savingLimits}
+            />
+            {rateLimitCounting === 'node' ? (
+              <Text size="xs" c="orange">{RATE_LIMIT_NODE_NOTE}</Text>
+            ) : null}
           </Stack>
         ) : null}
       </FormShell>

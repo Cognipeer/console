@@ -114,6 +114,8 @@ Two HTTP endpoints are available via the API routes:
 | `GET /api/health/live` | Liveness probe | Always 200 |
 | `GET /api/health/ready` | Readiness probe | 200 (ok or degraded) or 503 (down) |
 
+Both are public. The readiness body has the overall `status`, `uptime`, `timestamp` and, per check, `status` and `latencyMs`. The `message` and `details` of a check stay in the in-process `HealthReport` (the authorized diagnostics report reads them) and are not sent to anonymous callers; a check that stops being `ok` is logged once when its state changes.
+
 ### Kubernetes Configuration
 
 ```yaml

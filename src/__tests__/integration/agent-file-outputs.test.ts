@@ -53,6 +53,7 @@ vi.mock('@/lib/database', async (importOriginal) => {
 
 import { getDatabase } from '@/lib/database';
 import type { IAgentConfig, IAgentConversation, IFileRecord } from '@/lib/database';
+import { readConversation } from '../helpers/conversationMessages';
 import { SQLiteProvider } from '@/lib/database/sqlite.provider';
 import { reloadConfig } from '@/lib/core/config';
 import { executeAgentChatLocal, executePlaygroundChatLocal } from '@/lib/services/agents/agentService';
@@ -125,7 +126,7 @@ async function createAgent(config: Partial<IAgentConfig> = {}, attachments: IAge
 
 async function newConversation(): Promise<IAgentConversation> {
   return db.createAgentConversation({
-    tenantId, projectId: PROJECT_ID, agentKey: AGENT_KEY, title: 'New conversation', messages: [],
+    tenantId, projectId: PROJECT_ID, agentKey: AGENT_KEY, title: 'New conversation',
     metadata: { source: 'console' }, createdBy: OWNER,
   });
 }
@@ -134,7 +135,7 @@ const chat = (conversationId: string, userMessage: string) => executeAgentChatLo
   tenantDbName: DB_NAME, tenantId, projectId: PROJECT_ID, agentKey: AGENT_KEY, conversationId, userMessage, userId: OWNER,
 });
 
-const stored = async (id: string) => (await db.findAgentConversationById(id))!;
+const stored = async (id: string) => readConversation(db, id);
 const filesOf = (id: string) => db.listFileRecordsByConversation(id);
 const blobOf = (record: IFileRecord) => hoisted.blobs.get(`${record.bucketKey}/${record.key}`)?.toString('utf8');
 
@@ -365,7 +366,9 @@ describe('creating a file', () => {
     await chat(id, 'make a csv');
     // The answer that delivered the file is gone from the transcript (a regenerate or an edit cut it): nothing names the file any more.
     const delivered = await stored(id);
-    await db.updateAgentConversation(id, { messages: delivered.messages.map((message) => ({ ...message, attachments: undefined })) });
+    for (const message of delivered.messages) {
+      await db.replaceAgentConversationMessage(id, message.seq, { ...message, attachments: undefined });
+    }
     const seenBefore = model.seen.length;
 
     await chat(id, 'thanks');

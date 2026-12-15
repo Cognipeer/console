@@ -46,6 +46,7 @@
       "description": "Tabler icon component name. Must be registered in ICON_REGISTRY in src/lib/utils/dashboardServices.ts.",
       "enum": [
         "IconApi",
+        "IconApps",
         "IconArrowsSort",
         "IconBell",
         "IconBook2",
@@ -56,6 +57,7 @@
         "IconClock",
         "IconCode",
         "IconCube",
+        "IconDeviceLaptop",
         "IconFileText",
         "IconFolder",
         "IconKey",
@@ -106,7 +108,7 @@
         "docsPath": {
           "type": "string",
           "description": "The service's page on the docs site, relative to its root (DOCS_BASE_URL): what the Documentation button opens while the service is active. A trailing slash is a section index; an #anchor opens a section. The docs repo checks every docsPath against its pages.",
-          "pattern": "^/(console|console-sdk)/[a-z0-9/-]*(#[a-z0-9-]+)?$"
+          "pattern": "^/(platform|console-sdk)/[a-z0-9/-]*(#[a-z0-9-]+)?$"
         },
         "tags": {
           "type": "array",
@@ -143,7 +145,7 @@
         },
         "requiresEnterprise": {
           "type": "boolean",
-          "description": "Service is gated to the ENTERPRISE license tier. In the community build it is absent (shown as an upgrade placeholder); in the enterprise build it is available only when a valid license is active."
+          "description": "Service is a package module (an enterpriseModule). In the community build it is absent (shown as an upgrade placeholder); in the enterprise build it is available only when the tenant's license package includes it."
         },
         "permission": {
           "type": "string",
@@ -155,7 +157,11 @@
         },
         "enterpriseModule": {
           "type": "string",
-          "description": "Name of the closed-source overlay module that provides this service (e.g. 'gpu-fleet', 'sandbox', 'cluster'). Present only on enterprise-gated entries."
+          "description": "Name of the closed-source overlay module that provides this service (e.g. 'device-center', 'sandbox', 'cluster'). Present only on enterprise-gated entries."
+        },
+        "hiddenUntilLicensed": {
+          "type": "boolean",
+          "description": "The entry appears only once the license package names its enterpriseModule: no upgrade page while it does not (a module sold separately, such as apps)."
         }
       }
     }

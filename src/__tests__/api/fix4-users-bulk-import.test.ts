@@ -32,6 +32,7 @@ vi.mock('bcryptjs', () => ({
   compare: vi.fn(),
 }));
 
+import { registerDirectoryAttributeSyncResolver } from '@/enterprise/directory-attribute-sync';
 import { getDatabase } from '@/lib/database';
 import { checkResourceQuota } from '@/lib/quota/quotaGuard';
 import { MAX_BULK_IMPORT_ROWS } from '@/lib/services/users/csvImport';
@@ -148,5 +149,64 @@ describe('POST /api/users/bulk-import', () => {
     const res = await post('grace@x.com,Grace Hopper\nada@x.com,Ada Lovelace\n');
     expect(res.statusCode).toBe(201);
     expect(db.listUsers).toHaveBeenCalledTimes(1);
+  });
+
+  describe('department and cost centre columns', () => {
+    const CSV = 'email,name,department,cost center\ngrace@x.com,Grace Hopper,Research,CC-7\nada@x.com,Ada Lovelace,Sales,CC-1\n';
+    const ADA = { _id: 'u-ada', role: 'user', tenantId: 'tenant-1', name: 'Ada Lovelace', email: 'ada@x.com' };
+    const postBody = (body: Record<string, unknown>) => app.inject({
+      method: 'POST', url: '/api/users/bulk-import', headers: HEADERS, payload: JSON.stringify(body),
+    });
+
+    beforeEach(() => {
+      db.listUsers.mockResolvedValue([OWNER, ADA] as never);
+      db.updateUser.mockImplementation(async (id: string, patch: object) => ({ _id: id, ...patch }) as never);
+    });
+
+    it('gives new people the values of their row', async () => {
+      const res = await post(CSV);
+      expect(res.statusCode).toBe(201);
+      expect(db.createUser).toHaveBeenCalledWith(expect.objectContaining({ email: 'grace@x.com', department: 'Research', costCenter: 'CC-7' }));
+    });
+
+    it('leaves an existing person alone unless updateExisting is set', async () => {
+      const res = await post(CSV);
+      expect(db.updateUser).not.toHaveBeenCalled();
+      expect(parseJsonBody<ImportReply & { updated: number }>(res.body).updated).toBe(0);
+    });
+
+    it('with updateExisting, sets the attributes of a person matched by email and counts it', async () => {
+      const res = await postBody({ csv: CSV, updateExisting: true });
+      expect(res.statusCode).toBe(201);
+      const body = parseJsonBody<ImportReply & { updated: number; lockedSkipped: number; refusedSkipped: number }>(res.body);
+      expect(body).toMatchObject({ createdCount: 1, updated: 1, lockedSkipped: 0, refusedSkipped: 0 });
+      expect(db.updateUser).toHaveBeenCalledTimes(1);
+      expect(db.updateUser).toHaveBeenCalledWith('u-ada', { department: 'Sales', costCenter: 'CC-1' });
+    });
+
+    it('with updateExisting, never changes anything but the two attributes', async () => {
+      await postBody({ csv: 'email,name,department\nada@x.com,Renamed Ada,Sales\n', updateExisting: true });
+      expect(Object.keys(db.updateUser.mock.calls[0][1] as object)).toEqual(['department']);
+    });
+
+    it('takes updateExisting only as the boolean true', async () => {
+      await postBody({ csv: CSV, updateExisting: 'true' });
+      expect(db.updateUser).not.toHaveBeenCalled();
+    });
+
+    it('with updateExisting, skips a directory account while the connection settings cannot be read', async () => {
+      db.listUsers.mockResolvedValue([OWNER, { ...ADA, authProvider: 'ldap', costCenter: 'Directory-Centre' }] as never);
+      registerDirectoryAttributeSyncResolver(async () => { throw new Error('settings unreadable'); });
+      try {
+        const res = await postBody({ csv: CSV, updateExisting: true });
+        expect(res.statusCode).toBe(201);
+        const body = parseJsonBody<ImportReply & { updated: number; lockedSkipped: number }>(res.body);
+        // (counted per field: both of Ada's cells are skipped)
+        expect(body).toMatchObject({ updated: 0, lockedSkipped: 2 });
+        expect(db.updateUser).not.toHaveBeenCalled();
+      } finally {
+        registerDirectoryAttributeSyncResolver(null);
+      }
+    });
   });
 });

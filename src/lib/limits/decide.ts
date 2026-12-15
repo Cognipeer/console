@@ -14,11 +14,20 @@ export interface DecideLimitInput {
   amount?: number;
   retryAfterMs?: number;
   resetAt?: Date;
+  /**
+   * A soft dimension is not refused at its limit: passing the limit is an `overage` (allowed, reported) until the
+   * `ceiling` is reached. With no ceiling it is never refused. A hard dimension (the default) is refused at its limit
+   * and has no ceiling.
+   */
+  soft?: boolean;
+  /** Only for a soft dimension: the most it may reach. undefined = none. */
+  ceiling?: number;
 }
 
 export function decideLimit(input: DecideLimitInput): PlanLimitDecision {
   const amount = input.amount ?? 1;
-  const over = input.limit !== undefined && input.used + amount > input.limit;
+  const reached = input.used + amount;
+  const over = input.limit !== undefined && reached > input.limit;
   const decision: PlanLimitDecision = {
     allowed: true,
     outcome: 'allowed',
@@ -28,6 +37,14 @@ export function decideLimit(input: DecideLimitInput): PlanLimitDecision {
     used: input.used,
   };
   if (input.mode === 'off' || !over) return decision;
+  if (input.soft) {
+    // (a ceiling below the limit would refuse inside the limit: it is read as the limit itself)
+    const beyondCeiling = input.ceiling !== undefined && reached > Math.max(input.ceiling, input.limit as number);
+    if (!beyondCeiling) {
+      decision.outcome = 'overage';
+      return decision;
+    }
+  }
   decision.retryAfterMs = input.retryAfterMs;
   decision.resetAt = input.resetAt;
   decision.allowed = false;

@@ -54,6 +54,7 @@ vi.mock('@/lib/database', async (importOriginal) => {
 import { getDatabase } from '@/lib/database';
 import type { IAgentConfig, IAgentConversation, IFileRecord } from '@/lib/database';
 import { SQLiteProvider } from '@/lib/database/sqlite.provider';
+import { readConversation } from '../helpers/conversationMessages';
 import { reloadConfig } from '@/lib/core/config';
 import {
   createConversation,
@@ -165,7 +166,7 @@ async function createAgent(config: Partial<IAgentConfig> = {}) {
 
 async function newConversation(): Promise<IAgentConversation> {
   return db.createAgentConversation({
-    tenantId, projectId: PROJECT_ID, agentKey: AGENT_KEY, title: 'New conversation', messages: [],
+    tenantId, projectId: PROJECT_ID, agentKey: AGENT_KEY, title: 'New conversation',
     metadata: { source: 'console' }, createdBy: OWNER,
   });
 }
@@ -190,7 +191,7 @@ const chat = (conversationId: string, userMessage: string, attachments?: string[
   ...(attachments ? { attachments } : {}),
 });
 
-const stored = async (id: string) => (await db.findAgentConversationById(id))!;
+const stored = async (id: string) => readConversation(db, id);
 const userTurn = (messages: Seen) => messages.filter((m) => m.role === 'user').at(-1)!;
 const textOf = (content: unknown) => (typeof content === 'string'
   ? content
@@ -704,7 +705,7 @@ describe('the context a session was created with', () => {
     await createAgent({ systemPrompt: 'Customer tier: {{tier}}.', promptVariables: { tier: 'basic' } });
     const model = scriptModel(() => answer());
     const conversation = await db.createAgentConversation({
-      tenantId, projectId: PROJECT_ID, agentKey: AGENT_KEY, title: 'New conversation', messages: [], createdBy: OWNER,
+      tenantId, projectId: PROJECT_ID, agentKey: AGENT_KEY, title: 'New conversation', createdBy: OWNER,
       metadata: { source: 'api', runtimeContext: { source: 'api', userId: OWNER, metadata: { tier: 'gold' } } },
     });
     const id = String(conversation._id);
@@ -1262,7 +1263,8 @@ describe('images are seen, survive compaction and later turns', () => {
   });
 
   it('F2 retest: the carry looks at the window the SDK sends, not the saved list — a picture that left it comes back (16 turns)', async () => {
-    await vision({ attachments: { carryRecentImages: 2 } });
+    // An agent that sets no window keeps every turn, so a picture never leaves it; this one keeps ten.
+    await vision({ attachments: { carryRecentImages: 2 }, runtime: { context: { policy: 'hybrid', lastTurnsToKeep: 10 } } });
     const conversation = await newConversation();
     const id = String(conversation._id);
     const image = photo();

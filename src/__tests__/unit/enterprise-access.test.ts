@@ -1,40 +1,34 @@
-import { afterEach, describe, expect, it } from 'vitest';
-import {
-  getConfigSource,
-  setConfigSource,
-  type ConfigSource,
-} from '@/lib/core/config';
+import { describe, expect, it } from 'vitest';
 import {
   checkEnterpriseApiAccess,
   getEnterpriseModuleForPath,
 } from '@/lib/license/enterprise-access';
 import { LicenseManager } from '@/lib/license/license-manager';
-
-const original = getConfigSource();
-
-/** A ConfigSource that forces specific keys, falling back to process env. */
-function sourceWith(overrides: Record<string, string>): ConfigSource {
-  return {
-    get: (key: string) => overrides[key] ?? process.env[key],
-  } as ConfigSource;
-}
-
-afterEach(() => {
-  setConfigSource(original);
-});
+import { licenseKeepsEveryPackageModule } from '@/lib/services/availability/serviceAvailability';
 
 describe('getEnterpriseModuleForPath', () => {
-  it('maps gpu-fleet / sandbox / cluster admin paths to their module', () => {
-    expect(getEnterpriseModuleForPath('/api/gpu-fleet/hosts')).toBe('gpu-fleet');
-    expect(getEnterpriseModuleForPath('/api/gpu-fleet/pools')).toBe('gpu-fleet');
+  it('maps device-center / sandbox / cluster admin paths to their module', () => {
+    expect(getEnterpriseModuleForPath('/api/device-center/hosts')).toBe('device-center');
+    expect(getEnterpriseModuleForPath('/api/device-center/pools')).toBe('device-center');
     expect(getEnterpriseModuleForPath('/api/sandbox/runners')).toBe('sandbox');
     expect(getEnterpriseModuleForPath('/api/cluster/overview')).toBe('cluster');
     expect(getEnterpriseModuleForPath('/api/prompt-optimizer/runs')).toBe('prompt-optimizer');
     // Bare collection path (list/create) must be gated too, not only '/…/' sub-paths.
     expect(getEnterpriseModuleForPath('/api/prompt-optimizer')).toBe('prompt-optimizer');
-    expect(getEnterpriseModuleForPath('/api/gpu-fleet')).toBe('gpu-fleet');
+    expect(getEnterpriseModuleForPath('/api/device-center')).toBe('device-center');
     expect(getEnterpriseModuleForPath('/api/prompt-optimizerx')).toBeNull();
+    // Session rooms: the rooms admin API is the licensed module's; the agent routes stay the agents service's.
+    expect(getEnterpriseModuleForPath('/api/agent-rooms/a1/sessions/s1/room')).toBe('agent-rooms');
+    expect(getEnterpriseModuleForPath('/api/agent-rooms/status')).toBeNull();
+    // (the waiting messages of a person's own conversation are not the rooms feature)
+    expect(getEnterpriseModuleForPath('/api/agent-rooms/conversations/a1/sessions/s1/inbox')).toBeNull();
+    expect(getEnterpriseModuleForPath('/api/agent-rooms/a1/sessions/s1/inbox')).toBe('agent-rooms');
+    expect(getEnterpriseModuleForPath('/api/agents/a1/sessions/s1')).toBeNull();
     expect(getEnterpriseModuleForPath('/api/reports/dashboard')).toBe('reports');
+    // Cowork: the portals' settings are the licensed module's; the status answers for every workspace.
+    expect(getEnterpriseModuleForPath('/api/cowork/portals')).toBe('cowork');
+    expect(getEnterpriseModuleForPath('/api/cowork/portals/p1/settings')).toBe('cowork');
+    expect(getEnterpriseModuleForPath('/api/cowork/status')).toBeNull();
   });
 
   it('gates the connectors API, bare collection path included', () => {
@@ -72,8 +66,8 @@ describe('getEnterpriseModuleForPath', () => {
     expect(getEnterpriseModuleForPath('/api/tracing/agents/health')).toBeNull();
     expect(getEnterpriseModuleForPath('/api/tracing/agents/pulse/health')).toBeNull();
     expect(getEnterpriseModuleForPath('/api/entity-healthx')).toBeNull();
-    expect(checkEnterpriseApiAccess('/api/entity-health/summary', 'FREE')?.body.module).toBe('health');
-    expect(checkEnterpriseApiAccess('/api/entity-health/summary', 'ENTERPRISE')).toBeNull();
+    expect(checkEnterpriseApiAccess('/api/entity-health/summary', false)?.body.module).toBe('health');
+    expect(checkEnterpriseApiAccess('/api/entity-health/summary', true)).toBeNull();
   });
 
   it('gates the Flows API, bare collection path included', () => {
@@ -81,8 +75,8 @@ describe('getEnterpriseModuleForPath', () => {
     expect(getEnterpriseModuleForPath('/api/flows/runs/abc')).toBe('flows');
     expect(getEnterpriseModuleForPath('/api/client/v1/flows/my-flow/runs')).toBe('flows');
     expect(getEnterpriseModuleForPath('/api/flowsx')).toBeNull();
-    expect(checkEnterpriseApiAccess('/api/flows', 'FREE')?.body.module).toBe('flows');
-    expect(checkEnterpriseApiAccess('/api/flows/abc', 'ENTERPRISE')).toBeNull();
+    expect(checkEnterpriseApiAccess('/api/flows', false)?.body.module).toBe('flows');
+    expect(checkEnterpriseApiAccess('/api/flows/abc', true)).toBeNull();
   });
 
   it('does not gate community paths', () => {
@@ -102,71 +96,81 @@ describe('getEnterpriseModuleForPath', () => {
   });
 
   it('exempts machine/self-serve sub-paths', () => {
-    expect(getEnterpriseModuleForPath('/api/gpu-fleet/installer.sh')).toBeNull();
-    expect(getEnterpriseModuleForPath('/api/gpu-fleet/agent-bundle/x.tar.gz')).toBeNull();
+    expect(getEnterpriseModuleForPath('/api/device-center/installer.sh')).toBeNull();
+    expect(getEnterpriseModuleForPath('/api/device-center/agent-bundle/x.tar.gz')).toBeNull();
     expect(getEnterpriseModuleForPath('/api/sandbox/agent/heartbeat')).toBeNull();
   });
 });
 
 describe('checkEnterpriseApiAccess', () => {
-  it('denies FREE on an enterprise path', () => {
-    const denial = checkEnterpriseApiAccess('/api/gpu-fleet/hosts', 'FREE');
+  it('denies a module the license package leaves out', () => {
+    const denial = checkEnterpriseApiAccess('/api/device-center/hosts', false);
     expect(denial?.status).toBe(402);
-    expect(denial?.body.module).toBe('gpu-fleet');
+    expect(denial?.body).toMatchObject({ module: 'device-center', requiresEnterprise: true, code: 'module_not_licensed' });
+    expect(denial?.body.message).toBe('Your package doesn\'t include Device Center. Upgrade your package to use it.');
+    expect(denial?.body.message).not.toMatch(/ENTERPRISE/);
   });
 
-  it('allows ENTERPRISE on an enterprise path', () => {
-    expect(checkEnterpriseApiAccess('/api/gpu-fleet/hosts', 'ENTERPRISE')).toBeNull();
+  it('allows a module the license package includes', () => {
+    expect(checkEnterpriseApiAccess('/api/device-center/hosts', true)).toBeNull();
   });
 
   it('never gates community paths', () => {
-    expect(checkEnterpriseApiAccess('/api/models', 'FREE')).toBeNull();
+    expect(checkEnterpriseApiAccess('/api/models', false)).toBeNull();
   });
 
-  it('blocks LDAP with 404 on SaaS even for an active ENTERPRISE license', () => {
-    const denial = checkEnterpriseApiAccess('/api/ldap/config', 'ENTERPRISE', undefined, false);
+  it('blocks LDAP with 404 on SaaS even when the package includes it', () => {
+    const denial = checkEnterpriseApiAccess('/api/ldap/config', true, false);
     expect(denial?.status).toBe(404);
-    expect(denial?.body).toMatchObject({ module: 'ldap', requiresOnPrem: true });
+    expect(denial?.body).toMatchObject({ module: 'ldap', requiresOnPrem: true, code: 'module_requires_on_prem' });
   });
 
-  it('still requires ENTERPRISE for LDAP once onprem', () => {
-    const denial = checkEnterpriseApiAccess('/api/ldap/config', 'FREE', undefined, true);
+  it('still requires LDAP in the package once onprem', () => {
+    const denial = checkEnterpriseApiAccess('/api/ldap/config', false, true);
     expect(denial?.status).toBe(402);
     expect(denial?.body).toMatchObject({ module: 'ldap', requiresEnterprise: true });
   });
 
-  it('allows LDAP only when both onprem and ENTERPRISE', () => {
-    expect(checkEnterpriseApiAccess('/api/ldap/config', 'ENTERPRISE', undefined, true)).toBeNull();
+  it('allows LDAP only when both onprem and in the package', () => {
+    expect(checkEnterpriseApiAccess('/api/ldap/config', true, true)).toBeNull();
   });
 
-  it('blocks cluster administration with 404 on SaaS even for an active ENTERPRISE license', () => {
-    const denial = checkEnterpriseApiAccess('/api/cluster/overview', 'ENTERPRISE', undefined, false);
+  it('blocks cluster administration with 404 on SaaS even when the package includes it', () => {
+    const denial = checkEnterpriseApiAccess('/api/cluster/overview', true, false);
     expect(denial?.status).toBe(404);
     expect(denial?.body).toMatchObject({ module: 'cluster', requiresOnPrem: true });
   });
 
-  it('allows cluster administration only when both onprem and ENTERPRISE', () => {
-    expect(checkEnterpriseApiAccess('/api/cluster/overview', 'FREE', undefined, true)?.status).toBe(402);
-    expect(checkEnterpriseApiAccess('/api/cluster/assignments/agent/t1:a', 'ENTERPRISE', undefined, true)).toBeNull();
+  it('allows cluster administration only when both onprem and in the package', () => {
+    expect(checkEnterpriseApiAccess('/api/cluster/overview', false, true)?.status).toBe(402);
+    expect(checkEnterpriseApiAccess('/api/cluster/assignments/agent/t1:a', true, true)).toBeNull();
   });
 
   it('does not require onprem for modules that never set requiresOnPrem', () => {
-    expect(checkEnterpriseApiAccess('/api/gpu-fleet/hosts', 'ENTERPRISE', undefined, false)).toBeNull();
+    expect(checkEnterpriseApiAccess('/api/device-center/hosts', true, false)).toBeNull();
   });
 });
 
-describe('LicenseManager.isEnterpriseActive', () => {
-  it('only treats ENTERPRISE as enterprise', () => {
-    expect(LicenseManager.isEnterpriseActive('ENTERPRISE')).toBe(true);
-    expect(LicenseManager.isEnterpriseActive('FREE')).toBe(false);
-    expect(LicenseManager.isEnterpriseActive('PROFESSIONAL')).toBe(false);
+describe('licenseKeepsEveryPackageModule', () => {
+  it('is true only for an ENTERPRISE license issued without an allow list', () => {
+    expect(licenseKeepsEveryPackageModule('ENTERPRISE', undefined)).toBe(true);
+    expect(licenseKeepsEveryPackageModule('ENTERPRISE', { deny: ['flows'] })).toBe(true);
+    expect(licenseKeepsEveryPackageModule('ENTERPRISE', { allow: ['agents'] })).toBe(false);
   });
 
-  it('honours expiry with the configured grace window', () => {
-    setConfigSource(sourceWith({ LICENSE_GRACE_DAYS: '7' }));
-    const longGone = new Date(Date.now() - 30 * 86_400_000);
-    const yesterday = new Date(Date.now() - 1 * 86_400_000);
-    expect(LicenseManager.isEnterpriseActive('ENTERPRISE', longGone)).toBe(false);
-    expect(LicenseManager.isEnterpriseActive('ENTERPRISE', yesterday)).toBe(true); // within grace
+  it('never keeps every module for another type, whatever its claim', () => {
+    for (const type of ['FREE', 'STARTER', 'PROFESSIONAL', 'ON_PREMISE', undefined]) {
+      expect(licenseKeepsEveryPackageModule(type, undefined)).toBe(false);
+      expect(licenseKeepsEveryPackageModule(type, { deny: ['flows'] })).toBe(false);
+    }
+  });
+});
+
+describe('LicenseManager.getFeaturesForLicense', () => {
+  it('gives every paid type the same features (the type does not decide the package)', () => {
+    const enterprise = LicenseManager.getFeaturesForLicense('ENTERPRISE');
+    for (const type of ['STARTER', 'PROFESSIONAL', 'ON_PREMISE'] as const) {
+      expect(LicenseManager.getFeaturesForLicense(type)).toEqual(enterprise);
+    }
   });
 });

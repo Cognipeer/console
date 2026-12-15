@@ -29,6 +29,7 @@ import { scrubSecretValues } from '@/lib/services/agents/agentSandboxSecrets';
 import type { AgentSandboxExecResult, AgentSandboxRef, AgentSandboxRunner } from '@/enterprise/registry';
 import type { SandboxAvailability } from '@/lib/services/agents/sandboxAvailability';
 import type { IMcpTool } from '@/lib/database';
+import { notInInstallationMessage, packageUpgradeMessage } from '@/lib/license/packageMessages';
 import type { InternalMcpInstanceOption, InternalMcpProvider, InternalMcpProviderContext } from './types';
 
 /**
@@ -154,8 +155,8 @@ async function requireRunner(ctx: InternalMcpProviderContext): Promise<AgentSand
   const availability = await resolveSandboxAvailability(ctx.tenantId);
   if (availability.available) return availability.runner;
   throw new Error(availability.reason === 'license'
-    ? 'Sandbox tools require an Enterprise license'
-    : 'This edition has no sandbox module');
+    ? packageUpgradeMessage('sandbox tools')
+    : notInInstallationMessage('sandbox tools'));
 }
 
 function requireServerKey(ctx: InternalMcpProviderContext): string {

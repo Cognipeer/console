@@ -52,10 +52,10 @@ import {
   readJsonObjectBody,
   safeReadJsonBody,
   requireProjectContextForRequest,
-  requireSessionContext,
   sendProjectContextError,
   withApiRequestContext,
 } from '../fastify-utils';
+import { optionalQueryLimit, queryLimit, querySkip } from '../utils/pagingQuery';
 import { SESSION_RESTRICTED_MESSAGE, sessionListScope, type SessionListScope } from './agent-session-access';
 import { rowsWithHiddenContent } from '../restrictedKnowledgeRequest';
 import type { RunSelection, RunSelectionStrategy } from '@/lib/services/analysis/service';
@@ -223,6 +223,11 @@ function canAnalyze(scope: SessionListScope, agentKeys: string[]): boolean {
   if (!scope.ownOnly) return true;
   const viewable = scope.ownOnly.viewableAgentKeys ?? [];
   return agentKeys.every((k) => viewable.includes(k));
+}
+
+/** A record answers only in its own project (one stored without a project stays reachable, as for runs). */
+function outsideProject(record: { projectId?: string }, projectId: string): boolean {
+  return Boolean(record.projectId) && record.projectId !== projectId;
 }
 
 async function callerScope(request: Parameters<typeof sessionListScope>[0], projectId: string, tenantDbName: string, userId: string) {
@@ -633,10 +638,10 @@ export const analysisApiPlugin: FastifyPluginAsync = async (app) => {
 
   app.get('/analysis/definitions/:id', withApiRequestContext(async (request, reply) => {
     try {
-      const session = requireSessionContext(request);
+      const { projectId, session } = await requireProjectContextForRequest(request);
       const { id } = request.params as { id: string };
       const definition = await getDefinition(session.tenantDbName, id);
-      if (!definition) return reply.code(404).send({ error: 'Definition not found' });
+      if (!definition || outsideProject(definition, projectId)) return reply.code(404).send({ error: 'Definition not found' });
       return reply.code(200).send({ definition });
     } catch (error) {
       return internalError(reply, error);
@@ -645,7 +650,7 @@ export const analysisApiPlugin: FastifyPluginAsync = async (app) => {
 
   app.patch('/analysis/definitions/:id', withApiRequestContext(async (request, reply) => {
     try {
-      const session = requireSessionContext(request);
+      const { projectId, session } = await requireProjectContextForRequest(request);
       const { id } = request.params as { id: string };
       const body = readJsonBody<Record<string, unknown>>(request);
       const fieldSet = body.fieldSet !== undefined ? sanitizeFieldSet(body.fieldSet) : undefined;
@@ -656,8 +661,7 @@ export const analysisApiPlugin: FastifyPluginAsync = async (app) => {
       if (scheduleResult.error) return reply.code(400).send({ error: scheduleResult.error });
 
       const existing = await getDefinition(session.tenantDbName, id);
-      if (!existing) return reply.code(404).send({ error: 'Definition not found' });
-      const projectId = existing.projectId ?? '';
+      if (!existing || outsideProject(existing, projectId)) return reply.code(404).send({ error: 'Definition not found' });
       // Changing what is asked of sessions is analyzing them: the caller must be allowed to.
       if (existing.source?.kind === 'agent_sessions') {
         assertCanAnalyze(await callerScope(request, projectId, session.tenantDbName, session.userId), existing.source.agentKeys);
@@ -707,13 +711,12 @@ export const analysisApiPlugin: FastifyPluginAsync = async (app) => {
 
   app.delete('/analysis/definitions/:id', withApiRequestContext(async (request, reply) => {
     try {
-      const session = requireSessionContext(request);
+      const { projectId, session } = await requireProjectContextForRequest(request);
       const { id } = request.params as { id: string };
       const existing = await getDefinition(session.tenantDbName, id);
-      if (!existing) return reply.code(404).send({ error: 'Definition not found' });
+      if (!existing || outsideProject(existing, projectId)) return reply.code(404).send({ error: 'Definition not found' });
       // Deleting drops the session results and their reviews: same right as analyzing them.
       if (existing.source?.kind === 'agent_sessions') {
-        const projectId = existing.projectId ?? '';
         assertCanAnalyze(await callerScope(request, projectId, session.tenantDbName, session.userId), existing.source.agentKeys);
       }
       const deleted = await deleteDefinition(session.tenantDbName, id);
@@ -734,8 +737,8 @@ export const analysisApiPlugin: FastifyPluginAsync = async (app) => {
         projectId,
         search: query.search,
         tag: query.tag,
-        limit: query.limit ? Math.min(Number.parseInt(query.limit, 10), 10000) : 5000,
-        skip: query.skip ? Number.parseInt(query.skip, 10) : undefined,
+        limit: queryLimit(query.limit, 5000, 10000),
+        skip: querySkip(query.skip),
       });
       return reply.code(200).send({ conversations });
     } catch (error) {
@@ -772,10 +775,10 @@ export const analysisApiPlugin: FastifyPluginAsync = async (app) => {
 
   app.get('/analysis/conversations/:id', withApiRequestContext(async (request, reply) => {
     try {
-      const session = requireSessionContext(request);
+      const { projectId, session } = await requireProjectContextForRequest(request);
       const { id } = request.params as { id: string };
       const conversation = await getConversation(session.tenantDbName, id);
-      if (!conversation) return reply.code(404).send({ error: 'Conversation not found' });
+      if (!conversation || outsideProject(conversation, projectId)) return reply.code(404).send({ error: 'Conversation not found' });
       return reply.code(200).send({ conversation });
     } catch (error) {
       return internalError(reply, error);
@@ -784,8 +787,10 @@ export const analysisApiPlugin: FastifyPluginAsync = async (app) => {
 
   app.delete('/analysis/conversations/:id', withApiRequestContext(async (request, reply) => {
     try {
-      const session = requireSessionContext(request);
+      const { projectId, session } = await requireProjectContextForRequest(request);
       const { id } = request.params as { id: string };
+      const conversation = await getConversation(session.tenantDbName, id);
+      if (!conversation || outsideProject(conversation, projectId)) return reply.code(404).send({ error: 'Conversation not found' });
       const deleted = await deleteConversation(session.tenantDbName, id);
       if (!deleted) return reply.code(404).send({ error: 'Conversation not found' });
       return reply.code(200).send({ success: true });
@@ -850,8 +855,8 @@ export const analysisApiPlugin: FastifyPluginAsync = async (app) => {
       const runs = await listRuns(session.tenantDbName, {
         projectId,
         definitionKey: query.definitionKey,
-        limit: query.limit ? Math.min(Number.parseInt(query.limit, 10), 200) : undefined,
-        skip: query.skip ? Number.parseInt(query.skip, 10) : undefined,
+        limit: optionalQueryLimit(query.limit, 200),
+        skip: querySkip(query.skip),
       });
       // Agent-session items describe individual sessions: a restricted caller reads them on the
       // run page (filtered there), never in the list, which only needs the totals.
@@ -874,7 +879,8 @@ export const analysisApiPlugin: FastifyPluginAsync = async (app) => {
     try {
       const { projectId, session } = await requireProjectContextForRequest(request);
       const { id } = request.params as { id: string };
-      const run = await getRun(session.tenantDbName, id);
+      // (with the project, a run of another project is not found and nothing about it is written)
+      const run = await getRun(session.tenantDbName, id, { projectId });
       if (!run || (run.projectId && run.projectId !== projectId)) return reply.code(404).send({ error: 'Run not found' });
       if (run.target?.kind === 'agent_sessions') {
         const viewer = viewerOf(await callerScope(request, projectId, session.tenantDbName, session.userId));

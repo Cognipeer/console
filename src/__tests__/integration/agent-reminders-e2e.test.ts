@@ -49,6 +49,7 @@ import type { IAgentConfig } from '@/lib/database';
 import { SQLiteProvider } from '@/lib/database/sqlite.provider';
 import { reloadConfig } from '@/lib/core/config';
 import { executeAgentChatLocal } from '@/lib/services/agents/agentService';
+import { readConversation } from '../helpers/conversationMessages';
 import { destroyCache } from '@/lib/core/cache';
 import { createTool } from '@cognipeer/agent-sdk';
 import { z } from 'zod';
@@ -112,7 +113,7 @@ async function createAgent(config: Partial<IAgentConfig>) {
 
 async function newConversation() {
   return db.createAgentConversation({
-    tenantId, projectId: PROJECT_ID, agentKey: AGENT_KEY, title: 'S', messages: [], metadata: { source: 'console' }, createdBy: OWNER,
+    tenantId, projectId: PROJECT_ID, agentKey: AGENT_KEY, title: 'S', metadata: { source: 'console' }, createdBy: OWNER,
   });
 }
 
@@ -274,7 +275,7 @@ describe('agent reminders end to end', () => {
     expect(String(lastUser?.content)).toContain('[Reminder] You scheduled this for yourself at 2026-10-19T12:00:00.000Z');
     expect(systemOf(model.seen[0])).toContain('This turn was started by your reminder run_r1');
 
-    const stored = (await db.findAgentConversationById(conversationId))!;
+    const stored = await readConversation(db, conversationId);
     const userMessage = stored.messages.find((m) => m.role === 'user')!;
     expect(userMessage.metadata).toEqual({
       origin: 'reminder',

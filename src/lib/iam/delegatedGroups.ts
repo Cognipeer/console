@@ -83,7 +83,7 @@ export function validateGroupMap(groupMap: unknown): string[] {
     }
     if (typeof e.consoleGroupName !== 'string' || e.consoleGroupName.trim() === '' || e.consoleGroupName !== e.consoleGroupName.trim()
       || e.consoleGroupName.length > MAX_CONSOLE_GROUP_NAME_LENGTH) {
-      problems.push(`Every group map entry needs a console group name of at most ${MAX_CONSOLE_GROUP_NAME_LENGTH} characters without surrounding spaces`);
+      problems.push(`Every group map entry needs a Cognipeer group name of at most ${MAX_CONSOLE_GROUP_NAME_LENGTH} characters without surrounding spaces`);
     }
     if (seen.has(e.idpGroup)) problems.push(`The identity provider group "${e.idpGroup}" is mapped twice`);
     seen.add(e.idpGroup);

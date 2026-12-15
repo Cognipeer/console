@@ -48,7 +48,7 @@ interface AuthShellProps {
   /** Single word of `title` rendered in accent teal (string titles only). */
   titleAccent?: string;
   eyebrow?: ReactNode;
-  /** Optional brand badge text (defaults to "Cognipeer Console"). */
+  /** Optional brand badge text (defaults to "Cognipeer"). */
   brand?: ReactNode;
   /** Optional highlight bullets in the intro pane (max ~4). */
   highlights?: Array<{ icon?: ReactNode; label: ReactNode }>;

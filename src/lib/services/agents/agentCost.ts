@@ -162,11 +162,12 @@ export async function priceAgentTurn(input: {
     // A turn whose own model has no price stays unpriced however its children are priced:
     // a cost that left the parent's calls out would read as the whole bill.
     const estimate = input.costEstimator;
-    // A model paid with credits is charged per call (by its tier), never at a token price: only its calls price it.
-    const perCall = isManagedModel(input.model);
+    // A model paid with credits has no token price on its record: each of its calls is priced by the credit host
+    // (through the estimator), so only its calls price it.
+    const creditPaid = isManagedModel(input.model);
     if (
         estimate && Array.isArray(perRequest) && perRequest.length > 0
-        && (perCall || input.plan || (input.pricing && perRequest.some((request) => request.subagent)))
+        && (creditPaid || input.plan || (input.pricing && perRequest.some((request) => request.subagent)))
     ) {
         let cost = 0;
         for (const request of perRequest) {
@@ -182,7 +183,7 @@ export async function priceAgentTurn(input: {
         return cost;
     }
     // Its token price is 0, which would read as "free": a turn that cannot be priced by its calls stays unpriced.
-    if (perCall) return undefined;
+    if (creditPaid) return undefined;
     return priceTurn(input.pricing, input.usage, input.model);
 }
 

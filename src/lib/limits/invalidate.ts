@@ -34,6 +34,8 @@ export async function planStateVersion(tenantId: string): Promise<string | undef
 // keyed by db name and project and expires on its own short TTL.
 export async function invalidateTenantLicenseState(tenantId: string): Promise<void> {
   invalidateTenantPlan(tenantId);
+  // Cleared now (so a running lookup stops) and again after the shared cache is dropped below: a lookup that began
+  // between the two would otherwise read the old shared entry and keep it in the memo.
   clearServiceAvailabilityMemo(tenantId);
   try {
     // The other replicas: their in-process plan cache compares this version on every read.
@@ -52,4 +54,5 @@ export async function invalidateTenantLicenseState(tenantId: string): Promise<vo
       error: error instanceof Error ? error.message : String(error),
     });
   }
+  clearServiceAvailabilityMemo(tenantId);
 }

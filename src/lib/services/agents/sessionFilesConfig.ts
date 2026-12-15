@@ -33,6 +33,28 @@ export const SESSION_FILES_LIST_TOOL = 'session_files_list';
 export const READ_TOOL = 'read';
 /** The old "look at an image again" tool: no longer offered, but old conversations hold its results (`sessionImages.ts`). */
 export const SESSION_FILES_VIEW_IMAGE_TOOL = 'session_files_view_image';
+/**
+ * Names only the platform's own tools carry: their results are trusted by name (`sessionImages.ts`, the
+ * approval exemption), so a tool from anywhere else with one of these names is left out.
+ */
+export const RESERVED_TOOL_NAMES: readonly string[] = [READ_TOOL, SESSION_FILES_VIEW_IMAGE_TOOL];
+
+/**
+ * The tools that may stay: every tool whose name is not reserved, plus the platform's own `builtIn` tools.
+ * `onLeftOut` gets the name of each tool left out.
+ */
+export function withoutReservedToolNames<T>(
+    tools: readonly T[],
+    builtIn: readonly unknown[] = [],
+    onLeftOut?: (name: string) => void,
+): T[] {
+    return tools.filter((tool) => {
+        const name = (tool as { name?: unknown } | null)?.name;
+        if (typeof name !== 'string' || !RESERVED_TOOL_NAMES.includes(name) || builtIn.includes(tool)) return true;
+        onLeftOut?.(name);
+        return false;
+    });
+}
 /** The agent writes a text file for the person / adds to one it wrote (`attachments.outputs`, no sandbox needed). */
 export const SESSION_FILES_CREATE_TOOL = 'session_files_create';
 export const SESSION_FILES_APPEND_TOOL = 'session_files_append';

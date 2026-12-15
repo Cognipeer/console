@@ -7,6 +7,7 @@ import type {
   RagDocumentStatus,
   IRagExtractionConfig,
   IRagDocumentExtraction,
+  IRagSafetyConfig,
 } from '@/lib/database';
 
 export type { RagChunkStrategy, IRagChunkConfig, RagDocumentStatus, IRagExtractionConfig, IRagDocumentExtraction };
@@ -42,6 +43,10 @@ export interface CreateRagModuleRequest {
    * index from reading each other's chunks.
    */
   isolateByModule?: boolean;
+  /** See IRagModule.blockChatDownload. */
+  blockChatDownload?: boolean;
+  /** PII / guardrail screening (IRagModule.safety). */
+  safety?: IRagSafetyConfig | null;
   metadata?: Record<string, unknown>;
   createdBy: string;
 }
@@ -65,8 +70,12 @@ export interface UpdateRagModuleRequest {
   responseDetail?: 'full' | 'text' | null;
   hybrid?: IRagModule['hybrid'] | null;
   isolateByModule?: boolean | null;
+  /** See IRagModule.blockChatDownload; `null` clears it (the chat's own setting decides). */
+  blockChatDownload?: boolean | null;
   /** Document-level access control; `null` switches it off (the stored folders and permissions are kept). */
   access?: IRagModule['access'] | null;
+  /** PII / guardrail screening (IRagModule.safety); `null` turns it off. A change of `safety.ingest` flags a re-index. */
+  safety?: IRagSafetyConfig | null;
   metadata?: Record<string, unknown>;
   updatedBy: string;
 }

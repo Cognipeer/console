@@ -103,6 +103,7 @@ function buildPrimers(): Record<string, Mock> {
     findTenantById: vi.fn().mockResolvedValue(null),
     listTenants: vi.fn().mockResolvedValue([]),
     updateTenant: vi.fn().mockResolvedValue(null),
+    transitionTenantOffboarding: vi.fn().mockResolvedValue(null),
     switchToTenant: vi.fn().mockResolvedValue(undefined),
     // Passthrough so handlers wrapped in runWithTenant actually execute (the
     // real impl binds the tenant scope then invokes fn). Without this primer
@@ -111,6 +112,9 @@ function buildPrimers(): Record<string, Mock> {
     runWithTenant: vi.fn(<T>(_tenantDbName: string, fn: () => T | Promise<T>) => fn()),
 
     // Cross-tenant user directory
+    // the portal admission lease (limits/admission): free unless a test says it is held
+    claimSchedulerLease: vi.fn().mockResolvedValue(true),
+    releaseSchedulerLease: vi.fn().mockResolvedValue(undefined),
     registerUserInDirectory: vi.fn().mockResolvedValue(undefined),
     unregisterUserFromDirectory: vi.fn().mockResolvedValue(undefined),
     listTenantsForUser: vi.fn().mockResolvedValue([]),
@@ -152,6 +156,9 @@ function buildPrimers(): Record<string, Mock> {
     // request path: nothing stored means "no custom policies, activation now".
     iamDocGet: vi.fn().mockResolvedValue(null),
     iamDocPut: vi.fn().mockResolvedValue(undefined),
+    iamDocCreate: vi.fn().mockResolvedValue(null),
+    iamDocUpdateIf: vi.fn().mockResolvedValue(null),
+    iamDocDeleteIf: vi.fn().mockResolvedValue(false),
     iamDocList: vi.fn().mockResolvedValue([]),
     iamDocDelete: vi.fn().mockResolvedValue(true),
     iamDocIncrement: vi.fn().mockResolvedValue(1),
@@ -180,6 +187,9 @@ function buildPrimers(): Record<string, Mock> {
       chunkCount: 0,
     }),
     bulkInsertRagChunks: vi.fn().mockResolvedValue(undefined),
+    // A document's chunk rows are a list (the `find*` default would be null): deletes read their vector ids from them.
+    findRagChunksByDocumentId: vi.fn().mockResolvedValue([]),
+    findRagChunksPageByDocumentId: vi.fn().mockResolvedValue({ chunks: [], total: 0 }),
     // Per-node / per-folder counts answer a record (id -> count); the `count*` default would be the number 0.
     countRagAclEntriesByNode: vi.fn().mockResolvedValue({}),
     countRagDocumentsByFolder: vi.fn().mockResolvedValue({}),
@@ -266,6 +276,13 @@ function buildPrimers(): Record<string, Mock> {
     countAgentRunsByStatus: vi.fn().mockResolvedValue({}),
     // A list, not a lookup: no session drew on restricted knowledge base documents.
     findRestrictedAgentConversations: vi.fn().mockResolvedValue([]),
+    // The message store: an append answers the messages it stored (with their id and place), a replace that one was
+    // there, a truncate how many it removed, the tallies a record per conversation.
+    appendAgentConversationMessages: vi.fn((_conversationId: string, messages: Array<Record<string, unknown>>) =>
+      Promise.resolve(messages.map((message, seq) => ({ ...message, id: `mock-message-${seq}`, seq })))),
+    replaceAgentConversationMessage: vi.fn().mockResolvedValue(true),
+    truncateAgentConversationMessages: vi.fn().mockResolvedValue(0),
+    listAgentConversationMessageTallies: vi.fn().mockResolvedValue({}),
     promoteScheduledAgentRun: vi.fn().mockResolvedValue(null),
     markAgentRunDetached: vi.fn().mockResolvedValue(null),
     expireWaitingAgentRun: vi.fn().mockResolvedValue(null),
@@ -298,6 +315,10 @@ function buildPrimers(): Record<string, Mock> {
     retentionRedactBatch: vi.fn().mockResolvedValue(0),
     retentionSelectValues: vi.fn().mockResolvedValue([]),
     retentionDeleteWhereIn: vi.fn().mockResolvedValue(0),
+    retentionSelectRows: vi.fn().mockResolvedValue([]),
+    retentionDeleteByIds: vi.fn().mockResolvedValue(0),
+    retentionDeleteIfMatches: vi.fn().mockResolvedValue(false),
+    retentionClearByIds: vi.fn().mockResolvedValue(0),
   };
 }
 
@@ -349,7 +370,36 @@ export function createMockDb(overrides: Partial<MockDb> = {}): MockDb {
     },
   };
 
-  return new Proxy({}, handler) as unknown as MockDb;
+  const db = new Proxy({}, handler) as unknown as MockDb;
+  primeRagDocumentLifecycle(db, primers);
+  return db;
+}
+
+/**
+ * The knowledge-base lifecycle writes that answer the row as it was (`updateRagDocumentReturningPrevious`,
+ * `deleteRagDocumentReturningPrevious`) are the plain writes plus a read in the same step. They are passed on to
+ * `updateRagDocument` / `deleteRagDocument`, so a suite that primes or asserts those keeps working, and they answer
+ * the row the suite serves from `findRagDocumentById` with this instance's earlier writes applied to it, as a
+ * database would. A falsy answer from the plain write means the row is gone (null), like the service has always read it.
+ */
+function primeRagDocumentLifecycle(db: MockDb, primers: Record<string, Mock>): void {
+  type Row = Record<string, unknown>;
+  const written = new Map<string, Row>();
+  const rowBefore = async (id: string): Promise<Row> => (
+    written.get(id) ?? ((await db.findRagDocumentById(id)) as Row | null) ?? {}
+  );
+  primers.updateRagDocumentReturningPrevious = vi.fn(async (id: string, data: Row) => {
+    const before = await rowBefore(id);
+    if (!(await db.updateRagDocument(id, data as never))) return null;
+    written.set(id, { ...before, ...data });
+    return before;
+  });
+  primers.deleteRagDocumentReturningPrevious = vi.fn(async (id: string) => {
+    const before = await rowBefore(id);
+    const deleted = await db.deleteRagDocument(id);
+    written.delete(id);
+    return deleted ? before : null;
+  });
 }
 
 /** Convenience: tenant record fixture */

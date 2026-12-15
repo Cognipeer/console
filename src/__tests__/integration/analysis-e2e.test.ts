@@ -8,7 +8,7 @@
  * and run retrieval against the real DB layer.
  */
 
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -20,6 +20,8 @@ process.env.SQLITE_DATA_DIR = tmpRoot;
 process.env.MAIN_DB_NAME = 'analysis_e2e_main';
 
 import { reloadConfig } from '@/lib/core/config';
+import { createConversationWithMessages } from '../helpers/conversationMessages';
+import { JOB_RUNNING_STALE_MS, STOPPED_RUNNING_ERROR } from '@/lib/core/jobLiveness';
 import { disconnectDatabase, getDatabase } from '@/lib/database';
 import {
   createDefinition,
@@ -100,6 +102,23 @@ const fakeBuildModelInvoker = (
     return '{"intent":"support","resolved":false}';
   };
 };
+
+/**
+ * What a reader does when a run's job looks silent (jobLiveness.ts): stores the running run of the definition as failed
+ * with the stopped-job error. Called from inside a fake model, it is a job paused long enough to be settled, that then
+ * goes on and completes.
+ */
+async function settleRunningRunAsStopped(definitionKey: string): Promise<void> {
+  const db = await getDatabase();
+  const [run] = await db.listAnalysisRuns({ definitionKey, status: 'running' });
+  if (!run?._id) throw new Error('no running run to settle');
+  const settled = await db.failStoppedAnalysisRun(
+    String(run._id),
+    { status: 'running', staleBefore: new Date(Date.now() + 60_000) },
+    { error: STOPPED_RUNNING_ERROR, finishedAt: new Date() },
+  );
+  expect(settled).toMatchObject({ status: 'failed', error: STOPPED_RUNNING_ERROR });
+}
 
 beforeAll(async () => {
   reloadConfig();
@@ -185,6 +204,104 @@ describe('Analysis service — full vertical (SQLite)', () => {
     ]);
     expect(await deleteConversation(TENANT_DB_NAME, conv.id)).toBe(true);
     expect(await getConversation(TENANT_DB_NAME, conv.id)).toBeNull();
+  });
+
+  it('is not blocked by a run whose job stopped, and shows that run as failed', async () => {
+    const definition = await createDefinition(TENANT_DB_NAME, TENANT_ID, ACTOR, {
+      name: 'Stopped Run Analysis',
+      fieldSet: [{ key: 'intent', type: 'string', required: true }],
+      modes: {},
+      extractionModelKey: 'x',
+    });
+    await ingestConversations(TENANT_DB_NAME, TENANT_ID, ACTOR, [
+      { key: 'stopped-run-conv', transcript: [{ role: 'caller', content: 'hi' }] },
+    ]);
+    const db = await getDatabase();
+    await db.switchToTenant(TENANT_DB_NAME);
+    // Written last before its job stopped: longer ago than a running job ever leaves it.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.now() - JOB_RUNNING_STALE_MS - 60_000);
+    const stopped = await db.createAnalysisRun({
+      tenantId: TENANT_ID,
+      definitionKey: definition.key,
+      status: 'running',
+      mode: 'sync',
+      progress: { total: 1, completed: 0, failed: 0 },
+      items: [],
+      startedAt: new Date(),
+      createdBy: ACTOR,
+    }).finally(() => vi.useRealTimers());
+
+    const run = await runDefinition(
+      { tenantDbName: TENANT_DB_NAME, tenantId: TENANT_ID, createdBy: ACTOR, definitionKey: definition.key, conversationKeys: ['stopped-run-conv'] },
+      { buildModelInvoker: fakeBuildModelInvoker },
+    );
+    expect(run.status).toBe('completed');
+
+    expect(await getRun(TENANT_DB_NAME, String(stopped._id))).toMatchObject({ status: 'failed', error: STOPPED_RUNNING_ERROR });
+  });
+
+  it('a run settled as stopped while its job was paused, that then completes, shows no stopped error', async () => {
+    const definition = await createDefinition(TENANT_DB_NAME, TENANT_ID, ACTOR, {
+      name: 'Late Completion Analysis',
+      fieldSet: [{ key: 'intent', type: 'string', required: true }],
+      modes: {},
+      extractionModelKey: 'x',
+    });
+    await ingestConversations(TENANT_DB_NAME, TENANT_ID, ACTOR, [
+      { key: 'late-completion-conv', transcript: [{ role: 'caller', content: 'BILLING question' }] },
+    ]);
+    let settled = false;
+    const pausedThenGoesOn: typeof fakeBuildModelInvoker = (modelKey, ctx, role) => {
+      const invoke = fakeBuildModelInvoker(modelKey, ctx, role);
+      return async (messages) => {
+        if (!settled) {
+          settled = true;
+          await settleRunningRunAsStopped(definition.key);
+        }
+        return invoke(messages);
+      };
+    };
+
+    const run = await runDefinition(
+      { tenantDbName: TENANT_DB_NAME, tenantId: TENANT_ID, createdBy: ACTOR, definitionKey: definition.key, conversationKeys: ['late-completion-conv'] },
+      { buildModelInvoker: pausedThenGoesOn },
+    );
+    expect(settled).toBe(true);
+    expect(run.status).toBe('completed');
+    expect(run.error).toBeUndefined();
+    const shown = await getRun(TENANT_DB_NAME, run.id);
+    expect(shown).toMatchObject({ status: 'completed', aggregate: { total: 1 } });
+    expect(shown?.error).toBeUndefined();
+  });
+
+  it('finds no run of another project, and writes nothing to it, even when its job stopped', async () => {
+    const db = await getDatabase();
+    await db.switchToTenant(TENANT_DB_NAME);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.now() - JOB_RUNNING_STALE_MS - 60_000);
+    const other = await db.createAnalysisRun({
+      tenantId: TENANT_ID,
+      projectId: 'project-b',
+      definitionKey: 'intent',
+      status: 'running',
+      mode: 'sync',
+      progress: { total: 1, completed: 0, failed: 0 },
+      items: [],
+      startedAt: new Date(),
+      createdBy: ACTOR,
+    }).finally(() => vi.useRealTimers());
+    const id = String(other._id);
+
+    expect(await getRun(TENANT_DB_NAME, id, { projectId: 'project-a' })).toBeNull();
+    await db.switchToTenant(TENANT_DB_NAME);
+    const after = await db.findAnalysisRunById(id);
+    expect(after?.status).toBe('running');
+    expect(after?.error ?? null).toBeNull();
+    expect(new Date(after!.updatedAt!).getTime()).toBe(new Date(other.updatedAt!).getTime());
+
+    // Its own project still sees it, as failed.
+    expect(await getRun(TENANT_DB_NAME, id, { projectId: 'project-b' })).toMatchObject({ status: 'failed' });
   });
 
   it('records per-item errors when the extraction model throws', async () => {
@@ -527,7 +644,7 @@ describe('Analysis decision layer — agent sessions (SQLite)', () => {
   ): Promise<void> {
     const db = await getDatabase();
     const t = Date.now();
-    const conv = await db.createAgentConversation({
+    const conv = await createConversationWithMessages(db, {
       tenantId: TENANT_ID,
       projectId: PROJECT,
       agentKey: options.agentKey ?? AGENT,
@@ -685,15 +802,11 @@ describe('Analysis decision layer — agent sessions (SQLite)', () => {
     }
 
     // s1 grows; s2 is left alone.
-    const conv = await db.findAgentConversationById(ids.s1);
     await sleep(5);
-    await db.updateAgentConversation(ids.s1, {
-      messages: [
-        ...conv!.messages,
-        { role: 'user', content: 'one more thing', timestamp: new Date() },
-        { role: 'assistant', content: 'yes?', timestamp: new Date() },
-      ],
-    });
+    await db.appendAgentConversationMessages(ids.s1, [
+      { role: 'user', content: 'one more thing', timestamp: new Date() },
+      { role: 'assistant', content: 'yes?', timestamp: new Date() },
+    ]);
     await sleep(15);
 
     const rows = await listAgentSessionRows(TENANT_DB_NAME, { projectId: PROJECT, definitionKey });
@@ -767,5 +880,35 @@ describe('Analysis decision layer — agent sessions (SQLite)', () => {
     const runs = await listRuns(TENANT_DB_NAME, { definitionKey: scheduled.key });
     expect(runs[0].target?.kind).toBe('agent_sessions');
     expect(runs[0].aggregate?.total).toBe(1);
+  });
+
+  it('an agent-session run settled as stopped while its job was paused, that then completes, shows no stopped error', async () => {
+    const late = await createDecisionDefinition({
+      name: 'Late Sessions',
+      fieldSet: [{ key: 'intent', type: 'enum', enumValues: ['billing', 'support'] }],
+      modes: {},
+      decisionModelKey: 'decide-model',
+      source: { kind: 'agent_sessions', agentKeys: ['late-bot'], minMessages: 2, idleMinutes: 0 },
+      projectId: PROJECT,
+    });
+    await mkSession('late-1', ['BILLING', 'ok'], { agentKey: 'late-bot' });
+    await sleep(15);
+    let settled = false;
+    const pausedThenGoesOn = (): DecisionInvoker => {
+      const decide = fakeBuildDecisionInvoker();
+      return async (request) => {
+        if (!settled) {
+          settled = true;
+          await settleRunningRunAsStopped(late.key);
+        }
+        return decide(request);
+      };
+    };
+
+    const run = await runDefinition({ ...base, definitionKey: late.key }, { ...deps, buildDecisionInvoker: pausedThenGoesOn });
+    expect(settled).toBe(true);
+    expect(run).toMatchObject({ status: 'completed', target: { kind: 'agent_sessions' }, aggregate: { total: 1 } });
+    expect(run.error).toBeUndefined();
+    expect((await getRun(TENANT_DB_NAME, run.id))?.error).toBeUndefined();
   });
 });

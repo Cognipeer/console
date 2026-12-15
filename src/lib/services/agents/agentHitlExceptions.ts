@@ -123,8 +123,11 @@ export function exceptionMatches(exception: Pick<AgentToolApprovalException, 'fi
 
 // ── Deciding one call ───────────────────────────────────────────────────
 
-/** Where a tool's own setting came from (see `toolApprovalPolicy`). */
-export type ToolPolicySource = 'tool_policy' | 'read_only' | 'default_policy';
+/**
+ * Where a tool's own setting came from (see `toolApprovalPolicy`). `untrusted_output` is not a setting: the call waits
+ * because the turn used a tool of an outside source and the tool (a memory write) does not run on that unasked.
+ */
+export type ToolPolicySource = 'tool_policy' | 'read_only' | 'default_policy' | 'untrusted_output';
 
 /** What happens to one call, and what decided it. */
 export interface HitlCallDecision {
@@ -175,6 +178,12 @@ export function approvalReasonOf(toolName: string, decision: HitlCallDecision): 
     }
     if (decision.source === 'tool_policy') {
         return { source: 'tool_policy', text: `${toolName} is set to always ask.` };
+    }
+    if (decision.source === 'untrusted_output') {
+        return {
+            source: 'other',
+            text: `Asked because this turn used a tool from an outside source, and ${toolName} keeps what it is told beyond this session.`,
+        };
     }
     return { source: 'default_policy', text: 'This agent asks before tools without their own setting run.' };
 }

@@ -38,6 +38,7 @@ import { WebSearchMixin } from './sqlite/websearch.mixin';
 import { MemoryMixin } from './sqlite/memory.mixin';
 import { ConfigMixin } from './sqlite/config.mixin';
 import { McpServerMixin } from './sqlite/mcp-server.mixin';
+import { OAuthAppsMixin } from './sqlite/oauth-apps.mixin';
 import { ToolMixin } from './sqlite/tool.mixin';
 import { AgentMixin } from './sqlite/agent.mixin';
 import { SkillMixin } from './sqlite/skill.mixin';
@@ -64,7 +65,11 @@ import { PlanLimitsMixin } from './sqlite/plan-limits.mixin';
 import { IamInvalidationMixin } from './iam-invalidation.mixin';
 import { IamDocsMixin } from './sqlite/iam-docs.mixin';
 import { IamDirectoryMixin } from './sqlite/iam-directory.mixin';
-import { applyEnterpriseSqliteDbMixins } from '@/enterprise/registry';
+import {
+  applyEnterpriseSqliteDbMixins,
+  enterpriseSqliteMainMigrations,
+  enterpriseSqliteTenantMigrations,
+} from '@/enterprise/db-mixins';
 import type { Constructor } from './sqlite/types';
 
 // ── Compose mixins in domain groups ──────────────────────────────────────
@@ -91,7 +96,7 @@ const EvalAnalysisBase = RedTeamMixin(AnalysisMixin(EvaluationMixin(CoreServices
 const AlertingBase = IncidentMixin(AlertMixin(PiiPolicyMixin(EvalAnalysisBase)));
 const RagBase = RagAccessMixin(RagReindexMixin(RagMixin(AlertingBase)));
 const KnowledgeBase = MemoryMixin(WebSearchMixin(RerankerMixin(RagBase)));
-const PlatformBase = McpServerMixin(ConfigMixin(KnowledgeBase));
+const PlatformBase = OAuthAppsMixin(McpServerMixin(ConfigMixin(KnowledgeBase)));
 const ToolingBase = VectorMigrationMixin(SkillMixin(AgentMixin(ToolMixin(PlatformBase))));
 const AdvancedBase = OcrJobMixin(CrawlerMixin(AuditMixin(BrowserMixin(ToolingBase))));
 const BulkBase = UsageRollupMixin(BatchJobMixin(AgentRunMixin(AdvancedBase)));
@@ -117,9 +122,8 @@ const SignupBase = PlanLimitsMixin(BetaAccessCodeMixin(ClusterBase));
 const IamBase = IamDirectoryMixin(IamDocsMixin(SignupBase));
 
 // ── Enterprise overlay seam ───────────────────────────────────────────────
-// Enterprise DB mixins (sandbox runtime + gpu-fleet) are contributed by the
+// Enterprise DB mixins (sandbox runtime + device-center) are contributed by the
 // overlay registry; this is a no-op in the community edition.
-// See the cognipeer-console-ee repo (docs/licensing/MANIFEST.md).
 const FinalBase = applyEnterpriseSqliteDbMixins(IamBase);
 
 // ── Final composed class ─────────────────────────────────────────────────
@@ -128,4 +132,12 @@ const FinalBase = applyEnterpriseSqliteDbMixins(IamBase);
 // policy engine's principal cache drops stale slices (src/lib/iam).
 const ObservedBase = IamInvalidationMixin(FinalBase);
 
-export class SQLiteProvider extends ObservedBase implements DatabaseProvider {}
+export class SQLiteProvider extends ObservedBase implements DatabaseProvider {
+  protected override extraMainMigrations() {
+    return enterpriseSqliteMainMigrations;
+  }
+
+  protected override extraTenantMigrations() {
+    return enterpriseSqliteTenantMigrations;
+  }
+}

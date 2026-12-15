@@ -4,6 +4,7 @@
 
 import type { IOcrJob, IOcrJobItem, OcrJobAggregateDelta } from '../provider.interface';
 import type { Constructor, SqliteRow } from './types';
+import { clampSkip, sqlLimit, sqlLimitOffset } from '../provider/paging';
 import { SQLiteProviderBase, TABLES } from './base';
 
 export function OcrJobMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: TBase) {
@@ -334,9 +335,8 @@ export function OcrJobMixin<TBase extends Constructor<SQLiteProviderBase>>(Base:
       const conds: string[] = ['jobId = @jobId'];
       const params: Record<string, unknown> = { jobId };
       if (options?.status) { conds.push('status = @status'); params.status = options.status; }
-      let sql = `SELECT * FROM ${TABLES.ocrJobItems} WHERE ${conds.join(' AND ')} ORDER BY "index" ASC`;
-      if (options?.limit) sql += ` LIMIT ${Math.min(options.limit, 5000)}`;
-      if (options?.skip) sql += ` OFFSET ${options.skip}`;
+      const sql = `SELECT * FROM ${TABLES.ocrJobItems} WHERE ${conds.join(' AND ')} ORDER BY "index" ASC`
+        + sqlLimitOffset(sqlLimit(options?.limit, 0, 5000), clampSkip(options?.skip));
       const rows = db.prepare(sql).all(params) as SqliteRow[];
       return rows.map((r) => this.mapOcrJobItem(r));
     }

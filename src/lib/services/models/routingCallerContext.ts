@@ -10,6 +10,7 @@
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { getRequestContext } from '@/lib/core/requestContext';
 
 export type RoutingChannel =
   | 'dashboard'
@@ -82,11 +83,22 @@ export function noteRoutingRun(fields: RoutingRunAttribution): void {
   }
 }
 
-/** Explicit context wins over the ambient one, field by field. */
+/** What the request being served already says about its caller (the fields a routing context shares with it). */
+function requestCaller(): RoutingCallerContext {
+  const request = getRequestContext();
+  if (!request) return {};
+  return stripUndefined({ userId: request.userId, apiTokenId: request.apiTokenId, projectId: request.projectId });
+}
+
+/**
+ * Explicit context wins over the ambient routing scope, field by field; both win over the request caller
+ * (user, token and project of the HTTP request, read through).
+ */
 export function mergeRoutingCaller(explicit?: RoutingCallerContext): RoutingCallerContext | undefined {
   const ambient = storage.getStore();
-  if (!ambient && !explicit) return undefined;
-  return { ...(ambient ?? {}), ...stripUndefined(explicit ?? {}) };
+  const request = requestCaller();
+  if (!ambient && !explicit && Object.keys(request).length === 0) return undefined;
+  return { ...request, ...(ambient ?? {}), ...stripUndefined(explicit ?? {}) };
 }
 
 function stripUndefined(context: RoutingCallerContext): RoutingCallerContext {

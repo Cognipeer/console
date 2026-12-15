@@ -16,6 +16,12 @@ import {
 } from '@/lib/services/vector/vectorService';
 import { handleEmbeddingRequest } from '@/lib/services/models/inferenceService';
 import { createLogger } from '@/lib/core/logger';
+import {
+  clearPendingCleanup,
+  recordPendingCleanup,
+  resumePendingCleanups,
+  type ResumeOutcome,
+} from '@/lib/retention/pendingCleanup';
 import type {
   CreateMemoryStoreRequest,
   UpdateMemoryStoreRequest,
@@ -327,6 +333,7 @@ async function addMemoryUnchecked(
           const expiresAt = expiresAtFor(store);
           const renewed = await db.updateMemoryItem(getRecordId(existing), { expiresAt });
           if (renewed) return renewed;
+          // No row: the retention sweep deleted the expired item meanwhile (its vector goes with it). Stored again below.
         } else {
           // Update access and return existing
           await db.incrementMemoryAccess(getRecordId(existing));
@@ -638,6 +645,7 @@ export async function deleteMemoryItemsBulk(
   projectId: string,
   storeKey: string,
   filter?: { scope?: IMemoryItem['scope']; scopeId?: string; tags?: string[]; before?: Date },
+  options: { strict?: boolean } = {},
 ): Promise<number> {
   return runWithTenantScope(tenantDbName, async (db) => {
     // Resolving the store within the caller's project first keeps a store key
@@ -656,6 +664,8 @@ export async function deleteMemoryItemsBulk(
           ids: vectorIds.slice(i, i + VECTOR_DELETE_CHUNK),
         });
       } catch (err) {
+        // `strict` (a retention cleanup, retried until it succeeds): the rows stay, so the retry finds their vectors.
+        if (options.strict) throw err;
         logger.warn('Failed to remove vectors', { error: err });
       }
     }
@@ -672,6 +682,133 @@ export async function deleteMemoryItemsBulk(
 
     return deleted;
   });
+}
+
+/**
+ * Deletes these memory items, each with its vector: the retention sweep of items past their store's TTL
+ * (src/lib/retention/targets.ts, `memory_items`). Ids that name no item are skipped. Returns the rows deleted.
+ *
+ * `claim` deletes an item's row only if it still qualifies (still expired), in one statement, and says whether it
+ * did. The row goes first and the vector only after it: an item whose expiry was renewed after it was selected keeps
+ * both (a renewal that comes after the claim finds no row and stores the content again).
+ */
+export async function deleteMemoryItemsById(
+  tenantDbName: string,
+  tenantId: string,
+  ids: string[],
+  claim: (db: DatabaseProvider, id: string) => Promise<boolean>,
+): Promise<number> {
+  return runWithTenantScope(tenantDbName, async (db) => {
+    // The store of each item is read before anything is deleted: a lookup that fails leaves the items and their vectors.
+    const stores = new Map<string, IMemoryStore | null>();
+    const groups = new Map<string, { store: IMemoryStore | null; items: IMemoryItem[] }>();
+    for (const id of ids) {
+      const item = await db.findMemoryItemById(id);
+      if (!item) continue;
+      const key = `${item.projectId ?? ''}\u0000${item.storeKey}`;
+      if (!stores.has(key)) stores.set(key, await db.findMemoryStoreByKey(item.storeKey, item.projectId));
+      const store = stores.get(key) ?? null;
+      // The vector's removal is written down before the row goes, and done again by the next sweep if it fails.
+      const vector = store && item.vectorId ? memoryVectorCleanup(item, store) : null;
+      if (vector) await recordPendingCleanup(db, MEMORY_CLEANUP_TARGET, id, { ...vector });
+      if (!(await claim(db, id))) {
+        if (vector) await clearPendingCleanup(db, MEMORY_CLEANUP_TARGET, id);
+        continue;
+      }
+      const group = groups.get(key) ?? { store, items: [] };
+      group.items.push(item);
+      groups.set(key, group);
+    }
+    let deleted = 0;
+    for (const { store, items } of groups.values()) {
+      deleted += items.length;
+      const { projectId, storeKey } = items[0];
+      const withVector = store ? items.filter((item) => Boolean(item.vectorId)) : [];
+      for (let i = 0; store && i < withVector.length; i += VECTOR_DELETE_CHUNK) {
+        const chunk = withVector.slice(i, i + VECTOR_DELETE_CHUNK);
+        try {
+          await deleteVectors(tenantDbName, tenantId, projectId, {
+            providerKey: store.vectorProviderKey,
+            indexKey: store.vectorIndexKey,
+            ids: chunk.map((item) => item.vectorId as string),
+          });
+          for (const item of chunk) await clearPendingCleanup(db, MEMORY_CLEANUP_TARGET, getRecordId(item));
+        } catch (err) {
+          // Their records stay: the next sweep removes these vectors (resumeMemoryVectorCleanups).
+          logger.warn('Failed to remove vectors of expired memories', { storeKey, error: err });
+        }
+      }
+      if (store) {
+        await db.updateMemoryStore(getRecordId(store), { memoryCount: await db.countMemoryItems(storeKey, projectId) });
+      }
+    }
+    return deleted;
+  });
+}
+
+/** The retention target whose pending cleanups these are (src/lib/retention/pendingCleanup.ts). */
+const MEMORY_CLEANUP_TARGET = 'memory_items';
+
+/** What removing a deleted memory item's vector needs. */
+interface MemoryVectorCleanup {
+  projectId: string | null;
+  providerKey: string;
+  indexKey: string;
+  vectorId: string;
+}
+
+function memoryVectorCleanup(item: IMemoryItem, store: IMemoryStore): MemoryVectorCleanup {
+  return {
+    projectId: item.projectId ?? null,
+    providerKey: store.vectorProviderKey,
+    indexKey: store.vectorIndexKey,
+    vectorId: item.vectorId as string,
+  };
+}
+
+/**
+ * Retention: removes the vectors of memory items deleted by an earlier sweep whose vector removal failed, until
+ * `deadline`. An item still stored was never claimed: its record is dropped and its vector stays. A vector whose
+ * removal fails again keeps its record and does not stop the others.
+ */
+export async function resumeMemoryVectorCleanups(
+  tenantDbName: string,
+  tenantId: string,
+  options: { pageSize: number; deadline: number },
+): Promise<ResumeOutcome> {
+  return runWithTenantScope(tenantDbName, (db) => resumePendingCleanups<MemoryVectorCleanup>(db, MEMORY_CLEANUP_TARGET, options, {
+    rowExists: async (rowId) => Boolean(await db.findMemoryItemById(rowId)),
+    finish: async (_rowId, { projectId, providerKey, indexKey, vectorId }) => {
+      await deleteVectors(tenantDbName, tenantId, projectId ?? '', { providerKey, indexKey, ids: [vectorId] });
+    },
+    onFailure: (rowId, error) => logger.warn('The vector of an expired memory could not be removed; retried by the next sweep', {
+      memoryId: rowId,
+      error: error instanceof Error ? error.message : String(error),
+    }),
+  }));
+}
+
+/**
+ * Deletes what a conversation wrote to memory in its own session scope (`scope: 'session'`, `scopeId` = the
+ * conversation id), in every store of its project, vectors included: a copy derived from a conversation goes with it,
+ * whether retention or the user deletes it. Memories written to a user, agent or tenant scope are not tied to one
+ * conversation and stay. Returns the items deleted. `strict`: a vector that cannot be removed throws and leaves its
+ * store's items, so a retried cleanup finds them again.
+ */
+export async function deleteSessionMemories(
+  tenantDbName: string,
+  tenantId: string,
+  projectId: string,
+  conversationId: string,
+  options: { strict?: boolean } = {},
+): Promise<number> {
+  if (!projectId || !conversationId) return 0;
+  const stores = await runWithTenantScope(tenantDbName, (db) => db.listMemoryStores({ projectId }));
+  let deleted = 0;
+  for (const store of stores) {
+    deleted += await deleteMemoryItemsBulk(tenantDbName, tenantId, projectId, store.key, { scope: 'session', scopeId: conversationId }, options);
+  }
+  return deleted;
 }
 
 // ── Search & Recall ──────────────────────────────────────────────────────

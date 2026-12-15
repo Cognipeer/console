@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest';
-import { parseAgentDocument, AgentDocumentParseError } from '@/lib/services/agents/import/document';
+import { afterEach, describe, expect, it } from 'vitest';
+import { reloadConfig } from '@/lib/core/config';
+import { parseAgentDocument, AgentDocumentParseError, maxAgentDocumentBytes } from '@/lib/services/agents/import/document';
 import {
     applyToolFilter,
     detectClaudeManagedAgent,
@@ -73,10 +74,48 @@ describe('parseAgentDocument', () => {
         expect(parseAgentDocument('name: x\nmodel: claude-opus-5-5').envelope).toBe('yaml');
     });
 
-    it('rejects empty, non-object and oversized documents', () => {
+    it('rejects empty and non-object documents', () => {
         expect(() => parseAgentDocument('   ')).toThrow(AgentDocumentParseError);
         expect(() => parseAgentDocument('- a\n- b')).toThrow(/object at the top level/);
-        expect(() => parseAgentDocument('x'.repeat(600 * 1024))).toThrow(/larger than/);
+    });
+});
+
+describe('the document size limit (AGENT_IMPORT_MAX_DOCUMENT_BYTES)', () => {
+    const MiB = 1024 * 1024;
+    // A YAML document of exactly `bytes` bytes.
+    const docOf = (bytes: number) => `name: x\nnote: ${'x'.repeat(bytes - 'name: x\nnote: '.length)}`;
+
+    afterEach(() => {
+        delete process.env.AGENT_IMPORT_MAX_DOCUMENT_BYTES;
+        reloadConfig();
+    });
+
+    it('accepts up to 2 MB by default and names the limit when refusing', () => {
+        delete process.env.AGENT_IMPORT_MAX_DOCUMENT_BYTES;
+        reloadConfig();
+        expect(maxAgentDocumentBytes()).toBe(2 * MiB);
+        expect(parseAgentDocument(docOf(2 * MiB)).data.name).toBe('x');
+        expect(() => parseAgentDocument(docOf(2 * MiB + 1))).toThrow('The document is larger than 2 MB.');
+    });
+
+    it('takes the limit from the environment', () => {
+        process.env.AGENT_IMPORT_MAX_DOCUMENT_BYTES = String(5 * MiB);
+        reloadConfig();
+        expect(parseAgentDocument(docOf(4 * MiB)).data.name).toBe('x');
+
+        process.env.AGENT_IMPORT_MAX_DOCUMENT_BYTES = String(100 * 1024);
+        reloadConfig();
+        expect(() => parseAgentDocument(docOf(200 * 1024))).toThrow('The document is larger than 100 KB.');
+    });
+
+    it('keeps the limit between 16 KiB and 25 MiB', () => {
+        process.env.AGENT_IMPORT_MAX_DOCUMENT_BYTES = '10';
+        reloadConfig();
+        expect(maxAgentDocumentBytes()).toBe(16 * 1024);
+
+        process.env.AGENT_IMPORT_MAX_DOCUMENT_BYTES = String(1024 * MiB);
+        reloadConfig();
+        expect(maxAgentDocumentBytes()).toBe(25 * MiB);
     });
 });
 

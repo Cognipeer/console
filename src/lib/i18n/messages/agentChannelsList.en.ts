@@ -13,11 +13,11 @@ export const agentChannelsListEn = {
     },
     enable: {
       title: 'Enable {name}?',
-      message: 'Console first checks the connection with the stored credentials.',
+      message: 'Cognipeer first checks the connection with the stored credentials.',
       confirm: 'Enable',
     },
     delete: {
-      warning: 'The channel record is deleted. Session history stays in Console.',
+      warning: 'The channel record is deleted. Session history stays in Cognipeer.',
     },
     notify: {
       enabled: 'Channel enabled',
@@ -58,7 +58,7 @@ export const agentChannelsListEn = {
       },
       waiting: {
         title: 'No message has arrived yet',
-        text: 'Console has not received anything from Teams yet. Check these three things:',
+        text: 'Cognipeer has not received anything from Teams yet. Check these three things:',
         endpoint: 'The messaging endpoint is set on your Azure Bot.',
         channel: 'The Microsoft Teams channel is turned on for the bot.',
         package: 'The app package is uploaded to Teams.',
@@ -78,7 +78,7 @@ export const agentChannelsListEn = {
       title: 'People matching',
       emailMatch: {
         label: 'Match by email automatically',
-        hint: 'A person whose email is verified by {platform} is matched to the Console user with the same email.',
+        hint: 'A person whose email is verified by {platform} is matched to the Cognipeer user with the same email.',
       },
       domains: {
         label: 'Allowed email domains',
@@ -88,7 +88,7 @@ export const agentChannelsListEn = {
         invalid: '“{value}” is not a domain name. Use something like example.com.',
       },
       notes: {
-        noAccount: 'A person who cannot be matched to a Console user is told to ask their admin.',
+        noAccount: 'A person who cannot be matched to a Cognipeer user is told to ask their admin.',
       },
       saved: 'People matching updated',
     },
@@ -132,9 +132,9 @@ export const agentChannelsListEn = {
       title: 'Edit channel',
       subtitle: "Name, description and the language of the bot's own messages.",
       sectionDetails: 'Details',
-      sectionDetailsHint: 'How this channel is named in Console.',
+      sectionDetailsHint: 'How this channel is named in Cognipeer.',
       name: 'Name',
-      nameHint: 'Only the name in Console changes. The app in {platform} keeps its own name.',
+      nameHint: 'Only the name in Cognipeer changes. The app in {platform} keeps its own name.',
       nameRequired: 'Enter a name.',
       nameTooLong: 'At most {max} characters.',
       nameAria: 'Channel name',

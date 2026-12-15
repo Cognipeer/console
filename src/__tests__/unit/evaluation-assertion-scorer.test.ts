@@ -18,11 +18,42 @@ function out(text: string): TargetOutput {
 }
 
 describe('assertionScorer', () => {
-  it('treats absence of expectations as a passing no-op', () => {
+  it('skips an item with nothing to check instead of passing for free', () => {
     const r = scoreAssertion(item(undefined), out('anything'), CONFIG);
+    expect(r.skipped).toBe(true);
+    expect(r.passed).toBe(false);
+    expect(r.score).toBe(0);
+    expect(r.detail?.reason).toMatch(/no assertion checks/);
+  });
+
+  it('skips when the only entries are empty strings (they match every text)', () => {
+    const r = scoreAssertion(item({ mustContain: [''], mustNotContain: [''] }), out('abc'), CONFIG);
+    expect(r.skipped).toBe(true);
+  });
+
+  it('does not throw on non-string equals / mustContain entries', () => {
+    const odd = { equals: 42, mustContain: [7, null, true, { a: 1 }], mustNotContain: [3] } as unknown as DatasetItem['expected'];
+    const r = scoreAssertion(item(odd), out('42 and 7 and true'), CONFIG);
+    expect(r.error).toBeUndefined();
+    // equals "42" fails against the full text; contains 7 / true pass; notContains 3 passes.
+    expect(r.detail?.total).toBe(4);
+    expect(r.detail?.passedCount).toBe(3);
+  });
+
+  it('reports a schema keyword it cannot honour as a scorer error', () => {
+    const schema = { type: 'object', patternProperties: { '^a': { type: 'string' } } } as unknown as NonNullable<DatasetItem['expected']>['jsonSchema'];
+    const r = scoreAssertion(item({ jsonSchema: schema }), out('{"a":"x"}'), CONFIG);
+    expect(r.error).toMatch(/patternProperties/);
+    expect(r.passed).toBe(false);
+  });
+
+  it('json-path: inherited names do not exist, and bracket keys address dotted keys', () => {
+    const r = scoreAssertion(
+      item({ jsonPath: [{ path: 'toString', exists: false }, { path: '["a.b"]', equals: 1 }] }),
+      out('{"a.b":1}'),
+      CONFIG,
+    );
     expect(r.passed).toBe(true);
-    expect(r.score).toBe(1);
-    expect(r.detail?.total).toBe(0);
   });
 
   it('passes exact equals (trimmed) and fails otherwise', () => {
@@ -71,6 +102,23 @@ describe('assertionScorer', () => {
     expect(r.passed).toBe(true);
     const r2 = scoreAssertion(item({ jsonPath: [{ path: 'data.items[0].name', equals: 'beta' }] }), out(text), CONFIG);
     expect(r2.passed).toBe(false);
+  });
+
+  it('reports a regex pattern longer than 500 characters as a check failure', () => {
+    const r = scoreAssertion(item({ regex: 'a'.repeat(501) }), out('a'.repeat(501)), CONFIG);
+    expect(r.passed).toBe(false);
+    expect(JSON.stringify(r.detail)).toContain('500');
+  });
+
+  it('reports a regex pattern that does not compile as a check failure', () => {
+    const r = scoreAssertion(item({ regex: '(' }), out('x'), CONFIG);
+    expect(r.passed).toBe(false);
+  });
+
+  it('runs the regex against the first 10000 characters of the output only', () => {
+    const text = 'a'.repeat(10000) + 'needle';
+    expect(scoreAssertion(item({ regex: 'needle' }), out(text), CONFIG).passed).toBe(false);
+    expect(scoreAssertion(item({ regex: '^a+$' }), out(text), CONFIG).passed).toBe(true);
   });
 
   it('respects the configured weight', () => {

@@ -22,7 +22,7 @@ After picking a driver, the dialog auto-fills the right-hand panel and renders t
 
 ## Private networks on SaaS
 
-On SaaS, Console refuses provider endpoints on private addresses unless the operator of the installation has opened that network for the organization. That covers model, embedding, image, speech, moderation, decision and file providers, the hosts inside a GridFS connection string, and the endpoints in an Azure connection string. A MinIO or Ceph store, a MongoDB for GridFS or a model server inside a customer's network can be used over a VPN or peering the operator has set up, once that network is opened for the organization.
+On SaaS, Console refuses provider endpoints on private addresses unless the operator of the installation has opened that network for the organization. That covers model, embedding, image, speech, moderation, decision, file and vector providers, the hosts inside a MongoDB or PostgreSQL connection string, the host in an Elastic Cloud ID, and the endpoints in an Azure connection string. A MinIO or Ceph store, a vector database, a MongoDB for GridFS or a model server inside a customer's network can be used over a VPN or peering the operator has set up, once that network is opened for the organization.
 
 A self-hosted installation allows private endpoints by default, so it needs none of this. It follows the rules below only when it sets `OUTBOUND_HTTP_BLOCK_PRIVATE_NETWORK` to `true` explicitly. A self-hosted installation that runs on MongoDB sets `DEPLOYMENT_MODE=onprem` ([Configuration](/guide/configuration#deployment-mode)); without it Console treats the installation as SaaS. Other outbound calls (webhooks, tools, MCP servers, alert channels, browser sessions, the crawler, OCR webhooks and imports) are not covered here; they follow `OUTBOUND_HTTP_*` only.
 
@@ -42,7 +42,7 @@ On a hosted Console the operator is the team that runs it: send them your worksp
 3. **Restart** every replica. Both values are read once, when Console starts, on every process (a `worker` node included). The startup log states how many organizations and ranges were opened and lists each entry that could not be read; such an entry opens nothing, and an entry of the deny list that cannot be read opens nothing for anyone until it is fixed.
 4. **Check.** The organization adds the provider under **Admin → Providers** with the private address and presses **Test connection**, which applies the same rule. A refused endpoint answers `400` with code `provider_endpoint_not_allowed` and the name of the field; the message never includes credentials or the configured ranges.
 
-A public address always passes. A private address passes only inside a range opened for the organization and outside the addresses below. A host name is resolved and every address it returns must pass. For a file provider the same rule applies again each time its storage client is built and a connection is opened.
+A public address always passes. A private address passes only inside a range opened for the organization and outside the addresses below. A host name is resolved and every address it returns must pass. For a file or vector provider the same rule applies again each time its client is built and a connection is opened, so it also holds for a provider that was saved earlier.
 
 ### Addresses that are never opened
 
@@ -257,7 +257,7 @@ A contract can refuse a configuration it cannot work with before anything is sto
 
 Before the driver's own checks, a **new** provider's key is checked for every provider type. The key names the provider's folder in the store, so it has to be one name: not `.` or `..`, and with no `/`, `\` or control character (`provider_settings_invalid`, field `key`). A key that another provider of the organization already has answers `409` with `code: "duplicate_key"`; provider keys are unique across the organization, whatever the kind of provider.
 
-For the domains whose endpoints a person types in (model, embedding, image, speech, moderation, decision and file providers), the endpoint policy runs as well: a private or loopback address is refused on the hosted service, and on a self-hosted install only when the deployment blocks private networks. A private address inside a network the operator has opened for the organization passes (see [Private networks on SaaS](#private-networks-on-saas)); loopback, link-local and metadata addresses never do. See [Deployment mode](/guide/configuration#deployment-mode).
+For the domains whose endpoints a person types in (model, embedding, image, speech, moderation, decision, file and vector providers), the endpoint policy runs as well: a private or loopback address is refused on the hosted service, and on a self-hosted install only when the deployment blocks private networks. A private address inside a network the operator has opened for the organization passes (see [Private networks on SaaS](#private-networks-on-saas)); loopback, link-local and metadata addresses never do. See [Deployment mode](/guide/configuration#deployment-mode).
 
 Both refusals answer `400` with a body the form can act on:
 

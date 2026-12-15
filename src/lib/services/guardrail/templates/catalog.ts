@@ -73,15 +73,15 @@ export const GUARDRAIL_TEMPLATE_CATEGORIES: ReadonlyArray<{
  * created earlier for the same preset in the same project, and creates it
  * otherwise; the operator can then edit it on the PII page like any other.
  *
- * Pattern mode only: names, organisations and places need the dictionary or
- * NER pass, which is a cost and accuracy decision for the operator, not for a
- * template.
+ * The policy runs on the `cognipeer` engine (the bundled `@cognipeer/pii`
+ * package). Names, organisations and places stay off: switching them on is an
+ * accuracy decision for the operator, not for a template.
  */
 export interface GuardrailTemplatePiiPreset {
   id: string;
   name: string;
   description: string;
-  /** PII catalog ids (`services/pii/categories.ts`) to switch ON; all others are off. */
+  /** Category ids of the `cognipeer` engine (`services/pii/cognipeerCategories.ts`) to switch ON; all others are off. */
   categories: readonly string[];
   languages: readonly PiiLanguage[];
 }
@@ -244,7 +244,7 @@ function cognipeerShield(
   id: string,
   label: string,
   hooks: GuardrailHookId[],
-  profile: 'strict' | 'balanced' | 'sensitive' = 'strict',
+  profile: 'strict' | 'balanced' | 'sensitive' = 'balanced',
 ): GuardrailPolicy {
   return {
     id,
@@ -280,7 +280,7 @@ function cognipeerModeration(
     action: options.action ?? 'block',
     label,
     categories: Object.fromEntries(all.map((category) => [category, on.has(category)])),
-    profile: options.profile ?? 'strict',
+    profile: options.profile ?? 'balanced',
   };
 }
 

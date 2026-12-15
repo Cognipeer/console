@@ -488,7 +488,8 @@ describeForEachProvider('Stale agent tracing sessions (finalizer primitives)', (
       collection?: (n: string) => { updateOne: (f: unknown, u: unknown) => Promise<unknown> };
     };
     if (typeof handle.prepare === 'function') {
-      handle.prepare('UPDATE agent_tracing_sessions SET updatedAt = @at WHERE sessionId = @sessionId').run({ at: at.toISOString(), sessionId });
+      // better-sqlite3 answers at once, the Postgres handle with a promise: await either.
+      await handle.prepare('UPDATE agent_tracing_sessions SET updatedAt = @at WHERE sessionId = @sessionId').run({ at: at.toISOString(), sessionId });
     } else {
       await handle.collection!('agent_tracing_sessions').updateOne({ sessionId }, { $set: { updatedAt: at } });
     }

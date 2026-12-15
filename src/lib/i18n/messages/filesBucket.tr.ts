@@ -245,7 +245,7 @@ export const filesBucketTr: typeof filesBucketEn = {
   import: {
     title: 'Depolamadan içe aktar',
     intro:
-      'Depolama sağlayıcısında bu bucket’ın konumunun altında zaten duran nesneleri dosya olarak kaydedin. Depolama konsolun dışından doldurulduysa kullanın.',
+      'Depolama sağlayıcısında bu bucket’ın konumunun altında zaten duran nesneleri dosya olarak kaydedin. Depolama Cognipeer\'in dışından doldurulduysa kullanın.',
     scansLabel: 'Taranacak konum',
     safe: 'Depolamadaki hiçbir şey değiştirilmez ya da silinmez. Zaten dosya kaydı olan nesneler atlanır.',
     markdownNote: 'İçe aktarılan dosyalar Markdown kopyası olmadan gelir. Gerektiğinde dosyanın ayrıntılarından dönüştürebilirsiniz.',

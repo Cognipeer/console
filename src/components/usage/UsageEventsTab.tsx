@@ -97,7 +97,7 @@ export default function UsageEventsTab() {
         <Text size="sm">{row.waitMs === undefined ? '' : t('events.seconds', { seconds: formatNumber(row.waitMs / 1000, locale) })}</Text>
       ),
     },
-    { key: 'count', label: t('events.columns.count'), align: 'right', render: (row) => <Text size="sm">{row.count}</Text> },
+    { key: 'count', label: t('events.columns.count'), align: 'right', render: (row) => <Text size="sm">{formatNumber(row.count, locale)}</Text> },
   ];
 
   return (

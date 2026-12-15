@@ -3,6 +3,7 @@
 import { useEffect, useRef } from 'react';
 import { notifications } from '@mantine/notifications';
 import { useTranslations } from '@/lib/i18n';
+import { noteApiResponse, recentApiErrorsBinding } from '@/lib/support/recentApiErrors';
 
 type LicenseErrorPayload = {
   error?: string;
@@ -54,11 +55,28 @@ export default function LicenseErrorHandler() {
     const originalFetch = window.fetch.bind(window);
 
     window.fetch = (async (...args: Parameters<typeof fetch>) => {
+      // Taken before sending: a failure is kept only for the person whose request it was (see recentApiErrors).
+      const startedIn = recentApiErrorsBinding();
       const response = await originalFetch(...args);
+
+      if (response.status < 400) return response;
+
+      // The body is read once for everything below; the caller still gets the untouched response.
+      let payload: unknown;
+      try {
+        payload = (await response.clone().json()) as unknown;
+      } catch {
+        payload = undefined;
+      }
+
+      try {
+        noteApiResponse(args[0], args[1], response, payload, startedIn);
+      } catch {
+        // Keeping the list of recent failures must never change a request.
+      }
 
       if (response.status === 403) {
         try {
-          const payload = (await response.clone().json()) as unknown;
           if (isLicenseErrorPayload(payload)) {
             const title = 'License required';
             const message = [payload.message, payload.requiredLicense]
@@ -87,7 +105,6 @@ export default function LicenseErrorHandler() {
 
       if (response.status === 503) {
         try {
-          const payload = (await response.clone().json()) as unknown;
           if (isAuthorizationUnavailablePayload(payload)) {
             const now = Date.now();
             // A page fires several requests at once: one notice is enough.

@@ -42,6 +42,7 @@ import {
 } from '@/lib/services/agents/agentRunService';
 import {
   buildRuntimeContextFromRequest,
+  withMaskedRuntimeContext,
 } from '@/lib/services/runtimeContext';
 import {
   sessionEventBus,
@@ -49,6 +50,7 @@ import {
 import {
   readSessionPlan,
 } from '@/lib/services/agents/sessionPlan';
+import { withConversationMessages } from '@/lib/services/agents/conversationMessages';
 import {
   listSessionEvents,
   streamSessionEvents,
@@ -64,6 +66,7 @@ import {
   sessionListScope,
   sessionStreamStillAllowed,
   sessionsWithHiddenContent,
+  decideSessionAccess,
 } from '../agent-session-access';
 import {
   resolveSessionOwners,
@@ -328,7 +331,7 @@ export function registerAgentsSessionRoutes(app: FastifyInstance): void {
         { source: 'console', ...(sessionContext ? { runtimeContext: sessionContext } : {}) },
         budget,
       );
-      return reply.code(201).send({ session: created });
+      return reply.code(201).send({ session: withMaskedRuntimeContext(created) });
     } catch (error) {
       return sendRouteError(reply, error, 'Create agent session error', 'Failed to create session');
     }
@@ -341,7 +344,8 @@ export function registerAgentsSessionRoutes(app: FastifyInstance): void {
       const scoped = await requireScopedSession(request, reply, { need: 'view' });
       if (!scoped) return reply;
       const { agent, session } = scoped;
-      const found = scoped.conversation;
+      // The session page shows the whole transcript, read from the message store beside the record.
+      const found = await runWithTenantDb(session.tenantDbName, (db) => withConversationMessages(db, scoped.conversation));
 
       // Whose it is, and which of its open requests THIS caller could answer (the page shows the server's
       // verdict instead of deriving one from the agent's setting and the viewer's role).
@@ -352,12 +356,23 @@ export function registerAgentsSessionRoutes(app: FastifyInstance): void {
         runWithTenantDb(session.tenantDbName, (db) => readSessionPlan(db, found, agent.config)).catch(() => null),
       ]);
       const ability = await describeAnswerAbility(request, { tenantDbName: session.tenantDbName, conversation: found, actions, agent, actor: { tenantDbName: session.tenantDbName, projectId: scoped.projectId, userId: session.userId } });
+      // A room lets its people in to read and write on its own rule, never to stop, delete or set the budget of it
+      // (those need `manage`): the page asks, so it offers only what the routes will accept. Said for rooms only.
+      const canManage = found.scopeKind
+        ? (await decideSessionAccess(request, found, {
+          need: 'manage',
+          agent,
+          quiet: true,
+          actor: { tenantDbName: session.tenantDbName, projectId: scoped.projectId, userId: session.userId },
+        }).catch(() => ({ ok: false }))).ok
+        : undefined;
       return reply.code(200).send({
-        session: found,
+        session: withMaskedRuntimeContext(found),
         plan,
         owner: owners.get(found.createdBy) ?? null,
         // The caller started it: nothing more than the route's own check was needed.
         ownSession: scoped.owner,
+        ...(canManage !== undefined ? { canManage } : {}),
         pendingActions: withAnswerAbility(actions.map(toPublicPendingAction), ability),
       });
     } catch (error) {
@@ -389,7 +404,7 @@ export function registerAgentsSessionRoutes(app: FastifyInstance): void {
       // `continuable`: the session was waiting on its budget with a turn left to carry on, so
       // `…/continue` now makes sense. False for a budget that stops (raise it and send a message),
       // for a session whose turn already ended with its answer, and for one that was not stopped.
-      return reply.code(200).send({ session: outcome.conversation, continuable: outcome.wasBudgetPaused });
+      return reply.code(200).send({ session: withMaskedRuntimeContext(outcome.conversation), continuable: outcome.wasBudgetPaused });
     } catch (error) {
       return sendRouteError(reply, error, 'Update session budget error', 'Failed to update the session budget');
     }

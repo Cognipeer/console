@@ -373,7 +373,7 @@ export default function SessionDetailDrawer({ agentId, session, onClose, onConti
             <Alert color="gray" variant="light" p="xs">
                 <Text size="xs">
                     Read-only — this session came in via {sessionSourceLabel(shownSource)}. Only sessions started
-                    from the console can be continued here.
+                    in Cognipeer can be continued here.
                 </Text>
             </Alert>
         ) : null;

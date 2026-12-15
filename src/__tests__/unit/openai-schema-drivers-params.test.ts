@@ -11,7 +11,7 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { resolveOverrides } from '@/lib/providers/contracts/modelContracts';
-import { OPENAI_SCHEMA_DRIVERS, buildTransformRequest } from '@/lib/providers/contracts/nativeClients';
+import { OPENAI_SCHEMA_DRIVERS, buildProviderConfig, buildTransformRequest } from '@/lib/providers/contracts/nativeClients';
 import {
   detectUnsupportedParams,
   isOpenAiSchemaDriver,
@@ -101,6 +101,55 @@ describe('detection for a Together model', () => {
     const withTools = transform({})(request({ tools: [TOOL], reasoning: { effort: 'high' } })) as { reasoning?: unknown; extra?: Record<string, unknown> };
     expect(withTools.reasoning).toBeUndefined();
     expect(withTools.extra).toEqual({ reasoning_effort: 'none' });
+  });
+});
+
+describe('usageCounting (how an upstream counts the prompt against its cache)', () => {
+  const compatible = { provider: { provider: 'openai-compatible' as const, apiKey: 'k', baseURL: 'https://llm.example/v1' } };
+
+  it.each(['inclusive', 'exclusive'] as const)('%s reaches an OpenAI-shaped provider config', (usageCounting) => {
+    expect(buildProviderConfig(compatible, {}, undefined, 0, usageCounting)).toMatchObject({ provider: 'openai-compatible', usageCounting });
+    expect(buildProviderConfig({ provider: { provider: 'openai', apiKey: 'k' } }, {}, undefined, 0, usageCounting)).toMatchObject({ usageCounting });
+  });
+
+  it('is left off when unset, and on the providers that read their own usage shape', () => {
+    expect(buildProviderConfig(compatible, {}, undefined, 0)).not.toHaveProperty('usageCounting');
+    expect(buildProviderConfig({ provider: { provider: 'anthropic', apiKey: 'k' } }, {}, undefined, 0, 'exclusive')).not.toHaveProperty('usageCounting');
+  });
+});
+
+describe('the transport reports a dispatch (NativeTransport.onDispatch)', () => {
+  const compatible = { provider: { provider: 'openai-compatible' as const, apiKey: 'k', baseURL: 'https://llm.example/v1' } };
+
+  it('a transport\'s own fetch: when it is called with a live signal, not when the signal is already aborted', async () => {
+    const onDispatch = vi.fn();
+    const inner = vi.fn(async () => new Response('{}'));
+    const config = buildProviderConfig(compatible, {}, { fetch: inner as unknown as typeof fetch, onDispatch }, 0) as { fetch: typeof fetch };
+    await config.fetch('https://llm.example/v1/chat/completions', { method: 'POST', body: '{}', signal: new AbortController().signal });
+    expect(onDispatch).toHaveBeenCalledTimes(1);
+    const aborted = new AbortController();
+    aborted.abort();
+    await config.fetch('https://llm.example/v1/chat/completions', { method: 'POST', body: '{}', signal: aborted.signal });
+    expect(onDispatch).toHaveBeenCalledTimes(1);
+    expect(inner).toHaveBeenCalledTimes(2);
+  });
+
+  it('the guarded fetch (no transport fetch): reported by the guard itself, right before the network fetch', async () => {
+    const seen: number[] = [];
+    const network = vi.fn(async () => new Response('{}'));
+    vi.stubGlobal('fetch', network);
+    try {
+      const onDispatch = () => seen.push(network.mock.calls.length);
+      const config = buildProviderConfig(compatible, {}, { onDispatch }, 0) as { fetch: typeof fetch };
+      await config.fetch('https://llm.example/v1/chat/completions', { method: 'POST', body: '{}', signal: new AbortController().signal });
+      const aborted = new AbortController();
+      aborted.abort();
+      await config.fetch('https://llm.example/v1/chat/completions', { method: 'POST', body: '{}', signal: aborted.signal });
+      expect(seen).toEqual([0]);
+      expect(network).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 

@@ -101,7 +101,8 @@ export function ProjectMixin<TBase extends Constructor<MongoDBProviderBase>>(Bas
       const projects = await db
         .collection<IProject>(COLLECTIONS.projects)
         .find({ tenantId } as Filter<IProject>)
-        .sort({ createdAt: -1 })
+        // _id breaks createdAt ties (rowid on SQLite), so the order of projects made in the same millisecond is fixed.
+        .sort({ createdAt: -1, _id: -1 })
         .toArray();
 
       return projects.map((project) => ({

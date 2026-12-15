@@ -6,9 +6,6 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
 
 const hoisted = vi.hoisted(() => ({
   getDatabase: vi.fn(),
@@ -41,7 +38,8 @@ vi.mock('@/lib/services/agents/agentSpendLimits', async (importOriginal) => {
   };
 });
 
-import { SQLiteProvider } from '@/lib/database/sqlite.provider';
+import type { SQLiteProvider } from '@/lib/database/sqlite.provider';
+import { openTestDatabase, type TestDatabase } from '@/__tests__/helpers/testDatabase';
 import type { AgentTriggerOnce, AgentTriggerSchedule, AgentTriggerType, IAgentTrigger } from '@/lib/database';
 import { reloadConfig } from '@/lib/core/config';
 import { deleteAgentRecord } from '@/lib/services/agents/agentService';
@@ -64,7 +62,7 @@ const PROJECT_ID = 'proj-1';
 const AGENT_KEY = 'report-bot';
 
 let db: SQLiteProvider;
-let tmpDir: string;
+let testDb: TestDatabase<SQLiteProvider>;
 let tenantId: string;
 let agentId: string;
 
@@ -93,9 +91,8 @@ beforeEach(async () => {
   resetTriggerEventThrottle();
   hoisted.spendCheck.refuse = false;
   hoisted.spendCheck.calls = [];
-  tmpDir = mkdtempSync(path.join(tmpdir(), 'agent-triggers-'));
-  db = new SQLiteProvider(tmpDir, 'test_main');
-  await db.connect();
+  testDb = await openTestDatabase<SQLiteProvider>();
+  db = testDb.db;
   hoisted.getDatabase.mockResolvedValue(db);
   hoisted.db.current = db;
   const created = await db.createTenant({ companyName: 'Acme', slug: 'acme-triggers', dbName: DB_NAME, licenseType: 'FREE', ownerId: 'owner-1' });
@@ -112,8 +109,7 @@ afterEach(async () => {
   delete process.env.AGENT_RUN_MAX_ACTIVE_PER_TENANT;
   delete process.env.AGENT_TRIGGER_MISFIRE_GRACE_MS;
   reloadConfig();
-  await db.disconnect();
-  rmSync(tmpDir, { recursive: true, force: true });
+  await testDb.close();
 });
 
 describe('fireTrigger (§2.4a)', () => {

@@ -6,6 +6,7 @@ import { assertStorageStock } from '@/lib/limits';
 import { runWithTenantScope } from '@/lib/database';
 import type { ProviderStatus } from '@/lib/services/providers/providerService';
 import {
+  chooseRelativeFileKey,
   composeUploadKeyHint,
   createFileProvider,
   deleteFile,
@@ -228,6 +229,14 @@ export const clientFilesApiPlugin: FastifyPluginAsync = async (app) => {
         actor: actorOf(ctx),
       });
       if (sessionRefusal) return sendClientSessionRefusal(reply, request, sessionRefusal);
+      // Bytes written under the key of a knowledge base's object change that object: the rule of reading it holds.
+      if (destination.keyHint && !destination.keyHint.endsWith('/')) {
+        await kbFilesOf(request, ctx).assertUploadKey({
+          providerKey: bucket.providerKey,
+          bucketKey: bucket.key,
+          key: chooseRelativeFileKey(destination.keyHint, body.fileName),
+        });
+      }
 
       const tokenId = ctx.tokenRecord._id?.toString() ?? ctx.token;
       // What the service will decode from `data`, not what the text claims: the quotas below are asked about it.
@@ -340,6 +349,8 @@ export const clientFilesApiPlugin: FastifyPluginAsync = async (app) => {
       // Deleting a file a session holds is acting on the session. (A store that fails here fails the request:
       // not knowing whether the file belongs to a session is not a reason to let the delete through.)
       const existing = await getFileRecord(ctx.tenantDbName, ctx.tenantId, ctx.projectId, bucketKey, objectKey);
+      // A file of a knowledge base with access control is not there for a client, and not theirs to delete.
+      await kbFilesOf(request, ctx).assertVisible(existing);
       const refusal = await refuseSessionLinked(request, sessionOfFile(existing), 'manage', { actor: actorOf(ctx) });
       if (refusal) return sendClientSessionRefusal(reply, request, refusal);
       await deleteFile(

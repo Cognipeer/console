@@ -40,7 +40,66 @@ export {
 export type { McpServerMonitorEntry, McpRequestClientInfo } from './mcpService';
 
 export { MCP_INSTRUCTIONS_MAX_CHARS, mcpInstructionsInputError } from './discovery';
-export { McpServerConfigError, McpToolInputError, McpUnknownToolError, McpUpstreamError, isMcpServerConfigError, isMcpToolInputError, isMcpUnknownToolError, isMcpUpstreamError } from './errors';
+export { resolveMcpLogCallers } from './logCallers';
+export type { McpLogCallers } from './logCallers';
+export { classifyMcpLogOutcome, isMcpLogOutcome } from './logOutcome';
+export { McpServerChangedError, McpServerConfigError, isMcpServerChangedError, McpToolInputError, McpUnknownToolError, McpUpstreamError, isMcpServerConfigError, isMcpToolInputError, isMcpUnknownToolError, isMcpUpstreamError } from './errors';
+export { McpRateLimitedError, isMcpRateLimitedError, isMcpRateLimitedMessage, mcpRateLimitRetryAfter } from './errors';
+export {
+  MCP_RATE_LIMIT_MAX,
+  MCP_RATE_LIMIT_MAX_RULES,
+  rateLimitRulesError,
+  unknownRateLimitTools,
+  describeRateLimitRule,
+  getMcpRateLimits,
+  parseRateLimitsInput,
+  shortRateLimitRule,
+} from './rateLimitRules';
+export type { McpRateLimitRule, McpRateLimits } from './rateLimitRules';
+export { mcpRateLimitCounting } from './rateLimits';
+export {
+  MCP_OAUTH_REQUIRED_CODE,
+  McpOAuthRequiredError,
+  isMcpOAuthRequiredError,
+  isMcpOAuthRequiredMessage,
+  mcpOAuthRequiredOfMessage,
+} from './errors';
+export type { McpOAuthRequiredDetail, McpOAuthRequiredReason } from './errors';
+export {
+  auditMcpOAuthConnected,
+  connectMcpOAuthClientCredentials,
+  decideMcpOAuthOwner,
+  disconnectMcpOAuth,
+  discoverMcpOAuth,
+  getMcpOAuthConnectionView,
+  isMcpOAuthFlowError,
+  listMcpOAuthAppChoices,
+  listMcpOAuthUserConnections,
+  listMyMcpOAuthConnections,
+  McpOAuthFlowError,
+  mcpOAuthCanAsk,
+  mcpOAuthConnectionModeOf,
+  mcpOAuthConnectUrl,
+  mcpOAuthConnectUrlFor,
+  mcpOAuthHubOwnerOf,
+  removeMcpOAuthUserConnections,
+  startMcpOAuthConnect,
+  testMcpOAuthConnection,
+  usesMcpOAuth,
+} from './oauth';
+export type {
+  McpOAuthActor,
+  McpOAuthAppChoice,
+  McpOAuthConnectionView,
+  McpOAuthDiscovery,
+  McpOAuthMyConnectionView,
+  McpOAuthOrigin,
+  McpOAuthOwner,
+  McpOAuthOwnerDecision,
+  McpOAuthPortalReturn,
+  McpOAuthTestResult,
+  McpOAuthUserConnectionView,
+} from './oauth';
 
 export {
   defaultAnnotationsForSource,

@@ -70,6 +70,7 @@ import {
   deliverAgentRunCallbackJob,
   drainLocalAgentRuns,
   fireAgentRunCallback,
+  recordRunEndedInEvents,
   settleWaitedRunCallback,
   runAgentJobLocal,
   startAgentRun,
@@ -347,7 +348,7 @@ describe('an inline turn whose row was ended elsewhere', () => {
     const settled = outcome.then(() => 'completed', (error: unknown) => error);
     await delay(100);
 
-    expect(await drainLocalAgentRuns(50)).toEqual({ settled: 0, interrupted: 1 });
+    expect(await drainLocalAgentRuns(50)).toEqual({ settled: 0, interrupted: 1, handedOff: 0 });
 
     const error = await settled;
     expect(error).toBeInstanceOf(AgentRunInterruptedError);
@@ -371,7 +372,7 @@ describe('an inline turn whose row was ended elsewhere', () => {
 
 describe('the event log of a run the shutdown drain interrupted', () => {
   const newSession = async () => String((await db.createAgentConversation({
-    tenantId, projectId: PROJECT_ID, agentKey: AGENT_KEY, title: 'Drained', messages: [], createdBy: 'user-1',
+    tenantId, projectId: PROJECT_ID, agentKey: AGENT_KEY, title: 'Drained', createdBy: 'user-1',
   }))._id);
   const eventsOf = async (conversationId: string) => {
     const [row] = await db.listAgentRuns({ tenantId, projectId: PROJECT_ID, conversationId });
@@ -382,6 +383,18 @@ describe('the event log of a run the shutdown drain interrupted', () => {
     ...base(conversationId),
     channel: 'responses',
     execution: { kind: 'inline', waitMs: 0, stream: {}, cancelOnDisconnect: false },
+  });
+
+  it('marks the idle event of an interrupted reminder run with trigger reminder, and no other run', async () => {
+    for (const [channel, expected] of [['reminder', { stopReason: 'error', detail: 'x', trigger: 'reminder' }], ['responses', { stopReason: 'error', detail: 'x' }]] as const) {
+      const conversationId = await newSession();
+      await db.updateAgentConversationRuntime(conversationId, { runtimeStatus: 'running', runtimeTurnId: 'turn-1' });
+      await recordRunEndedInEvents(db, {
+        _id: 'run-' + channel, tenantId, tenantDbName: 'x', projectId: PROJECT_ID, agentKey: AGENT_KEY, conversationId, channel,
+      } as never, { reason: 'interrupted', message: 'x' });
+      const events = await db.listAgentSessionEvents(conversationId, {});
+      expect(events.find((e) => e.type === 'session.status_idle')?.data).toEqual(expected);
+    }
   });
 
   it('ends with the terminal events of a failed turn, delivered before the drain returns, and leaves the session idle', async () => {

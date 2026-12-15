@@ -21,6 +21,14 @@ else
 end
 `;
 
+const EXTEND_LOCK_SCRIPT = `
+if redis.call("get", KEYS[1]) == ARGV[1] then
+  return redis.call("expire", KEYS[1], ARGV[2])
+else
+  return 0
+end
+`;
+
 const INCREMENT_COUNTER_SCRIPT = `
 local count = redis.call("incrby", KEYS[1], ARGV[1])
 if count == tonumber(ARGV[1]) then
@@ -268,6 +276,11 @@ export class RedisCacheProvider implements CacheProvider {
 
   async releaseLock(key: string, token: string): Promise<void> {
     await this.ensureClient().eval(RELEASE_LOCK_SCRIPT, 1, key, token);
+  }
+
+  async extendLock(key: string, token: string, ttlSeconds: number): Promise<boolean> {
+    const ttl = Math.max(1, Math.ceil(ttlSeconds));
+    return Number(await this.ensureClient().eval(EXTEND_LOCK_SCRIPT, 1, key, token, ttl)) === 1;
   }
 
   async destroy(): Promise<void> {

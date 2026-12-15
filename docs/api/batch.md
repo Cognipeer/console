@@ -99,6 +99,8 @@ JSONL input lines follow OpenAI's format — `{ custom_id?, method?, url?, body 
 
 `input_file` / `output_file` are `{ bucket_key, object_key }` when present, otherwise `null`. Timestamps are Unix seconds (or `null`).
 
+The output file is content under the workspace's [data retention](../guide/data-retention.md) policy: once the `content` class expires (counted from completion), the file is deleted and `output_file` is `null`.
+
 ---
 
 ## List

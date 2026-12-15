@@ -10,6 +10,7 @@ import type {
   VectorListResult,
 } from '../domains/vector';
 import { FULL_FILTER_OPERATORS } from '../domains/vectorFilter';
+import { assertElasticsearchNodeAllowed, elasticsearchTransportOptions } from './elasticsearchEndpoint';
 import { esQueryVectors, esVectorDocument, esVectorMapping } from './elasticsearchSearch';
 
 interface ElasticsearchSelfHostedCredentials {
@@ -116,16 +117,21 @@ export const ElasticsearchSelfHostedVectorProviderContract: ProviderContract<
     'vector.filterRaw': true,
     'vector.supportsHybrid': true,
   },
-  async createRuntime({ credentials, settings, providerKey, logger }) {
+  async validateSettings({ settings, tenantId }) {
+    await assertElasticsearchNodeAllowed({ node: settings?.node }, { tenantId });
+  },
+  async createRuntime({ tenantId, operatorConnection, credentials, settings, providerKey, logger }) {
     if (!settings?.node?.trim()) {
       throw new Error('Elasticsearch node URL is required for self-hosted deployment.');
     }
+    const owner = { tenantId, operatorConnection };
+    await assertElasticsearchNodeAllowed({ node: settings.node }, owner);
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any, @typescript-eslint/ban-ts-comment
     // @ts-ignore – @elastic/elasticsearch is an optional peer dependency
     const { Client } = await import(/* webpackIgnore: true */ '@elastic/elasticsearch') as any;
 
-    const config: Record<string, unknown> = { node: settings.node.trim() };
+    const config: Record<string, unknown> = { ...elasticsearchTransportOptions(owner), node: settings.node.trim() };
 
     if (credentials.apiKey) {
       config.auth = { apiKey: credentials.apiKey };

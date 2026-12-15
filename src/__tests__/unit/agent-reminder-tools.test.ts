@@ -15,8 +15,12 @@ vi.mock('@/lib/services/agents/agentReminders', () => ({
   listReminders: hoisted.listReminders,
   cancelReminder: hoisted.cancelReminder,
   reminderFireAt: (run: { notBefore?: Date }) => run.notBefore ?? null,
+  serializeReminderSeriesRef: (run: { metadata?: Record<string, string> }) => (run.metadata?.reminder_series
+    ? { id: run.metadata.reminder_series, schedule: 'Every day at 09:00 (UTC)' }
+    : null),
   REMINDER_META: { reason: 'reminder_reason', setByRun: 'reminder_set_by_run', chain: 'reminder_chain' },
 }));
+vi.mock('@/lib/services/agents/agentReminderSeries', () => ({ newReminderSeriesId: () => 'rsr_0123456789abcdef' }));
 
 import {
   buildReminderTools,
@@ -129,6 +133,16 @@ describe('reminder_set', () => {
     }));
   });
 
+  it('passes on the portal the reminder is set in, as the turn that sets it knows it (none when it has none)', async () => {
+    const portalId = '65f0c2a9e4b0a1b2c3d4e5f6';
+    const inPortal = build({ creator: { userId: 'user-1', runId: 'run-1', portalId } });
+    await call(toolNamed(inPortal.tools as CallableTool[], 'reminder_set'), { delay_seconds: 600, message: 'Check the deploy.' });
+    expect(hoisted.scheduleReminder).toHaveBeenLastCalledWith(expect.objectContaining({ creator: expect.objectContaining({ portalId }) }));
+    const elsewhere = build();
+    await call(toolNamed(elsewhere.tools as CallableTool[], 'reminder_set'), { delay_seconds: 600, message: 'Check the deploy.' });
+    expect(hoisted.scheduleReminder.mock.lastCall![0].creator).not.toHaveProperty('portalId');
+  });
+
   it('returns the refusal as text and never throws', async () => {
     hoisted.scheduleReminder.mockResolvedValue({ ok: false, reason: 'This session already has 3 reminder(s) waiting.' });
     const built = build();
@@ -217,5 +231,88 @@ describe('reminder_list / reminder_cancel', () => {
     expect(hoisted.cancelReminder).toHaveBeenCalledWith(expect.anything(), 'run_a', expect.objectContaining({ conversationId: 'conv-1', actor: expect.objectContaining({ via: 'agent' }) }));
     hoisted.cancelReminder.mockResolvedValueOnce({ kind: 'not_found' });
     expect(await call(cancel, { id: 'run_zz' })).toContain('No reminder');
+  });
+
+  it('a repeating reminder is listed with its schedule and series', async () => {
+    hoisted.listReminders.mockResolvedValue([
+      { _id: 'a', userMessage: 'standup', notBefore: new Date('2026-10-20T09:00:00Z'), metadata: { reminder_series: 'rsr_1' } },
+    ]);
+    const out = JSON.parse(String(await call(toolNamed(build().tools as CallableTool[], 'reminder_list'), {})));
+    expect(out[0]).toMatchObject({ id: 'run_a', repeats: 'Every day at 09:00 (UTC)', series_id: 'rsr_1' });
+  });
+});
+
+describe('reminder_set with repeat', () => {
+  const recurringOn = (over: Partial<ResolvedRemindersConfig> = {}) => ({
+    ...resolveRemindersConfig({ enabled: true, recurring: { enabled: true } }),
+    ...over,
+  });
+  const setOf = (over: Partial<ReminderToolDeps> = {}) => toolNamed(build({ settings: recurringOn(), ...over }).tools as CallableTool[], 'reminder_set');
+  const schemaKeys = (tool: CallableTool) => Object.keys((tool as unknown as { schema: { shape: Record<string, unknown> } }).schema.shape);
+
+  it('offers repeat only when the agent has repeating reminders on', () => {
+    expect(schemaKeys(toolNamed(build().tools as CallableTool[], 'reminder_set'))).not.toContain('repeat');
+    expect(schemaKeys(setOf())).toEqual(expect.arrayContaining(['repeat', 'time', 'days', 'timezone', 'until', 'count']));
+    expect(remindersPrompt(settings())).not.toContain('repeating reminder');
+    expect(remindersPrompt(recurringOn())).toContain('repeating reminder');
+  });
+
+  it('starts a series on the person\'s timezone and returns the schedule to confirm', async () => {
+    const result = JSON.parse(String(await call(setOf({ timezone: 'Europe/Istanbul' }), { repeat: 'daily', time: '09:00', message: 'Morning summary.' })));
+    expect(result).toMatchObject({
+      id: 'run_rem-9', series_id: 'rsr_0123456789abcdef', status: 'scheduled', timezone: 'Europe/Istanbul', timezone_source: 'device',
+      schedule: expect.stringContaining('Every day at 09:00 (Europe/Istanbul time)'),
+    });
+    expect(result.next_local_times).toHaveLength(3);
+    expect(result.next_local_times[0]).toMatch(/ 09:00 Europe\/Istanbul$/);
+    expect(result.confirm_with_person).toContain('tell the person this schedule');
+    expect(result.confirm_with_person).not.toContain('timezone is not known');
+    expect(hoisted.scheduleReminder).toHaveBeenCalledWith(expect.objectContaining({
+      message: 'Morning summary.',
+      series: {
+        stamp: expect.objectContaining({ id: 'rsr_0123456789abcdef', occurrence: 1, repeat: expect.stringContaining('"c":"0 9 * * *"') }),
+        maxActiveSeriesPerUser: 5,
+      },
+    }));
+  });
+
+  it('without a known timezone it uses the agent default and has the model say it explicitly', async () => {
+    const result = JSON.parse(String(await call(setOf(), { repeat: 'weekdays', time: '08:30', message: 'x' })));
+    expect(result).toMatchObject({ timezone: 'UTC', timezone_source: 'default' });
+    expect(result.confirm_with_person).toContain('"08:30 UTC"');
+    expect(result.confirm_with_person).toContain('ask which timezone they are in');
+  });
+
+  it('returns the validation messages as text', async () => {
+    const set = setOf();
+    expect(await call(set, { repeat: 'daily', message: 'x' })).toContain('HH:MM');
+    expect(await call(set, { repeat: '*/15 * * * *', message: 'x' })).toContain('at most once an hour');
+    expect(await call(set, { repeat: 'daily', time: '09:00', count: 500, message: 'x' })).toContain('at most 90 times');
+    expect(await call(set, { repeat: 'daily', time: '09:00', timezone: 'Nowhere/City', message: 'x' })).toContain('IANA');
+    expect(hoisted.scheduleReminder).not.toHaveBeenCalled();
+    hoisted.scheduleReminder.mockResolvedValueOnce({ ok: false, reason: 'You already have 5 repeating reminders running.' });
+    expect(await call(set, { repeat: 'daily', time: '09:00', message: 'x' })).toContain('already have 5');
+  });
+
+  it('is refused off, from a reminder turn, unattended or without a person', async () => {
+    expect(await call(toolNamed(build().tools as CallableTool[], 'reminder_set'), { repeat: 'daily', time: '09:00', message: 'x' }))
+      .toContain('cannot set repeating reminders');
+    expect(await call(setOf({ wake: { runId: 'run_r0', message: 'x', setAt: 'x', chain: 1 } }), { repeat: 'daily', time: '09:00', message: 'x' }))
+      .toContain('turn the person started');
+    expect(await call(setOf({ unattended: true }), { repeat: 'daily', time: '09:00', message: 'x' })).toContain('person you are talking with');
+    expect(await call(setOf({ creator: { userId: 'system:trigger' } }), { repeat: 'daily', time: '09:00', message: 'x' })).toContain('person you are talking with');
+    expect(await call(setOf({ creator: { userId: 'user-1', kbReader: 'anonymous' } }), { repeat: 'daily', time: '09:00', message: 'x' })).toContain('person you are talking with');
+    expect(hoisted.scheduleReminder).not.toHaveBeenCalled();
+  });
+
+  it('follows the outside-content rule like a one-time reminder', async () => {
+    const set = setOf({ settings: recurringOn({ afterUntrustedContent: 'deny' }), startsTainted: true });
+    expect(await call(set, { repeat: 'daily', time: '09:00', message: 'x' })).toContain('Not set');
+    expect(hoisted.scheduleReminder).not.toHaveBeenCalled();
+  });
+
+  it('an empty repeat (strict tool calling) is a one-time reminder', async () => {
+    expect(JSON.parse(String(await call(setOf(), { repeat: '', time: '', delay_seconds: 600, message: 'x' })))).toMatchObject({ id: 'run_rem-9' });
+    expect(hoisted.scheduleReminder.mock.calls[0][0].series).toBeUndefined();
   });
 });

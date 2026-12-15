@@ -31,6 +31,7 @@ import { isProviderConfigError, sendProviderConfigError } from '../providerConfi
 import {
   assertCreateProviderPayload,
   buildCreateProviderInput,
+  changesConnectionTarget,
   isRecord,
   loadScopedProvider,
   parseProviderStatus,
@@ -415,7 +416,10 @@ export const providersApiPlugin: FastifyPluginAsync = async (app) => {
       const payload = sanitizeProviderUpdatePayload(body);
       payload.updatedBy = session.userId;
       // Naming a directory of this server is for owners and admins, whichever scope the edit is in.
-      payload.allowHostPaths = isOwnerOrAdmin(session.userRole);
+      const isAdminCaller = isOwnerOrAdmin(session.userRole);
+      payload.allowHostPaths = isAdminCaller;
+      // Re-assigning a provider to other projects is for owners and admins (as on the token API).
+      if (!isAdminCaller) delete payload.projectIds;
 
       // Assignment edits (the Projects tab / assign step) may only name projects of the caller's tenant.
       if (payload.projectIds !== undefined) {
@@ -448,8 +452,16 @@ export const providersApiPlugin: FastifyPluginAsync = async (app) => {
       }
 
       const { projectId } = await requireProjectContextForRequest(request);
-      if (!await loadScopedProvider(session.tenantDbName, session.tenantId, id, { scope: 'project', projectId })) {
+      const existing = await loadScopedProvider(session.tenantDbName, session.tenantId, id, { scope: 'project', projectId });
+      if (!existing) {
         return reply.code(404).send({ error: 'Not found' });
+      }
+      // Connection settings are edited by owners and admins.
+      if (!isAdminCaller && changesConnectionTarget(existing, payload)) {
+        return reply.code(403).send({
+          code: 'provider_target_change_requires_admin',
+          error: 'Changing a provider connection target requires an owner or admin',
+        });
       }
 
       const updated = await updateProviderConfig(session.tenantDbName, id, payload, { projectId });

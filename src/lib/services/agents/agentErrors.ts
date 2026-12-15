@@ -193,6 +193,8 @@ const CONFIG_ERRORS: Array<{ pattern: RegExp; status: number; code: string }> = 
     { pattern: /^Configured model is not compatible with chat/, status: 409, code: 'agent_model_incompatible' },
     { pattern: /^Provider runtime does not support chat model creation/, status: 409, code: 'agent_provider_unsupported' },
     { pattern: /^Provider ".*" (not found|is not available)/i, status: 409, code: 'agent_provider_not_found' },
+    // agentRuntimeConfig.ts ModelWindowTooSmallError.
+    { pattern: /^The model's context window \(\d+ tokens\) is too small for this agent/, status: 409, code: 'agent_model_window_too_small' },
 ];
 
 const NOT_FOUND_ERRORS = [

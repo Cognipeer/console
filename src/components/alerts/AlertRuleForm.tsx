@@ -17,6 +17,7 @@ import FormShell, {
   ToggleRow,
 } from '@/components/common/ui/FormShell';
 import { useLocale, useTranslations } from '@/lib/i18n';
+import { usePackageUpgradeText } from '@/components/license/PackageUpgradeNotice';
 import {
   OPERATORS,
   authorableModules,
@@ -109,6 +110,7 @@ export default function AlertRuleForm({
   meta: metaProp,
 }: AlertRuleFormProps) {
   const t = useTranslations('alerts');
+  const upgradeText = usePackageUpgradeText();
   const locale = useLocale();
   const isEdit = mode === 'edit';
 
@@ -157,18 +159,17 @@ export default function AlertRuleForm({
   const library = useChannelLibrary({ enabled: opened, fallbackError: t('libraryUx.loadError') });
   const backtestKey = useMemo(() => JSON.stringify(buildBacktestBody(values, { catalog, isEdit })), [values, catalog, isEdit]);
 
-  const editingMetric = isEdit ? ((initialData?.metric as string | undefined) ?? null) : null;
   const modules = useMemo(() => {
     const list: string[] = authorableModules(catalog, meta?.validModules);
     return list.includes(values.module) ? list : [...list, values.module];
   }, [catalog, meta?.validModules, values.module]);
   const metricOptions = useMemo(
     () =>
-      metricsForModule(catalog, values.module, editingMetric ?? values.metric).map((entry) => ({
+      metricsForModule(catalog, values.module).map((entry) => ({
         value: entry.id as string,
         label: metricLabel(catalog, entry.id, t),
       })),
-    [catalog, values.module, editingMetric, values.metric, t],
+    [catalog, values.module, t],
   );
   const windowOptions = useMemo(
     () => (meta?.validWindows?.length ? meta.validWindows : DEFAULT_WINDOWS).map((minutes) => ({ value: String(minutes), label: formatMinutes(minutes, t) })),
@@ -182,6 +183,9 @@ export default function AlertRuleForm({
   const supportedModes = MODES.filter((candidate) => def?.modes.includes(candidate));
   const blockedModes = supportedModes.filter((candidate) => !modeAvailable(candidate));
   const blockedReason = blockedModes.length > 0 ? meta?.modes?.[blockedModes[0]!]?.reason : undefined;
+  // "Not in your package" (an upgrade) or "not in this installation" (the build has no such module).
+  const modeUnavailableLabel = (candidate: AlertConditionMode): string =>
+    upgradeText.short(meta?.modes?.[candidate]?.reason === 'license_required' ? 'package' : 'installation');
 
   // ── Preview ────────────────────────────────────────────────────────────
   const previewKey = useMemo(() => JSON.stringify(buildRulePayload(values, { catalog, isEdit, preview: true })), [values, catalog, isEdit]);
@@ -418,7 +422,6 @@ export default function AlertRuleForm({
                     <span style={{ flex: 1 }}>{option.label}</span>
                     {isEntityMetric(entry) ? <span className="ds-badge ds-badge-teal">{t('form.badgePerEntity')}</span> : null}
                     {isEnterpriseMetric(entry) ? <span className="ds-badge ds-badge-info">{t('form.badgeEnterprise')}</span> : null}
-                    {entry?.hiddenForNewRules ? <span className="ds-badge">{t('form.badgeLegacy')}</span> : null}
                   </div>
                 );
               }}
@@ -485,11 +488,11 @@ export default function AlertRuleForm({
                     className={`form-chip ${values.mode === candidate ? 'selected' : ''}`}
                     aria-pressed={values.mode === candidate}
                     disabled={!available && values.mode !== candidate}
-                    title={available ? t(`modeHint.${candidate}`) : t('form.modeNeedsEnterprise')}
+                    title={available ? t(`modeHint.${candidate}`) : modeUnavailableLabel(candidate)}
                     onClick={() => patch({ mode: candidate })}
                   >
                     {t(`mode.${candidate}`)}
-                    {!available ? <span className="ds-badge ds-badge-info">{t('form.badgeEnterprise')}</span> : null}
+                    {!available ? <span className="ds-badge ds-badge-info">{modeUnavailableLabel(candidate)}</span> : null}
                   </button>
                 );
               })}

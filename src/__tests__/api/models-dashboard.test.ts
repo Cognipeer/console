@@ -13,6 +13,7 @@ vi.mock('@/lib/services/models/modelService', () => ({
   listModels: vi.fn(),
   listModelProviders: vi.fn(),
   getUsageAggregate: vi.fn(),
+  getModelUsageRetentionLine: vi.fn(),
 }));
 
 vi.mock('@/lib/services/projects/projectContext', () => ({
@@ -31,7 +32,12 @@ vi.mock('@/lib/utils/dashboardDateFilter', () => ({
   isDateInDashboardRange: vi.fn().mockReturnValue(true),
 }));
 
-import { listModels, listModelProviders, getUsageAggregate } from '@/lib/services/models/modelService';
+import {
+  listModels,
+  listModelProviders,
+  getUsageAggregate,
+  getModelUsageRetentionLine,
+} from '@/lib/services/models/modelService';
 import { resolveProjectContext } from '@/lib/services/projects/projectContext';
 import { modelsApiPlugin } from '@/server/api/plugins/models';
 import { getDatabase } from '@/lib/database';
@@ -57,6 +63,8 @@ const mockModel = (category: string, key: string) => ({
   providerKey: 'openai',
   createdAt: new Date().toISOString(),
 });
+
+const RETENTION_LINE = new Date('2024-10-01T00:00:00.000Z');
 
 const mockAgg = {
   totalCalls: 100,
@@ -91,6 +99,7 @@ describe('GET /api/models/dashboard', () => {
     ]);
     (listModelProviders as ReturnType<typeof vi.fn>).mockResolvedValue([{ key: 'openai' }]);
     (getUsageAggregate as ReturnType<typeof vi.fn>).mockResolvedValue(mockAgg);
+    (getModelUsageRetentionLine as ReturnType<typeof vi.fn>).mockResolvedValue(RETENTION_LINE);
     // Models routes are wrapped in withApiRequestContext, which loads the
     // RBAC user from the DB and binds the tenant per request. Provide a mock
     // DB so the owner passes RBAC and runWithTenant passes through.
@@ -117,6 +126,12 @@ describe('GET /api/models/dashboard', () => {
     expect(body.overview.embeddingCount).toBe(1);
     expect(body.topModels).toBeInstanceOf(Array);
     expect(body.daily).toBeInstanceOf(Array);
+    // One retention line for the project, handed to every model's aggregate.
+    expect(getModelUsageRetentionLine).toHaveBeenCalledTimes(1);
+    expect(getUsageAggregate).toHaveBeenCalledTimes(2);
+    for (const call of (getUsageAggregate as ReturnType<typeof vi.fn>).mock.calls) {
+      expect(call[3]).toEqual(expect.objectContaining({ groupBy: 'day', line: RETENTION_LINE }));
+    }
   });
 
   it('returns 401 when required headers missing', async () => {

@@ -25,6 +25,13 @@ export interface ModelRuntimeOptions {
    * a small budget, since nothing else would retry for them.
    */
   maxRetries?: number;
+  /**
+   * How an OpenAI-shaped upstream counts the prompt against its cache counters (the agent-sdk provider's
+   * `usageCounting`): `exclusive` = its prompt count leaves the cache reads / writes out (Anthropic-style counts behind
+   * an OpenAI-compatible proxy), `inclusive` = they are part of it. Set by the gateway from a managed route; unset =
+   * the SDK's own rule. Ignored by the other drivers.
+   */
+  usageCounting?: 'inclusive' | 'exclusive';
 }
 
 export interface ModelRuntimeConfig {
@@ -64,6 +71,14 @@ export interface NativeTransport {
   fetch?: typeof fetch;
   /** Time to the response headers, per request; an open stream is never cut by it. */
   timeoutMs?: number;
+  /**
+   * Called each time a request is handed to the network, with a signal that is not aborted: by the guarded fetch right
+   * before the real `fetch`, after its own checks (the guard options, the target's DNS validation and pin); around a
+   * custom `fetch`, when that fetch is called. Nothing before it counts: the client's `prepare`, the SDK building the
+   * body, the guard's checks, or a request whose signal was aborted by then. The gateway tells from it whether a
+   * cancelled attempt ever reached the upstream.
+   */
+  onDispatch?: () => void;
 }
 
 /** The normalized reasoning value (`unset = send nothing`). */
@@ -146,6 +161,8 @@ export interface ModelProviderCapabilityFlags {
   'image.sizes'?: string[];
   'image.formats.output'?: string[];
   'image.supports.edit'?: boolean;
+  /** An edit can take a mask that limits it to part of the image. */
+  'image.supports.mask'?: boolean;
   // Decision (typed answers with probabilities)
   'decision.question_types'?: Array<'choice' | 'boolean' | 'score'>;
   'decision.supports.image'?: boolean;

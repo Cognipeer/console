@@ -3,6 +3,11 @@
  * modules resolve by Node's own rules, stricter than the test runner's. A mail
  * must render and go out there: a child process in that runtime sends one to a
  * local SMTP sink, and the test reads what arrived.
+ *
+ * The child loads the mailer as the server's own module graph does: the app
+ * package is CommonJS, so `src/server/index.ts` and everything it imports are
+ * required. An `import()` from an ES-module script would see only the CommonJS
+ * namespace (`default`), not the named exports the server code uses.
  */
 import { describe, expect, it } from 'vitest';
 import { execFile } from 'node:child_process';
@@ -69,15 +74,20 @@ describe('mailer under the server runtime', () => {
     const sink = await startSmtpSink();
     try {
       const script = `
-        const { sendEmail } = await import('./src/lib/email/mailer.ts');
-        const sent = await sendEmail('jane@example.com', 'password-reset', {
-          expiryTime: '1 hour',
-          name: 'Jane',
-          organizations: [{ name: 'Acme', resetUrl: 'https://console.example.com/reset-password?token=for-acme' }],
+        const { sendEmail } = require('./src/lib/email/mailer.ts');
+        (async () => {
+          const sent = await sendEmail('jane@example.com', 'password-reset', {
+            expiryTime: '1 hour',
+            name: 'Jane',
+            organizations: [{ name: 'Acme', resetUrl: 'https://console.example.com/reset-password?token=for-acme' }],
+          });
+          process.exit(sent ? 0 : 1);
+        })().catch((error) => {
+          console.error(error);
+          process.exit(1);
         });
-        process.exit(sent ? 0 : 1);
       `;
-      await run(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script], {
+      await run(process.execPath, ['--import', 'tsx', '--input-type=commonjs', '-e', script], {
         cwd: process.cwd(),
         env: {
           PATH: process.env.PATH,

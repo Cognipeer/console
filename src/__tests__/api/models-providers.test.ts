@@ -34,6 +34,10 @@ import {
   createFastifyApiTestApp,
   parseJsonBody,
 } from '../helpers/fastify-api';
+import {
+  __resetProviderSettingsResolverForTests,
+  registerProviderSettingsResolver,
+} from '@/enterprise/provider-settings';
 
 const mockContext = {
   projectId: 'project-1',
@@ -84,6 +88,30 @@ describe('/api/models/providers', () => {
     expect(res.statusCode).toBe(200);
     const body = parseJsonBody<{ providers: Array<{ key: string }> }>(res.body);
     expect(body.providers[0].key).toBe('openai-1');
+  });
+
+  it('a provider whose server type is derived at call time lists it as derived, the stored settings untouched', async () => {
+    const poolProvider = {
+      ...mockProvider, key: 'gpu-pool-qwen', driver: 'openai-compatible',
+      settings: { baseUrl: 'http://pool/v1' }, metadata: { source: 'gpu-fleet', poolKey: 'qwen' },
+    };
+    (listModelProviders as ReturnType<typeof vi.fn>).mockResolvedValue([mockProvider, poolProvider]);
+    const resolver = vi.fn(async ({ record }: { record: { key: string } }) =>
+      record.key === 'gpu-pool-qwen' ? { settings: { serverType: 'mlx' }, source: 'device-center' } : undefined);
+    registerProviderSettingsResolver(resolver);
+    try {
+      const res = await app.inject({ method: 'GET', url: '/api/models/providers', headers: HEADERS });
+      expect(res.statusCode).toBe(200);
+      const body = parseJsonBody<{ providers: Array<Record<string, unknown>> }>(res.body);
+      expect(body.providers[0]).not.toHaveProperty('derivedSettings');
+      expect(body.providers[1]).toMatchObject({
+        settings: { baseUrl: 'http://pool/v1' },
+        derivedSettings: { settings: { serverType: 'mlx' }, source: 'device-center' },
+      });
+      expect(resolver).toHaveBeenCalledWith(expect.objectContaining({ tenantDbName: 'tenant_acme', tenantId: 'tenant-1' }));
+    } finally {
+      __resetProviderSettingsResolverForTests();
+    }
   });
 
   it('passes status and driver filters', async () => {

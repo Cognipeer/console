@@ -231,7 +231,13 @@ export default function LimitsTab({ canManage }: LimitsTabProps) {
         const window = tryTranslate(t, `amounts.window.${second}`, 'iamLimits') ?? second;
         return `${kind} / ${window}`;
       }
-      if (group === 'budget') return t(first === 'dailySpendLimit' ? 'amounts.spendDaily' : 'amounts.spendMonthly');
+      if (group === 'budget') {
+        const daily = first === 'dailySpendLimit';
+        if (amount.calendar) {
+          return t(daily ? 'amounts.spendDailyCalendar' : 'amounts.spendMonthlyCalendar', { timeZone: amount.calendar.timeZone });
+        }
+        return t(daily ? 'amounts.spendDaily' : 'amounts.spendMonthly');
+      }
       return tryTranslate(t, `amounts.${group}.${first}`, 'iamLimits') ?? humanizeKey(first);
     },
     [t],

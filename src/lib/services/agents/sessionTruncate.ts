@@ -23,7 +23,8 @@
 import { criticalFireAndForget } from '@/lib/core/asyncTask';
 import { createLogger } from '@/lib/core/logger';
 import { runWithTenantScope } from '@/lib/database';
-import type { DatabaseProvider, IAgentConversation, IAgentMessageVersion } from '@/lib/database';
+import type { DatabaseProvider, IAgentConversationWithMessages, IAgentMessageVersion } from '@/lib/database';
+import { findConversationWithMessages } from './conversationMessages';
 import type { IAgentConversationMessage } from '@/lib/database/provider/types.domain';
 import { recordAuditLog } from '@/lib/services/audit/auditService';
 import { cancelPendingForNewMessage } from './agentPendingActions';
@@ -102,12 +103,12 @@ const timestampMs = (value: unknown): number => {
     return Number.isFinite(ms) ? ms : 0;
 };
 
-async function loadEditableSession(db: DatabaseProvider, scope: SessionEditScope): Promise<IAgentConversation> {
-    const found = await db.findAgentConversationById(scope.conversationId).catch(() => null);
+async function loadEditableSession(db: DatabaseProvider, scope: SessionEditScope): Promise<IAgentConversationWithMessages> {
+    const found = await findConversationWithMessages(db, scope.conversationId).catch(() => null);
     if (!found || found.projectId !== scope.projectId || (scope.agentKey !== undefined && found.agentKey !== scope.agentKey)) {
         throw new SessionEditError(404, 'session_not_found', 'Session not found.');
     }
-    const conversation = await normalizeStaleRunningStatus(db, found);
+    const conversation = { ...(await normalizeStaleRunningStatus(db, found)), messages: found.messages };
     if (conversation.runtimeStatus === 'running') {
         throw new SessionEditError(409, 'conversation_busy', 'This session is still answering. Wait for it to finish.');
     }
@@ -140,7 +141,7 @@ export async function truncateSessionAfterMessage(input: TruncateSessionInput): 
 
         // Requests still open on the messages that are going: cancelled with the paused state. A kept
         // message that carried one shows it cancelled.
-        let working: IAgentConversation = conversation;
+        let working: IAgentConversationWithMessages = conversation;
         let cancelledActions = 0;
         if (conversation.runtimeStatus === 'requires_action') {
             const open = await db.listAgentPendingActions(conversationId, { status: 'pending' });
@@ -161,7 +162,8 @@ export async function truncateSessionAfterMessage(input: TruncateSessionInput): 
         for (const message of removed) for (const file of message.attachments ?? []) sent.add(file.fileId);
         const metadata = { ...(conversation.metadata ?? {}), sentFileIds: [...sent].slice(-MAX_REMEMBERED_FILE_IDS) };
 
-        await db.updateAgentConversation(conversationId, { messages: kept, metadata });
+        await db.truncateAgentConversationMessages(conversationId, input.keepThrough + 1);
+        await db.updateAgentConversation(conversationId, { metadata });
         // The carried agent state describes the removed turns; the transcript is the truth now.
         await db.deleteAgentConversationState(conversationId);
         if (input.markFeedback !== false) {
@@ -193,8 +195,9 @@ export async function rollbackTruncation(scope: SessionEditScope, result: Pick<T
         const current = await db.findAgentConversationById(scope.conversationId).catch(() => null);
         if (!current || current.projectId !== scope.projectId) return false;
         // Another write after the cut (the failed turn got far enough to save something): leave it.
-        if ((current.messages ?? []).length !== result.kept.length) return false;
-        await db.updateAgentConversation(scope.conversationId, { messages: result.original });
+        if ((current.messageCount ?? 0) !== result.kept.length) return false;
+        // The removed messages go back in their places, with their own ids.
+        await db.appendAgentConversationMessages(scope.conversationId, result.removed);
         return true;
     });
 }

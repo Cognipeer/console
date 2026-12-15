@@ -86,6 +86,7 @@ vi.mock('@cognipeer/agent-sdk', () => {
 
 import { getDatabase } from '@/lib/database';
 import { createMockDb } from '../helpers/db.mock';
+import { appendedMessages } from '../helpers/conversationMessages';
 import { executeAgentChatLocal, executeAgentContinueLocal, executeAgentResumeLocal } from '@/lib/services/agents/agentService';
 import { serializePausedState } from '@/lib/services/agents/agentPendingActions';
 
@@ -119,9 +120,12 @@ function agentWith(config: Partial<IAgentConfig> = {}): IAgent {
 function conversation(extra: Partial<IAgentConversation> = {}): IAgentConversation {
   return {
     _id: CONVERSATION_ID, tenantId: TENANT_ID, projectId: PROJECT_ID, agentKey: AGENT_KEY,
-    title: 'New conversation', messages: [], createdBy: 'user-1', ...extra,
+    title: 'New conversation', createdBy: 'user-1', ...extra,
   };
 }
+
+/** The stored form of a transcript (what the message store lists): each message with its id and place. */
+const storedMessages = (messages: ReadonlyArray<object>) => messages.map((message, seq) => ({ ...message, id: `m${seq}`, seq })) as never;
 
 let db: ReturnType<typeof createMockDb>;
 
@@ -149,7 +153,7 @@ const request = (extra: Record<string, unknown> = {}) => ({
 });
 
 const lastUserMessage = () => String(hoisted.invoked.at(-1)!.messages.filter((m) => m.role === 'user').at(-1)!.content);
-const stored = () => (db.updateAgentConversation.mock.calls.at(-1) as [string, { messages: IAgentConversation['messages'] }])[1].messages;
+const stored = () => appendedMessages(db);
 
 describe('per-request structured output', () => {
   it('without a request format the agent\'s configured structured output applies', async () => {
@@ -223,7 +227,7 @@ describe('agent variables', () => {
   it('the block is part of the stored turn: a later turn replays it from the history, so resending repeats it', async () => {
     db.findAgentByKey.mockResolvedValue(agentWith(declared));
     await executeAgentChatLocal(request({ variables: { customer_id: 'c-1' } }));
-    db.findAgentConversationById.mockResolvedValue(conversation({ messages: stored() }));
+    db.listAgentConversationMessages.mockResolvedValue(storedMessages(stored()));
 
     await executeAgentChatLocal(request({ userMessage: 'and now?', variables: { customer_id: 'c-2' } }));
     const sent = hoisted.invoked.at(-1)!.messages.filter((m) => m.role === 'user').map((m) => String(m.content));
@@ -295,13 +299,14 @@ describe('a continuation applies the same format and variables', () => {
     const messages = [
       { role: 'user', content: 'triage this', timestamp: new Date() },
       { role: 'assistant', content: 'stopped', stopReason: 'budget_reached', timestamp: new Date() },
-    ] as IAgentConversation['messages'];
+    ];
     db.findAgentByKey.mockResolvedValue(agentWith({
       systemPrompt: 'Customer {{variables.customer_id}}.',
       variables: [{ name: 'customer_id', type: 'string' }],
       structuredOutput: CONFIGURED,
     }));
-    db.findAgentConversationById.mockResolvedValue(conversation({ messages, stopReason: 'budget_reached' } as Partial<IAgentConversation>));
+    db.findAgentConversationById.mockResolvedValue(conversation({ stopReason: 'budget_reached', messageCount: messages.length } as Partial<IAgentConversation>));
+    db.listAgentConversationMessages.mockResolvedValue(storedMessages(messages));
     db.findAgentConversationState.mockResolvedValue({
       conversationId: CONVERSATION_ID, tenantId: TENANT_ID, projectId: PROJECT_ID, agentKey: AGENT_KEY, sizeBytes: 0,
       messageCount: messages.length,
@@ -371,9 +376,10 @@ describe('a continuation applies the same format and variables', () => {
       const messages = [
         { role: 'user', content: 'triage this', timestamp: new Date() },
         { role: 'assistant', content: 'stopped', stopReason: 'budget_reached', timestamp: new Date() },
-      ] as IAgentConversation['messages'];
+      ];
       db.findAgentByKey.mockResolvedValue(agentWith(external));
-      db.findAgentConversationById.mockResolvedValue(conversation({ messages, stopReason: 'budget_reached' } as Partial<IAgentConversation>));
+      db.findAgentConversationById.mockResolvedValue(conversation({ stopReason: 'budget_reached', messageCount: messages.length } as Partial<IAgentConversation>));
+      db.listAgentConversationMessages.mockResolvedValue(storedMessages(messages));
       db.findAgentConversationState.mockResolvedValue({
         conversationId: CONVERSATION_ID, tenantId: TENANT_ID, projectId: PROJECT_ID, agentKey: AGENT_KEY, sizeBytes: 0,
         messageCount: messages.length,

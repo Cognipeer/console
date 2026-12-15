@@ -14,33 +14,53 @@
  * - packageName is validated against a strict npm/PyPI identifier grammar and
  *   the package spec is always passed after a literal `--`, so it can never
  *   be reinterpreted as an npx/uvx flag (e.g. npx's own `-c`/`--call`)
- * - per-call timeout and stdout buffer cap
+ * - the package must be an exact version (MCP_STDIO_ENFORCE_PIN_AT_RUN) and on
+ *   the operator's package allow-list when there is one
+ *   (MCP_STDIO_PACKAGE_ALLOWLIST); both in `stdioPackagePolicy.ts`
+ * - npm registry and Python index can be locked by the operator
+ *   (MCP_STDIO_NPM_REGISTRY, MCP_STDIO_PYTHON_INDEX_URL): forced on every
+ *   process, and no environment value can name another source
+ * - each workspace's processes get a home directory and package caches of
+ *   their own (MCP_STDIO_ISOLATE_HOME, `stdioIsolation.ts`)
+ * - per-call timeout and stdout buffer cap; the process and everything it
+ *   started (npx starts the server as a child) is stopped as a group
  * - global concurrency cap so a burst cannot fork-bomb the gateway, and a
  *   per-tenant share of it so one tenant cannot hold every slot
  * - can be disabled entirely with MCP_STDIO_ENABLED=false
+ *
+ * Execution boundary: these rails limit how a process is started and what it
+ * inherits; they do not isolate it. The child is a process of this host under
+ * the gateway's own operating-system user, with that user's file access and
+ * network reach, and it runs code from a package registry. That is why a
+ * server that runs this way is created and edited only with admin-level MCP
+ * permission, why the runner defaults to off on a hosted deployment, and why
+ * a deployment that does not want it turns it off or uses sandbox execution
+ * (see docs/guide/configuration.md, "Stdio (subprocess) servers").
  */
 
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { getConfig } from '@/lib/core/config';
 import { createLogger } from '@/lib/core/logger';
 import type { IMcpStdioConfig, IMcpTool } from '@/lib/database';
 import { maskSecretValues } from '@/lib/services/logRedaction';
 import {
   MAX_TOOL_LIST_PAGES,
+  createDiscoveryBudget,
   readInitializeInstructions,
   readToolListPage,
   type McpDiscovery,
 } from './discovery';
-import { openStdioEnv } from './secretVault';
+import { CHILD_ENV_FORCED, applyForcedEnv, packageSourceLock } from './childEnvGuards';
+import { isolatedHomeEnv, prepareStdioHome } from './stdioIsolation';
+import { assertStdioPackageRunnable, pinnedPackageSpecError } from './stdioPackagePolicy';
+import { openStdioEnv, stdioEnvSecretValues } from './secretVault';
+import { upstreamErrorMessage } from './upstreamError';
 import { contentHasMedia, mcpResultToToolOutput } from '@/lib/services/tools/toolOutput';
 
 const logger = createLogger('mcp-stdio-runner');
 
 const JSONRPC_VERSION = '2.0';
 const MCP_PROTOCOL_VERSION = '2025-03-26';
-
-const DEFAULT_TIMEOUT_MS = Number(process.env.MCP_STDIO_TIMEOUT_MS ?? 90_000);
-const MAX_STDOUT_BYTES = Number(process.env.MCP_STDIO_MAX_OUTPUT_BYTES ?? 8 * 1024 * 1024);
 
 /** Which tenant a run is for, so the pool can be shared fairly. */
 export interface StdioRunOptions {
@@ -101,10 +121,28 @@ function acquireSlot(tenantId: string | undefined): () => void {
  *    `config.envSealed`), layered on top so it can still override any of the
  *    above.
  * Nothing else from `process.env` reaches the child.
+ *
+ * The allowlist is a filter, not a claim that every forwarded value is
+ * harmless. Some forwarded settings can hold credentials: `HOME` is where the
+ * user's own package-manager and tool configuration files live (an npm user
+ * config can hold a registry token), a proxy variable can embed
+ * `user:password@` in its URL, and registry/index settings (`NPM_CONFIG_*`,
+ * `UV_*`, `PIP_INDEX_URL`, `PIP_EXTRA_INDEX_URL`) can carry tokens or
+ * credentialed URLs. They are forwarded on purpose: installations behind a
+ * corporate proxy or a private registry need them to install anything.
+ * `HOME` and the package caches are the exception while MCP_STDIO_ISOLATE_HOME
+ * is on (the default): they are replaced by directories of the server's own
+ * workspace, so the gateway user's home is not shared with the packages.
+ * A deployment that keeps credentials in the other places should not run this
+ * runner (MCP_STDIO_ENABLED=false, or sandbox execution). The set is pinned
+ * by `src/__tests__/unit/mcp-stdio-child-env.test.ts`: widening it is a
+ * deliberate change to that test, never a side effect.
  */
 const SAFE_ENV_VAR_NAMES = new Set([
   // Binary resolution / OS plumbing needed for npx and uvx to run at all.
   'PATH',
+  // The package cache (npm, uv) and the user's tool configuration files sit
+  // under HOME by default. See the note above on credentials.
   'HOME',
   'USERPROFILE',
   'TMPDIR',
@@ -126,7 +164,8 @@ const SAFE_ENV_VAR_NAMES = new Set([
   // Corporate-proxy egress. npm/npx, uvx and the interpreters they invoke
   // read these directly from the environment (independent of the
   // NPM_CONFIG_*/UV_* prefixes below) — required for on-prem deployments
-  // that egress through a proxy. None of these carry secrets.
+  // that egress through a proxy. A proxy URL may embed credentials
+  // (`user:password@host`); it is forwarded exactly as configured.
   'HTTP_PROXY',
   'http_proxy',
   'HTTPS_PROXY',
@@ -134,12 +173,16 @@ const SAFE_ENV_VAR_NAMES = new Set([
   'NO_PROXY',
   'no_proxy',
   // Private PyPI mirror configuration read directly by pip/uv on on-prem
-  // deployments. None of these carry secrets (index URLs, not credentials).
+  // deployments. These are index URLs and a trusted-host name; an index URL
+  // may embed credentials and is forwarded exactly as configured.
   'PIP_INDEX_URL',
   'PIP_EXTRA_INDEX_URL',
   'PIP_TRUSTED_HOST',
 ]);
 
+// Registry, cache and index settings of npm and uv (for example
+// NPM_CONFIG_REGISTRY, UV_INDEX_URL). Forwarded as configured, and for the same
+// reason as the proxy variables; a value here may carry a token.
 const SAFE_ENV_VAR_PREFIXES = ['NPM_CONFIG_', 'UV_'];
 
 function isSafeEnvVarName(name: string): boolean {
@@ -150,40 +193,51 @@ function isSafeEnvVarName(name: string): boolean {
 /**
  * Build the child process environment: an explicit allowlist copied from the
  * gateway's own environment, plus the tenant-supplied stdio env for this MCP
- * server. The full `process.env` is never spread into the child.
+ * server, plus the forced settings last: the install guards, the locked
+ * package sources (when the operator set them; the registry and index names
+ * of the gateway's and the server's environment are dropped) and, with
+ * MCP_STDIO_ISOLATE_HOME on, the workspace's home and package caches. The
+ * full `process.env` is never spread into the child.
  */
-function buildChildEnv(tenantEnv: Record<string, string>): NodeJS.ProcessEnv {
+function buildChildEnv(tenantEnv: Record<string, string>, isolated: Record<string, string> = {}): NodeJS.ProcessEnv {
   const safe: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (value !== undefined && isSafeEnvVarName(key)) {
       safe[key] = value;
     }
   }
-  return {
+  const env: NodeJS.ProcessEnv = {
     // NODE_ENV is not a secret and is unconditionally required by the
     // NodeJS.ProcessEnv type (see next/types/global.d.ts); it does not
     // widen exposure beyond the allowlist above.
     NODE_ENV: process.env.NODE_ENV,
     ...safe,
     ...tenantEnv,
-    // MCP servers must not inherit interactive npm prompts.
-    npm_config_yes: 'true',
-    // Installing the package runs no install scripts (npm) and builds no source
-    // distribution (uv): only the server's own entry point runs. Set after the
-    // tenant env so a server's env cannot turn either back on.
-    npm_config_ignore_scripts: 'true',
-    UV_NO_BUILD: '1',
-    NO_COLOR: '1',
   };
+  const { npmRegistry, pythonIndexUrl } = getConfig().mcp.stdio;
+  return applyForcedEnv(
+    env,
+    { ...CHILD_ENV_FORCED, ...isolated },
+    packageSourceLock(npmRegistry, pythonIndexUrl),
+  ) as NodeJS.ProcessEnv;
 }
 
 let warnedStdioOnSaas = false;
+let notedStdioOnHost = false;
 
-/** Test hook: lets the once-per-process notice fire again. */
+/** Test hook: lets the once-per-process notices fire again. */
 export function __resetStdioWarningForTests(): void {
   warnedStdioOnSaas = false;
+  notedStdioOnHost = false;
 }
 
+/**
+ * Whether stdio servers may run as subprocesses here. The first time it
+ * answers yes, the process logs one notice (once per process): a warning on a
+ * hosted deployment, where the runner is off unless an operator turned it on,
+ * and an info line on a self-hosted one, where it is on by default, so the
+ * operator can see in the log what that default means.
+ */
 export function isStdioRunnerEnabled(): boolean {
   const cfg = getConfig();
   const enabled = cfg.mcp.stdio.enabled;
@@ -192,6 +246,14 @@ export function isStdioRunnerEnabled(): boolean {
     logger.warn(
       'This hosted deployment runs stdio MCP servers as subprocesses of this process because '
       + 'MCP_STDIO_ENABLED is set; hosted deployments default to off.',
+    );
+  }
+  if (enabled && cfg.deployment.isOnPrem && !notedStdioOnHost) {
+    notedStdioOnHost = true;
+    logger.info(
+      'Stdio MCP servers run as processes of this host under the gateway user, without file or '
+      + 'network isolation. Creating or editing one needs admin-level MCP permission. '
+      + 'Set MCP_STDIO_ENABLED=false to turn this off, or use sandbox execution.',
     );
   }
   return enabled;
@@ -203,54 +265,14 @@ interface JsonRpcResponse {
   error?: { code?: number; message?: string };
 }
 
-// A package spec is the npm/PyPI package identifier `buildCommand` hands to
-// npx/uvx, optionally followed by a version/extras suffix (e.g.
-// "@scope/name@1.2.3", "black==23.1.0"). It must never be able to look like a
-// CLI flag: npx and uvx both scan their argv for recognized flags (npx's own
-// `-c`/`--call` runs an arbitrary shell string; a bare-looking token can be
-// misread as an option), so a leading '-' is rejected outright, and only a
-// tight, known-safe character set is allowed — no whitespace, quotes, `$`,
-// backticks, `;`, `|`, `&`, parens, etc.
-const SAFE_PACKAGE_SPEC_RE = /^[A-Za-z0-9@][A-Za-z0-9@/_.~+!=<>,[\]-]{0,213}$/;
-
-function assertSafePackageSpec(packageName: string, runtime: 'npx' | 'uvx'): string {
-  const spec = packageName.trim();
-  if (!SAFE_PACKAGE_SPEC_RE.test(spec)) {
-    throw new Error(
-      `Refusing to launch ${runtime}: stdio packageName "${packageName}" is not a valid `
-      + 'npm/PyPI package identifier (leading "-" or unsafe characters are not allowed)',
-    );
-  }
-  return spec;
-}
-
-const NPM_PINNED_SPEC_RE =
-  /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*@\d+\.\d+\.\d+(?:-[0-9a-z.-]+)?(?:\+[0-9a-z.-]+)?$/i;
-const PYPI_PINNED_SPEC_RE =
-  /^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?(?:\[[a-z0-9._,-]+\])?(?:==|@)\d+(?:\.\d+)*(?:(?:a|b|rc|\.?post|\.?dev)\d+)*(?:\+[a-z0-9.]+)?$/i;
-
-/**
- * A stdio server is saved only with an exact package version: a range, a tag
- * such as `latest`, or no version at all would run whatever is published next.
- * Checked when a server's package is set (create, edit); a server saved before
- * this rule keeps running until its package is edited.
- */
-export function pinnedPackageSpecError(packageName: string, runtime: 'npx' | 'uvx'): string | undefined {
-  const spec = packageName.trim();
-  if (!SAFE_PACKAGE_SPEC_RE.test(spec)) {
-    return 'stdioConfig.packageName is not a valid npm/PyPI package identifier';
-  }
-  const pinned = runtime === 'uvx' ? PYPI_PINNED_SPEC_RE.test(spec) : NPM_PINNED_SPEC_RE.test(spec);
-  if (pinned) return undefined;
-  return runtime === 'uvx'
-    ? 'stdioConfig.packageName must pin an exact version, e.g. "mcp-server-fetch==2025.4.7"'
-    : 'stdioConfig.packageName must pin an exact version, e.g. "@scope/mcp-server@1.2.3"';
-}
+// The package rules (identifier, exact version, allow-list) live in `stdioPackagePolicy.ts`; `serverCrud.ts` and the
+// validation of a new server reach `pinnedPackageSpecError` through here.
+export { pinnedPackageSpecError };
 
 function buildCommand(config: IMcpStdioConfig): { command: string; args: string[] } {
   const extraArgs = (config.args ?? []).map((a) => String(a));
   if (config.runtime === 'npx') {
-    const packageSpec = assertSafePackageSpec(config.packageName, 'npx');
+    const packageSpec = assertStdioPackageRunnable(config.packageName, 'npx');
     // -y: run without an install prompt; the npm cache keeps this fast.
     // `--` marks the end of npx's own flags: everything after it is always
     // treated as the package spec + its args, never re-parsed as an npx
@@ -259,7 +281,7 @@ function buildCommand(config: IMcpStdioConfig): { command: string; args: string[
     return { command: 'npx', args: ['-y', '--', packageSpec, ...extraArgs] };
   }
   if (config.runtime === 'uvx') {
-    const packageSpec = assertSafePackageSpec(config.packageName, 'uvx');
+    const packageSpec = assertStdioPackageRunnable(config.packageName, 'uvx');
     return { command: 'uvx', args: ['--', packageSpec, ...extraArgs] };
   }
   throw new Error(`Unsupported stdio runtime: ${String(config.runtime)}`);
@@ -272,8 +294,96 @@ interface StdioRequest {
 }
 
 /**
+ * Builds the errors this runner throws for what the server reported (a JSON-RPC error, a failed tool call): the text
+ * is the server's own, so every env value of the config is masked in it (`maskSecretValues`: values under six
+ * characters are left alone, the longest value goes first) and the message starts with `Upstream error: `
+ * (`upstreamError.ts`), never with the server's words. The stderr tail is masked the same way, in `runStdioSession`.
+ */
+function envMaskedError(config: IMcpStdioConfig): (text: string) => Error {
+  const secrets = stdioEnvSecretValues(config);
+  return (text) => new Error(upstreamErrorMessage(maskSecretValues(text, secrets)));
+}
+
+/**
+ * The workspace's own home and package caches (created now), as the settings that point a process at them; nothing
+ * when MCP_STDIO_ISOLATE_HOME is off. A run whose directories cannot be prepared does not start: falling back to the
+ * shared home would undo the isolation without anyone noticing.
+ */
+function isolatedEnvFor(workspaceId: string | undefined): Record<string, string> {
+  if (!getConfig().mcp.stdio.isolateHome) return {};
+  try {
+    return isolatedHomeEnv(prepareStdioHome(workspaceId));
+  } catch (error) {
+    logger.warn('Could not prepare the home directory of a stdio MCP workspace', { tenantId: workspaceId, error });
+    throw new Error('Stdio MCP server not started: the home directory for its package cache could not be prepared');
+  }
+}
+
+/** What `runStdioSession` is told besides the workspace: where its failures are shown. */
+interface StdioSessionOptions extends StdioRunOptions {
+  /**
+   * Whether the tail of the process's stderr is part of the error a failed run throws. Discovery (what a person who
+   * saves, refreshes or tests a server is shown) says yes; a tool call says no, because its error reaches whoever
+   * called the tool and what a package writes to stderr is not meant for them. The tail is logged, masked, either way.
+   */
+  stderrInErrors?: boolean;
+}
+
+/**
+ * Processes whose whole group is stopped when this process exits: the children run in a group of their own (so a stop
+ * reaches what npx started as well), which also takes them out of the terminal's signals. Held on `globalThis` so a
+ * module that is loaded more than once (hot reload, tests) still installs one exit hook.
+ */
+const LIVE_GROUPS_KEY = Symbol.for('cognipeer.mcp.stdioRunner.liveGroups');
+function liveGroups(): Set<number> {
+  const holder = globalThis as unknown as Record<symbol, Set<number> | undefined>;
+  let groups = holder[LIVE_GROUPS_KEY];
+  if (!groups) {
+    groups = new Set<number>();
+    holder[LIVE_GROUPS_KEY] = groups;
+    const live = groups;
+    process.once('exit', () => {
+      for (const pid of live) {
+        try { process.kill(-pid, 'SIGKILL'); } catch { /* gone */ }
+      }
+    });
+  }
+  return groups;
+}
+
+/** Stop the process and what it started: its whole process group on POSIX, its whole tree on Windows (`taskkill /T`). */
+function stopProcessTree(child: ChildProcess, signal: NodeJS.Signals): void {
+  const pid = child.pid;
+  if (pid !== undefined && process.platform === 'win32') {
+    try {
+      spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }).on('error', () => undefined);
+    } catch { /* fall through to the process itself */ }
+  } else if (pid !== undefined) {
+    try {
+      process.kill(-pid, signal);
+      return;
+    } catch { /* the group is gone, or never was one: the process alone below */ }
+  }
+  try { child.kill(signal); } catch { /* already gone */ }
+}
+
+/** Whether anything of the process's group (or, with no pid, the process itself) is still running. */
+function processTreeAlive(child: ChildProcess): boolean {
+  if (child.pid !== undefined && process.platform !== 'win32') {
+    try {
+      process.kill(-child.pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return child.exitCode === null;
+}
+
+/**
  * Spawn the configured MCP server, run `requests` sequentially over stdio and
- * resolve with the matching responses. The process is always terminated.
+ * resolve with the matching responses. The process is always terminated, and
+ * so is everything it started.
  *
  * `followUp` sees the response to the last request sent and may return one
  * more request to send in the same process (a `tools/list` page cursor);
@@ -282,21 +392,34 @@ interface StdioRequest {
 async function runStdioSession(
   config: IMcpStdioConfig,
   requests: StdioRequest[],
-  timeoutMs: number = DEFAULT_TIMEOUT_MS,
-  options: StdioRunOptions = {},
+  // MCP_STDIO_TIMEOUT_MS: bounded, with its default, in `getConfig()`.
+  timeoutMs: number = getConfig().mcp.stdio.timeoutMs,
+  options: StdioSessionOptions = {},
   followUp?: (response: JsonRpcResponse) => StdioRequest | null,
 ): Promise<JsonRpcResponse[]> {
   if (!isStdioRunnerEnabled()) {
     throw new Error('Stdio MCP execution is disabled on this deployment (see MCP_STDIO_ENABLED)');
   }
 
+  // MCP_STDIO_MAX_OUTPUT_BYTES: bounded, with its default, in `getConfig()`.
+  const maxStdoutBytes = getConfig().mcp.stdio.maxOutputBytes;
   const { command, args } = buildCommand(config);
   const tenantEnv = openStdioEnv(config);
-  const env = buildChildEnv(tenantEnv);
-  // What the process writes to stderr ends up in the error a caller sees:
-  // values it was given are masked before the tail is cut.
+  const env = buildChildEnv(tenantEnv, isolatedEnvFor(options.tenantId));
+  // What the process writes to stderr is masked (the values it was given) before it is cut, then logged and, for a
+  // discovery run, part of the error.
   const stderrSecrets = Object.values(tenantEnv);
   const stderrExcerpt = (tail: string) => maskSecretValues(tail, stderrSecrets).slice(-400);
+  const stderrNote = (tail: string) => (options.stderrInErrors && tail ? ` — stderr: ${stderrExcerpt(tail)}` : '');
+  const logFailure = (reason: string, tail: string) => {
+    logger.warn('Stdio MCP server run failed', {
+      reason,
+      package: config.packageName,
+      runtime: config.runtime,
+      tenantId: options.tenantId,
+      ...(tail ? { stderr: stderrExcerpt(tail) } : {}),
+    });
+  };
 
   const releaseSlot = acquireSlot(options.tenantId);
   const child = (() => {
@@ -306,12 +429,17 @@ async function runStdioSession(
         stdio: ['pipe', 'pipe', 'pipe'],
         // No shell: the package name and args are passed verbatim, never parsed.
         shell: false,
+        // Its own process group (POSIX), so stopping the run reaches the server npx starts as well.
+        detached: process.platform !== 'win32',
+        windowsHide: true,
       });
     } catch (error) {
       releaseSlot();
       throw error;
     }
   })();
+  const groupId = process.platform !== 'win32' ? child.pid : undefined;
+  if (groupId !== undefined) liveGroups().add(groupId);
 
   const responses = new Map<number, JsonRpcResponse>();
   const expectedIds: number[] = [];
@@ -327,12 +455,13 @@ async function runStdioSession(
       clearTimeout(timer);
       releaseSlot();
       try {
-        child.kill('SIGTERM');
-        // Escalate if the process ignores SIGTERM.
+        stopProcessTree(child, 'SIGTERM');
+        // Escalate if the process, or anything it started, ignores SIGTERM.
         setTimeout(() => {
           try {
-            if (child.exitCode === null) child.kill('SIGKILL');
+            if (processTreeAlive(child)) stopProcessTree(child, 'SIGKILL');
           } catch { /* already gone */ }
+          if (groupId !== undefined) liveGroups().delete(groupId);
         }, 2_000).unref();
       } catch { /* already gone */ }
 
@@ -344,10 +473,8 @@ async function runStdioSession(
     };
 
     const timer = setTimeout(() => {
-      finish(new Error(
-        `Stdio MCP server timed out after ${timeoutMs}ms`
-        + (stderrTail ? ` — stderr: ${stderrExcerpt(stderrTail)}` : ''),
-      ));
+      logFailure('timeout', stderrTail);
+      finish(new Error(`Stdio MCP server timed out after ${timeoutMs}ms${stderrNote(stderrTail)}`));
     }, timeoutMs);
 
     child.on('error', (err) => {
@@ -364,7 +491,7 @@ async function runStdioSession(
 
     child.stdout.on('data', (chunk: Buffer) => {
       stdoutBytes += chunk.length;
-      if (stdoutBytes > MAX_STDOUT_BYTES) {
+      if (stdoutBytes > maxStdoutBytes) {
         finish(new Error('Stdio MCP server exceeded the output size limit'));
         return;
       }
@@ -398,13 +525,14 @@ async function runStdioSession(
     });
 
     child.on('exit', (code) => {
+      // The run is over already (timeout, size limit, launch error): stopping the process is what ends it here, and the
+      // failure was logged where it was found.
+      if (settled) return;
       if (expectedIds.every((id) => responses.has(id))) {
         finish();
       } else {
-        finish(new Error(
-          `Stdio MCP server exited (code ${code ?? 'null'}) before responding`
-          + (stderrTail ? ` — stderr: ${stderrExcerpt(stderrTail)}` : ''),
-        ));
+        logFailure(`exited (code ${code ?? 'null'}) before responding`, stderrTail);
+        finish(new Error(`Stdio MCP server exited (code ${code ?? 'null'}) before responding${stderrNote(stderrTail)}`));
       }
     });
 
@@ -468,34 +596,51 @@ const INITIALIZED_NOTIFICATION = { method: 'notifications/initialized', notifica
 /**
  * Discover a stdio server by spawning it once: its `instructions` (from the
  * initialize result) and every `tools/list` page, followed in the same process.
+ * The list is held to `MCP_MAX_TOOLS_PER_SERVER` tools and `MCP_MAX_DISCOVERY_BYTES` bytes (and each tool to its own
+ * limits) as the pages arrive: once a limit is reached no further page is asked for, and `discoveryTruncated` says so.
  */
 export async function stdioDiscover(
   config: IMcpStdioConfig,
   options: StdioRunOptions = {},
 ): Promise<McpDiscovery> {
   const seenCursors = new Set<string>();
+  const budget = createDiscoveryBudget();
   const [initRes, ...listResponses] = await runStdioSession(config, [
     INITIALIZE_REQUEST,
     INITIALIZED_NOTIFICATION,
     { method: 'tools/list', params: {} },
-  ], DEFAULT_TIMEOUT_MS, options, (response) => {
-    const { nextCursor } = readToolListPage(response.result);
-    if (nextCursor === undefined || seenCursors.has(nextCursor) || seenCursors.size + 1 >= MAX_TOOL_LIST_PAGES) {
+  ], getConfig().mcp.stdio.timeoutMs, { ...options, stderrInErrors: true }, (response) => {
+    const { tools: pageTools, nextCursor } = readToolListPage(response.result);
+    budget.add(pageTools);
+    if (budget.truncation || nextCursor === undefined || seenCursors.has(nextCursor) || seenCursors.size + 1 >= MAX_TOOL_LIST_PAGES) {
       return null;
     }
     seenCursors.add(nextCursor);
     return { method: 'tools/list', params: { cursor: nextCursor } };
   });
 
+  // What the server says in an error is its own text: the env values it was given are masked, as in the stderr tail.
+  const refuse = envMaskedError(config);
   if (initRes.error) {
-    throw new Error(`MCP initialize failed: ${initRes.error.message ?? 'unknown error'}`);
+    throw refuse(`initialize failed: ${initRes.error.message ?? 'unknown error'}`);
   }
   const listError = listResponses.find((res) => res.error)?.error;
   if (listError) {
-    throw new Error(`tools/list failed: ${listError.message ?? 'unknown error'}`);
+    throw refuse(`tools/list failed: ${listError.message ?? 'unknown error'}`);
   }
 
-  const tools = listResponses.flatMap((res) => readToolListPage(res.result).tools);
+  const { tools, truncation } = budget;
+  if (truncation) {
+    // Counts only: what the server listed beyond the limit is not logged.
+    logger.warn('A stdio MCP server listed more tools than this installation keeps; the rest were dropped', {
+      package: config.packageName,
+      runtime: config.runtime,
+      tenantId: options.tenantId,
+      reason: truncation.reason,
+      limit: truncation.limit,
+      kept: truncation.kept,
+    });
+  }
 
   logger.info('Discovered stdio MCP tools', {
     package: config.packageName,
@@ -504,7 +649,11 @@ export async function stdioDiscover(
     pages: listResponses.length,
   });
 
-  return { tools, instructions: readInitializeInstructions(initRes.result) };
+  return {
+    tools,
+    instructions: readInitializeInstructions(initRes.result),
+    ...(truncation ? { discoveryTruncated: truncation } : {}),
+  };
 }
 
 /** Discover tools by spawning the stdio server once. */
@@ -526,13 +675,14 @@ export async function stdioCallTool(
     INITIALIZE_REQUEST,
     INITIALIZED_NOTIFICATION,
     { method: 'tools/call', params: { name: toolName, arguments: args } },
-  ], DEFAULT_TIMEOUT_MS, options);
+  ], getConfig().mcp.stdio.timeoutMs, options);
 
+  const refuse = envMaskedError(config);
   if (initRes.error) {
-    throw new Error(`MCP initialize failed: ${initRes.error.message ?? 'unknown error'}`);
+    throw refuse(`initialize failed: ${initRes.error.message ?? 'unknown error'}`);
   }
   if (callRes.error) {
-    throw new Error(`MCP tool error: ${callRes.error.message ?? 'unknown error'}`);
+    throw refuse(callRes.error.message ?? 'unknown error');
   }
 
   const result = callRes.result as {
@@ -546,7 +696,7 @@ export async function stdioCallTool(
       .filter((c) => c.type === 'text')
       .map((c) => c.text)
       .join('\n');
-    throw new Error(text || 'MCP tool call failed');
+    throw text ? refuse(text) : new Error('MCP tool call failed');
   }
 
   // Images/audio/resources survive as a ToolOutput; text-only results keep the legacy unwrap.

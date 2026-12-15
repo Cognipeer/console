@@ -7,8 +7,13 @@
  * and end-of-run webhooks, and updates job counters as work progresses.
  */
 
+import { randomUUID } from 'node:crypto';
+
 import { assertServiceEnabled } from '@/lib/services/availability/serviceAvailability';
+import { getConfig } from '@/lib/core/config';
 import { createLogger } from '@/lib/core/logger';
+import { getQueue, type QueuePayload } from '@/lib/core/queue';
+import { queueNameFor } from '@/lib/core/cluster';
 import { runWithTenantScope, type DatabaseProvider } from '@/lib/database';
 import type { ICrawlJob, ICrawlPlanSnapshot } from '@/lib/database';
 import { addMonthlyUsage, checkMonthlyAllowance, resolveTenantPlan } from '@/lib/limits';
@@ -29,6 +34,89 @@ const cancelRequested = new Set<string>();
 
 export function markJobCancelRequested(jobId: string): void {
   cancelRequested.add(jobId);
+}
+
+/**
+ * A running crawl writes its job at least this often (progress, or a bare
+ * heartbeat when no page finishes), so a crawl whose process stopped can be
+ * told apart from one that is still running on another node.
+ */
+export const CRAWL_HEARTBEAT_MS = 15_000;
+/** A running crawl not written for this long has lost its runner (six missed heartbeats). */
+export const CRAWL_STALE_MS = 90_000;
+
+const RESTARTED_BY_SHUTDOWN_MESSAGE =
+  'Crawl job stopped by a server restart before it finished. Please re-run the crawler.';
+
+/** Crawls running in this process, so a shutdown can give them back to the queue. */
+const localCrawls = new Map<string, { handOff: () => void; done: Promise<void> }>();
+
+/** Queue a crawl job's run. `attempts: 1`: the job row, not the queue, decides whether it runs again. */
+export async function publishCrawlRun(ctx: CrawlerContext, jobId: string): Promise<void> {
+  const queue = await getQueue();
+  const payload = { ctx, jobId } as unknown as QueuePayload;
+  await queue.publish(queueNameFor('crawler'), 'crawler.run', payload, { attempts: 1 });
+}
+
+/**
+ * The metadata mark of a job put back to `queued` (a restarted orphan, a crawl given back at shutdown) whose queue
+ * message may not have been sent. It is written together with the `queued` status and cleared once the publish
+ * worked, so a publish that fails, or a process that stops in between, leaves a job the periodic reconcile publishes
+ * again (crawlerJobReconciler.ts). The claim makes a duplicate message a no-op.
+ *
+ * Its value is a token new to each requeue, and the clear applies only while the stored mark is still that token
+ * (`clearCrawlJobPublishPending`): a late acknowledgement of an earlier publish never clears a later requeue's mark.
+ */
+export const PUBLISH_PENDING_KEY = 'publishPending';
+
+/** A new publish-pending mark, for the write that puts a job back to `queued`. */
+export function newPublishPendingMark(): string {
+  return randomUUID();
+}
+
+/** Publishes the run of a job put back to `queued`, then clears its publish-pending mark. Throws when the publish fails. */
+export async function publishRequeuedCrawlRun(
+  db: DatabaseProvider,
+  ctx: CrawlerContext,
+  job: { _id?: unknown; tenantId?: string; metadata?: Record<string, unknown> | null },
+): Promise<void> {
+  const jobId = String(job._id);
+  await publishCrawlRun(ctx, jobId);
+  const token = job.metadata?.[PUBLISH_PENDING_KEY];
+  if (typeof token !== 'string') return;
+  const metadata: Record<string, unknown> = { ...(job.metadata ?? {}) };
+  delete metadata[PUBLISH_PENDING_KEY];
+  // Cleared only while the mark is still this requeue's (a mark left by a failed clear only costs one more, ignored, message).
+  await db.clearCrawlJobPublishPending(jobId, ctx.tenantId, token, metadata).catch((err: unknown) => {
+    logger.warn('Could not clear the publish-pending mark of a crawl job', { jobId, error: err instanceof Error ? err.message : String(err) });
+  });
+}
+
+/** Shutdown start: every crawl this process runs stops at its next page (idempotent; does not wait). */
+export function startCrawlHandOff(): void {
+  for (const crawl of localCrawls.values()) crawl.handOff();
+}
+
+/**
+ * Shutdown: every crawl this process runs stops at its next page and goes back
+ * to `queued` for another node, instead of being cut off and found orphaned
+ * only after CRAWL_STALE_MS. Waits up to `timeoutMs` for them; a crawl that has
+ * not given its job back by then is left to the orphan sweep.
+ */
+export async function handOffLocalCrawls(timeoutMs: number): Promise<{ handedOff: number; pending: number }> {
+  const crawls = [...localCrawls.values()];
+  if (crawls.length === 0) return { handedOff: 0, pending: 0 };
+  let settled = 0;
+  startCrawlHandOff();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([
+    Promise.all(crawls.map((crawl) => crawl.done.then(() => { settled += 1; }))),
+    new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutMs); }),
+  ]);
+  clearTimeout(timer);
+  const result = { handedOff: settled, pending: crawls.length - settled };
+  logger.info('Crawls handed back to the queue at shutdown', result);
+  return result;
 }
 
 export function snapshotToPlan(snapshot: ICrawlPlanSnapshot): CrawlPlan {
@@ -101,8 +189,62 @@ async function runCrawlJobInner(
   }
   logger.info('Crawl job started', { jobId, crawlerKey: job.crawlerKey });
 
+  let release!: () => void;
+  const done = new Promise<void>((resolve) => { release = resolve; });
+  try {
+    await runClaimedCrawl(db, ctx, job, startedAt, done);
+  } finally {
+    localCrawls.delete(jobId);
+    release();
+  }
+}
+
+async function runClaimedCrawl(
+  db: DatabaseProvider,
+  ctx: CrawlerContext,
+  job: ICrawlJob,
+  startedAt: Date,
+  done: Promise<void>,
+): Promise<void> {
+  const jobId = String(job._id);
   const plan = snapshotToPlan(job.planSnapshot);
   const abort = new AbortController();
+
+  // Set by a shutdown: stop at the next page and give the job back to the queue.
+  let handedOff = false;
+  // Set when the job is no longer this run's (it was restarted elsewhere after
+  // this process stalled): stop, and leave the job to the run that has it.
+  let lost = false;
+  let crawlFinished = false;
+  localCrawls.set(jobId, { handOff: () => { handedOff = true; abort.abort(); }, done });
+
+  // An earlier run of this job (restarted after its runner stopped) may have
+  // left results; this run writes them all again.
+  const meta = job.metadata as Record<string, unknown> | undefined;
+  if (meta?.orphanRestarts || meta?.handoffs) await db.deleteCrawlResultsByJob(jobId);
+
+  const markLost = (): void => {
+    if (!lost) logger.warn('Crawl job is no longer this run\'s; stopping', { jobId });
+    lost = true;
+    abort.abort();
+  };
+
+  // The heartbeat keeps the job visibly alive when no page finishes for a
+  // while (a slow fetch, a large file), and notices a cancel from another node
+  // or a job that moved on without this run.
+  const heartbeat = setInterval(() => {
+    void db.touchCrawlJob(jobId, ctx.tenantId, startedAt).then((current) => {
+      if (!current) {
+        markLost();
+      } else if (current.cancelRequestedAt && !cancelRequested.has(jobId)) {
+        cancelRequested.add(jobId);
+        abort.abort();
+      }
+    }).catch((err: unknown) => {
+      logger.warn('Crawl job heartbeat failed', { jobId, error: err instanceof Error ? err.message : String(err) });
+    });
+  }, CRAWL_HEARTBEAT_MS);
+  heartbeat.unref?.();
 
   let pagesProcessed = 0;
   let filesProcessed = 0;
@@ -122,21 +264,28 @@ async function runCrawlJobInner(
   // Progress counters go through one serialized, coalescing writer: pages now
   // finish out of order, and parallel writes of absolute counters could land
   // an older (smaller) snapshot last. One write runs, at most one more waits,
-  // and the waiting one reads the counters when it actually runs.
+  // and the waiting one reads the counters when it actually runs. Each write is
+  // guarded by this run's claim: once the job was restarted elsewhere, it
+  // writes nothing (the new run's counters stay) and this run stops.
   let progress: Promise<void> = Promise.resolve();
   let progressQueued = false;
   const writeProgress = (): void => {
-    if (progressQueued) return;
+    if (progressQueued || lost) return;
     progressQueued = true;
     progress = progress
       .then(async () => {
         progressQueued = false;
-        const updated = await db.updateCrawlJob(jobId, {
+        if (lost) return;
+        const updated = await db.finalizeCrawlJob(jobId, ctx.tenantId, {
           pagesProcessed,
           filesProcessed,
           errorsCount,
           limitReached,
-        });
+        }, { startedAt });
+        if (!updated) {
+          markLost();
+          return;
+        }
         // Cross-node cancellation: a cancel request may have been recorded by
         // a different node than the one running this job. `cancelRequestedAt`
         // rides along on the progress update (no extra DB round trip), so it's
@@ -173,11 +322,31 @@ async function runCrawlJobInner(
     }
   };
 
+  // Whether this run still owns the job, asked of the database (the heartbeat
+  // only notices every CRAWL_HEARTBEAT_MS). A failed check keeps going: the
+  // heartbeat and the guarded progress write still stop a run that lost it.
+  const stillOwnsJob = async (): Promise<boolean> => {
+    if (lost) return false;
+    const current = await db.touchCrawlJob(jobId, ctx.tenantId, startedAt).catch(() => undefined);
+    if (current === null) markLost();
+    return !lost;
+  };
+
   const handlePage = async (page: PageResult): Promise<void> => {
-    const written = await persistPage(db, ctx, job, page);
+    // A page that arrives after the job moved on is not this run's to keep.
+    if (lost) return;
+    // Persisting can outlast the claim (the job restarted elsewhere meanwhile):
+    // persistPage asks the database whether this run still owns the job before
+    // it ingests or writes anything and again once the row landed, so counting,
+    // metering and the page webhook happen only for a page written while this
+    // run owned the job, and the run that has the job now does not see them twice.
+    const written = await persistPage(db, ctx, job, page, stillOwnsJob);
+    if (!written || lost) return;
     if (page.type === 'html') {
       pagesProcessed += 1;
       await meterCrawledPage();
+      // Metering awaits I/O: the heartbeat may have found the job claimed again meanwhile.
+      if (lost) return;
     } else if (page.type === 'file') filesProcessed += 1;
     else if (page.type === 'error') {
       errorsCount += 1;
@@ -199,7 +368,11 @@ async function runCrawlJobInner(
     }
     writeProgress();
 
-    if (page.type === 'html' || page.type === 'file') {
+    if ((page.type === 'html' || page.type === 'file') && sendsPageWebhook(job)) {
+      // The page is announced only by a run that still owns its job, asked of
+      // the database right before the delivery starts (a run that lost the job
+      // after the row landed leaves the announcement to the run that has it).
+      if (!(await stillOwnsJob())) return;
       // A failed per-page webhook delivery used to vanish with no trace at
       // all (neither logs nor DB) — log it so a misconfigured/unreachable
       // webhook endpoint is actually visible instead of silently dropped.
@@ -257,6 +430,9 @@ async function runCrawlJobInner(
       if (persisting.size >= pageConcurrency) await Promise.race(persisting);
       if (persistFailure) throw persistFailure;
     }
+    // Every page is fetched: a shutdown from here on lets the run finish
+    // rather than start it over elsewhere.
+    crawlFinished = !abort.signal.aborted;
     await Promise.all(persisting);
     await progress;
     if (persistFailure) throw persistFailure;
@@ -270,10 +446,21 @@ async function runCrawlJobInner(
     await Promise.allSettled(persisting);
     await progress;
     clearInterval(cancelPollTimer);
-    const endedAt = new Date();
-    const durationMs = endedAt.getTime() - startedAt.getTime();
+    clearInterval(heartbeat);
     const canceled = cancelRequested.has(jobId);
     cancelRequested.delete(jobId);
+    if (lost) {
+      logger.warn('Crawl run stopped without an outcome: its job runs elsewhere now', { jobId });
+    } else if (handedOff && !canceled && !crawlFinished) {
+      await giveBack(db, ctx, job, startedAt);
+    } else {
+      await finish(canceled);
+    }
+  }
+
+  async function finish(canceled: boolean): Promise<void> {
+    const endedAt = new Date();
+    const durationMs = endedAt.getTime() - startedAt.getTime();
     // Persisted job status must reflect ALL failures, not just a thrown
     // exception from the crawl generator itself. Per-page failures (TLS
     // errors, 404s, timeouts, etc.) are streamed as `page.type === 'error'`
@@ -290,9 +477,9 @@ async function runCrawlJobInner(
           ? 'partial'
           : 'failed';
 
-    // Guarded by `WHERE status = 'running'` — this runner is the exclusive
-    // owner of the job (claimed atomically above), so this only fails to
-    // apply if something unexpected already moved the job out of `running`.
+    // Guarded by `WHERE status = 'running'` and this run's claim — this runner
+    // is the exclusive owner of the job (claimed atomically above), so this
+    // only fails to apply if something already moved the job out of this run.
     const finalized = await db.finalizeCrawlJob(jobId, ctx.tenantId, {
       status,
       endedAt,
@@ -302,9 +489,12 @@ async function runCrawlJobInner(
       errorsCount,
       limitReached,
       errorMessage: failureMessage,
-    });
+    }, { startedAt });
     if (!finalized) {
-      logger.warn('Crawl job finalize skipped: job was no longer running', { jobId, status });
+      // Another run has the job now (it was restarted after this process
+      // stalled): that run reports the outcome, not this one.
+      logger.warn('Crawl job finalize skipped: job was no longer this run\'s', { jobId, status });
+      return;
     }
 
     // Rollup event at completion — attribution comes from the fields stamped
@@ -369,13 +559,70 @@ async function runCrawlJobInner(
   }
 }
 
+/**
+ * A crawl stopped by a shutdown goes back to `queued` and onto the queue, so
+ * another node starts it at once (from the beginning: the results so far are
+ * dropped when it is claimed). With CRAWLER_RESTART_ORPHANED_RUNS=false it is
+ * failed instead, as an orphaned run would be.
+ */
+async function giveBack(
+  db: DatabaseProvider,
+  ctx: CrawlerContext,
+  job: ICrawlJob,
+  startedAt: Date,
+): Promise<void> {
+  const jobId = String(job._id);
+  if (!getConfig().queues.crawlerRestartOrphanedRuns) {
+    const endedAt = new Date();
+    await db.finalizeCrawlJob(jobId, ctx.tenantId, {
+      status: 'failed',
+      endedAt,
+      durationMs: endedAt.getTime() - startedAt.getTime(),
+      errorMessage: RESTARTED_BY_SHUTDOWN_MESSAGE,
+    }, { startedAt });
+    return;
+  }
+  const meta = (job.metadata ?? {}) as Record<string, unknown>;
+  const requeued = await db.finalizeCrawlJob(jobId, ctx.tenantId, {
+    // As the reconciler does: the attempt's timing is cleared (null clears it on every provider).
+    status: 'queued',
+    startedAt: null as unknown as undefined,
+    endedAt: null as unknown as undefined,
+    durationMs: null as unknown as undefined,
+    pagesProcessed: 0,
+    filesProcessed: 0,
+    errorsCount: 0,
+    limitReached: false,
+    metadata: { ...meta, handoffs: Number(meta.handoffs ?? 0) + 1, [PUBLISH_PENDING_KEY]: newPublishPendingMark() },
+  }, { startedAt });
+  if (!requeued) return;
+  // A publish that fails leaves the job queued and marked: the periodic reconcile publishes it again.
+  await publishRequeuedCrawlRun(db, ctx, requeued).catch((err: unknown) => {
+    logger.warn('Could not queue a crawl given back at shutdown', {
+      jobId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  });
+  logger.info('Crawl job given back to the queue at shutdown', { jobId });
+}
 
+/**
+ * Ingests the page into RAG (when the plan says so) and writes its result row, fenced by the run's claim: `stillOwned`
+ * asks the database whether the run still owns its job. Asked first, before anything is ingested or written; asked
+ * again once the row landed, and a row written after the job was claimed by another run is deleted again (that run
+ * dropped the earlier results when it claimed the job; this row came later). Returns null when the page is not this
+ * run's to keep. (A page ingested just before the claim moved is replaced, not duplicated, when the new run ingests
+ * it: the bridge replaces a crawler's page by its URL.) The ingest asks too, before it writes the document and before it
+ * writes the vectors: a run that lost the job while embedding writes nothing over the new run's copy of the page.
+ */
 async function persistPage(
   db: DatabaseProvider,
   ctx: CrawlerContext,
   job: ICrawlJob,
   page: PageResult,
-): Promise<{ ragDocumentId?: string }> {
+  stillOwned: () => Promise<boolean>,
+): Promise<{ ragDocumentId?: string } | null> {
+  if (!(await stillOwned())) return null;
   let ragDocumentId: string | undefined;
   let ragStatus: 'pending' | 'indexed' | 'skipped' | 'failed' | undefined;
   let ragError: string | undefined;
@@ -402,7 +649,12 @@ async function persistPage(
       bodyMarkdown: page.body,
       depth: page.depth,
       createdBy: job.triggerActor,
+      // Asked again before the document and its vectors are written: embedding takes long, and a run that lost the job
+      // meanwhile would otherwise write over what the run that took it over ingested for the same page.
+      fence: stillOwned,
     });
+    // Lost the job while ingesting: nothing was written, and the page is not this run's to keep.
+    if (ingest.superseded) return null;
     ragDocumentId = ingest.ragDocumentId;
     ragStatus = ingest.ragStatus;
     ragError = ingest.errorMessage;
@@ -417,7 +669,7 @@ async function persistPage(
     }
   }
 
-  await db.createCrawlResult({
+  const row = await db.createCrawlResult({
     tenantId: job.tenantId,
     projectId: job.projectId,
     jobId: String(job._id),
@@ -440,7 +692,25 @@ async function persistPage(
     fetchedAt: page.fetchedAt,
   });
 
+  if (!(await stillOwned())) {
+    if (row?._id) {
+      await db.deleteCrawlResult(String(row._id)).catch((err: unknown) => {
+        logger.warn('Could not delete the result of a page written after its job moved on', {
+          jobId: String(job._id),
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+    }
+    return null;
+  }
   return { ragDocumentId };
+}
+
+/** Whether a page webhook goes out for this job (the same target and event rules as sendCrawlerWebhook). */
+function sendsPageWebhook(job: ICrawlJob): boolean {
+  const url = job.callbackUrl ?? job.planSnapshot.webhook?.url;
+  if (!url) return false;
+  return (job.planSnapshot.webhook?.events ?? ['page', 'completed', 'failed']).includes('page');
 }
 
 async function fireWebhook(

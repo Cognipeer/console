@@ -10,7 +10,7 @@
  *     bound to the caller that created them by a caller nonce in their ids
  */
 import crypto from 'node:crypto';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 vi.mock('@/lib/database', async () => {
   const errors = await import('@/lib/database/provider/errors');
@@ -35,6 +35,7 @@ vi.mock('@/lib/services/agents/agentService', () => ({
 }));
 
 import { getDatabase } from '@/lib/database';
+import { reloadConfig } from '@/lib/core/config';
 import {
   createConversation,
   executeAgentChat,
@@ -391,5 +392,62 @@ describe('public tasks and contexts are bound to the caller that created them', 
     expect(request.variablesInPrompt).toBe(false);
     expect(request.externalContent).toBe(true);
     expect(agentRunReservation.create).toHaveBeenCalledWith(expect.objectContaining({ externalContent: true }));
+  });
+});
+
+describe('request body limit', () => {
+  // The app has the production server-wide limit (10 MB), so a 413 can only come from the route's own limit, which is
+  // MCP_PUBLIC_BODY_LIMIT_BYTES (1 MB by default), the same as a public MCP POST.
+  const SERVER_WIDE_LIMIT = 10 * 1024 * 1024;
+  const call = (app: Awaited<ReturnType<typeof buildApp>>, bytes: number) => app.inject({
+    method: 'POST',
+    url: `/api/public/a2a/tenant-1/${SLUG}`,
+    headers: { 'content-type': 'application/json' },
+    payload: JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'tasks/nope', params: { padding: 'x'.repeat(bytes) } }),
+  });
+  const appWithServerWideLimit = () => createFastifyApiTestApp(publicA2aApiPlugin, { bodyLimit: SERVER_WIDE_LIMIT });
+
+  afterEach(() => {
+    delete process.env.MCP_PUBLIC_BODY_LIMIT_BYTES;
+    reloadConfig();
+  });
+
+  it('refuses a body over 1 MB with 413, in the usual error shape, before the endpoint is looked up', async () => {
+    const app = await appWithServerWideLimit();
+    const res = await call(app, 1024 * 1024 + 4096);
+    expect(res.statusCode).toBe(413);
+    expect(parseJsonBody<Record<string, unknown>>(res.body)).toMatchObject({ statusCode: 413, code: 'FST_ERR_CTP_BODY_TOO_LARGE', error: 'Payload Too Large' });
+    expect(listAgents).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it('takes a message with an inline file well under the limit (the answer is the protocol\'s own)', async () => {
+    const app = await appWithServerWideLimit();
+    const res = await call(app, 400 * 1024);
+    expect(res.statusCode).toBe(200);
+    expect(parseJsonBody<{ error?: { code: number } }>(res.body).error).toMatchObject({ code: -32601 });
+    await app.close();
+  });
+
+  it('follows MCP_PUBLIC_BODY_LIMIT_BYTES', async () => {
+    process.env.MCP_PUBLIC_BODY_LIMIT_BYTES = String(8 * 1024);
+    reloadConfig();
+    const app = await appWithServerWideLimit();
+    expect((await call(app, 16 * 1024)).statusCode).toBe(413);
+    expect((await call(app, 1024)).statusCode).toBe(200);
+    await app.close();
+
+    process.env.MCP_PUBLIC_BODY_LIMIT_BYTES = String(4 * 1024 * 1024);
+    reloadConfig();
+    const raised = await appWithServerWideLimit();
+    expect((await call(raised, 2 * 1024 * 1024)).statusCode).toBe(200);
+    await raised.close();
+  });
+
+  it('leaves the agent card (a GET) and the other public routes alone', async () => {
+    const app = await appWithServerWideLimit();
+    const res = await app.inject({ method: 'GET', url: `/api/public/a2a/tenant-1/${SLUG}/.well-known/agent-card.json` });
+    expect(res.statusCode).toBe(200);
+    await app.close();
   });
 });

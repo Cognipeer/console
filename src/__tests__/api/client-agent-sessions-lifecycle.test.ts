@@ -58,6 +58,7 @@ vi.mock('@/lib/services/agents/sessionList', async () => {
 });
 
 import { getDatabase } from '@/lib/database';
+import { registerAgentRoomsHost, type AgentRoomsHost } from '@/enterprise/agent-rooms';
 import { requireApiTokenFromHeader } from '@/lib/services/apiTokenAuth';
 import { encodeSessionCursor } from '@/lib/services/agents/sessionList';
 import { clientAgentSessionsApiPlugin } from '@/server/api/plugins/client-agent-sessions';
@@ -78,8 +79,10 @@ const headers = { authorization: 'Bearer tok_abc' };
 const runWithTenant = vi.fn(<T>(_tenantDbName: string, fn: () => T | Promise<T>) => fn());
 
 const AGENT = { _id: 'agent-1', key: 'support-agent', name: 'Support', status: 'active', projectId: 'proj-1', config: { modelKey: 'm' } };
+/** The rooms host's head count (enterprise); registered only by the room tests. */
+const describeRoom = vi.fn(async () => ({ participants: 3 }));
 const created = (overrides: Record<string, unknown> = {}) => ({
-  _id: 'conv-new', tenantId: 'tenant-1', projectId: 'proj-1', agentKey: 'support-agent', title: 'New conversation', messages: [],
+  _id: 'conv-new', tenantId: 'tenant-1', projectId: 'proj-1', agentKey: 'support-agent', title: 'New conversation',
   createdBy: 'user-1', metadata: { source: 'api' }, createdAt: new Date('2026-01-02T03:04:05.000Z'), updatedAt: new Date('2026-01-02T03:04:05.000Z'), ...overrides,
 });
 
@@ -118,6 +121,7 @@ describe('client agent session lifecycle routes', () => {
       expect(parseJsonBody<Record<string, unknown>>(res.body)).toEqual({
         id: 'conv-new', object: 'agent.session', agent: 'support-agent', title: 'New conversation',
         created_at: '2026-01-02T03:04:05.000Z', updated_at: '2026-01-02T03:04:05.000Z', metadata: {},
+        scope: 'conversation', room: null,
         runtime_status: 'idle', stop_reason: null, pending_actions: [], last_event_seq: 0, budget: null, spent_usd: 0,
       });
     });
@@ -211,7 +215,7 @@ describe('client agent session lifecycle routes', () => {
       expect(body).toMatchObject({ object: 'list', has_more: true, next_cursor: next });
       expect(body.data[0]).toEqual({
         id: 'c3', object: 'agent.session', agent: 'support-agent', title: 'chat', created_at: '2026-01-02T00:00:00.000Z', updated_at: '2026-01-02T01:00:00.000Z',
-        metadata: { ticket: '7' }, message_count: 3, runtime_status: 'budget_paused', stop_reason: 'budget_reached', last_event_seq: 12,
+        metadata: { ticket: '7' }, scope: 'conversation', room: null, message_count: 3, runtime_status: 'budget_paused', stop_reason: 'budget_reached', last_event_seq: 12,
         budget: { max_cost_usd: 2, on_reach: 'pause' }, spent_usd: 2,
       });
       // A session that never ran its runtime reads as idle; no transcript, no pending actions in a list row.
@@ -310,9 +314,47 @@ describe('client agent session lifecycle routes', () => {
 
       expect(parseJsonBody<Record<string, unknown>>(res.body)).toEqual({
         id: 'conv-1', object: 'agent.session', agent: 'support-agent', title: 'Refund', created_at: '2026-01-02T03:04:05.000Z',
-        updated_at: '2026-01-02T03:04:05.000Z', metadata: { ticket: '42' }, runtime_status: 'running', stop_reason: null,
+        updated_at: '2026-01-02T03:04:05.000Z', metadata: { ticket: '42' }, scope: 'conversation', room: null, runtime_status: 'running', stop_reason: null,
         pending_actions: [], last_event_seq: 6, budget: null, spent_usd: 0,
       });
+      expect(describeRoom).not.toHaveBeenCalled();
+    });
+
+    it('a room says its scope and how many people take part in it (it never closes); a list row leaves the people out', async () => {
+      hoisted.getConversationById.mockResolvedValue(created({
+        _id: 'room-1', scopeKind: 'workspace', ownerUserId: 'user-1',
+      }));
+      registerAgentRoomsHost({ describeRoom } as unknown as AgentRoomsHost);
+      try {
+        const res = await app.inject({ method: 'GET', url: '/api/client/v1/agents/sessions/room-1', headers });
+        expect(res.statusCode, res.body).toBe(200);
+        const body = parseJsonBody<{ room: Record<string, unknown> }>(res.body);
+        expect(body).toMatchObject({ id: 'room-1', scope: 'workspace', room: { participants: 3 } });
+        expect(body.room).not.toHaveProperty('closed_at');
+        expect((describeRoom.mock.calls[0] as unknown[])[1]).toMatchObject({ conversation: { _id: 'room-1' }, config: AGENT.config });
+
+        hoisted.listSessionPage.mockResolvedValue({
+          sessions: [{ ...created({ _id: 'room-2', scopeKind: 'key' }), messageCount: 3 }],
+          hasMore: false,
+        });
+        const list = await app.inject({ method: 'GET', url: '/api/client/v1/agents/sessions', headers });
+        expect(parseJsonBody<{ data: Array<Record<string, unknown>> }>(list.body).data[0]).toMatchObject({ scope: 'key', room: {} });
+        expect(parseJsonBody<{ data: Array<{ room: Record<string, unknown> }> }>(list.body).data[0].room).not.toHaveProperty('participants');
+      } finally {
+        registerAgentRoomsHost(null);
+      }
+    });
+
+    it('a room whose people cannot be counted is still answered (participants null)', async () => {
+      hoisted.getConversationById.mockResolvedValue(created({ _id: 'room-1', scopeKind: 'user', ownerUserId: 'user-1' }));
+      registerAgentRoomsHost({ describeRoom: vi.fn(async () => { throw new Error('store down'); }) } as unknown as AgentRoomsHost);
+      try {
+        const res = await app.inject({ method: 'GET', url: '/api/client/v1/agents/sessions/room-1', headers });
+        expect(res.statusCode, res.body).toBe(200);
+        expect(parseJsonBody<Record<string, unknown>>(res.body)).toMatchObject({ scope: 'user', room: { participants: null } });
+      } finally {
+        registerAgentRoomsHost(null);
+      }
     });
   });
 });

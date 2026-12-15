@@ -14,6 +14,7 @@ import {
 import { providerRegistry } from '@/lib/providers';
 import { ROUTING_CHANNELS } from './routingCallerContext';
 import { CALLER_SIGNALS, KNOWN_RULE_SIGNALS, configModelKeys, parseConditionList } from './dynamicRouting';
+import { assertNotDeviceManaged, type ManagedByOption } from './deviceModelErrors';
 import {
   createProviderConfig,
   getProviderConfigByKey,
@@ -23,6 +24,7 @@ import {
 } from '@/lib/services/providers/providerService';
 import { PlatformModelSelectionError, PlatformRecordReadOnlyError } from '@/lib/services/providers/managedProviderErrors';
 import { isManagedProviderRecord } from '@/enterprise/managed-credits';
+import { assertModelHubDeletionAllowed } from '@/enterprise/model-hub-deletions';
 import {
   getUsageBreakdown,
   type UsageBreakdown,
@@ -37,6 +39,7 @@ import type {
 import { applyModelCapabilityOverrides, ModelCapabilityValidationError, ModelKeyConflictError } from './modelCapabilities';
 import { validateUpstreamApi } from './upstreamApi';
 import { validatePromptCaching } from './promptCaching';
+import { aggregateModelUsageWithHistory, modelUsageRetentionLine, type ModelUsageHistoryOptions } from './usageHistory';
 import { InvalidRequestError } from '@/lib/providers/contracts/upstreamError';
 
 const logger = createLogger('model-service');
@@ -151,6 +154,8 @@ const PRICING_NUMBER_KEYS = [
   'inputCharacterPer1M',
   'pagePer1K',
   'imagePer1K',
+  'imageInputTokenPer1M',
+  'imageOutputTokenPer1M',
 ] as const;
 
 /**
@@ -226,6 +231,7 @@ export async function createModel(
   projectId: string,
   userId: string,
   payload: CreateModelInput,
+  options?: ManagedByOption,
 ): Promise<IModel> {
   return runWithTenantScope(tenantDbName, async (db) => {
 
@@ -235,6 +241,7 @@ export async function createModel(
       payload.providerKey,
       projectId,
     );
+    assertNotDeviceManaged(provider, options);
 
     if (provider.platform || isManagedProviderRecord(provider)) {
       throw new PlatformRecordReadOnlyError('Models cannot be added to a platform provider.');
@@ -628,6 +635,7 @@ export async function updateModel(
   modelId: string,
   updates: UpdateModelInput,
   userId?: string,
+  options?: ManagedByOption,
 ): Promise<IModel | null> {
   return runWithTenantScope(tenantDbName, async (db) => {
 
@@ -636,6 +644,8 @@ export async function updateModel(
       return null;
     }
     if (existing.platform) throw new PlatformRecordReadOnlyError();
+    // A device model is Device Center's: its settings, replicas and provider change only through it.
+    assertNotDeviceManaged({ driver: existing.providerDriver }, options);
 
     const { capabilities, ...modelUpdates } = updates;
     const updatePayload: UpdateModelInput & { updatedBy?: string } = { ...modelUpdates };
@@ -666,6 +676,7 @@ export async function updateModel(
       if (provider.platform || isManagedProviderRecord(provider)) {
         throw new PlatformRecordReadOnlyError('Models cannot be added to a platform provider.');
       }
+      assertNotDeviceManaged(provider, options);
       ensureProviderSupportsCategory(provider, updates.category ?? existing.category);
 
       updatePayload.providerKey = provider.key;
@@ -688,6 +699,7 @@ export async function updateModel(
         if (target && (target.platform || isManagedProviderRecord(target))) {
           throw new PlatformRecordReadOnlyError('Replicas cannot use a platform provider.');
         }
+        assertNotDeviceManaged(target, options);
       }
     }
 
@@ -734,6 +746,7 @@ export async function deleteModel(
   tenantDbName: string,
   projectId: string,
   modelId: string,
+  options?: ManagedByOption,
 ): Promise<boolean> {
   return runWithTenantScope(tenantDbName, async (db) => {
     const existing = await db.findModelById(modelId, projectId);
@@ -741,6 +754,9 @@ export async function deleteModel(
       return false;
     }
     if (existing.platform) throw new PlatformRecordReadOnlyError();
+    assertNotDeviceManaged({ driver: existing.providerDriver }, options);
+    // A model another module publishes (a GPU pool, …) is removed there: 409 `ModelHubRowInUseError`.
+    await assertModelHubDeletionAllowed({ kind: 'model', tenantDbName, tenantId: String(existing.tenantId), record: existing });
     const deleted = await db.deleteModel(modelId);
     await invalidateModelMetaCache(tenantDbName, projectId, [existing.key]);
     return deleted;
@@ -956,22 +972,31 @@ export async function listUsageLogs(
   tenantDbName: string,
   modelKey: string,
   projectId: string,
-  options?: { limit?: number; skip?: number; from?: Date; to?: Date },
+  options?: { limit?: number; skip?: number; from?: Date; to?: Date; includeServedFor?: boolean },
 ): Promise<IModelUsageLog[]> {
   return runWithTenantScope(tenantDbName, async (db) => {
     return db.listModelUsageLogs(modelKey, options, projectId);
   });
 }
 
+/**
+ * A model's usage over the range: the log rows the telemetry class keeps, and before them the daily rollup
+ * (usageHistory.ts), so the range may reach back past retention.
+ */
 export async function getUsageAggregate(
   tenantDbName: string,
   modelKey: string,
   projectId: string,
-  options?: { from?: Date; to?: Date; groupBy?: 'hour' | 'day' | 'month' },
+  options?: ModelUsageHistoryOptions,
 ): Promise<IModelUsageAggregate> {
   return runWithTenantScope(tenantDbName, async (db) => {
-    return db.aggregateModelUsage(modelKey, options, projectId);
+    return aggregateModelUsageWithHistory(db, tenantDbName, modelKey, projectId, options);
   });
+}
+
+/** Where `getUsageAggregate` switches from the daily rollup to the log rows, for several models of one scope. */
+export async function getModelUsageRetentionLine(tenantDbName: string, projectId: string | undefined): Promise<Date> {
+  return runWithTenantScope(tenantDbName, (db) => modelUsageRetentionLine(db, tenantDbName, projectId));
 }
 
 /**
@@ -1057,12 +1082,13 @@ export async function createModelProvider(
   tenantId: string,
   projectId: string,
   payload: CreateModelProviderInput,
+  options?: ManagedByOption,
 ): Promise<ModelProviderView> {
   const provider = await createProviderConfig(tenantDbName, tenantId, {
     ...payload,
     type: 'model',
     projectId,
-  });
+  }, options);
 
   return attachDriverCapabilities(provider);
 }

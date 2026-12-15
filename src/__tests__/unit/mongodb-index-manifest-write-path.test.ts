@@ -9,6 +9,7 @@ import type { Db } from 'mongodb';
 import {
   ensureTenantCollectionIndexes,
   ensureTenantCollectionsIndexes,
+  requireTenantCollectionIndexes,
   TENANT_COLLECTION_RETRY_MS,
   TENANT_DB_INDEXES,
 } from '@/lib/database/mongodb/indexManifest';
@@ -125,12 +126,59 @@ describe('ensureTenantCollectionIndexes', () => {
     await expect(ensureTenantCollectionIndexes(fake.db, 'files')).resolves.toBeUndefined();
   });
 
+  it('builds the plain fallback of a unique index only when the unique build is refused', async () => {
+    const attempts = (refuseUnique: boolean) => {
+      const tried: string[] = [];
+      const db = {
+        databaseName: freshDb(),
+        collection: () => ({
+          createIndex: async (_key: unknown, options: { name?: string; unique?: boolean }) => {
+            tried.push(`${options.name}${options.unique ? ' unique' : ''}`);
+            if (refuseUnique && options.unique) throw new Error('E11000 duplicate key error');
+            return options.name;
+          },
+        }),
+      } as unknown as Db;
+      return { db, tried };
+    };
+    const clean = attempts(false);
+    await ensureTenantCollectionIndexes(clean.db, 'appgw_requests');
+    expect(clean.tried.filter((name) => name.startsWith('id_1'))).toEqual(['id_1 unique']);
+    const dirty = attempts(true);
+    await ensureTenantCollectionIndexes(dirty.db, 'appgw_requests');
+    expect(dirty.tried.filter((name) => name.startsWith('id_1'))).toEqual(['id_1 unique', 'id_1']);
+  });
+
   it('ensureTenantCollectionsIndexes covers each collection', async () => {
     const fake = fakeDb(freshDb());
     const spy = vi.spyOn(fake.db, 'collection');
     await ensureTenantCollectionsIndexes(fake.db, ['webhook_endpoints', 'webhook_deliveries']);
     expect([...new Set(fake.created.map((c) => c.coll))].sort()).toEqual(['webhook_deliveries', 'webhook_endpoints']);
     spy.mockRestore();
+  });
+});
+
+describe('requireTenantCollectionIndexes', () => {
+  it('rejects on every call while a required index is refused, and resolves once it is built (then memoised)', async () => {
+    let refuse = true;
+    const fake = fakeDb(freshDb(), (name) => refuse && name === 'uniq_prescription_schedules_project', 'E11000 duplicate key error');
+    await expect(requireTenantCollectionIndexes(fake.db, 'prescription_schedules')).rejects.toThrow('E11000');
+    await expect(requireTenantCollectionIndexes(fake.db, 'prescription_schedules')).rejects.toThrow('E11000');
+    expect(fake.created).toHaveLength(2);
+    refuse = false;
+    await expect(requireTenantCollectionIndexes(fake.db, 'prescription_schedules')).resolves.toBeUndefined();
+    await requireTenantCollectionIndexes(fake.db, 'prescription_schedules');
+    expect(fake.created).toHaveLength(3);
+  });
+
+  it('shares one attempt between concurrent callers', async () => {
+    const fake = fakeDb(freshDb(), () => true, 'E11000 duplicate key error');
+    const results = await Promise.allSettled([
+      requireTenantCollectionIndexes(fake.db, 'prescription_schedules'),
+      requireTenantCollectionIndexes(fake.db, 'prescription_schedules'),
+    ]);
+    expect(results.map((result) => result.status)).toEqual(['rejected', 'rejected']);
+    expect(fake.created).toHaveLength(1);
   });
 });
 
@@ -159,7 +207,11 @@ describe('manifest entries that were defined inline in the mixins', () => {
       'agent_runs.idx_agent_runs_active_per_conversation',
       'agent_tracing_sessions.idx_project_sessionId',
       'agent_tracing_sessions.uniq_project_sessionId',
+      'appgw_gateways.key_1',
+      'appgw_request_content.id_1',
+      'appgw_requests.id_1',
       'models.uniq_model_key',
+      'oauth_state_nonces.ttl_oauth_state_nonces_expiresAt',
       'providers.uniq_provider_tenant_key',
     ]);
   });

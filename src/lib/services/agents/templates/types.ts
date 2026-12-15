@@ -143,7 +143,7 @@ export interface AgentTemplateAvailabilityItem {
   code: AgentTemplateAvailabilityCode;
   /** A `blocker` has to be fixed for the agent to work; a `warning` only limits it. */
   severity: 'blocker' | 'warning';
-  /** For `sandbox_unavailable`: `edition` (no sandbox module in this build) or `license` (no Enterprise license). */
+  /** For `sandbox_unavailable`: `edition` (no sandbox module in this build) or `license` (the license package does not include the sandbox). */
   detail?: string;
 }
 

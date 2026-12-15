@@ -3,6 +3,7 @@
 import { useCallback, type ReactNode } from 'react';
 import { Stack, Text } from '@mantine/core';
 import { useTranslations } from '@/lib/i18n';
+import { isApiError } from '@/lib/api/client';
 import ResourceUsagePanel from '@/components/resources/ResourceUsagePanel';
 import { tryTranslate } from '@/components/resources/i18nLookup';
 import { useConfirm, type ConfirmOptions } from './ConfirmProvider';
@@ -92,13 +93,31 @@ export function useDeleteResource(): (options: DeleteResourceOptions) => Promise
           }
         : base;
 
-      return confirmAction({ ...options, action: opts.action });
+      const action = async () => {
+        try {
+          await opts.action();
+        } catch (error) {
+          throw deleteRefusal(error, t, opts.noun) ?? error;
+        }
+      };
+      return confirmAction({ ...options, action });
     },
     [confirmAction, t, typeLabel],
   );
 }
 
 type Translate = (key: string, values?: Record<string, string | number | undefined | null>) => string;
+
+/**
+ * A refusal the server names by its code, worded in the user's language (shown in the dialog); null for any other
+ * error. `published_by_gpu_pool`: the row belongs to a GPU pool's Model Hub publication, removed by unpublishing it.
+ */
+export function deleteRefusal(error: unknown, t: Translate, noun: string): Error | null {
+  if (!isApiError(error) || error.code !== 'published_by_gpu_pool') return null;
+  const payload = (error.payload && typeof error.payload === 'object' ? error.payload : {}) as { poolName?: unknown };
+  const pool = typeof payload.poolName === 'string' ? payload.poolName : '';
+  return new Error(t('publishedByGpuPool', { noun, pool }));
+}
 
 function formatGroups(groups: ImpactGroup[], typeLabel: (type: string) => string): string {
   return groups.map((g) => `${typeLabel(g.type)} (${g.count})`).join(', ');

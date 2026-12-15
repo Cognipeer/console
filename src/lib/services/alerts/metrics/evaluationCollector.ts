@@ -5,33 +5,42 @@
  * window:
  *   - evaluation_pass_rate  ← aggregate.passRate
  *   - evaluation_avg_score  ← aggregate.avgScore
- * Both returned as 0–100 percentages. Supports MongoDB and SQLite.
+ *   - evaluation_error_rate ← aggregate.errorRate (runs stored before the field
+ *     existed derive it from failed / total)
+ * All returned as 0–100 percentages. The query lives in the database provider.
  */
 
 import { getTenantDatabase } from '@/lib/database';
 import type { AlertMetric } from '@/lib/database';
+import type { EvaluationRunAggregateField } from '@/lib/database/provider/alertMetrics';
 import type { IMetricCollector, MetricQuery, MetricResult } from './types';
-import { getRawDb } from './dbHelper';
-import { collectRunAggregate } from './runAggregateHelper';
 
-const FIELD_BY_METRIC: Partial<Record<AlertMetric, string>> = {
+const FIELD_BY_METRIC: Partial<Record<AlertMetric, EvaluationRunAggregateField>> = {
   evaluation_pass_rate: 'passRate',
   evaluation_avg_score: 'avgScore',
+  evaluation_error_rate: 'errorRate',
 };
 
 export class EvaluationCollector implements IMetricCollector {
-  readonly supportedMetrics: AlertMetric[] = ['evaluation_pass_rate', 'evaluation_avg_score'];
+  readonly supportedMetrics: AlertMetric[] = [
+    'evaluation_pass_rate',
+    'evaluation_avg_score',
+    'evaluation_error_rate',
+  ];
 
   async collect(query: MetricQuery): Promise<MetricResult> {
     const field = FIELD_BY_METRIC[query.metric];
     if (!field) return { value: 0, sampleCount: 0 };
 
     const db = await getTenantDatabase(query.tenantDbName);
-    const raw = getRawDb(db);
-    if (!raw) return { value: 0, sampleCount: 0 };
-
-    const now = new Date();
-    const from = new Date(now.getTime() - query.windowMinutes * 60 * 1000);
-    return collectRunAggregate(raw, 'evaluation_runs', field, query, from, now);
+    const to = new Date();
+    const from = new Date(to.getTime() - query.windowMinutes * 60 * 1000);
+    const { avg, count } = await db.averageEvaluationRunAggregate(field, {
+      tenantId: query.tenantId,
+      from,
+      to,
+      projectId: query.scope?.projectId,
+    });
+    return { value: (avg ?? 0) * 100, sampleCount: count };
   }
 }

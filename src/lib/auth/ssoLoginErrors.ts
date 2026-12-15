@@ -23,8 +23,11 @@ const SSO_ERROR_MESSAGE_KEYS = new Map<string, string>([
 
 export const SSO_ERROR_FALLBACK_KEY = 'callbackFailed';
 
-/** Codes only an administrator can resolve (the connection is wrong): retrying will not help. */
-const ADMIN_FIX_CODES = new Set(['client_auth_method_mismatch', 'client_auth_failed']);
+/**
+ * Codes only an administrator can resolve, so retrying will not help: the connection is wrong, or (`account-link-refused`)
+ * the identity provider does not mark as an administrator a person whose account here is one.
+ */
+const ADMIN_FIX_CODES = new Set(['client_auth_method_mismatch', 'client_auth_failed', 'account-link-refused']);
 
 /** The `login.sso.errors` key for an `ssoError` code. */
 export function ssoErrorMessageKey(code: string | null | undefined): string {

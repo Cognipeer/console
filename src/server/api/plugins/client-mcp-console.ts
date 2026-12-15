@@ -198,7 +198,7 @@ export const clientMcpConsoleApiPlugin: FastifyPluginAsync = async (app) => {
         tenantId: ctx.tenantId,
         projectId: ctx.projectId,
         serverKey: SERVER_KEY,
-        principal: tokenSsePrincipal(ctx.tokenRecord._id?.toString()),
+        principal: tokenSsePrincipal(ctx.tokenRecord._id?.toString(), ctx.tokenRecord.userId),
       });
       if (lookup.kind === 'unknown') return sendSessionNotFound(reply);
       const session = lookup.kind === 'session' ? lookup.session : null;
@@ -314,7 +314,7 @@ export const clientMcpConsoleApiPlugin: FastifyPluginAsync = async (app) => {
       return startMcpSseResponse(request, reply, {
         messagePath: '/api/client/v1/mcp/console/message',
         session: {
-          principal: tokenSsePrincipal(tokenId),
+          principal: tokenSsePrincipal(tokenId, ctx.tokenRecord.userId),
           projectId: ctx.projectId,
           serverKey: SERVER_KEY,
           tenantDbName: ctx.tenantDbName,

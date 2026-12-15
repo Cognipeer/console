@@ -431,7 +431,7 @@ describe('BucketListPage', () => {
 
     await click(rowOf('Contracts')!);
     expect(push.mock.calls.map((call) => call[0])).toEqual(['/dashboard/files/contracts']);
-    const docs = q<HTMLAnchorElement>('a[href="https://docs.cognipeer.com/console/guide/knowledge/files"]')!;
+    const docs = q<HTMLAnchorElement>('a[href="https://docs.cognipeer.com/platform/guide/knowledge/files"]')!;
     expect(docs).not.toBeNull();
     expect(docs.textContent).toBe('Docs');
     expect(docs.getAttribute('target')).toBe('_blank');

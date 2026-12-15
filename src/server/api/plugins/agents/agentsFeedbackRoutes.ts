@@ -3,7 +3,7 @@ import {
   withApiRequestContext,
 } from '../../fastify-utils';
 import {
-  sessionHasAgentsPermission,
+  requestCanChangeAgents,
 } from '../agents-permission';
 import {
   FeedbackError,
@@ -31,7 +31,7 @@ export function registerAgentsFeedbackRoutes(app: FastifyInstance): void {
     try {
       const scoped = await requireScopedSession(request, reply, { need: 'view' });
       if (!scoped) return reply;
-      const canReadComments = await sessionHasAgentsPermission(scoped.session, 'write');
+      const canReadComments = await requestCanChangeAgents(request, scoped.projectId);
       const rows = await listSessionFeedback({
         tenantDbName: scoped.session.tenantDbName,
         projectId: scoped.projectId,
@@ -59,7 +59,7 @@ export function registerAgentsFeedbackRoutes(app: FastifyInstance): void {
       const filter = parseFeedbackFilter(request.query, agent.key, projectId);
       if ('error' in filter) return reply.code(400).send({ error: filter.error });
       const query = (request.query ?? {}) as Record<string, string | undefined>;
-      const canReadComments = await sessionHasAgentsPermission(session, 'write');
+      const canReadComments = await requestCanChangeAgents(request, projectId);
       const page = await listAgentFeedback(session.tenantDbName, filter, {
         limit: Math.min(Math.max(Number(query.limit) || 25, 1), 100),
         skip: Math.max(Number(query.skip) || 0, 0),

@@ -31,6 +31,7 @@ const hoisted = vi.hoisted(() => ({
   counter: { n: 0 },
   fileOps: {} as Record<string, (...args: never[]) => unknown>,
   sandboxTools: [] as unknown[],
+  describe: vi.fn(),
 }));
 
 vi.mock('@/lib/services/users/userAuthState', () => ({ getUserAuthState: hoisted.getUserAuthState }));
@@ -38,6 +39,11 @@ vi.mock('@/lib/core/queue', () => ({ getQueue: vi.fn(async () => ({ publish: hoi
 vi.mock('@/lib/services/audit/auditService', () => ({ recordAuditLog: hoisted.recordAuditLog }));
 vi.mock('@/lib/services/models/modelService', () => ({ getModelByKey: hoisted.getModelByKey }));
 vi.mock('@/lib/services/agents/gatewayChatModel', () => ({ buildGatewayChatModel: hoisted.buildGatewayChatModel, isDynamicModel: () => false, }));
+// The vision model of Image › Describe: a Model Hub call of its own, next to the agent's model.
+vi.mock('@/lib/services/models/inferenceService', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/services/models/inferenceService')>()),
+  handleChatCompletion: hoisted.describe,
+}));
 vi.mock('@/lib/services/agents/agentSandboxTools', () => ({
   buildAgentSandboxTools: vi.fn(async () => ({ tools: hoisted.sandboxTools, definitions: [], cleanup: async () => undefined, collectOutputs: async () => ({ attachments: [], warnings: [] }), promptNote: '' })),
   destroyConversationSandbox: vi.fn(),
@@ -61,8 +67,11 @@ vi.mock('@/lib/database', async (importOriginal) => {
 import { getDatabase } from '@/lib/database';
 import type { IAgentConfig, IAgentConversation, IFileRecord } from '@/lib/database';
 import { SQLiteProvider } from '@/lib/database/sqlite.provider';
+import { readConversation } from '../helpers/conversationMessages';
 import { reloadConfig } from '@/lib/core/config';
 import { executeAgentChatLocal, executePlaygroundChatLocal } from '@/lib/services/agents/agentService';
+import { resolveAgentPendingAction } from '@/lib/services/agents/agentActionResolution';
+import { mediaBinding } from '@/lib/services/agents/mediaCapabilities';
 import { uploadSessionFile } from '@/lib/services/agents/sessionFiles';
 import { decodeStoredState } from '@/lib/services/agents/agentTurnState';
 import { destroyCache } from '@/lib/core/cache';
@@ -159,7 +168,7 @@ async function createAgent(config: Partial<IAgentConfig> = {}) {
 
 async function newConversation(): Promise<IAgentConversation> {
   return db.createAgentConversation({
-    tenantId, projectId: PROJECT_ID, agentKey: AGENT_KEY, title: 'New conversation', messages: [],
+    tenantId, projectId: PROJECT_ID, agentKey: AGENT_KEY, title: 'New conversation',
     metadata: { source: 'console' }, createdBy: OWNER,
   });
 }
@@ -326,7 +335,7 @@ describe('a tool that returns an image', () => {
     // The first request had no picture, and nothing of it is saved: not in the state, not in the transcript.
     expect(imageUrls(model.seen[0])).toEqual([]);
     expect(await snapshotOf(id)).not.toContain(b64(image).slice(0, 64));
-    expect(JSON.stringify((await db.findAgentConversationById(id))!.messages)).not.toContain(b64(image).slice(0, 64));
+    expect(JSON.stringify((await readConversation(db, id)).messages)).not.toContain(b64(image).slice(0, 64));
   });
 
   it('is gone in a later turn (tool images are working material of one run), without noise', async () => {
@@ -456,5 +465,85 @@ describe('the read tool on a session image', () => {
     expect(third.map((m) => m.role)).toEqual(['system', 'user', 'assistant', 'tool', 'user', 'assistant', 'tool', 'user']);
     expect(imageUrls(third)).toEqual([dataUrl(image), dataUrl(image)]);
     expect(toolMessages(third)).toHaveLength(2);
+  });
+});
+
+describe('pictures `read` has described for a model that cannot see', () => {
+  type ToolApproval = NonNullable<NonNullable<IAgentConfig['humanInTheLoop']>['toolApproval']>;
+  const CAT = 'A cat on a chair.';
+
+  /** A session with one picture, on an agent whose model is blind and which describes pictures with another model. */
+  async function blindAgent(toolApproval: ToolApproval) {
+    await vision(
+      { toolBindings: [mediaBinding({ 'image.describe': { modelKey: 'vision-llm' } })!], humanInTheLoop: { toolApproval } },
+      { isMultimodal: false, modelId: 'in-house-llm-7b' },
+    );
+    hoisted.sandboxTools = [];
+    hoisted.describe.mockResolvedValue({ response: { choices: [{ message: { content: CAT } }] } });
+    const conversation = await newConversation();
+    const cat = await attach(conversation, 'cat.png', photo(), 'image/png');
+    return { id: String(conversation._id), fileId: cat.id };
+  }
+  /** Reads the picture, then answers. */
+  const readsIt = (fileId: string) => scriptModel((call) => (call === 0 ? toolCall('read', { fileId }) : answer('ok')));
+
+  it('are described without asking when describe_image has no setting of its own', async () => {
+    const { id, fileId } = await blindAgent({ enabled: true, defaultPolicy: 'always' });
+    const model = readsIt(fileId);
+    expect((await chat(id, 'what is in the picture?')).status).toBe('completed');
+    expect(hoisted.describe).toHaveBeenCalledTimes(1);
+    expect(toolMessages(model.seen[1])[0]).toContain(CAT);
+  });
+
+  it('wait for describe_image when it is set to always ask: the model is told, asks with it, and gets the description', async () => {
+    const { id, fileId } = await blindAgent({ enabled: true, tools: { describe_image: 'always' } });
+    const model = scriptModel((call) => [toolCall('read', { fileId }), toolCall('describe_image', { fileId })][call] ?? answer('a cat'));
+
+    const paused = await chat(id, 'what is in the picture?');
+
+    expect(toolMessages(model.seen[1])[0]).toContain(`call describe_image with fileId "${fileId}"`);
+    expect(paused.status).toBe('requires_action');
+    expect(paused.required_action?.actions[0]).toMatchObject({ kind: 'tool_approval', tool_name: 'describe_image' });
+    expect(hoisted.describe).not.toHaveBeenCalled();
+
+    const outcome = await resolveAgentPendingAction({
+      tenantDbName: DB_NAME, tenantId, projectId: PROJECT_ID, conversationId: id, actionId: paused.required_action!.actions[0].id,
+      body: { decision: 'allow', rememberForSession: true }, actor: { userId: OWNER, channel: 'api' }, authorize: async () => ({ allowed: true }), mode: 'sync',
+    });
+    expect(outcome.kind).toBe('resumed');
+    expect(hoisted.describe).toHaveBeenCalledTimes(1);
+    expect(toolMessages(model.seen.at(-1)!).at(-1)).toContain(CAT);
+
+    // "Don't ask again in this session" covers the pictures `read` describes too.
+    const later = readsIt(fileId);
+    expect((await chat(id, 'look again')).status).toBe('completed');
+    expect(hoisted.describe).toHaveBeenCalledTimes(2);
+    expect(toolMessages(later.seen[1]).at(-1)).toContain(CAT);
+  });
+
+  it('are not described on a run nobody can answer', async () => {
+    const { id, fileId } = await blindAgent({ enabled: true, tools: { describe_image: 'always' } });
+    const model = readsIt(fileId);
+    await executeAgentChatLocal({
+      tenantDbName: DB_NAME, tenantId, projectId: PROJECT_ID, agentKey: AGENT_KEY, conversationId: id, userMessage: 'look', userId: OWNER, unattended: true,
+    });
+    expect(hoisted.describe).not.toHaveBeenCalled();
+    expect(toolMessages(model.seen[1])[0]).toContain('nobody can give it in this run');
+  });
+
+  it('follow the exceptions of describe_image', async () => {
+    const { id, fileId } = await blindAgent({ enabled: true, exceptions: { describe_image: [{ pattern: '*', action: 'deny' }] } });
+    const model = readsIt(fileId);
+    await chat(id, 'look');
+    expect(hoisted.describe).not.toHaveBeenCalled();
+    expect(toolMessages(model.seen[1])[0]).toContain('a rule of this agent does not allow describing it');
+  });
+
+  it('are described when approval is off', async () => {
+    const { id, fileId } = await blindAgent({ enabled: false, tools: { describe_image: 'always' } });
+    const model = readsIt(fileId);
+    await chat(id, 'look');
+    expect(hoisted.describe).toHaveBeenCalledTimes(1);
+    expect(toolMessages(model.seen[1])[0]).toContain(CAT);
   });
 });

@@ -194,7 +194,6 @@ export interface QuotaResourceCaps {
   
   // Tracing
   maxTracingSessions?: number;
-  maxTracingRetentionDays?: number;
   
   // Users/Tokens
   maxApiTokens?: number;
@@ -209,12 +208,38 @@ export interface QuotaResourceCaps {
   maxActiveAgentReminders?: number;
   /** Agent reminders set in any rolling 24 hours. */
   maxAgentRemindersPerDay?: number;
+  /** Repeating agent reminders running across the tenant (checked when one is created or resumed). */
+  maxActiveReminderSeries?: number;
+}
+
+/** How a budget's day and month are counted. */
+export type QuotaBudgetWindow = 'rolling' | 'calendar';
+
+/** The period of one budget limit once policies are merged. */
+export interface QuotaBudgetPeriod {
+  window: QuotaBudgetWindow;
+  /** Only read for `calendar`; absent means UTC. */
+  timeZone?: string;
 }
 
 export interface QuotaBudget {
   dailySpendLimit?: number;
   monthlySpendLimit?: number;
+  /** Fractions of the limit (0.8 = 80 %) at which a notification is sent. */
   alertThresholds?: number[];
+  /**
+   * `rolling` (absent): fixed 24 h / 30 day windows that start at the first debit.
+   * `calendar`: the local day / month in `timeZone`.
+   */
+  window?: QuotaBudgetWindow;
+  /** IANA zone of a `calendar` window; absent means UTC. Never stored with `rolling`. */
+  timeZone?: string;
+  /**
+   * Set by the guard's merge only, never stored: the window each merged limit
+   * came with, because a monthly limit from one policy and a daily limit from
+   * another keep their own periods.
+   */
+  periods?: { perDay?: QuotaBudgetPeriod; perMonth?: QuotaBudgetPeriod };
 }
 
 export interface QuotaLimits {

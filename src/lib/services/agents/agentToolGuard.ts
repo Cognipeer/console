@@ -218,6 +218,7 @@ export function createAgentToolGuard(input: {
         actor: { id: input.actorId, kind: 'agent', roles: ['agent'] },
         surface: 'agent',
         source: input.source,
+        agentKey: input.agentKey,
         traceId: randomUUID(),
     });
 

@@ -51,17 +51,17 @@ const catalog: IamCatalog = {
     { id: 'agents', labelKey: 'iam.service.agents', adminService: false },
     { id: 'tools', labelKey: 'iam.service.tools', adminService: false },
     { id: 'config', labelKey: 'iam.service.config', adminService: true },
-    { id: 'aegis', labelKey: 'iam.service.aegis', adminService: false },
+    { id: 'retired', labelKey: 'iam.service.retired', adminService: false, deprecated: true },
   ],
   actions: [
-    { id: 'Read', kind: 'group', level: 'read', labelKey: 'iam.action.group.read', labelParams: {} },
-    { id: 'Write', kind: 'group', level: 'write', labelKey: 'iam.action.group.write', labelParams: {} },
-    { id: 'Admin', kind: 'group', level: 'admin', labelKey: 'iam.action.group.admin', labelParams: {} },
-    { id: 'agents.read', kind: 'service', level: 'read', service: 'agents', labelKey: 'k', labelParams: { service: 'agents' } },
-    { id: 'agents.write', kind: 'service', level: 'write', service: 'agents', labelKey: 'k', labelParams: { service: 'agents' } },
-    { id: 'agents.admin', kind: 'service', level: 'admin', service: 'agents', labelKey: 'k', labelParams: { service: 'agents' } },
-    { id: 'config.read', kind: 'service', level: 'read', service: 'config', labelKey: 'k', labelParams: { service: 'config' } },
-    { id: 'aegis.read', kind: 'service', level: 'read', service: 'aegis', labelKey: 'k', labelParams: { service: 'aegis' } },
+    { id: 'Read', kind: 'group', level: 'read', labelKey: 'iam.action.group.read', labelParams: {}, enforced: true },
+    { id: 'Write', kind: 'group', level: 'write', labelKey: 'iam.action.group.write', labelParams: {}, enforced: true },
+    { id: 'Admin', kind: 'group', level: 'admin', labelKey: 'iam.action.group.admin', labelParams: {}, enforced: true },
+    { id: 'agents.read', kind: 'service', level: 'read', service: 'agents', labelKey: 'k', labelParams: { service: 'agents' }, enforced: true },
+    { id: 'agents.write', kind: 'service', level: 'write', service: 'agents', labelKey: 'k', labelParams: { service: 'agents' }, enforced: true },
+    { id: 'agents.admin', kind: 'service', level: 'admin', service: 'agents', labelKey: 'k', labelParams: { service: 'agents' }, enforced: true },
+    { id: 'config.read', kind: 'service', level: 'read', service: 'config', labelKey: 'k', labelParams: { service: 'config' }, enforced: true },
+    { id: 'retired.read', kind: 'service', level: 'read', service: 'retired', labelKey: 'k', labelParams: { service: 'retired' }, enforced: true },
     {
       id: 'agent.invoke',
       kind: 'resource',
@@ -71,6 +71,7 @@ const catalog: IamCatalog = {
       verb: 'invoke',
       labelKey: 'iam.action.verb.invoke',
       labelParams: { type: 'agent' },
+      enforced: true,
     },
     {
       id: 'agent.get',
@@ -81,6 +82,7 @@ const catalog: IamCatalog = {
       verb: 'get',
       labelKey: 'iam.action.verb.get',
       labelParams: { type: 'agent' },
+      enforced: true,
     },
   ],
   resourceTypes: [{ type: 'agent', service: 'agents', labelKey: 'resources.types.agent' }],
@@ -195,9 +197,9 @@ describe('catalog model', () => {
     expect(index.groupActions.map((a) => a.id)).toEqual(['Read', 'Write', 'Admin']);
     expect(index.serviceActions.get('agents')?.write?.id).toBe('agents.write');
     expect(index.resourceActions.get('agents')?.map((a) => a.id)).toEqual(['agent.invoke', 'agent.get']);
-    expect(index.services.map((s) => s.id)).not.toContain('aegis');
+    expect(index.services.map((s) => s.id)).not.toContain('retired');
     // ...but a retired service still resolves (stored grants, old policies)
-    expect(index.serviceById.get('aegis')?.id).toBe('aegis');
+    expect(index.serviceById.get('retired')?.id).toBe('retired');
   });
 
   it('matches queries word by word, case-insensitively', () => {
@@ -578,7 +580,7 @@ describe('access check form: portals', () => {
       ...catalog.actions.map((a) => (a.id === 'agent.invoke' ? { ...a, enforcedIn: ['portal' as const] } : a)),
       {
         id: 'portal.use', kind: 'resource', level: 'read', service: 'portals', resourceType: 'portal', verb: 'use',
-        labelKey: 'iam.action.verb.use', labelParams: { type: 'portal' }, enforcedIn: ['portal'],
+        labelKey: 'iam.action.verb.use', labelParams: { type: 'portal' }, enforcedIn: ['portal'], enforced: true,
       },
     ],
   };
@@ -676,7 +678,7 @@ describe('access check form: portals', () => {
 describe('access check form: sessions', () => {
   const sessionAction = (verb: string, level: 'read' | 'write', enforcedIn: Array<'dashboard' | 'api' | 'portal'>) => ({
     id: `agent.${verb}`, kind: 'resource' as const, level, service: 'agents', resourceType: 'agent', verb,
-    labelKey: `iam.action.verb.${verb}`, labelParams: { type: 'agent' }, enforcedIn,
+    labelKey: `iam.action.verb.${verb}`, labelParams: { type: 'agent' }, enforcedIn, enforced: true,
   });
   const sessionCatalog: IamCatalog = {
     ...catalog,

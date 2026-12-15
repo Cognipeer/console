@@ -5,10 +5,8 @@
  */
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
-import { SQLiteProvider } from '@/lib/database/sqlite.provider';
+import type { SQLiteProvider } from '@/lib/database/sqlite.provider';
+import { openTestDatabase, type TestDatabase } from '@/__tests__/helpers/testDatabase';
 
 const state = vi.hoisted(() => ({ provider: null as unknown as SQLiteProvider }));
 
@@ -38,18 +36,16 @@ let TENANT_DB = '';
 let tenantSeq = 0;
 const FIVE_MIN = 300_000;
 const DAY = 86_400_000;
-let tmpDir = '';
+let testDb: TestDatabase<SQLiteProvider>;
 
 beforeAll(async () => {
-  tmpDir = mkdtempSync(path.join(tmpdir(), 'entity-metrics-rollup-'));
-  state.provider = new SQLiteProvider(tmpDir, 'entity_rollup_main');
-  await state.provider.connect();
+  testDb = await openTestDatabase<SQLiteProvider>();
+  state.provider = testDb.db;
 });
 
 afterAll(async () => {
   __resetEntityMetricsRollupForTests();
-  await state.provider.disconnect();
-  rmSync(tmpDir, { recursive: true, force: true });
+  await testDb.close();
 });
 
 // A fresh tenant database per test: rows must not leak between cases.

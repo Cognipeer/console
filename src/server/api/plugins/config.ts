@@ -278,6 +278,7 @@ export const configApiPlugin: FastifyPluginAsync = async (app) => {
       const auditLogs = await listConfigAuditLogs(
         session.tenantDbName,
         session.tenantId,
+        projectId,
         item.key,
         { limit: 20 },
       );

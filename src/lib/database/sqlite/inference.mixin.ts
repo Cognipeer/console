@@ -8,8 +8,31 @@ import type { IInferenceServer, IInferenceServerMetrics } from '../provider.inte
 import type { Constructor, SqliteRow } from './types';
 import { SQLiteProviderBase, TABLES } from './base';
 
+import { sqlLimit } from '../provider/paging';
+import type { InferenceServerMetricAverages, InferenceServerMetricAveragesQuery } from '../provider/alertMetrics';
+
 export function InferenceMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: TBase) {
   return class InferenceOps extends Base {
+    /** Average GPU cache usage and queue depth over the window (alert metrics). */
+    async getInferenceServerMetricAverages(query: InferenceServerMetricAveragesQuery): Promise<InferenceServerMetricAverages> {
+      const clauses = ['tenantId = @tenantId', 'timestamp >= @from', 'timestamp <= @to'];
+      const params: Record<string, unknown> = {
+        tenantId: query.tenantId,
+        from: query.from.toISOString(),
+        to: query.to.toISOString(),
+      };
+      if (query.serverKey) { clauses.push('serverKey = @serverKey'); params.serverKey = query.serverKey; }
+      const row = this.getTenantDb().prepare(`
+        SELECT AVG(gpuCacheUsagePercent) AS avgGpu, COUNT(gpuCacheUsagePercent) AS gpuCount,
+               AVG(numRequestsWaiting) AS avgQueue, COUNT(numRequestsWaiting) AS queueCount
+        FROM ${TABLES.inferenceServerMetrics} WHERE ${clauses.join(' AND ')}
+      `).get(params) as { avgGpu: number | null; gpuCount: number; avgQueue: number | null; queueCount: number } | undefined;
+      return {
+        gpuCacheUsage: { avg: row?.avgGpu ?? null, count: row?.gpuCount ?? 0 },
+        requestsWaiting: { avg: row?.avgQueue ?? null, count: row?.queueCount ?? 0 },
+      };
+    }
+
     // ── Inference server CRUD ────────────────────────────────────────
 
     async createInferenceServer(
@@ -157,7 +180,8 @@ export function InferenceMixin<TBase extends Constructor<SQLiteProviderBase>>(Ba
       if (options?.to) { clauses.push('timestamp <= @to'); params.to = options.to.toISOString(); }
 
       let sql = `SELECT * FROM ${TABLES.inferenceServerMetrics} WHERE ${clauses.join(' AND ')} ORDER BY timestamp DESC`;
-      if (options?.limit) sql += ` LIMIT ${options.limit}`;
+      const pageLimit = sqlLimit(options?.limit, 0);
+      if (pageLimit) sql += ` LIMIT ${pageLimit}`;
 
       const rows = db.prepare(sql).all(params) as SqliteRow[];
       return rows.map((r) => this.mapMetricsRow(r));

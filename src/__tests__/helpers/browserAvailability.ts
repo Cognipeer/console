@@ -17,32 +17,48 @@
 import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 
-let cached: boolean | undefined;
+type BrowserName = 'chromium' | 'firefox';
 
-export function chromiumAvailable(): boolean {
-  if (cached !== undefined) return cached;
+const cached: Partial<Record<BrowserName, boolean>> = {};
 
+function browserAvailable(name: BrowserName, label: string): boolean {
+  const known = cached[name];
+  if (known !== undefined) return known;
+
+  let available = false;
   try {
     // Resolved lazily and synchronously: this is called in a `describe.skipIf`
     // predicate, which runs during collection and cannot await. `playwright`
     // is a CommonJS package, so a created require is the honest way in.
     const require = createRequire(import.meta.url);
-    const { chromium } = require('playwright') as {
-      chromium: { executablePath(): string };
-    };
+    const launchers = require('playwright') as Record<BrowserName, { executablePath(): string }>;
     // `executablePath()` names the browser Playwright would launch and throws
     // when the download is missing — more accurate than probing the cache
     // directory ourselves.
-    const executable = chromium.executablePath();
-    cached = Boolean(executable) && existsSync(executable);
+    const executable = launchers[name].executablePath();
+    available = Boolean(executable) && existsSync(executable);
   } catch {
-    cached = false;
+    available = false;
   }
+  cached[name] = available;
 
-  if (!cached) {
+  if (!available) {
     console.warn(
-      '[browser tests] Skipped: no Chromium available. Run `npx playwright install chromium` to run them.',
+      `[browser tests] Skipped: no ${label} available. Run \`npx playwright install ${name}\` to run them.`,
     );
   }
-  return cached;
+  return available;
+}
+
+export function chromiumAvailable(): boolean {
+  return browserAvailable('chromium', 'Chromium');
+}
+
+/**
+ * Is a real Firefox available? CI installs only Chromium: the Firefox suites
+ * cover what Firefox alone does (a behaviour Chromium does not have) and run
+ * where a developer installed it (`npx playwright install firefox`).
+ */
+export function firefoxAvailable(): boolean {
+  return browserAvailable('firefox', 'Firefox');
 }

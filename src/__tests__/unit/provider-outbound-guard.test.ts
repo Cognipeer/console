@@ -69,6 +69,16 @@ describe('guarded provider fetch', () => {
     safeFetchMock.mockRejectedValue(new Error('target refused'));
     await expect(createGuardedFetch()('http://10.0.0.5/v1')).rejects.toThrow('target refused');
   });
+
+  it('leaves the dispatch notice to safeFetch, which reports it after its own checks, not before the guard options', async () => {
+    safeFetchMock.mockResolvedValue(new Response('{}'));
+    const onDispatch = vi.fn();
+    await createGuardedFetch({ onDispatch })('https://api.example.com/v1/chat', { method: 'POST', body: '{}' });
+    expect(safeFetchMock.mock.calls[0][2].onDispatch).toBe(onDispatch);
+    expect(onDispatch).not.toHaveBeenCalled();
+    await createGuardedFetch()('https://api.example.com/v1/chat');
+    expect(safeFetchMock.mock.calls[1][2]).not.toHaveProperty('onDispatch');
+  });
 });
 
 describe('guarded provider fetch in warn mode (default)', () => {
@@ -108,6 +118,18 @@ describe('guarded provider fetch in warn mode (default)', () => {
     expect(safeFetchMock).not.toHaveBeenCalled();
     expect(warnMock).not.toHaveBeenCalled();
   });
+
+  it('reports a dispatch right before the plain fetch, only while the signal is live', async () => {
+    const seen: number[] = [];
+    const guarded = createGuardedFetch({ onDispatch: () => seen.push(fetchMock.mock.calls.length) });
+    await guarded('https://api.example.com/v1', { signal: new AbortController().signal });
+    const aborted = new AbortController();
+    aborted.abort();
+    await guarded('https://api.example.com/v1', { signal: aborted.signal });
+    await guarded(new Request('https://api.example.com/v1', { signal: aborted.signal }));
+    expect(seen).toEqual([0]);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
 });
 
 describe('OCR contracts', () => {
@@ -142,7 +164,11 @@ describe('OCR contracts', () => {
 
   it('refuses an operation location on another origin than the configured endpoint', async () => {
     vi.resetModules();
-    vi.doMock('@/lib/providers/contracts/guardedFetch', () => ({ guardedFetch: guardedFetchMock }));
+    // The analyze POST goes through a guarded fetch of its own (to know when it was sent): the same guard.
+    vi.doMock('@/lib/providers/contracts/guardedFetch', () => ({
+      guardedFetch: guardedFetchMock,
+      createGuardedFetch: () => guardedFetchMock,
+    }));
     guardedFetchMock.mockResolvedValue(
       new Response(null, { status: 202, headers: { 'operation-location': 'https://other.example.net/operations/1' } }),
     );

@@ -13,7 +13,15 @@ import { countPlanLeases } from './leases';
 import { currentPeriod, getMonthlyUsage, monthlyLimitFor, periodEnd } from './meters';
 import { getPeaks24h } from './peaks';
 import { rpmKey } from './rpm';
-import { countSeats } from './seats';
+import {
+  PORTAL_SEATS_PEAK_DIMENSION,
+  countPortalSeatSplit,
+  countSeats,
+  externalSeatsByIssuer,
+  portalSeatZone,
+  type IssuerSeatCount,
+  type PortalSeatZone,
+} from './seats';
 import { getStoredBytes } from './storage';
 import { resolveTenantPlan } from './tenantLimits';
 import type { ConcurrencyPool, PlanLimitsMode } from './types';
@@ -46,7 +54,27 @@ export interface UsageSummary {
     source: 'license' | 'default';
     capacityPacks?: number;
     expiresAt?: string;
-    seats: { console: { used: number; limit?: number }; portal: { used: number; limit?: number } };
+    seats: {
+      console: { used: number; limit?: number };
+      /**
+       * Portal seats are one pool of `portal_user` accounts and external people (people of a host application). `ceiling` is
+       * the most the pool may reach while over its limit, as enforced (a licence ceiling below the limit counts as the limit;
+       * none when the license names none); `zone` says where it stands.
+       */
+      portal: {
+        used: number;
+        limit?: number;
+        ceiling?: number;
+        zone: PortalSeatZone;
+        members: number;
+        externals: number;
+        /** The external people by issuer, largest first (absent when there are none). */
+        externalsByIssuer?: IssuerSeatCount[];
+        /** The tally by issuer is partial (very many external accounts). */
+        externalsByIssuerTruncated?: boolean;
+        peak24h?: number;
+      };
+    };
   };
   capacity: Array<UsageRow<CapacityDimension>>;
   monthly: Array<UsageRow<MonthlyDimension>>;
@@ -172,12 +200,12 @@ export async function buildUsageSummary(tenantId: string): Promise<UsageSummary 
   const cache = await getCache();
   const counterScope: 'cluster' | 'pod' = cache.name === 'redis' ? 'cluster' : 'pod';
 
-  const [peaks, monthlyUsage, storedBytes, consoleSeats, portalSeats, credits, events, counts] = await Promise.all([
+  const [peaks, monthlyUsage, storedBytes, consoleSeats, portalSplit, credits, events, counts] = await Promise.all([
     softly('peaks', () => getPeaks24h(tenantId), {} as Record<string, number>),
     softly('monthly usage', () => getMonthlyUsage(tenantId, period), { searches: 0, flowRuns: 0, crawlerPages: 0, sandboxSeconds: 0 }),
     softly('storage', () => getStoredBytes(tenantId), 0),
     softly('console seats', () => countSeats(tenantId, 'console'), 0),
-    softly('portal seats', () => countSeats(tenantId, 'portal'), 0),
+    softly('portal seats', () => countPortalSeatSplit(tenantId), { members: 0, externals: 0 }),
     softly('credits', () => getPlanCreditSummary(tenantId), null),
     softly('events', () => listLimitEvents(tenantId, { since: new Date(Date.now() - DAY_MS), limit: 1000 }), []),
     Promise.all(
@@ -219,6 +247,12 @@ export async function buildUsageSummary(tenantId: string): Promise<UsageSummary 
 
   const storage = { usedBytes: storedBytes, ...(limits?.storageBytes !== undefined ? { limitBytes: limits.storageBytes } : {}) };
 
+  const portalUsed = portalSplit.members + portalSplit.externals;
+  const byIssuer = portalSplit.externals > 0
+    ? await softly('external seats by issuer', () => externalSeatsByIssuer(tenantId), { issuers: [] as IssuerSeatCount[], truncated: false })
+    : { issuers: [] as IssuerSeatCount[], truncated: false };
+  const portalPeak = peaks[PORTAL_SEATS_PEAK_DIMENSION];
+
   const capacityHits: Partial<Record<CapacityDimension, number>> = {};
   for (const event of events) {
     if (event.kind !== 'api_rpm' && event.kind !== 'concurrency') continue;
@@ -239,7 +273,18 @@ export async function buildUsageSummary(tenantId: string): Promise<UsageSummary 
           ...(limits.expiresAt ? { expiresAt: limits.expiresAt.toISOString() } : {}),
           seats: {
             console: { used: consoleSeats, ...(limits.seats.console !== undefined ? { limit: limits.seats.console } : {}) },
-            portal: { used: portalSeats, ...(limits.seats.portal !== undefined ? { limit: limits.seats.portal } : {}) },
+            portal: {
+              used: portalUsed,
+              ...(limits.seats.portal !== undefined ? { limit: limits.seats.portal } : {}),
+              // (the effective ceiling, which is what refuses: a ceiling below the limit is read as the limit, so that is what is reported)
+              ...(limits.seats.portalCeiling !== undefined ? { ceiling: Math.max(limits.seats.portalCeiling, limits.seats.portal ?? 0) } : {}),
+              zone: portalSeatZone(portalUsed, limits.seats.portal, limits.seats.portalCeiling),
+              members: portalSplit.members,
+              externals: portalSplit.externals,
+              ...(byIssuer.issuers.length > 0 ? { externalsByIssuer: byIssuer.issuers } : {}),
+              ...(byIssuer.truncated ? { externalsByIssuerTruncated: true } : {}),
+              ...(portalPeak !== undefined ? { peak24h: portalPeak } : {}),
+            },
           },
         }
       : null,

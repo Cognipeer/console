@@ -6,6 +6,8 @@
  * languages. (createElement, not JSX: the suite only collects `.test.ts`.)
  */
 
+import { QueryClientProvider } from '@tanstack/react-query';
+import { newTestQueryClient } from '../helpers/renderWithQuery';
 import React, { createElement as h, type ReactNode } from 'react';
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
@@ -47,7 +49,7 @@ import { tr } from '@/lib/i18n/messages/tr';
 (globalThis as { React?: typeof React }).React = React;
 
 const render = (node: ReactNode, locale: 'en' | 'tr' = 'en') =>
-  renderToStaticMarkup(h(MantineProvider, null, h(I18nProvider, { locale, children: node })));
+  renderToStaticMarkup(h(QueryClientProvider, { client: newTestQueryClient() }, h(MantineProvider, null, h(I18nProvider, { locale, children: node }))));
 const noop = () => undefined;
 
 describe('sessionStatusKind', () => {
@@ -181,6 +183,15 @@ describe('the session event log', () => {
     expect(long?.detail?.endsWith('…')).toBe(true);
     expect(describeSessionEvent(event('session.work_done'))).toBeNull();
     expect(describeSessionEvent(event('something.new'))).toMatchObject({ key: 'evOther', values: { type: 'something.new' } });
+  });
+
+  it('says what happened to a message written while the agent worked: when it is read, changed, taken back', () => {
+    expect(describeSessionEvent(event('input.queued', { inputId: 'in1', mode: 'steer' }))).toMatchObject({ key: 'evInputQueued', tone: 'blue' });
+    expect(describeSessionEvent(event('input.queued', { inputId: 'in1', mode: 'queue' }))).toMatchObject({ key: 'evInputQueuedNext' });
+    expect(describeSessionEvent(event('input.edited', { inputId: 'in1' }))).toMatchObject({ key: 'evInputEdited', tone: 'gray' });
+    expect(describeSessionEvent(event('input.withdrawn', { inputId: 'in1' }))).toMatchObject({ key: 'evInputWithdrawn', tone: 'gray' });
+    // (the event never carries the text, so there is nothing to excerpt)
+    expect(describeSessionEvent(event('input.edited', { inputId: 'in1' }))?.detail).toBeUndefined();
   });
 
   it('appends a page once per seq, in order', () => {
@@ -606,10 +617,11 @@ describe('strings of the session runtime', () => {
   it('defines every key the event log and the stop badges can ask for', () => {
     const activity = en.agents.activity as Record<string, string>;
     const types = ['user.message', 'session.status_running', 'agent.tool_use', 'agent.tool_result', 'agent.compaction', 'action.required',
-      'action.resolved', 'agent.message', 'session.usage', 'budget.reached', 'session.status_idle', 'session.error', 'whatever'];
+      'action.resolved', 'agent.message', 'session.usage', 'budget.reached', 'session.status_idle', 'session.error',
+      'input.queued', 'input.edited', 'input.withdrawn', 'whatever'];
     const datas: Array<Record<string, unknown>> = [
       {}, { kind: 'user_question' }, { kind: 'tool_approval', decision: 'deny' }, { cancelled: true }, { expired: true },
-      { ok: false }, { budget: { maxCostUsd: 1 } }, { stopReason: 'error' },
+      { ok: false }, { budget: { maxCostUsd: 1 } }, { stopReason: 'error' }, { mode: 'queue' }, { mode: 'steer' },
     ];
     for (const type of types) {
       for (const data of datas) {

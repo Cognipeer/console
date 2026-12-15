@@ -18,6 +18,7 @@ export function AuditMixin<TBase extends Constructor<MongoDBProviderBase>>(Base:
 
     async listAuditLogs(filters: {
       actorUserId?: string;
+      requestId?: string;
       outcome?: IAuditLog['outcome'];
       service?: string;
       action?: string;
@@ -33,7 +34,7 @@ export function AuditMixin<TBase extends Constructor<MongoDBProviderBase>>(Base:
       const cursor = db
         .collection<IAuditLog>(COLLECTIONS.auditLogs)
         .find(query as Filter<IAuditLog>)
-        .sort({ createdAt: -1 });
+        .sort({ createdAt: -1, _id: -1 });
 
       cursor.skip(Math.max(filters.skip ?? 0, 0));
       cursor.limit(Math.min(Math.max(filters.limit ?? 100, 1), 500));
@@ -44,6 +45,7 @@ export function AuditMixin<TBase extends Constructor<MongoDBProviderBase>>(Base:
 
     private buildAuditQuery(filters: {
       actorUserId?: string;
+      requestId?: string;
       outcome?: IAuditLog['outcome'];
       service?: string;
       action?: string;
@@ -54,6 +56,7 @@ export function AuditMixin<TBase extends Constructor<MongoDBProviderBase>>(Base:
     }): Record<string, unknown> {
       const query: Record<string, unknown> = {};
       if (filters.actorUserId) query.actorUserId = filters.actorUserId;
+      if (filters.requestId) query.requestId = filters.requestId;
       if (filters.outcome) query.outcome = filters.outcome;
       if (filters.service) query.service = filters.service;
       if (filters.action) query.action = filters.action;
@@ -75,6 +78,7 @@ export function AuditMixin<TBase extends Constructor<MongoDBProviderBase>>(Base:
 
     async countAuditLogs(filters: {
       actorUserId?: string;
+      requestId?: string;
       outcome?: IAuditLog['outcome'];
       service?: string;
       action?: string;

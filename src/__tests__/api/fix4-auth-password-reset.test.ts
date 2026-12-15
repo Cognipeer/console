@@ -171,5 +171,25 @@ describe('password reset and canLogin=false', () => {
       expect(res.statusCode).toBe(200);
       expect(db.updateUser).toHaveBeenCalledWith(baseUser._id, expect.objectContaining({ password: '$new-hash' }));
     });
+
+    it('rejects a token for an account its directory (SSO, LDAP) signs in, minted before it was linked', async () => {
+      for (const authProvider of ['oidc', 'ldap']) {
+        db.findUserById.mockResolvedValue({ ...baseUser, authProvider } as never);
+        const res = await reset();
+        expect(res.statusCode).toBe(400);
+        expect(parseJsonBody<{ error: string }>(res.body).error).toBe('Invalid reset token');
+      }
+      expect(db.updateUser).not.toHaveBeenCalled();
+    });
+
+    it('resets the password of the workspace owner of a directory: their way in when the directory is down', async () => {
+      db.findUserById.mockResolvedValue({ ...baseUser, role: 'owner', authProvider: 'oidc' } as never);
+      const res = await reset();
+      expect(res.statusCode).toBe(200);
+      expect(db.updateUser).toHaveBeenCalledWith(baseUser._id, expect.objectContaining({
+        password: '$new-hash',
+        passwordChangedAt: expect.any(Date),
+      }));
+    });
   });
 });

@@ -19,6 +19,8 @@ import { Agent as HttpAgent, ClientRequest, IncomingMessage, ServerResponse } fr
 import { Socket } from 'node:net';
 import { inspect } from 'node:util';
 import winston from 'winston';
+import { API_TOKEN_PREFIX, createApiTokenScanPattern } from '@/lib/services/apiTokens/tokenShape';
+import { MCP_SECRET_PREFIX, createMcpSecretScanPattern } from '@/lib/services/mcp/headerSecretPolicy';
 import { getConfig } from './config';
 import { getRequestContext } from './requestContext';
 
@@ -50,6 +52,32 @@ const REDACTED = '[REDACTED]';
 export const SENSITIVE_KEY_PATTERN = /^(password|passwd|pwd|secret|api[_-]?key|access[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|authorization|bearer|cookie|set[_-]?cookie|token|jwt|encryption[_-]?key|private[_-]?key|x[_-]?api[_-]?key|aws[_-]?secret|secret[_-]?(access[_-]?)?key|session[_-]?token|account[_-]?key|sas[_-]?token|connection[_-]?string)$/i;
 const REDACT_MAX_DEPTH = 6;
 const CIRCULAR = '[Circular]';
+
+/**
+ * The shortest text a credential shape can match: the prefix plus the 16 characters both patterns require. Shorter
+ * strings (most of them) are returned without a look.
+ */
+const MIN_CREDENTIAL_SHAPE_CHARS = Math.min(API_TOKEN_PREFIX.length, MCP_SECRET_PREFIX.length) + 16;
+
+/**
+ * Hide every Cognipeer credential by its SHAPE inside a text, wherever the text sits: an API token (`cpeer_...`) and a
+ * generated MCP header secret (`cpmcp_...`). Key-name redaction cannot see these: the admin of an MCP server chooses
+ * the name of the header that carries one, so a header bag logged under any key name would otherwise print it.
+ *
+ * What stays is the constant prefix (it says what kind of credential was there and is the same for all of them), never
+ * a character of the secret. Only runs of 16 or more characters after the prefix are masked, as the patterns say, so
+ * ordinary text that merely mentions a prefix is left alone. A value typed by an admin has no shape and is not found
+ * here; its protection is that it never reaches a log. Linear in the text: a prefix test first, then one pass of a
+ * pattern with no nested quantifier. `logRedaction.ts` keeps its own copy of this (a partly mocked logger module must
+ * not take the persisted-log scrub down with it); a test pins that the two agree.
+ */
+export function maskCredentialShapes(text: string): string {
+  if (text.length < MIN_CREDENTIAL_SHAPE_CHARS) return text;
+  let out = text;
+  if (out.includes(API_TOKEN_PREFIX)) out = out.replace(createApiTokenScanPattern(), `${API_TOKEN_PREFIX}${REDACTED}`);
+  if (out.includes(MCP_SECRET_PREFIX)) out = out.replace(createMcpSecretScanPattern(), `${MCP_SECRET_PREFIX}${REDACTED}`);
+  return out;
+}
 /** Characters of a failed HTTP call's response body kept in a log line. */
 const HTTP_ERROR_BODY_MAX_CHARS = 2_000;
 
@@ -96,9 +124,11 @@ function loggableUrl(url: unknown, baseURL: unknown): string | undefined {
 function loggableResponseBody(data: unknown, depth: number, seen: WeakSet<object>): unknown {
   if (data === undefined || data === null || data === '') return undefined;
   if (typeof data === 'string') {
-    return data.length > HTTP_ERROR_BODY_MAX_CHARS
-      ? `${data.slice(0, HTTP_ERROR_BODY_MAX_CHARS)}… [truncated]`
-      : data;
+    // Masked before it is cut, so a credential straddling the cut leaves no fragment behind.
+    const masked = maskCredentialShapes(data);
+    return masked.length > HTTP_ERROR_BODY_MAX_CHARS
+      ? `${masked.slice(0, HTTP_ERROR_BODY_MAX_CHARS)}… [truncated]`
+      : masked;
   }
   if (typeof data === 'object' && (Buffer.isBuffer(data) || data instanceof ArrayBuffer)) {
     return typeTag(data);
@@ -117,13 +147,17 @@ function summarizeHttpClientError(
   depth: number,
   seen: WeakSet<object>,
 ): Record<string, unknown> {
-  const summary: Record<string, unknown> = { name: error.name, message: error.message, stack: error.stack };
+  const summary: Record<string, unknown> = {
+    name: error.name,
+    message: redactValue(error.message, depth, seen),
+    stack: redactValue(error.stack, depth, seen),
+  };
   if (error.code !== undefined && error.code !== null) summary.code = error.code;
   const status = error.response?.status ?? error.status;
   if (status !== undefined && status !== null) summary.status = status;
   if (typeof error.config?.method === 'string') summary.method = error.config.method.toUpperCase();
   const url = loggableUrl(error.config?.url, error.config?.baseURL);
-  if (url) summary.url = url;
+  if (url) summary.url = maskCredentialShapes(url);
   const body = loggableResponseBody(error.response?.data, depth + 1, seen);
   if (body !== undefined) summary.responseBody = body;
   return summary;
@@ -131,6 +165,8 @@ function summarizeHttpClientError(
 
 function redactValue(value: unknown, depth: number, seen: WeakSet<object>): unknown {
   if (value === null || value === undefined) return value;
+  // A string is masked at any depth it is reached (only objects are cut off by the depth limit).
+  if (typeof value === 'string') return maskCredentialShapes(value);
   if (typeof value !== 'object') return value;
   // Never hand the object itself back: whatever cycle it is part of would
   // reach the serializer and throw out of the log call.
@@ -168,9 +204,9 @@ function redactValue(value: unknown, depth: number, seen: WeakSet<object>): unkn
   // call sites actually logs what it was written to log.
   if (value instanceof Error) {
     const expanded: Record<string, unknown> = {
-      name: value.name,
-      message: value.message,
-      stack: value.stack,
+      name: redactValue(value.name, depth, seen),
+      message: redactValue(value.message, depth, seen),
+      stack: redactValue(value.stack, depth, seen),
     };
     for (const [k, v] of Object.entries(value as unknown as Record<string, unknown>)) {
       if (k === 'name' || k === 'message' || k === 'stack') continue;
@@ -181,30 +217,66 @@ function redactValue(value: unknown, depth: number, seen: WeakSet<object>): unkn
 
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    // A key can carry a credential too (a map keyed by token): its text is masked like a value.
+    const outKey = maskCredentialShapes(k);
     if (SENSITIVE_KEY_PATTERN.test(k)) {
-      out[k] = REDACTED;
+      out[outKey] = REDACTED;
     } else {
-      out[k] = redactValue(v, depth + 1, seen);
+      out[outKey] = redactValue(v, depth + 1, seen);
     }
   }
   return out;
 }
 
-/** Exported for direct testing of the actual serialization pipeline. */
-export const redactSecretsFormat = winston.format((info) => {
-  for (const key of Object.keys(info)) {
-    // Skip Winston's well-known structural fields.
-    if (key === 'level' || key === 'message' || key === 'timestamp' || key === 'scope') continue;
-    if (SENSITIVE_KEY_PATTERN.test(key)) {
-      info[key] = REDACTED;
-      continue;
-    }
-    const value = (info as Record<string, unknown>)[key];
-    if (value && typeof value === 'object') {
-      (info as Record<string, unknown>)[key] = redactValue(value, 0, new WeakSet());
-    }
+type LogEntry = winston.Logform.TransformableInfo;
+
+/**
+ * An entry that IS an Error (`logger.error(err)`) or carries one as its message: what winston's own
+ * `errors({ stack: true })` makes of it, done here on a copy, so its message and stack are seen by the redaction and
+ * the caller's Error is never written to. Any other entry is returned as it is.
+ */
+function flattenErrorEntry(info: LogEntry): LogEntry {
+  if (info instanceof Error) {
+    return Object.assign({}, info, { message: info.message, stack: info.stack });
+  }
+  if (info.message instanceof Error) {
+    const err = info.message;
+    return Object.assign({}, info, err, { message: err.message, stack: err.stack });
   }
   return info;
+}
+
+/**
+ * Exported for direct testing of the actual serialization pipeline.
+ *
+ * Works on a copy of the entry: the object a caller handed to the logger is never written to. Every string of the
+ * entry (the message, a stack, any metadata value, any string nested in a metadata object or array) is searched for a
+ * credential shape, whatever its key is called; keys on the sensitive-name list are masked whole as before.
+ */
+export const redactSecretsFormat = winston.format((info) => {
+  const flat = flattenErrorEntry(info);
+  const entry: LogEntry = flat === info ? { ...info } : flat;
+  for (const key of Object.keys(entry)) {
+    // Skip Winston's well-known structural fields.
+    if (key === 'level' || key === 'timestamp' || key === 'scope') continue;
+    const value = (entry as Record<string, unknown>)[key];
+    if (key === 'message') {
+      // `logger.info(someObject)` puts the whole object here: it is walked like any metadata value.
+      if (typeof value === 'string') entry.message = maskCredentialShapes(value);
+      else if (value && typeof value === 'object') entry.message = redactValue(value, 0, new WeakSet());
+      continue;
+    }
+    if (SENSITIVE_KEY_PATTERN.test(key)) {
+      entry[key] = REDACTED;
+      continue;
+    }
+    if (typeof value === 'string') {
+      entry[key] = maskCredentialShapes(value);
+    } else if (value && typeof value === 'object') {
+      entry[key] = redactValue(value, 0, new WeakSet());
+    }
+  }
+  return entry;
 });
 
 /* ------------------------------------------------------------------ */

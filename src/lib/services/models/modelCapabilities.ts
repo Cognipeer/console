@@ -20,7 +20,50 @@ export type ModelCapabilityOverrides = {
   supportsReasoning?: boolean;
   supportsStructuredOutputs?: boolean;
   supportsToolCalls?: boolean;
+  /**
+   * What this model can do where its provider's flags say otherwise (`ModelProviderCapabilityFlags`, same keys):
+   * gpt-image-2 edits pictures, dall-e-3 on the same provider does not. Only the Media tools read it
+   * (`resolveModelFeature`); a model without it follows its provider.
+   */
+  features?: ModelFeatures;
 };
+
+/** The provider flags (yes/no) a model can override. */
+export const MODEL_FEATURE_KEYS = ['image.supports.edit', 'image.supports.mask'] as const;
+
+export type ModelFeatureKey = (typeof MODEL_FEATURE_KEYS)[number];
+export type ModelFeatures = Partial<Record<ModelFeatureKey, boolean>>;
+
+const isModelFeatureKey = (key: string): key is ModelFeatureKey => (MODEL_FEATURE_KEYS as readonly string[]).includes(key);
+
+/** A feature of a model: its own value when it has one (`metadata.capabilities.features`), else its provider's flag. */
+export function resolveModelFeature(
+  model: Pick<IModel, 'metadata'> | { metadata?: Record<string, unknown> } | null | undefined,
+  providerFlags: Record<string, unknown> | null | undefined,
+  key: ModelFeatureKey,
+): boolean | undefined {
+  const capabilities = model?.metadata?.capabilities;
+  const own = isRecord(capabilities) && isRecord(capabilities.features) ? capabilities.features[key] : undefined;
+  if (typeof own === 'boolean') return own;
+  const inherited = providerFlags?.[key];
+  return typeof inherited === 'boolean' ? inherited : undefined;
+}
+
+function parseModelFeatures(value: unknown): ModelFeatures | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) throw new ModelCapabilityValidationError('capabilities.features must be an object');
+  const features: ModelFeatures = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (!isModelFeatureKey(key)) {
+      throw new ModelCapabilityValidationError(`capabilities.features.${key} is not a model feature (${MODEL_FEATURE_KEYS.join(', ')})`);
+    }
+    if (typeof entry !== 'boolean') {
+      throw new ModelCapabilityValidationError(`capabilities.features.${key} must be true or false`);
+    }
+    features[key] = entry;
+  }
+  return Object.keys(features).length > 0 ? features : undefined;
+}
 
 export type ResolvedModelCapabilities = {
   schemaVersion: typeof MODEL_CAPABILITY_SCHEMA_VERSION;
@@ -228,6 +271,7 @@ export function parseModelCapabilityOverrides(
     'capabilities.inputModalities',
     INPUT_MODALITIES,
   );
+  const features = parseModelFeatures(value.features);
 
   return {
     contextWindow,
@@ -252,6 +296,8 @@ export function parseModelCapabilityOverrides(
       value.supportsToolCalls,
       'capabilities.supportsToolCalls',
     ),
+    // Spread, not `features: undefined`: Mongo would store a null.
+    ...(features ? { features } : {}),
   };
 }
 

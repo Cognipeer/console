@@ -17,6 +17,7 @@ import {
   TogetherModelProviderContract,
   VertexModelProviderContract,
 } from '@/lib/providers/contracts/modelContracts';
+import { chatByDefault } from '../helpers/nativeGateway';
 
 const hoisted = vi.hoisted(() => ({
   providers: {} as Record<string, { driver: string; credentials: Record<string, unknown>; settings: Record<string, unknown> }>,
@@ -62,7 +63,10 @@ vi.mock('@/lib/services/models/runtimeService', () => ({
       credentials: record.credentials, settings: record.settings, metadata: {},
       logger: { info() {}, warn() {}, error() {}, debug() {} },
     });
-    return { runtime, record: { key: providerKey, driver: record.driver } };
+    // OpenAI and Azure default to Responses in production; this file pins their Chat Completions wire (a model's own
+    // `upstreamApi` still wins), and Responses has its own tests.
+    const served = record.driver === 'openai' || record.driver === 'azure' ? chatByDefault(runtime as never) : runtime;
+    return { runtime: served, record: { key: providerKey, driver: record.driver } };
   },
 }));
 

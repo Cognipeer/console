@@ -11,43 +11,13 @@ import type {
   IModelUsageAggregate,
   IAgentTurnUsageSummary,
   IModelUsageCostSnapshot,
-  IModelPricing,
   ModelCategory,
   ModelProviderType,
 } from '../provider.interface';
 import type { Constructor } from './types';
 import { MongoDBProviderBase, COLLECTIONS } from './base';
 import { ensureTenantCollectionIndexes } from './indexManifest';
-
-const PRICING_NUMBER_KEYS = [
-  'inputTokenPer1M',
-  'outputTokenPer1M',
-  'cachedTokenPer1M',
-  'cacheWriteTokenPer1M',
-  'inputSecondPer1K',
-  'outputSecondPer1K',
-  'inputCharacterPer1M',
-  'pagePer1K',
-  'imagePer1K',
-] as const;
-
-/**
- * Pricing as stored: every `IModelPricing` price that is a finite number >= 0
- * is kept as entered; blank/undefined/null/NaN/negative keys are dropped.
- * Mongo has no `ignoreUndefined`, so an explicit `undefined` would be stored
- * as `null`, and a `?? 0` would turn "not entered" into a real 0 price.
- */
-function sanitizePricing(pricing: IModelPricing): IModelPricing {
-  const source = pricing as unknown as Record<string, unknown>;
-  const out: Record<string, unknown> = { currency: pricing.currency || 'USD' };
-  for (const key of PRICING_NUMBER_KEYS) {
-    const value = source[key];
-    if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
-      out[key] = value;
-    }
-  }
-  return out as unknown as IModelPricing;
-}
+import { sanitizePricing } from '../modelPricing';
 
 export function ModelMixin<TBase extends Constructor<MongoDBProviderBase>>(Base: TBase) {
   return class ModelOps extends Base {
@@ -227,12 +197,16 @@ export function ModelMixin<TBase extends Constructor<MongoDBProviderBase>>(Base:
     // ── Usage logging ────────────────────────────────────────────────
 
     async createModelUsageLog(
-      log: Omit<IModelUsageLog, '_id' | 'createdAt'>,
+      log: Omit<IModelUsageLog, '_id' | 'createdAt'> & { createdAt?: Date },
     ): Promise<IModelUsageLog> {
       const db = this.getTenantDb();
-      const now = new Date();
+      const now = log.createdAt instanceof Date && Number.isFinite(log.createdAt.getTime()) ? log.createdAt : new Date();
+      const { served, servedFor, ...rest } = log;
+      // Left out when unset: MongoDB would store an undefined field as null, and the sparse servedFor index skips absent fields.
       const logDoc = {
-        ...log,
+        ...rest,
+        ...(served ? { served } : {}),
+        ...(servedFor ? { servedFor } : {}),
         createdAt: now,
       };
 
@@ -246,15 +220,16 @@ export function ModelMixin<TBase extends Constructor<MongoDBProviderBase>>(Base:
 
     async listModelUsageLogs(
       modelKey: string,
-      options?: { limit?: number; skip?: number; from?: Date; to?: Date },
+      options?: { limit?: number; skip?: number; from?: Date; to?: Date; includeServedFor?: boolean },
       projectId?: string,
     ): Promise<IModelUsageLog[]> {
       const db = this.getTenantDb();
       const query: {
-        modelKey: string;
+        modelKey?: string;
+        $or?: Array<{ modelKey: string } | { servedFor: string }>;
         projectId?: string;
         createdAt?: { $gte?: Date; $lte?: Date };
-      } = { modelKey };
+      } = options?.includeServedFor ? { $or: [{ modelKey }, { servedFor: modelKey }] } : { modelKey };
 
       if (projectId) {
         query.projectId = projectId;
@@ -276,7 +251,7 @@ export function ModelMixin<TBase extends Constructor<MongoDBProviderBase>>(Base:
       const logs = await db
         .collection<IModelUsageLog>(COLLECTIONS.modelUsageLogs)
         .find(query)
-        .sort({ createdAt: -1 })
+        .sort({ createdAt: -1, _id: -1 })
         .skip(skip)
         .limit(limit)
         .toArray();
@@ -434,6 +409,7 @@ export function ModelMixin<TBase extends Constructor<MongoDBProviderBase>>(Base:
                 },
               },
               avgLatencyMs: { $avg: '$latencyMs' },
+              latencySamples: { $sum: { $cond: [{ $isNumber: '$latencyMs' }, 1, 0] } },
               totalCost: { $sum: { $ifNull: ['$pricingSnapshot.totalCost', 0] } },
               currency: { $first: '$pricingSnapshot.currency' },
               inputCost: { $sum: { $ifNull: ['$pricingSnapshot.inputCost', 0] } },
@@ -464,6 +440,7 @@ export function ModelMixin<TBase extends Constructor<MongoDBProviderBase>>(Base:
         cacheHits: 0,
         cacheMisses: 0,
         avgLatencyMs: null,
+        latencySamples: 0,
         totalCost: 0,
         currency: 'USD',
         inputCost: 0,
@@ -544,6 +521,7 @@ export function ModelMixin<TBase extends Constructor<MongoDBProviderBase>>(Base:
         cacheHits: totalsDoc.cacheHits ?? 0,
         cacheMisses: totalsDoc.cacheMisses ?? 0,
         avgLatencyMs: totalsDoc.avgLatencyMs ?? null,
+        latencySamples: totalsDoc.latencySamples ?? 0,
         costSummary,
         timeseries,
       };

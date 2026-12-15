@@ -62,8 +62,9 @@ vi.mock('@/lib/quota/quotaGuard', () => ({
 
 import { requireApiTokenFromHeader } from '@/lib/services/apiTokenAuth';
 import { getDatabase } from '@/lib/database';
-import { handleChatCompletion } from '@/lib/services/models/inferenceService';
+import { handleChatCompletion, handleEmbeddingRequest } from '@/lib/services/models/inferenceService';
 import { OutputTokenLimitError } from '@/lib/services/models/openaiErrors';
+import { ModelNotFoundError } from '@/lib/providers/contracts/upstreamError';
 import { settleUsageBudget } from '@/lib/quota/quotaGuard';
 import { clientInferenceApiPlugin } from '@/server/api/plugins/client-inference';
 import { createMockDb } from '../helpers/db.mock';
@@ -124,6 +125,23 @@ describe('Fastify client inference errors', () => {
     });
   });
 
+  it.each([
+    ['an empty messages array', { model: 'test-model', messages: [] }],
+    ['a missing messages field', { model: 'test-model' }],
+  ])('returns a 400 for %s without calling the model', async (_label, payload) => {
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/client/v1/chat/completions',
+      headers: { authorization: 'Bearer tok_abc' },
+      payload,
+    });
+    const body = parseJsonBody<{ error: Record<string, unknown> }>(response.body);
+
+    expect(response.statusCode).toBe(400);
+    expect(body.error).toMatchObject({ type: 'invalid_request_error', code: 'missing_messages', param: 'messages' });
+    expect(handleChatCompletion).not.toHaveBeenCalled();
+  });
+
   it('returns a structured 404 for a missing model', async () => {
     mockFn(handleChatCompletion).mockRejectedValue(new Error('Model not found: test-model'));
 
@@ -136,6 +154,32 @@ describe('Fastify client inference errors', () => {
       code: 'model_not_found',
       param: 'model',
     });
+  });
+
+  it('returns a structured 404 for an unknown model key of any length, on chat and embeddings', async () => {
+    // Longer than the gap the message pattern bridges between "model" and "not found": the status is on the error.
+    const longKey = 'a-very-long-key-that-names-nothing-at-all-1234';
+    mockFn(handleChatCompletion).mockRejectedValue(new ModelNotFoundError(longKey));
+    mockFn(handleEmbeddingRequest).mockRejectedValue(new ModelNotFoundError(longKey));
+
+    const chat = await postChat();
+    const embeddings = await app.inject({
+      method: 'POST',
+      url: '/api/client/v1/embeddings',
+      headers: { authorization: 'Bearer tok_abc' },
+      payload: { model: longKey, input: 'Hello' },
+    });
+
+    expect(handleEmbeddingRequest).toHaveBeenCalledTimes(1);
+    for (const response of [chat, embeddings]) {
+      expect(response.statusCode).toBe(404);
+      expect(parseJsonBody<{ error: Record<string, unknown> }>(response.body).error).toMatchObject({
+        message: `Model with key ${longKey} not found`,
+        type: 'not_found_error',
+        code: 'model_not_found',
+        param: 'model',
+      });
+    }
   });
 
   it('keeps unexpected failures as structured 500 errors', async () => {

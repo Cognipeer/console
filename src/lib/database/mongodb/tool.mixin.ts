@@ -138,10 +138,12 @@ export function ToolMixin<TBase extends Constructor<MongoDBProviderBase>>(Base: 
         status?: string;
         actionKey?: string;
         keyword?: string;
+        projectId?: string;
       },
     ): Promise<IToolRequestLog[]> {
       const db = this.getTenantDb();
       const filter: Record<string, unknown> = { toolKey };
+      if (options?.projectId) filter.projectId = options.projectId;
       if (options?.status) filter.status = options.status;
       if (options?.actionKey) filter.actionKey = options.actionKey;
       if (options?.from || options?.to) {
@@ -169,10 +171,11 @@ export function ToolMixin<TBase extends Constructor<MongoDBProviderBase>>(Base: 
 
     async countToolRequestLogs(
       toolKey: string,
-      options?: { from?: Date; to?: Date; status?: string; actionKey?: string; keyword?: string },
+      options?: { from?: Date; to?: Date; status?: string; actionKey?: string; keyword?: string; projectId?: string },
     ): Promise<number> {
       const db = this.getTenantDb();
       const filter: Record<string, unknown> = { toolKey };
+      if (options?.projectId) filter.projectId = options.projectId;
       if (options?.status) filter.status = options.status;
       if (options?.actionKey) filter.actionKey = options.actionKey;
       if (options?.from || options?.to) {
@@ -193,10 +196,11 @@ export function ToolMixin<TBase extends Constructor<MongoDBProviderBase>>(Base: 
 
     async aggregateToolRequestLogs(
       toolKey: string,
-      options?: { from?: Date; to?: Date; groupBy?: 'hour' | 'day' | 'month' },
+      options?: { from?: Date; to?: Date; groupBy?: 'hour' | 'day' | 'month'; projectId?: string },
     ): Promise<IToolRequestAggregate> {
       const db = this.getTenantDb();
       const match: Record<string, unknown> = { toolKey };
+      if (options?.projectId) match.projectId = options.projectId;
       if (options?.from || options?.to) {
         match.createdAt = {};
         if (options.from) (match.createdAt as Record<string, unknown>).$gte = options.from;

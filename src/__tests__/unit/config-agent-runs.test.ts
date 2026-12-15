@@ -108,6 +108,7 @@ describe('agent run engine config', () => {
       maxHorizonHours: 168,
       maxActivePerSession: 10,
       maxFiresPerSession: 100,
+      recurring: { enabled: true, maxActiveSeriesPerUser: 20, maxDurationDays: 90, maxOccurrences: 90, maxPerMonth: 744 },
     });
     expect(agent({
       AGENT_REMINDERS_ENABLED: 'false',
@@ -115,12 +116,18 @@ describe('agent run engine config', () => {
       AGENT_REMINDER_MAX_HORIZON_HOURS: '5000',
       AGENT_REMINDER_MAX_ACTIVE_PER_SESSION: '0',
       AGENT_REMINDER_MAX_FIRES_PER_SESSION: '3',
+      AGENT_REMINDER_SERIES_ENABLED: 'false',
+      AGENT_REMINDER_SERIES_MAX_ACTIVE_PER_USER: '500',
+      AGENT_REMINDER_SERIES_MAX_DAYS: '0',
+      AGENT_REMINDER_SERIES_MAX_OCCURRENCES: '5000',
+      AGENT_REMINDER_SERIES_MAX_PER_MONTH: '9999',
     }).reminders).toEqual({
       enabled: false,
       minDelaySeconds: 30,
       maxHorizonHours: 720,
       maxActivePerSession: 1,
       maxFiresPerSession: 3,
+      recurring: { enabled: false, maxActiveSeriesPerUser: 100, maxDurationDays: 1, maxOccurrences: 1000, maxPerMonth: 744 },
     });
   });
 });

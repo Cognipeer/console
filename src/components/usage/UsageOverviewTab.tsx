@@ -66,6 +66,28 @@ export default function UsageOverviewTab({
       : t(kind === 'console' ? 'plan.console' : 'plan.portal', { used: seats.used, limit: seats.limit });
   };
 
+  // Portal seats are one pool of invited portal users and the people of host applications: say what it is made of, and where
+  // it stands when it is over its limit (people are still admitted until the ceiling, if the license has one).
+  const portal = plan?.seats.portal;
+  const portalNotes: string[] = [];
+  if (portal) {
+    if (portal.externals > 0) portalNotes.push(t('plan.portalSplit', { members: portal.members, externals: portal.externals }));
+    if (portal.peak24h !== undefined) portalNotes.push(t('plan.portalPeak', { value: formatNumber(portal.peak24h, locale) }));
+    if (portal.externalsByIssuer && portal.externalsByIssuer.length > 0) {
+      const list = portal.externalsByIssuer.map((entry) => `${entry.issuer || '—'} (${entry.count})`).join(', ');
+      // (with very many external people the tally covers only part of them: say so, the counts are not the whole pool)
+      portalNotes.push(t(portal.externalsByIssuerTruncated ? 'plan.portalIssuersPartial' : 'plan.portalIssuers', { list }));
+    }
+  }
+  const portalWarning = (() => {
+    if (!portal || portal.limit === undefined || portal.zone === 'within') return null;
+    if (portal.zone === 'full') return t('plan.portalFull', { ceiling: portal.ceiling ?? portal.limit });
+    const over = portal.used - portal.limit;
+    return portal.ceiling !== undefined
+      ? t('plan.portalOverCeiling', { over, ceiling: portal.ceiling })
+      : t('plan.portalOver', { over });
+  })();
+
   return (
     <Stack gap="lg">
       <SimpleGrid cols={{ base: 1, md: credits ? 2 : 1 }} spacing="md">
@@ -75,6 +97,10 @@ export default function UsageOverviewTab({
             <Stack gap={6}>
               <Text fw={600}>{plan.name ?? plan.id}</Text>
               <Text size="sm" c="dimmed">{t('plan.seats')}: {seatText('console')} · {seatText('portal')}</Text>
+              {portalNotes.map((note) => (
+                <Text key={note} size="xs" c="dimmed">{note}</Text>
+              ))}
+              {portalWarning ? <Text size="sm" c={portal?.zone === 'full' ? 'red' : 'orange'}>{portalWarning}</Text> : null}
               {plan.capacityPacks !== undefined ? (
                 <Text size="sm" c="dimmed">{t('plan.packs')}: {plan.capacityPacks}</Text>
               ) : null}

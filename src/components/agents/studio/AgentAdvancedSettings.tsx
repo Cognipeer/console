@@ -58,8 +58,8 @@ const PROFILE_OPTIONS: DescribedSelectOption[] = [
     },
     {
         value: 'balanced',
-        label: 'balanced — console default',
-        description: 'Up to 5 tool calls run at once. The default starting point, matching this console\u2019s own Limits/Context defaults below.',
+        label: 'balanced — Cognipeer default',
+        description: 'Up to 5 tool calls run at once. The default starting point, matching Cognipeer\u2019s own Limits/Context defaults below.',
     },
     {
         value: 'deep',
@@ -108,7 +108,7 @@ const CONTEXT_POLICY_OPTIONS: DescribedSelectOption[] = [
     {
         value: 'hybrid',
         label: 'hybrid',
-        description: 'Sends the running summary plus the last N turns (Last turns to keep) — the default balance of recall and token cost.',
+        description: 'Sends the running summary plus the turns after it (every turn, or the last N with Last turns to keep) — the default balance of recall and token cost.',
     },
 ];
 
@@ -187,7 +187,7 @@ export default function AgentAdvancedSettings({
         <Stack gap="md">
             <Alert icon={<IconInfoCircle size={16} />} variant="light" color="blue">
                 <Text size="sm">
-                    Every field here is optional. Leave one blank and the agent keeps the console
+                    Every field here is optional. Leave one blank and the agent keeps the Cognipeer
                     default — these settings only widen what a single agent may do, they never
                     change agents that do not use them.
                 </Text>
@@ -347,8 +347,8 @@ export default function AgentAdvancedSettings({
                 <Group grow>
                     <NumberInput
                         label="Last turns to keep"
-                        description="How many of the most recent turns stay verbatim in context under hybrid/summary_only. Higher keeps more detail; lower saves tokens."
-                        placeholder="10"
+                        description="How many of the most recent turns stay verbatim in context under hybrid/summary_only. Empty keeps every turn: the context limit and summarization bound it. A number saves tokens."
+                        placeholder="All"
                         min={1}
                         value={context.lastTurnsToKeep ?? ''}
                         onChange={(next) =>

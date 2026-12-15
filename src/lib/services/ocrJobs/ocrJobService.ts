@@ -27,6 +27,19 @@ import {
 
 const logger = createLogger('ocr-job:service');
 
+/** The caller of a job function: the tenant, and the project when the caller is bound to one (API tokens are). */
+type OcrJobScope = Pick<OcrJobContext, 'tenantDbName' | 'tenantId'> & Partial<Pick<OcrJobContext, 'projectId'>>;
+
+/**
+ * A job is visible to a caller of its tenant and, when the caller is bound to a project, of its project.
+ * A job stored without a project stays tenant-wide (as in the dashboard's by-id scope).
+ */
+function jobInScope(job: IOcrJob, ctx: Pick<OcrJobScope, 'tenantId' | 'projectId'>): boolean {
+  if (job.tenantId !== ctx.tenantId) return false;
+  if (!ctx.projectId || !job.projectId) return true;
+  return String(job.projectId) === String(ctx.projectId);
+}
+
 export class OcrJobValidationError extends Error {
   constructor(message: string) {
     super(message);
@@ -88,13 +101,13 @@ export async function createOcrJob(ctx: OcrJobContext, input: CreateOcrJobInput)
 }
 
 export async function updateOcrJob(
-  ctx: Pick<OcrJobContext, 'tenantDbName' | 'tenantId'>,
+  ctx: OcrJobScope,
   jobId: string,
   patch: UpdateOcrJobInput,
 ): Promise<IOcrJob | null> {
   return runWithTenantScope(ctx.tenantDbName, async (db) => {
     const job = await db.findOcrJobById(jobId);
-    if (!job || job.tenantId !== ctx.tenantId) return null;
+    if (!job || !jobInScope(job, ctx)) return null;
     if (patch.ocrModelKey || patch.outputs || patch.structuredSchema !== undefined) {
       validateRules({
         ocrModelKey: patch.ocrModelKey ?? job.ocrModelKey,
@@ -121,7 +134,7 @@ export async function addFilesToJob(
   if (!inputs.length) throw new OcrJobValidationError('At least one file is required');
   return runWithTenantScope(ctx.tenantDbName, async (db) => {
     const job = await db.findOcrJobById(jobId);
-    if (!job || job.tenantId !== ctx.tenantId) throw new OcrJobValidationError('Job not found');
+    if (!job || !jobInScope(job, ctx)) throw new OcrJobValidationError('Job not found');
     if (job.status !== 'active') throw new OcrJobValidationError(`Job is ${job.status}; resume it to accept files`);
 
     const mode = options?.mode ?? 'async';
@@ -177,12 +190,12 @@ export async function addFilesToJob(
 }
 
 export async function getOcrJob(
-  ctx: Pick<OcrJobContext, 'tenantDbName' | 'tenantId'>,
+  ctx: OcrJobScope,
   jobId: string,
 ): Promise<IOcrJob | null> {
   return runWithTenantScope(ctx.tenantDbName, async (db) => {
     const job = await db.findOcrJobById(jobId);
-    if (!job || job.tenantId !== ctx.tenantId) return null;
+    if (!job || !jobInScope(job, ctx)) return null;
     return job;
   });
 }
@@ -201,25 +214,27 @@ export async function listOcrJobs(
 }
 
 export async function getOcrJobItems(
-  ctx: Pick<OcrJobContext, 'tenantDbName' | 'tenantId'>,
+  ctx: OcrJobScope,
   jobId: string,
   options?: { limit?: number; skip?: number; status?: string },
 ): Promise<IOcrJobItem[] | null> {
   return runWithTenantScope(ctx.tenantDbName, async (db) => {
     const job = await db.findOcrJobById(jobId);
-    if (!job || job.tenantId !== ctx.tenantId) return null;
+    if (!job || !jobInScope(job, ctx)) return null;
     return db.listOcrJobItems(jobId, options);
   });
 }
 
 export async function getOcrJobItem(
-  ctx: Pick<OcrJobContext, 'tenantDbName' | 'tenantId'>,
+  ctx: OcrJobScope,
   jobId: string,
   itemId: string,
 ): Promise<IOcrJobItem | null> {
   return runWithTenantScope(ctx.tenantDbName, async (db) => {
     const item = await db.findOcrJobItemById(itemId);
     if (!item || item.tenantId !== ctx.tenantId || item.jobId !== jobId) return null;
+    const job = await db.findOcrJobById(jobId);
+    if (!job || !jobInScope(job, ctx)) return null;
     return item;
   });
 }
@@ -231,7 +246,7 @@ export async function setOcrJobStatus(
 ): Promise<IOcrJob | null> {
   return runWithTenantScope(ctx.tenantDbName, async (db) => {
     const job = await db.findOcrJobById(jobId);
-    if (!job || job.tenantId !== ctx.tenantId) return null;
+    if (!job || !jobInScope(job, ctx)) return null;
     const updated = await db.updateOcrJob(jobId, { status });
 
     // Items that reached the consumer while the job was paused were left pending
@@ -259,12 +274,12 @@ export async function setOcrJobStatus(
 }
 
 export async function deleteOcrJob(
-  ctx: Pick<OcrJobContext, 'tenantDbName' | 'tenantId'>,
+  ctx: OcrJobScope,
   jobId: string,
 ): Promise<boolean> {
   return runWithTenantScope(ctx.tenantDbName, async (db) => {
     const job = await db.findOcrJobById(jobId);
-    if (!job || job.tenantId !== ctx.tenantId) return false;
+    if (!job || !jobInScope(job, ctx)) return false;
     return db.deleteOcrJob(jobId);
   });
 }

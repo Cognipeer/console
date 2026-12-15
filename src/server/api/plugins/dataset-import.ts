@@ -24,6 +24,7 @@
 import { randomBytes } from 'node:crypto';
 import type { FastifyPluginAsync } from 'fastify';
 import { createLogger } from '@/lib/core/logger';
+import { parseCustomPatternsInput } from '@/lib/services/pii';
 import type { IPiiCustomPattern } from '@/lib/database';
 import {
   ImportTooLargeError,
@@ -33,7 +34,7 @@ import {
   parseImportItems,
 } from '@/lib/services/datasetImport/datasetImport';
 import { IMPORT_FORMATS, type ImportFormat } from '@/lib/services/datasetImport/types';
-import { safeFetch } from '@/lib/security/outboundFetch';
+import { ResponseTooLargeError, readResponseText, safeFetch } from '@/lib/security/outboundFetch';
 import {
   readJsonBody,
   requireProjectContextForRequest,
@@ -127,12 +128,13 @@ export const datasetImportApiPlugin: FastifyPluginAsync = async (app) => {
         return reply.code(400).send({ error: `Remote server responded with ${response.status}` });
       }
 
-      const content = await response.text();
-      if (Buffer.byteLength(content, 'utf8') > MAX_IMPORT_BYTES) {
-        return reply.code(413).send({ error: 'Export exceeds the 10 MB limit' });
-      }
+      // The body is read incrementally and stops at the limit.
+      const content = await readResponseText(response, { maxBytes: MAX_IMPORT_BYTES });
       return reply.code(200).send({ content });
     } catch (error) {
+      if (error instanceof ResponseTooLargeError) {
+        return reply.code(413).send({ error: 'Export exceeds the 10 MB limit' });
+      }
       logger.error('Dataset import fetch error', { error });
       return sendProjectContextError(reply, error)
         ?? reply.code(500).send({ error: error instanceof Error ? error.message : 'Internal error' });
@@ -161,6 +163,10 @@ export const datasetImportApiPlugin: FastifyPluginAsync = async (app) => {
       if (strategy !== 'mask' && strategy !== 'pseudonym') {
         return reply.code(400).send({ error: '`anonymize.strategy` must be "mask" or "pseudonym"' });
       }
+      const customPatterns = parseCustomPatternsInput(body.anonymize.customPatterns);
+      if (customPatterns.error) {
+        return reply.code(400).send({ error: customPatterns.error });
+      }
 
       const result = await createImportedDataset(
         { tenantDbName: session.tenantDbName, tenantId: session.tenantId, projectId, userId: session.userId },
@@ -179,9 +185,7 @@ export const datasetImportApiPlugin: FastifyPluginAsync = async (app) => {
             salt: typeof body.anonymize.salt === 'string' && body.anonymize.salt.length > 0
               ? body.anonymize.salt
               : randomBytes(16).toString('hex'),
-            customPatterns: Array.isArray(body.anonymize.customPatterns)
-              ? body.anonymize.customPatterns
-              : undefined,
+            customPatterns: customPatterns.patterns,
           },
         },
       );

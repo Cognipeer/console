@@ -308,6 +308,17 @@ describe('quota policy API', () => {
       // Only the ids the policies reference are read: the tenant's users are never listed.
       expect(db.listUsers).not.toHaveBeenCalled();
     });
+
+    it("shows a limit on a person's own agent (made in a portal) like one on a missing agent, naming nothing of it", async () => {
+      db.listQuotaPolicies.mockResolvedValue([policies[3]] as never);
+      db.listProjects.mockResolvedValue([{ _id: 'proj-1', name: 'Retail', key: 'retail' }] as never);
+      db.findAgentByKey.mockResolvedValue({ key: 'credit-bot', name: 'Private name', owner: { kind: 'person', userId: 'person-1', portalId: 'P1' } } as never);
+      const res = await app.inject({ method: 'GET', url: '/api/quota/policies?include=targets', headers: bare(OWNER) });
+      expect(res.statusCode).toBe(200);
+      expect(parseJsonBody<{ policies: Array<{ target?: Record<string, unknown> }> }>(res.body).policies[0].target)
+        .toMatchObject({ type: 'agent', label: 'credit-bot', missing: true });
+      expect(res.body).not.toContain('Private name');
+    });
   });
 
   describe('GET ?include=targets across tenants', () => {

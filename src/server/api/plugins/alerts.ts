@@ -39,6 +39,7 @@ import {
   sendProjectContextError,
   withApiRequestContext,
 } from '../fastify-utils';
+import { queryLimit } from '../utils/pagingQuery';
 
 const logger = createLogger('api:alerts');
 
@@ -259,11 +260,10 @@ export const alertsApiPlugin: FastifyPluginAsync = async (app) => {
   app.get('/alerts/entities', guarded('List alert entities', async (request, reply) => {
     const { projectId, session } = await requireProjectContextForRequest(request);
     const query = (request.query ?? {}) as { entityType?: string; q?: string; limit?: string };
-    const limit = Number.parseInt(query.limit ?? '50', 10);
     const entities = await AlertService.listEntities(session.tenantDbName, session.tenantId, projectId, {
       entityType: query.entityType,
       q: stringParam(query.q, 'q', MAX_ENTITY_SEARCH_LENGTH),
-      limit: Number.isFinite(limit) ? limit : 50,
+      limit: queryLimit(query.limit, 50),
     });
     return reply.code(200).send({ entities });
   }));

@@ -387,9 +387,20 @@ describeForEachProvider('Guardrail CRUD + evaluation logs', (getDb) => {
       action: 'block',
       enabled: true,
       failMode: 'closed',
-      policy: {
-        pii: { enabled: true, action: 'redact', categories: { email: true } },
-        wordFilter: { enabled: true, action: 'block', words: ['forbidden'] },
+      hooks: {
+        contractVersion: 2,
+        policies: [
+          {
+            id: 'wf',
+            family: 'word_filter',
+            enabled: true,
+            hooks: ['input.pre'],
+            schedule: { timing: 'sync', onFail: 'block' },
+            action: 'block',
+            words: ['forbidden'],
+          },
+        ],
+        bindings: { 'input.pre': { enabled: true, schedule: { timing: 'sync', onFail: 'block' } } },
       },
       createdBy: 'user-1',
     });
@@ -400,8 +411,8 @@ describeForEachProvider('Guardrail CRUD + evaluation logs', (getDb) => {
     expect(found?.name).toBe('Parity Guardrail');
     expect(found?.target).toBe('input');
     expect(found?.failMode).toBe('closed');
-    expect(found?.policy?.pii?.action).toBe('redact');
-    expect(found?.policy?.wordFilter?.words).toEqual(['forbidden']);
+    const wf = found?.hooks?.policies[0];
+    expect(wf?.family === 'word_filter' ? wf.words : undefined).toEqual(['forbidden']);
   });
 
   it('updates failMode and action', async () => {
@@ -567,7 +578,6 @@ describeForEachProvider('Guardrail hook plane persistence', (getDb) => {
         actionOverride: 'redact',
         locale: 'tr',
         detectObfuscated: true,
-        legacyCategories: { email: true, tc_kimlik: true, phone: false },
       },
       {
         id: 'chk-secrets',
@@ -703,11 +713,7 @@ describeForEachProvider('Guardrail hook plane persistence', (getDb) => {
     // Spot-check the deepest nesting explicitly, so a failure names the level
     // that broke rather than dumping the whole config diff.
     const pii = found?.hooks?.policies.find((c) => c.id === 'chk-pii');
-    expect(pii?.family === 'pii' ? pii.legacyCategories : undefined).toEqual({
-      email: true,
-      tc_kimlik: true,
-      phone: false,
-    });
+    expect(pii?.family === 'pii' ? pii.piiPolicyKey : undefined).toBe('pii-default');
     const tools = found?.hooks?.policies.find((c) => c.id === 'chk-tools');
     expect(tools?.family === 'tool_access' ? tools.argumentSchemas?.search : undefined).toEqual({
       type: 'object',
@@ -766,9 +772,8 @@ describeForEachProvider('Guardrail hook plane persistence', (getDb) => {
     // `check` -> `policy` rename wrote, and what is on disk in every tenant
     // that authored a guardrail before it. The SQLite mapper decides whether a
     // stored blob is a config AT ALL by looking for that array, so if it only
-    // knows the new name the row comes back `undefined`, `ensureHooks` calls it
-    // unauthored, and the operator's whole configuration is silently replaced
-    // by the legacy preset lift. Mongo stores the document verbatim, so this
+    // knows the new name the row comes back `undefined` and the operator's whole
+    // configuration silently stops running. Mongo stores the document verbatim, so this
     // case is the one place the two providers could disagree.
     const created = await db.createGuardrail({
       tenantId,
@@ -820,10 +825,8 @@ describeForEachProvider('Guardrail hook plane persistence', (getDb) => {
     });
 
     const found = await db.findGuardrailById(String(created._id));
-    // ensureHooks() distinguishes "absent" from "authored": an empty object
-    // reads as an authored config with zero policies, i.e. a guardrail that
-    // enforces NOTHING. SQLite defaults the column to '{}', so the mapper has
-    // to collapse it back to undefined for the two providers to agree here.
+    // SQLite defaults the column to '{}', so the mapper has to collapse it back
+    // to undefined for the two providers to agree here.
     expect(found?.hooks).toBeUndefined();
     expect(found?.hooksVersion ?? 0).toBe(0);
   });
@@ -1524,7 +1527,7 @@ describeForEachProvider('MCP Hub servers + audit logs', (getDb) => {
     await db.switchToTenant(dbName);
   });
 
-  it('round-trips a multi-source server (remote + stdio + exposure + aegis + lastError)', async () => {
+  it('round-trips a multi-source server (remote + stdio + exposure + guardrail + lastError)', async () => {
     const db = getDb();
     const created = await db.createMcpServer({
       tenantId,
@@ -1539,7 +1542,7 @@ describeForEachProvider('MCP Hub servers + audit logs', (getDb) => {
       upstreamBaseUrl: undefined,
       upstreamAuth: { type: 'token', sealed: 'sealed-blob' },
       exposure: { protocols: ['streamable-http'], accessMode: 'public' },
-      aegis: { mode: 'monitor', shieldId: 'shield-1' },
+      guardrail: { mode: 'monitor', guardrailKey: 'tool-policy' },
       status: 'active',
       endpointSlug: 'abcd1234abcd1234',
       totalRequests: 0,
@@ -1555,7 +1558,7 @@ describeForEachProvider('MCP Hub servers + audit logs', (getDb) => {
     expect(found?.upstreamAuth.sealed).toBe('sealed-blob');
     expect(found?.exposure?.accessMode).toBe('public');
     expect(found?.exposure?.protocols).toEqual(['streamable-http']);
-    expect(found?.aegis?.mode).toBe('monitor');
+    expect(found?.guardrail).toEqual({ mode: 'monitor', guardrailKey: 'tool-policy' });
 
     const bySlug = await db.findMcpServerByEndpointSlug('abcd1234abcd1234');
     expect(String(bySlug?._id)).toBe(String(created._id));
@@ -1580,6 +1583,7 @@ describeForEachProvider('MCP Hub servers + audit logs', (getDb) => {
     await db.createMcpRequestLog({
       tenantId,
       projectId: 'proj-1',
+      serverId: 'srv-a-id',
       serverKey: 'srv-a',
       toolName: 'echo',
       status: 'success',
@@ -1599,20 +1603,70 @@ describeForEachProvider('MCP Hub servers + audit logs', (getDb) => {
       errorMessage: 'nope',
     });
 
-    const logs = await db.listMcpRequestLogs({
-      serverId: 'nonexistent-server-id',
-      serverKey: 'srv-a',
+    // A row without a serverId (or one under a recycled key) is never matched by key.
+    await db.createMcpRequestLog({
+      tenantId,
       projectId: 'proj-1',
+      serverKey: 'srv-a',
+      toolName: 'keyless',
+      status: 'success',
     });
+
+    const logs = await db.listMcpRequestLogs({ serverId: 'srv-a-id', serverKey: 'srv-a' });
     expect(logs).toHaveLength(1);
+    expect(await db.listMcpRequestLogs({ serverId: 'srv-a-recreated-id', serverKey: 'srv-a' })).toHaveLength(0);
     expect(logs[0].callerType).toBe('public');
     expect(logs[0].transport).toBe('jsonrpc');
     expect(logs[0].sourceType).toBe('stdio');
     expect(logs[0].sessionId).toBe('sess-1');
 
     const recentP1 = await db.listRecentMcpRequestLogs({ projectId: 'proj-1' });
-    expect(recentP1).toHaveLength(1);
-    expect(recentP1[0].serverKey).toBe('srv-a');
+    expect(recentP1).toHaveLength(2);
+    expect(recentP1.every((log) => log.serverKey === 'srv-a')).toBe(true);
+  });
+
+  it('filters request logs by tool, outcome and caller, and summarizes them per tool', async () => {
+    const db = getDb();
+    const scope = { serverId: 'srv-f-id', serverKey: 'srv-f' };
+    const base = { tenantId, projectId: 'proj-1', serverId: 'srv-f-id', serverKey: 'srv-f' };
+    await db.createMcpRequestLog({ ...base, toolName: 'echo', status: 'success', latencyMs: 10, callerType: 'agent', callerUserId: 'u-1' });
+    await db.createMcpRequestLog({ ...base, toolName: 'echo', status: 'error', latencyMs: 30, errorMessage: 'Blocked by guardrail "pii": email', callerType: 'api', callerTokenId: 'tok-1' });
+    await db.createMcpRequestLog({ ...base, toolName: 'echo', status: 'error', errorMessage: 'Rate limit reached for tool "echo"', callerType: 'api', callerTokenId: 'tok-1' });
+    // More blocked rows than rate-limited ones, of both blocked kinds: a swapped or merged count shows.
+    await db.createMcpRequestLog({ ...base, toolName: 'echo', status: 'error', errorMessage: 'Blocked by guardrail "secrets": key', callerType: 'agent' });
+    await db.createMcpRequestLog({ ...base, toolName: 'echo', status: 'error', errorMessage: 'Response blocked by guardrail "pii": phone', callerType: 'agent' });
+    await db.createMcpRequestLog({ ...base, toolName: 'send', status: 'error', errorMessage: 'Tool "send" is disabled on MCP server "srv-f"', callerType: 'public' });
+    await db.createMcpRequestLog({ ...base, toolName: 'send', status: 'error', errorMessage: 'OAuth sign-in required for MCP server "x": it is not connected; connect your account to continue' });
+    await db.createMcpRequestLog({ ...base, toolName: 'send', status: 'error', errorMessage: 'upstream 50% failed_%' });
+    await db.createMcpRequestLog({ ...base, toolName: 'send', status: 'error' });
+    // Another server's rows are never part of the scope.
+    await db.createMcpRequestLog({ ...base, serverId: 'srv-g-id', serverKey: 'srv-g', toolName: 'echo', status: 'error', errorMessage: 'Rate limit reached' });
+
+    const names = async (filter: Record<string, unknown>) =>
+      (await db.listMcpRequestLogs(scope, filter)).map((log) => log.toolName).sort();
+    expect(await names({ toolName: 'echo' })).toEqual(['echo', 'echo', 'echo', 'echo', 'echo']);
+    expect(await names({ outcome: 'success' })).toEqual(['echo']);
+    expect(await names({ outcome: 'blocked' })).toEqual(['echo', 'echo', 'echo']);
+    expect(await names({ outcome: 'rate_limited' })).toEqual(['echo']);
+    expect(await names({ outcome: 'not_allowed' })).toEqual(['send']);
+    expect(await names({ outcome: 'auth_required' })).toEqual(['send']);
+    // `error` is every failure that is not one of the refusals above (including one without a message).
+    expect(await names({ outcome: 'error' })).toEqual(['send', 'send']);
+    expect(await names({ callerType: 'api' })).toEqual(['echo', 'echo']);
+    expect(await names({ callerTokenId: 'tok-1', outcome: 'blocked' })).toEqual(['echo']);
+    expect(await names({ callerUserId: 'u-1' })).toEqual(['echo']);
+    expect(await names({ toolName: 'send', outcome: 'rate_limited' })).toEqual([]);
+    // A `%` or `_` of the stored message is not a wildcard of the filter.
+    expect(await db.countMcpRequestLogs(scope, { outcome: 'blocked' })).toBe(3);
+    expect(await db.countMcpRequestLogs(scope, { outcome: 'error', toolName: 'send' })).toBe(2);
+    expect(await db.countMcpRequestLogs(scope)).toBe(9);
+
+    const summary = await db.summarizeMcpRequestLogsByTool(scope);
+    const echo = summary.find((row) => row.toolName === 'echo');
+    const send = summary.find((row) => row.toolName === 'send');
+    expect(echo).toMatchObject({ calls: 5, errors: 0, blocked: 3, rateLimited: 1 });
+    expect(send).toMatchObject({ calls: 4, errors: 2, blocked: 0, rateLimited: 0 });
+    expect(echo?.avgLatencyMs).toBeCloseTo(20, 5);
   });
 
   it('creates and filters audit logs', async () => {
@@ -1848,7 +1902,8 @@ describeForEachProvider('Evaluation dataset items (separate collection)', (getDb
       tags: ['patched'],
     });
     expect(patched?.tags).toEqual(['patched']);
-    expect(patched?.position).toBe(1);
+    // An item update leaves the item where it was (positions themselves differ between providers).
+    expect(patched?.position).toBe(replaced[1].position);
 
     // Item-level delete recounts.
     expect(await db.deleteEvaluationDatasetItem(datasetId, 'y1')).toBe(true);
@@ -2528,6 +2583,42 @@ describeForEachProvider('RAG query log analytics', (getDb) => {
     ).toEqual(['content gap']);
   });
 
+  it('finds queries by their text, literally and in either case, and counts what the list pages through', async () => {
+    const db = getDb();
+    await seedLogs();
+    await tick();
+    await db.createRagQueryLog({
+      tenantId,
+      projectId: 'proj-1',
+      ragModuleKey: 'km-scores',
+      query: 'discount 100% for VIP_users',
+      topK: 5,
+      matchCount: 0,
+      preFilterMatchCount: 0,
+      userId: 'u-1',
+    });
+    const texts = async (options: Parameters<typeof db.listRagQueryLogs>[1]) =>
+      (await db.listRagQueryLogs('km-scores', options)).map((l) => l.query);
+
+    // Newest first, whatever the case of the text asked for.
+    expect(await texts({ search: 'MID HIT' })).toEqual(['mid hit again', 'mid hit']);
+    expect(await db.countRagQueryLogEntries('km-scores', { search: 'MID HIT' })).toBe(2);
+    // LIKE wildcards and regular-expression characters are looked for as themselves.
+    expect(await texts({ search: '%' })).toEqual(['discount 100% for VIP_users']);
+    expect(await texts({ search: '_' })).toEqual(['discount 100% for VIP_users']);
+    expect(await texts({ search: '.' })).toEqual([]);
+    // With the other filters, and the count beside them.
+    expect(await texts({ search: 'it', zeroOnly: true })).toEqual(['threshold ate it']);
+    expect(await db.countRagQueryLogEntries('km-scores', { search: 'it', zeroOnly: true })).toBe(1);
+    expect(await db.countRagQueryLogEntries('km-scores', { userId: 'u-1' })).toBe(1);
+    expect(await db.countRagQueryLogEntries('km-scores', { zeroOnly: true })).toBe(3);
+    // Another module's queries are not counted.
+    expect(await db.countRagQueryLogEntries('km-scores')).toBe(7);
+    // A page of the search, and the total that ignores the paging.
+    expect(await texts({ search: 'hit', limit: 2, skip: 1 })).toEqual(['mid hit again', 'mid hit']);
+    expect(await db.countRagQueryLogEntries('km-scores', { search: 'hit' })).toBe(4);
+  });
+
   it('round-trips the score fields a query log now carries', async () => {
     const db = getDb();
     await seedLogs();
@@ -2785,6 +2876,67 @@ describeForEachProvider('RAG module teardown + shared index accounting', (getDb)
     expect(found?.totalChunks).toBe(0);
   });
 
+  it('answers a document as it was before a lifecycle write or delete, and null once it is gone', async () => {
+    const db = getDb();
+    const created = await db.createRagDocument({
+      tenantId, projectId: 'proj-1', ragModuleKey: 'km-life', fileName: 'a.txt', status: 'indexed', chunkCount: 5, createdBy: 'tester',
+    });
+    const id = String(created._id);
+
+    const claimed = await db.updateRagDocumentReturningPrevious(id, { status: 'processing', errorMessage: undefined });
+    expect(String(claimed?._id)).toBe(id);
+    expect(claimed).toMatchObject({ status: 'indexed', chunkCount: 5, fileName: 'a.txt' });
+    expect(await db.findRagDocumentById(id)).toMatchObject({ status: 'processing', chunkCount: 5 });
+
+    // A second claim that overlaps the first sees what the first one wrote, not the row both started from.
+    expect(await db.updateRagDocumentReturningPrevious(id, { status: 'processing' })).toMatchObject({ status: 'processing' });
+
+    expect(await db.updateRagDocumentReturningPrevious(id, { status: 'indexed', chunkCount: 2 }))
+      .toMatchObject({ status: 'processing', chunkCount: 5 });
+    expect(await db.findRagDocumentById(id)).toMatchObject({ status: 'indexed', chunkCount: 2 });
+
+    await db.replaceRagAclEntries('km-life', { type: 'document', id }, [
+      { tenantId, projectId: 'proj-1', principal: 'user:u1', createdBy: 'tester' },
+    ], 'proj-1');
+    const removed = await db.deleteRagDocumentReturningPrevious(id);
+    expect(String(removed?._id)).toBe(id);
+    expect(removed).toMatchObject({ status: 'indexed', chunkCount: 2 });
+    expect(await db.findRagDocumentById(id)).toBeNull();
+    // Its permission entries go with it, as with deleteRagDocument.
+    expect(await db.listRagAclEntries('km-life', { projectId: 'proj-1', nodeType: 'document', nodeId: id })).toEqual([]);
+
+    expect(await db.deleteRagDocumentReturningPrevious(id)).toBeNull();
+    expect(await db.updateRagDocumentReturningPrevious(id, { status: 'failed' })).toBeNull();
+    expect(await db.deleteRagDocument(id)).toBe(false);
+  });
+
+  it('chains concurrent lifecycle writes: each answers the row the one before it left, none the same', async () => {
+    const db = getDb();
+    const id = String((await db.createRagDocument({
+      tenantId, projectId: 'proj-1', ragModuleKey: 'km-life', fileName: 'b.txt', status: 'indexed', chunkCount: 0, createdBy: 'tester',
+    }))._id);
+
+    const befores = await Promise.all(
+      Array.from({ length: 12 }, (_, i) => db.updateRagDocumentReturningPrevious(id, { status: 'indexed', chunkCount: i + 1 })),
+    );
+    const last = (await db.findRagDocumentById(id))!.chunkCount!;
+    // Read and write are one step: no two writes saw the same row, so the counts they replaced, plus the one left
+    // at the end, are every count exactly once.
+    expect([...befores.map((row) => row!.chunkCount), last].sort((a, b) => a! - b!))
+      .toEqual(Array.from({ length: 13 }, (_, i) => i));
+  });
+
+  it('gives a document to exactly one of two concurrent deletes', async () => {
+    const db = getDb();
+    const id = String((await db.createRagDocument({
+      tenantId, projectId: 'proj-1', ragModuleKey: 'km-life', fileName: 'c.txt', status: 'indexed', chunkCount: 3, createdBy: 'tester',
+    }))._id);
+
+    const results = await Promise.all([db.deleteRagDocumentReturningPrevious(id), db.deleteRagDocumentReturningPrevious(id)]);
+    expect(results.filter(Boolean)).toHaveLength(1);
+    expect(results.find(Boolean)).toMatchObject({ status: 'indexed', chunkCount: 3 });
+  });
+
   it('persists the retrieval controls and the re-index handshake on a module', async () => {
     const db = getDb();
     const created = await db.createRagModule({
@@ -2795,6 +2947,7 @@ describeForEachProvider('RAG module teardown + shared index accounting', (getDb)
       filterableFields: ['tenant', 'lang'],
       hybrid: { enabled: true, mode: 'rrf', k: 60 },
       isolateByModule: true,
+      blockChatDownload: true,
     });
 
     const found = await db.findRagModuleByKey('m-controls', 'proj-1');
@@ -2804,6 +2957,7 @@ describeForEachProvider('RAG module teardown + shared index accounting', (getDb)
     expect(found?.filterableFields).toEqual(['tenant', 'lang']);
     expect(found?.hybrid).toEqual({ enabled: true, mode: 'rrf', k: 60 });
     expect(found?.isolateByModule).toBe(true);
+    expect(found?.blockChatDownload).toBe(true);
     // Never set, so it must not read back as `false`.
     expect(found?.reindexRequired ?? undefined).toBeUndefined();
 
@@ -2864,6 +3018,7 @@ describeForEachProvider('RAG module clearable fields', (getDb) => {
       defaultMinScore: 0.6,
       responseDetail: 'text',
       isolateByModule: true,
+      blockChatDownload: true,
       createdBy: 'tester',
     });
 
@@ -2875,6 +3030,7 @@ describeForEachProvider('RAG module clearable fields', (getDb) => {
       defaultTopK: undefined,
       defaultMinScore: undefined,
       responseDetail: undefined,
+      blockChatDownload: undefined,
     });
 
     const cleared = await db.findRagModuleById(id);
@@ -2882,9 +3038,39 @@ describeForEachProvider('RAG module clearable fields', (getDb) => {
     expect(cleared?.defaultTopK ?? null).toBeNull();
     expect(cleared?.defaultMinScore ?? null).toBeNull();
     expect(cleared?.responseDetail ?? null).toBeNull();
+    expect(cleared?.blockChatDownload ?? null).toBeNull();
     // Untouched keys must survive: presence decides, not truthiness.
     expect(cleared?.isolateByModule).toBe(true);
     expect(cleared?.name).toBe('Clearable');
+  });
+
+  it('round-trips the PII / guardrail screening of a module and clears it on an explicit undefined', async () => {
+    const db = getDb();
+    const safety = {
+      ingest: { piiPolicyKey: 'kvkk', piiAction: 'mask' as const },
+      query: { guardrailKey: 'shield' },
+      retrieval: { piiPolicyKey: 'kvkk', guardrailKey: 'shield', onViolation: 'fail' as const },
+    };
+    const base = {
+      tenantId, projectId: 'proj-1', name: 'Screened module', embeddingModelKey: 'emb', vectorProviderKey: 'vec',
+      vectorIndexKey: 'idx', chunkConfig: { strategy: 'recursive_character' as const, chunkSize: 400, chunkOverlap: 40 },
+      status: 'active' as const, createdBy: 'tester',
+    };
+    const screened = await db.createRagModule({ ...base, key: 'km-safety', safety });
+    const plain = await db.createRagModule({ ...base, key: 'km-no-safety' });
+
+    expect((await db.findRagModuleById(String(screened._id)))?.safety).toEqual(safety);
+    // Absent reads back as absent on every backend: nothing is screened.
+    expect((await db.findRagModuleById(String(plain._id)))?.safety ?? null).toBeNull();
+
+    await db.updateRagModule(String(plain._id), { safety: { query: { piiPolicyKey: 'kvkk' } } });
+    expect((await db.findRagModuleById(String(plain._id)))?.safety).toEqual({ query: { piiPolicyKey: 'kvkk' } });
+
+    // The service turns the API's `null` into an explicit undefined.
+    await db.updateRagModule(String(screened._id), { safety: undefined });
+    const cleared = await db.findRagModuleById(String(screened._id));
+    expect(cleared?.safety ?? null).toBeNull();
+    expect(cleared?.name).toBe('Screened module');
   });
 
   it('round-trips the OCR settings of a module and clears them on an explicit undefined', async () => {
@@ -3128,11 +3314,12 @@ describeForEachProvider('RAG re-index runs', (getDb) => {
 // never heard of access control must read, list and count exactly as before.
 
 type RawTenantHandle = {
+  /** better-sqlite3 runs synchronously, the Postgres handle returns a promise: await either. */
   prepare?: (sql: string) => { run: (params: Record<string, unknown>) => unknown };
   collection?: (name: string) => { insertOne: (doc: Record<string, unknown>) => Promise<unknown> };
 };
 
-/** The provider's private tenant handle (a better-sqlite3 database or a MongoDB `Db`), test-only access. */
+/** The provider's private tenant handle (a better-sqlite3 database, a Postgres schema handle or a MongoDB `Db`), test-only access. */
 const rawTenantHandle = (db: DatabaseProvider): RawTenantHandle =>
   (db as unknown as { getTenantDb(): RawTenantHandle }).getTenantDb();
 
@@ -3334,7 +3521,7 @@ describeForEachProvider('RAG access: module + document fields and selection', (g
         folderId: null, aclMode: null, aclManaged: null, createdBy: 'tester', createdAt: now, updatedAt: now,
       });
     } else {
-      raw.prepare!(
+      await raw.prepare!(
         `INSERT INTO rag_documents (id, tenantId, projectId, ragModuleKey, fileName, status, folderId, aclMode, aclManaged, createdBy, createdAt, updatedAt)
          VALUES (@id, @tenantId, 'proj-1', 'km-acl', 'nulls.txt', 'indexed', NULL, NULL, NULL, 'tester', @now, @now)`,
       ).run({ id: 'raw-nulls', tenantId, now: now.toISOString() });
@@ -4583,8 +4770,10 @@ describeForEachProvider('RAG access: identity directory', (getDb) => {
       await expect(raw.collection('rag_identity_users').insertOne({ tenantId, domain: 'dup', extId: 'u1', syncedAt: now })).rejects.toThrow(/duplicate key/i);
       await expect(raw.collection('rag_identity_domains').insertOne({ tenantId, key: 'dup', kind: 'generic', label: 'x', userMatch: [], createdAt: now, updatedAt: now })).rejects.toThrow(/duplicate key/i);
     } else {
-      expect(() => raw.prepare!(`INSERT INTO rag_identity_users (id, tenantId, domain, extId, syncedAt) VALUES ('dup-user', @tenantId, 'dup', 'u1', @now)`).run({ tenantId, now: now.toISOString() })).toThrow(/UNIQUE/);
-      expect(() => raw.prepare!(`INSERT INTO rag_identity_domains (id, tenantId, key, kind, label, createdAt, updatedAt) VALUES ('dup-dom', @tenantId, 'dup', 'generic', 'x', @now, @now)`).run({ tenantId, now: now.toISOString() })).toThrow(/UNIQUE/);
+      // SQLite throws synchronously, Postgres rejects: both end up as a rejection here.
+      const insert = (sql: string) => Promise.resolve().then(() => raw.prepare!(sql).run({ tenantId, now: now.toISOString() }));
+      await expect(insert(`INSERT INTO rag_identity_users (id, tenantId, domain, extId, syncedAt) VALUES ('dup-user', @tenantId, 'dup', 'u1', @now)`)).rejects.toThrow(/UNIQUE|duplicate key/);
+      await expect(insert(`INSERT INTO rag_identity_domains (id, tenantId, key, kind, label, createdAt, updatedAt) VALUES ('dup-dom', @tenantId, 'dup', 'generic', 'x', @now, @now)`)).rejects.toThrow(/UNIQUE|duplicate key/);
     }
     expect((await db.listRagIdentityUsers('dup')).total).toBe(1);
   });
@@ -4718,7 +4907,7 @@ describeForEachProvider('RAG access: ownership filters and documents per folder'
         folderId: null, aclMode: null, aclManaged: null, createdBy: 'tester', createdAt: now, updatedAt: now,
       });
     } else {
-      raw.prepare!(
+      await raw.prepare!(
         `INSERT INTO rag_documents (id, tenantId, projectId, ragModuleKey, fileName, status, folderId, aclMode, aclManaged, createdBy, createdAt, updatedAt)
          VALUES (@id, @tenantId, 'proj-1', 'km-own', @fileName, 'indexed', NULL, NULL, NULL, 'tester', @now, @now)`,
       ).run({ id: `raw-${fileName}`, tenantId, fileName, now: now.toISOString() });
@@ -5509,6 +5698,9 @@ describe('SQLite migration: RAG access control columns', () => {
       await before.createRagDocument({ tenantId: 't1', projectId: 'p1', ragModuleKey: 'km-old', fileName: 'old.txt', status: 'indexed', createdBy: 'tester' });
       for (const column of ['access', 'aclRevision']) legacyTenant.exec(`ALTER TABLE rag_modules DROP COLUMN ${column}`);
       for (const column of ['folderId', 'aclMode', 'aclManaged']) legacyTenant.exec(`ALTER TABLE rag_documents DROP COLUMN ${column}`);
+      // Access control predates versioned migrations, so such a file has no migration record either. (A file that
+      // recorded migration 2 always has these columns: they have been part of it since it existed.)
+      legacyTenant.exec('DROP TABLE schema_migrations');
       const columns = (table: string) => legacyTenant.prepare(`PRAGMA table_info(${table})`).all().map((c) => String(c.name));
       expect(columns('rag_modules')).not.toContain('access');
       expect(columns('rag_documents')).not.toContain('folderId');

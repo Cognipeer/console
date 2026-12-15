@@ -10,10 +10,12 @@
  *    shared messaging channel whose answer everyone there reads: `kbReader: 'anonymous'`) gets an open resource and
  *    never a restricted one.
  *  - With a person, the engine decides, so custom deny rules apply to open resources as well.
- *  - When the engine cannot decide, an open resource stays in the run and a restricted one stays out: an outage
- *    neither takes away what everyone had nor hands out what the list keeps from people.
+ *  - When the engine cannot decide, a restricted resource stays out, and an open one stays in the run unless the
+ *    operator chose the strict reading (`AUTHZ_SHARED_RESOURCE_ON_OUTAGE=closed`): by default an outage neither takes
+ *    away what everyone had nor hands out what the list keeps from people.
  */
 
+import { getConfig } from '@/lib/core/config';
 import { createLogger } from '@/lib/core/logger';
 import { accessListResource, iamChannelOfRunSource, readAccessList } from '@/lib/iam/accessList';
 import { ACCESS_LIST_RESOURCES, type AccessListResourceType } from '@/lib/iam/accessListCatalog';
@@ -41,7 +43,7 @@ export interface SharedResourceRecord {
 }
 
 /** The person a run is made for, or undefined when it is made for no one (see the header). */
-function personOf(caller: ConsoleIdentityCaller | undefined): string | undefined {
+export function personOf(caller: ConsoleIdentityCaller | undefined): string | undefined {
   if (!caller || caller.kbReader === 'anonymous') return undefined;
   const userId = caller.userId;
   if (!userId || userId.startsWith('system:')) return undefined;
@@ -69,13 +71,23 @@ export async function mayUseSharedResource(run: SharedResourceRun, record: Share
   });
   if (result.allowed) return true;
   if (result.unavailable) {
-    logger.warn('Access to a shared resource could not be decided; open resources stay in the run, restricted ones stay out', {
-      type: record.type,
-      key: record.key,
-      open,
-      decisionId: result.decisionId,
-    });
-    return open;
+    // A restricted resource is never handed out on an outage. An open one follows the operator's setting: kept in the
+    // run (`open`, the default) or left out as well (`closed`).
+    const onOutage = getConfig().iam.sharedResourceOnOutage;
+    const keep = open && onOutage === 'open';
+    logger.warn(
+      keep
+        ? 'Access to a shared resource could not be decided; open resources stay in the run, restricted ones stay out'
+        : 'Access to a shared resource could not be decided; it is left out of the run',
+      {
+        type: record.type,
+        key: record.key,
+        open,
+        onOutage,
+        decisionId: result.decisionId,
+      },
+    );
+    return keep;
   }
   return false;
 }

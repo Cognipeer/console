@@ -471,6 +471,7 @@ export async function getManagedStorageRuntime<TRuntime>(
       providerKey: record.key,
       credentials,
       settings: managed.settings,
+      operatorConnection: true,
       metadata: {},
       logger: createLogger(`${kind}:${record.key}`),
     });

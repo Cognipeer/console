@@ -53,6 +53,12 @@ export function extractRagModuleEdges(m: Doc) {
   edges.add('rag.vectorIndex', m.vectorIndexKey, 'vectorIndexKey', { qualifier: m.vectorProviderKey });
   edges.add('rag.reranker', m.rerankerKey, 'rerankerKey');
   edges.add('rag.fileBucket', m.fileBucketKey, 'fileBucketKey');
+  const safety = (m.safety ?? {}) as Doc;
+  for (const stage of ['ingest', 'query', 'retrieval'] as const) {
+    const screening = (safety[stage] ?? {}) as Doc;
+    edges.add('rag.piiPolicy', screening.piiPolicyKey, `safety.${stage}.piiPolicyKey`);
+    edges.add('rag.guardrail', screening.guardrailKey, `safety.${stage}.guardrailKey`);
+  }
   return edges.done();
 }
 

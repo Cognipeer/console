@@ -51,17 +51,6 @@ vi.mock('@/lib/services/guardrail/hooks/engine', () => ({
   assertContractVersion: vi.fn(),
 }));
 
-vi.mock('@/lib/services/guardrail/hooks/legacy', () => ({
-  ensureHooks: () => ({
-    hooksVersion: 1,
-    hooks: {
-      contractVersion: 2,
-      policies: [],
-      bindings: {},
-    },
-  }),
-}));
-
 /** The SDK at the boundary; each test scripts what `invoke()` reports. */
 vi.mock('@cognipeer/agent-sdk', () => {
   const hookNames = [
@@ -114,6 +103,7 @@ vi.mock('@cognipeer/agent-sdk', () => {
 
 import { getDatabase } from '@/lib/database';
 import { createMockDb } from '../helpers/db.mock';
+import { appendedMessages } from '../helpers/conversationMessages';
 import { executeAgentChatLocal } from '@/lib/services/agents/agentService';
 
 const TENANT_DB = 'tenant_acme';
@@ -153,7 +143,6 @@ function conversation(): IAgentConversation {
     projectId: PROJECT_ID,
     agentKey: AGENT_KEY,
     title: 'New conversation',
-    messages: [],
     createdBy: 'user-1',
   };
 }
@@ -194,8 +183,7 @@ function run() {
 }
 
 function persistedAssistantTurn() {
-  const update = db.updateAgentConversation.mock.calls[0][1] as unknown as { messages: Array<Record<string, unknown>> };
-  return update.messages[update.messages.length - 1];
+  return appendedMessages(db).at(-1) as unknown as Record<string, unknown>;
 }
 
 describe('structured output on the Agent Responses body', () => {

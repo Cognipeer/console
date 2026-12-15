@@ -20,7 +20,19 @@ const DEFAULT_SSE = {
 };
 
 // An empty source is a self-hosted (SQLite) deployment, where stdio servers run by default.
-const DEFAULT_STDIO = { enabled: true, maxConcurrent: 8, maxConcurrentPerTenant: 4 };
+const DEFAULT_STDIO = {
+  enabled: true,
+  maxConcurrent: 8,
+  maxConcurrentPerTenant: 4,
+  timeoutMs: 90_000,
+  maxOutputBytes: 8_388_608,
+  // The package controls: no allow-list and no forced source, the pin and the per-tenant home on.
+  packageAllowlist: [],
+  npmRegistry: '',
+  pythonIndexUrl: '',
+  enforcePinAtRun: true,
+  isolateHome: true,
+};
 
 const DEFAULT_PUBLIC = {
   rateLimitPerMinute: 300,
@@ -35,6 +47,19 @@ const DEFAULT_ACCESS = {
   allowedOrigins: [],
   serverInfoName: 'cognipeer-mcp-gateway',
   upstream: { maxResponseBytes: 8_388_608, timeoutMs: 90_000 },
+  // What a tool list may bring in, and the call rate of a server that has no rules of its own.
+  discovery: { maxTools: 500, maxBytes: 8_388_608, maxSchemaBytes: 65_536 },
+  defaultCallRateLimitPerMinute: 1200,
+};
+
+// OAuth upstreams: one shared connection per server unless the server says otherwise; nobody's account is borrowed.
+const DEFAULT_OAUTH = {
+  defaultConnectionMode: 'tenant',
+  tenantFallback: false,
+  unattendedRuns: 'deny',
+  personChannels: 'own',
+  notifyRefused: true,
+  authorizeTimeoutSeconds: 900,
 };
 
 describe('MCP gateway limits', () => {
@@ -52,7 +77,36 @@ describe('MCP gateway limits', () => {
       sse: DEFAULT_SSE,
       stdio: DEFAULT_STDIO,
       public: DEFAULT_PUBLIC,
+      oauth: DEFAULT_OAUTH,
     });
+  });
+
+  it('reads the OAuth connection policy from its environment variables, and keeps the default for anything else', () => {
+    setConfigSource(sourceWith({
+      MCP_OAUTH_DEFAULT_CONNECTION_MODE: 'user',
+      MCP_OAUTH_TENANT_FALLBACK: 'true',
+      MCP_OAUTH_UNATTENDED_RUNS: 'accountable_user',
+      MCP_OAUTH_PERSON_CHANNELS: 'deny',
+      MCP_OAUTH_NOTIFY_REFUSED: 'false',
+      MCP_OAUTH_AUTHORIZE_TIMEOUT_SECONDS: '300',
+    }));
+    expect(getConfig().mcp.oauth).toEqual({
+      defaultConnectionMode: 'user',
+      tenantFallback: true,
+      unattendedRuns: 'accountable_user',
+      personChannels: 'deny',
+      notifyRefused: false,
+      authorizeTimeoutSeconds: 300,
+    });
+
+    // (a mode no server can have, an unknown policy, and a wait too short to sign in)
+    setConfigSource(sourceWith({
+      MCP_OAUTH_DEFAULT_CONNECTION_MODE: 'user_then_tenant',
+      MCP_OAUTH_UNATTENDED_RUNS: 'anyone',
+      MCP_OAUTH_PERSON_CHANNELS: 'shared',
+      MCP_OAUTH_AUTHORIZE_TIMEOUT_SECONDS: '5',
+    }));
+    expect(getConfig().mcp.oauth).toEqual({ ...DEFAULT_OAUTH, authorizeTimeoutSeconds: 60 });
   });
 
   it('reads each limit from its environment variable', () => {
@@ -77,6 +131,7 @@ describe('MCP gateway limits', () => {
       sse: DEFAULT_SSE,
       stdio: DEFAULT_STDIO,
       public: DEFAULT_PUBLIC,
+      oauth: DEFAULT_OAUTH,
     });
   });
 
@@ -101,6 +156,7 @@ describe('MCP gateway limits', () => {
       sse: DEFAULT_SSE,
       stdio: DEFAULT_STDIO,
       public: DEFAULT_PUBLIC,
+      oauth: DEFAULT_OAUTH,
     });
   });
 
@@ -279,6 +335,43 @@ describe('MCP gateway limits', () => {
       }
       setConfigSource(sourceWith({ MCP_STDIO_MAX_CONCURRENT: 'abc' }));
       expect(getConfig().mcp.stdio).toMatchObject({ maxConcurrent: 8, maxConcurrentPerTenant: 4 });
+    });
+
+    describe('the time and output limit of one run', () => {
+      const limits = (values: Record<string, string>) => {
+        setConfigSource(sourceWith(values));
+        const { timeoutMs, maxOutputBytes } = getConfig().mcp.stdio;
+        return { timeoutMs, maxOutputBytes };
+      };
+
+      it('take their defaults when unset', () => {
+        expect(limits({})).toEqual({ timeoutMs: 90_000, maxOutputBytes: 8_388_608 });
+      });
+
+      it('take a valid value as it is', () => {
+        expect(limits({ MCP_STDIO_TIMEOUT_MS: '120000', MCP_STDIO_MAX_OUTPUT_BYTES: '1048576' }))
+          .toEqual({ timeoutMs: 120_000, maxOutputBytes: 1_048_576 });
+        expect(limits({ MCP_STDIO_TIMEOUT_MS: ' 30000 ' }).timeoutMs).toBe(30_000);
+      });
+
+      // A limit of 0 or NaN would stop every stdio run at once (Number('') is 0, Number('abc') is NaN).
+      it.each(['', '   ', 'abc', '0', '-5', '1e5', '90s', '12.5', '99999999999999999999'])(
+        'fall back to the defaults for %j',
+        (value) => {
+          expect(limits({ MCP_STDIO_TIMEOUT_MS: value, MCP_STDIO_MAX_OUTPUT_BYTES: value }))
+            .toEqual({ timeoutMs: 90_000, maxOutputBytes: 8_388_608 });
+        },
+      );
+
+      it('raise a positive value under the minimum to it', () => {
+        expect(limits({ MCP_STDIO_TIMEOUT_MS: '5', MCP_STDIO_MAX_OUTPUT_BYTES: '10' }))
+          .toEqual({ timeoutMs: 1000, maxOutputBytes: 65_536 });
+      });
+
+      it('are set independently of each other', () => {
+        expect(limits({ MCP_STDIO_TIMEOUT_MS: 'abc', MCP_STDIO_MAX_OUTPUT_BYTES: '2097152' }))
+          .toEqual({ timeoutMs: 90_000, maxOutputBytes: 2_097_152 });
+      });
     });
   });
 

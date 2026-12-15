@@ -130,6 +130,18 @@ Authorization: Bearer <token>
 }
 ```
 
+### Query history
+
+Every query is logged, and a module's **History** tab lists them newest first, a page at a time. Search the query
+text, or narrow the list to the queries without results. Select a query to see its details: the whole text, how many
+matches it returned and how many the minimum score discarded, the best and average scores, where the time went
+(embedding, vector search, rerank), how the search ran (hybrid, reranker, access checks) and who asked it. **Open in
+Playground** puts the query back into the Playground to see what it finds now; the history keeps how a query ran, not
+the passages it returned.
+
+Knowledge base administrators see everyone's queries, with the name of the person who asked each one; everyone else
+sees only their own.
+
 ## Re-ingestion
 
 When a document is updated or chunking config changes, use `reingestDocument()` to:

@@ -40,8 +40,15 @@ import { useTranslations } from '@/lib/i18n';
 import { ConfigBlock, describedSelectOption } from './ConfigSection';
 import AgentToolExceptionsModal from './AgentToolExceptionsModal';
 import ConfirmModal from '@/components/common/ui/ConfirmModal';
-import { hitlToolRows, patchHitl, setToolChoice, setToolExceptions, type HitlToolKinds, type HitlToolRow } from './hitlSettings';
+import { hitlToolRows, patchHitl, setRowChoice, setRowExceptions, type HitlToolKinds, type HitlToolRow } from './hitlSettings';
 import type { AgentToolConfig } from '../session/sessionTools';
+import LethalTrifectaAlert from './LethalTrifectaAlert';
+import {
+    classifyLethalTrifecta,
+    trifectaClassesOf,
+    type TrifectaClass,
+    type TrifectaToolFacts,
+} from '@/lib/services/agents/agentLethalTrifecta';
 
 /** Pieces of a tool name that it may wrap between: after its separators (`_`, `.`, `-`), never inside a word. */
 export function toolNameBreaks(name: string): string[] {
@@ -79,12 +86,26 @@ export interface AgentHumanInTheLoopPanelProps {
     toolKinds?: HitlToolKinds;
     /** The agent being edited, so its own MCP servers' tools are found too. */
     agentId?: string;
+    /** What the sources of the bound tools say about them (a connector, a third-party server, signs in as someone…): the lethal-trifecta check reads it. */
+    trifectaFacts?: Readonly<Record<string, TrifectaToolFacts | undefined>>;
+    /** Scrolls to another Configure section (`guardrails`): the trifecta warning links there. */
+    onGoToSection?: (id: string) => void;
 }
 
-export default function AgentHumanInTheLoopPanel({ value, onChange, toolConfig, clientTools, toolKinds, agentId }: AgentHumanInTheLoopPanelProps) {
+export default function AgentHumanInTheLoopPanel({ value, onChange, toolConfig, clientTools, toolKinds, agentId, trifectaFacts, onGoToSection }: AgentHumanInTheLoopPanelProps) {
     const t = useTranslations('agents.hitl');
     const resolved = resolveHitlConfig(value);
     const rows = hitlToolRows(toolConfig, value, clientTools, toolKinds);
+    const trifecta = classifyLethalTrifecta(rows, { facts: trifectaFacts, approvalOff: !resolved.toolApprovalEnabled });
+    // Row badges only once the three are together: a tool that reads private data is not a finding on its own.
+    const trifectaBadge = (name: string) => {
+        if (!trifecta.complete) return [];
+        const classes = trifectaClassesOf(trifecta, name);
+        const label = { privateData: t('trifectaBadgePrivate'), untrustedContent: t('trifectaBadgeOutside'), externalComms: t('trifectaBadgeExit') } as const;
+        const color = { privateData: 'violet', untrustedContent: 'orange', externalComms: 'red' } as const;
+        const reason = (cls: TrifectaClass) => (trifecta[cls].find((tool) => tool.name === name)?.reason ?? '');
+        return classes.map((cls) => ({ cls, label: label[cls], color: color[cls], reason: reason(cls) }));
+    };
     const set = (patch: Partial<IAgentHumanInTheLoopConfig>) => onChange(patchHitl(value, patch));
     const canPause = resolved.toolApprovalEnabled || resolved.askUserEnabled;
     // The row as it was when its exceptions editor opened (null = closed).
@@ -122,6 +143,8 @@ export default function AgentHumanInTheLoopPanel({ value, onChange, toolConfig, 
 
     return (
         <Stack gap="lg">
+            <LethalTrifectaAlert result={trifecta} variant="full" onGoToSection={onGoToSection} />
+
             <ConfigBlock title={t('askUserTitle')}>
                 <Stack gap="sm">
                     <Switch
@@ -177,7 +200,7 @@ export default function AgentHumanInTheLoopPanel({ value, onChange, toolConfig, 
                                 <Text size="xs" c="dimmed">{t('defaultPolicyDescription')}</Text>
                             </Stack>
 
-                            <Stack gap={6}>
+                            <Stack gap={6} id="hitl-tool-table">
                                 <Text size="sm" fw={500}>{t('toolsTitle')}</Text>
                                 <Text size="xs" c="dimmed">{t('toolsDescription')}</Text>
                                 {rows.length === 0 ? (
@@ -199,13 +222,24 @@ export default function AgentHumanInTheLoopPanel({ value, onChange, toolConfig, 
                                             </Table.Thead>
                                             <Table.Tbody>
                                                 {rows.map((row) => (
-                                                    <Table.Tr key={row.name}>
+                                                    <Table.Tr key={row.policyKey}>
                                                         <Table.Td>
                                                             <Group gap={6} wrap="wrap">
                                                                 <Text size="sm" ff="monospace" style={{ overflowWrap: 'break-word' }}><ToolName name={row.name} /></Text>
-                                                                {row.stale ? (
+                                                                {row.stale && !row.sharedName ? (
                                                                     <Badge size="xs" variant="light" color="yellow">{t('staleHint')}</Badge>
                                                                 ) : null}
+                                                                {row.sharedName || row.settingsLocked ? (
+                                                                    // Several sources have a tool of this name: a bare "never ask" is not applied to any of them.
+                                                                    <Tooltip label={t('sharedNameHint')} withArrow multiline w={280}>
+                                                                        <Badge size="xs" variant="light" color="grape">{t('sharedNameBadge')}</Badge>
+                                                                    </Tooltip>
+                                                                ) : null}
+                                                                {trifectaBadge(row.name).map((badge) => (
+                                                                    <Tooltip key={badge.cls} label={badge.reason} withArrow>
+                                                                        <Badge size="xs" variant="outline" color={badge.color}>{badge.label}</Badge>
+                                                                    </Tooltip>
+                                                                ))}
                                                             </Group>
                                                         </Table.Td>
                                                         <Table.Td>
@@ -220,7 +254,7 @@ export default function AgentHumanInTheLoopPanel({ value, onChange, toolConfig, 
                                                             </Tooltip>
                                                         </Table.Td>
                                                         <Table.Td>
-                                                            {row.readOnly || row.stale ? (
+                                                            {row.readOnly || row.stale || row.settingsLocked ? (
                                                                 <Group gap="xs" wrap="wrap">
                                                                     <Text size="xs" c="dimmed">{t(row.effective === 'always' ? 'willAsk' : 'willNotAsk')}</Text>
                                                                     {row.choice !== 'default' ? (
@@ -229,7 +263,7 @@ export default function AgentHumanInTheLoopPanel({ value, onChange, toolConfig, 
                                                                             size="compact-xs"
                                                                             variant="subtle"
                                                                             color="gray"
-                                                                            onClick={() => onChange(setToolChoice(value, row.name, 'default'))}
+                                                                            onClick={() => onChange(setRowChoice(value, row, 'default'))}
                                                                         >
                                                                             {t('choiceReset', { choice: row.choice === 'always' ? t('policyAlways') : t('policyNever') })}
                                                                         </Button>
@@ -245,7 +279,7 @@ export default function AgentHumanInTheLoopPanel({ value, onChange, toolConfig, 
                                                                             return;
                                                                         }
                                                                         // "Ask" is the default; where this tool's default is not to ask it has to be said out loud.
-                                                                        onChange(setToolChoice(value, row.name, row.askChoice));
+                                                                        onChange(setRowChoice(value, row, row.askChoice));
                                                                     }}
                                                                     data={[
                                                                         { value: 'ask', label: t('choiceAsk') },
@@ -284,7 +318,7 @@ export default function AgentHumanInTheLoopPanel({ value, onChange, toolConfig, 
                                 cancelLabel={t('neverConfirmCancel')}
                                 confirmColor={confirmNever?.kind === 'destructive' ? 'red' : 'orange'}
                                 onConfirm={() => {
-                                    if (confirmNever) onChange(setToolChoice(value, confirmNever.name, 'never'));
+                                    if (confirmNever) onChange(setRowChoice(value, confirmNever, 'never'));
                                     setConfirmNever(null);
                                 }}
                             />
@@ -299,7 +333,7 @@ export default function AgentHumanInTheLoopPanel({ value, onChange, toolConfig, 
                                     ? clientTools?.find((tool) => tool.name.trim() === editing.name)?.inputSchema
                                     : undefined}
                                 onApply={(exceptions) => {
-                                    if (editing) onChange(setToolExceptions(value, editing.name, exceptions));
+                                    if (editing) onChange(setRowExceptions(value, editing, exceptions));
                                 }}
                             />
 

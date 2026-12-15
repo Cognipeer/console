@@ -283,12 +283,11 @@ not match your build, look for the equivalent section:
 
 ::: warning Read these before filing a bug
 - **`/models` returns every category.** Embedding, rerank, STT, TTS and OCR
-  models appear alongside LLMs. Selecting one for chat returns HTTP **500** with
+  models appear alongside LLMs. Selecting one for chat returns HTTP **400** with
   `Model is not configured for chat completions`. Hide non-LLM entries in the
   client, or filter with `?category=llm` when you drive the endpoint yourself.
-- **An unknown model key is a 500, not a 404.** The body is
-  `{"error":{"message":"Model with key <key> not found","type":"server_error"}}`.
-  A typo in the model name looks like a server fault. Check the key against
+- **An unknown model key is a 404.** The error has the code `model_not_found` and
+  the message `Model with key <key> not found`. Check the key against
   `GET /models` first.
 - **The `Bearer` prefix is case-sensitive.** The edge check matches `Bearer `
   exactly; `bearer cpeer_…` returns **401** before the token is ever looked up.

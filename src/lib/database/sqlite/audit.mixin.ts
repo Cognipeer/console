@@ -52,6 +52,7 @@ export function AuditMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: 
 
     async listAuditLogs(filters: {
       actorUserId?: string;
+      requestId?: string;
       outcome?: IAuditLog['outcome'];
       service?: string;
       action?: string;
@@ -69,7 +70,7 @@ export function AuditMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: 
       const rows = db.prepare(`
         SELECT * FROM ${TABLES.auditLogs}
         ${where}
-        ORDER BY createdAt DESC
+        ORDER BY createdAt DESC, id DESC
         LIMIT @limit OFFSET @skip
       `).all({ ...params, limit, skip }) as SqliteRow[];
 
@@ -78,6 +79,7 @@ export function AuditMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: 
 
     private buildAuditWhere(filters: {
       actorUserId?: string;
+      requestId?: string;
       outcome?: IAuditLog['outcome'];
       service?: string;
       action?: string;
@@ -92,6 +94,10 @@ export function AuditMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: 
       if (filters.actorUserId) {
         clauses.push('actorUserId = @actorUserId');
         params.actorUserId = filters.actorUserId;
+      }
+      if (filters.requestId) {
+        clauses.push('requestId = @requestId');
+        params.requestId = filters.requestId;
       }
       if (filters.outcome) {
         clauses.push('outcome = @outcome');
@@ -130,6 +136,7 @@ export function AuditMixin<TBase extends Constructor<SQLiteProviderBase>>(Base: 
 
     async countAuditLogs(filters: {
       actorUserId?: string;
+      requestId?: string;
       outcome?: IAuditLog['outcome'];
       service?: string;
       action?: string;

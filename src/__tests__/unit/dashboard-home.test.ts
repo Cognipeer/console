@@ -15,13 +15,16 @@ import {
   installApiMock,
   installDomStubs,
   jsonResponse,
-  mount,
   q,
   qa,
   settle,
   text,
   type Mounted,
 } from '../helpers/iamCenterUi';
+import { renderWithQuery } from '../helpers/renderWithQuery';
+
+/** `mount`, inside a query client (the screens read through React Query). */
+const mount = (element: Parameters<typeof renderWithQuery>[0], locale = 'en') => renderWithQuery(element, { locale });
 
 const nav = vi.hoisted(() => ({ params: new URLSearchParams() }));
 
@@ -208,6 +211,20 @@ describe('recentlyOpenedServices and homeServices', () => {
     );
     expect(ids(few.shown)).toEqual(['prompts', 'agents']);
     expect(few.more).toBe(0);
+  });
+
+  it('starts a new person on one service per step of building an assistant, not on infrastructure pages', () => {
+    // The services marked defaultPinned: model, knowledge, agent, share, tools, watch (in menu order).
+    const owner = getDashboardServices({ role: 'owner', isTenantAdmin: true, isOnPrem: true });
+    expect(ids(homeServices(owner, []).shown)).toEqual(['models', 'rag', 'agents', 'portals', 'connectors', 'tracing']);
+    // Without Portals and Connectors (switched off, or the community edition) the next services in menu order fill in.
+    const without = getDashboardServices({
+      role: 'owner',
+      isTenantAdmin: true,
+      isOnPrem: true,
+      disabledServices: ['portals', 'connectors'],
+    });
+    expect(ids(homeServices(without, []).shown)).toEqual(['models', 'rag', 'agents', 'tracing', 'prompts', 'vector']);
   });
 });
 

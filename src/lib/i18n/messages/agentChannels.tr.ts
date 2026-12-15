@@ -27,7 +27,7 @@ export const agentChannelsTr: typeof agentChannelsEn = {
     },
     health: {
       unknown: 'Bir sorun var. Ayrıntıları görmek için bağlantıyı doğrulayın.',
-      socket_disconnected: "Slack ile Socket Mode bağlantısı koptu. Console yeniden bağlanmayı deniyor.",
+      socket_disconnected: "Slack ile Socket Mode bağlantısı koptu. Cognipeer yeniden bağlanmayı deniyor.",
       secrets_unavailable: "Kayıtlı token'lar bu sunucuda okunamıyor. Yeniden girin.",
       invalid_auth: "Slack bir token'ı reddetti. Token'ları yeniden kopyalayıp kaydedin.",
       not_authed: "Slack bir token'ı reddetti. Token'ları yeniden kopyalayıp kaydedin.",
@@ -43,7 +43,7 @@ export const agentChannelsTr: typeof agentChannelsEn = {
       app_not_found: "Azure bu dizinde bu App ID'yi tanımıyor.",
       tenant_not_found: "Azure bu Tenant ID'yi tanımıyor.",
       token_failed: 'Azure bot için token vermedi.',
-      network_error: "Platforma Console'dan ulaşılamadı.",
+      network_error: "Platforma Cognipeer'den ulaşılamadı.",
     },
     checks: {
       bot_token: 'Bot token (xoxb-…)',
@@ -71,7 +71,7 @@ export const agentChannelsTr: typeof agentChannelsEn = {
       invalid_socket_url: 'Slack beklenmeyen bir Socket Mode adresi döndürdü.',
     },
     warnings: {
-      emailScope: 'users:read.email izni yok: e-posta ile eşleştirme kapalı kalır, bu yüzden kişiler Console kullanıcılarıyla eşleştirilemez.',
+      emailScope: 'users:read.email izni yok: e-posta ile eşleştirme kapalı kalır, bu yüzden kişiler Cognipeer kullanıcılarıyla eşleştirilemez.',
       scopeMissing: '{scope} izni yok: {feature} çalışmaz.',
       sameAppUnconfirmed: "İki token'ın aynı Slack uygulamasına ait olduğu doğrulanamadı. İkisini de aynı uygulamadan kopyaladığınızdan emin olun.",
       features: {
@@ -85,7 +85,7 @@ export const agentChannelsTr: typeof agentChannelsEn = {
     },
     errors: {
       generic: 'Bir şeyler ters gitti. Yeniden deneyin.',
-      enterpriseRequired: 'Kanallar için etkin bir Enterprise lisansı gerekir.',
+      enterpriseRequired: 'Kanallar paketinizde yok. Kullanmak için paketinizi yükseltin.',
       sessionEnded: 'Oturumunuz sona erdi. Yeniden giriş yapın.',
       loadFailed: 'Kanallar yüklenemedi.',
       FORBIDDEN: 'Kanalları yalnızca kuruluş sahibi ya da yöneticisi yönetebilir.',

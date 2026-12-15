@@ -6,8 +6,10 @@
 
 import type { ToolInterface as AgentSdkToolInterface } from '@cognipeer/agent-sdk';
 import type { IAgentKnowledgeBinding } from '@/lib/database/provider/types.domain';
+import { citeSource } from './citations';
 import { knowledgeKeySlug, formatKnowledgeHit, mergeKnowledgeHits, normalizeKnowledgeBindings, type KnowledgeBindingSource, type KnowledgeHit } from './agentKnowledgeBindings';
-import type { DatabaseProvider, IAgentConversation } from '@/lib/database';
+import type { DatabaseProvider, IAgentConversation, IRagFieldGuideEntry } from '@/lib/database';
+import { describableFieldGuide, describeFilterFields } from '@/lib/services/rag/table/fieldGuide';
 import { getRagDocument, getRagDocumentFullText, getRagDocumentTextLines, queryRag } from '@/lib/services/rag/ragService';
 import { anonymousKbCaller, currentKnowledgeExposure, kbCallerFromIdentity, kbCallerFromRuntime, noteRestrictedDocuments, resolveRagAccess, type KbCaller, type RagAccessModule, type RagAccessScope } from '@/lib/services/rag/access';
 import type { ConsoleIdentityPerson } from '@/lib/iam/consoleIdentity';
@@ -39,27 +41,28 @@ export const KNOWLEDGE_FIRST_INSTRUCTION = [
 
 /**
  * Description of the optional `filter` argument, listing the metadata keys the
- * Knowledge Engine module exposes. Omitted entirely when the module declares
- * none, so the model is never invited to guess at metadata names.
+ * Knowledge Engine module exposes, with what the module's field guide knows of
+ * each (type, list values: what a table import wrote). Omitted entirely when the
+ * module declares none, so the model is never invited to guess at metadata names.
  */
-function knowledgeSearchFilterDescription(filterableFields: string[]): string {
+function knowledgeSearchFilterDescription(filterableFields: string[], fieldGuide?: Record<string, IRagFieldGuideEntry>): string {
     return (
         'Optional metadata filter narrowing the search. Filterable fields: '
-        + `${filterableFields.join(', ')}. `
+        + `${describeFilterFields(filterableFields, fieldGuide)}. `
         + 'Use { "field": value } for equality, or operators $eq, $ne, $gt, $gte, $lt, $lte, '
         + '$in, $nin, $exists combined with $and / $or / $not.'
     );
 }
 
 /** Trace menu entry mirroring the zod schema `knowledge_search` is bound with. */
-function knowledgeSearchToolDefinition(filterableFields: string[]): TraceToolDefinition {
+function knowledgeSearchToolDefinition(filterableFields: string[], fieldGuide?: Record<string, IRagFieldGuideEntry>): TraceToolDefinition {
     const properties: Record<string, unknown> = {
         query: { type: 'string', description: 'The search query' },
     };
     if (filterableFields.length > 0) {
         properties.filter = {
             type: 'object',
-            description: knowledgeSearchFilterDescription(filterableFields),
+            description: knowledgeSearchFilterDescription(filterableFields, fieldGuide),
         };
     }
     return {
@@ -172,6 +175,38 @@ function createKnowledgeAccess(tenantDbName: string, tenantId: string, caller?: 
 }
 
 /**
+ * The label a knowledge document carries in a tool result when the turn cites (`[source 3] `); empty otherwise.
+ * `scope` is the project the module lives in ('' = tenant-wide, which the source then omits).
+ */
+function knowledgeSourceLabel(input: {
+    moduleKey: string;
+    scope: string;
+    documentId: string;
+    fileName?: string;
+    tool: string;
+    /** A search match: its score, its passage and the query (what a turn that lists its sources shows). */
+    match?: { score?: number; content?: string; query?: string };
+}): string {
+    return citeSource({
+        kind: 'file',
+        title: input.fileName || input.documentId,
+        knowledge: {
+            moduleKey: input.moduleKey,
+            ...(input.scope ? { projectId: input.scope } : {}),
+            documentId: input.documentId,
+            ...(input.fileName ? { fileName: input.fileName } : {}),
+        },
+        tool: input.tool,
+        retrieval: {
+            from: 'knowledge',
+            ...(typeof input.match?.score === 'number' ? { score: input.match.score } : {}),
+            ...(input.match?.content ? { snippet: input.match.content } : {}),
+            ...(input.match?.query ? { query: input.match.query } : {}),
+        },
+    });
+}
+
+/**
  * The three Knowledge Engine tools an agent gets when it has a knowledgeEngineKey
  * configured: search, then two ways to read a match's source document further
  * than the matched passage. Shared by the live chat and playground chat paths,
@@ -212,6 +247,7 @@ async function buildKnowledgeTools(
     // found in keeps those reads on this same row ('' = tenant-wide only).
     const moduleScope = knowledgeModule.projectId ? String(knowledgeModule.projectId) : '';
     const filterableFields = knowledgeModule.filterableFields ?? [];
+    const fieldGuide = describableFieldGuide(knowledgeModule);
     const kbAccess = opts.access ?? createKnowledgeAccess(tenantDbName, tenantId);
     const boundModule: RagAccessModule = knowledgeModule;
     const accessScope = () => kbAccess.scopeOf(boundModule);
@@ -223,7 +259,7 @@ async function buildKnowledgeTools(
             ? z.object({
                 query: z.string().describe('The search query'),
                 filter: z.record(z.unknown()).optional()
-                    .describe(knowledgeSearchFilterDescription(filterableFields)),
+                    .describe(knowledgeSearchFilterDescription(filterableFields, fieldGuide)),
             })
             : z.object({ query: z.string().describe('The search query') }),
         func: guard.protect(
@@ -243,10 +279,20 @@ async function buildKnowledgeTools(
                 return result.matches
                     .filter((m) => m.content)
                     .map((m) => {
+                        const label = m.documentId
+                            ? knowledgeSourceLabel({
+                                moduleKey: ragModuleKey,
+                                scope: moduleScope,
+                                documentId: m.documentId,
+                                fileName: m.fileName,
+                                tool: searchName,
+                                match: { score: m.score, content: m.content, query: args.query },
+                            })
+                            : '';
                         const tag = m.documentId
                             ? `[documentId: ${m.documentId}${m.fileName ? `, file: ${m.fileName}` : ''}]\n`
                             : '';
-                        return `${tag}${m.content}`;
+                        return `${label}${tag}${m.content}`;
                     })
                     .join('\n\n---\n\n');
             },
@@ -288,7 +334,8 @@ async function buildKnowledgeTools(
                     ? `\n\n[Truncated at ${result.text.length} of ${result.totalChars} characters `
                         + `(${result.totalLines} lines total). Use knowledge_read_document_lines to read the rest.]`
                     : '';
-                return `# ${result.fileName}\n\n${result.text}${notice}`;
+                const label = knowledgeSourceLabel({ moduleKey: ragModuleKey, scope: moduleScope, documentId: args.documentId, fileName: result.fileName, tool: readName });
+                return `${label}# ${result.fileName}\n\n${result.text}${notice}`;
             },
         ),
     });
@@ -319,7 +366,8 @@ async function buildKnowledgeTools(
                     ? `\n\n[Lines ${result.startLine}-${result.endLine} of ${result.totalLines}. `
                         + `Call again with offset: ${result.endLine + 1} to continue.]`
                     : '';
-                return `# ${result.fileName} (lines ${result.startLine}-${result.endLine} of ${result.totalLines})\n\n`
+                const label = knowledgeSourceLabel({ moduleKey: ragModuleKey, scope: moduleScope, documentId: args.documentId, fileName: result.fileName, tool: readLinesName });
+                return `${label}# ${result.fileName} (lines ${result.startLine}-${result.endLine} of ${result.totalLines})\n\n`
                     + `${result.lines}${more}`;
             },
         ),
@@ -328,7 +376,7 @@ async function buildKnowledgeTools(
     return {
         tools: [searchTool, readTool, readLinesTool],
         toolDefinitions: [
-            { ...knowledgeSearchToolDefinition(filterableFields), name: searchName, description: searchDescription },
+            { ...knowledgeSearchToolDefinition(filterableFields, fieldGuide), name: searchName, description: searchDescription },
             { ...knowledgeReadToolDefinition(), name: readName },
             { ...knowledgeReadLinesToolDefinition(), name: readLinesName },
         ],
@@ -481,7 +529,19 @@ async function buildCombinedKnowledgeTools(
                         content: m.content ?? '',
                     }));
                 }));
-                return mergeKnowledgeHits(lists.flat()).map(formatKnowledgeHit).join('\n\n---\n\n');
+                return mergeKnowledgeHits(lists.flat()).map((hit) => {
+                    const label = hit.documentId
+                        ? knowledgeSourceLabel({
+                            moduleKey: hit.kb,
+                            scope: byKey.get(hit.kb)?.scope ?? '',
+                            documentId: hit.documentId,
+                            fileName: hit.fileName,
+                            tool: 'knowledge_search',
+                            match: { score: hit.score, content: hit.content, query: args.query },
+                        })
+                        : '';
+                    return `${label}${formatKnowledgeHit(hit)}`;
+                }).join('\n\n---\n\n');
             },
         ),
     });
@@ -504,7 +564,8 @@ async function buildCombinedKnowledgeTools(
                     ? `\n\n[Truncated at ${result.text.length} of ${result.totalChars} characters `
                         + `(${result.totalLines} lines total). Use knowledge_read_document_lines to read the rest.]`
                     : '';
-                return `# ${result.fileName}\n\n${result.text}${notice}`;
+                const label = knowledgeSourceLabel({ moduleKey: owned.document.ragModuleKey, scope: owned.scope, documentId: args.documentId, fileName: result.fileName, tool: 'knowledge_read_document' });
+                return `${label}# ${result.fileName}\n\n${result.text}${notice}`;
             },
         ),
     });
@@ -533,7 +594,8 @@ async function buildCombinedKnowledgeTools(
                     ? `\n\n[Lines ${result.startLine}-${result.endLine} of ${result.totalLines}. `
                         + `Call again with offset: ${result.endLine + 1} to continue.]`
                     : '';
-                return `# ${result.fileName} (lines ${result.startLine}-${result.endLine} of ${result.totalLines})\n\n`
+                const label = knowledgeSourceLabel({ moduleKey: owned.document.ragModuleKey, scope: owned.scope, documentId: args.documentId, fileName: result.fileName, tool: 'knowledge_read_document_lines' });
+                return `${label}# ${result.fileName} (lines ${result.startLine}-${result.endLine} of ${result.totalLines})\n\n`
                     + `${result.lines}${more}`;
             },
         ),

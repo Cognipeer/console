@@ -39,6 +39,7 @@ import {
   sendProjectContextError,
   withApiRequestContext,
 } from '../fastify-utils';
+import { optionalQueryLimit } from '../utils/pagingQuery';
 import { kbBindingRefusal, kbIngestRefusal } from '../ragOwnedResources';
 
 const logger = createLogger('api:crawler');
@@ -321,7 +322,7 @@ export const crawlerApiPlugin: FastifyPluginAsync = async (app) => {
         {
           crawlerKey: query.crawlerKey,
           status: query.status as never,
-          limit: query.limit ? Number(query.limit) : undefined,
+          limit: optionalQueryLimit(query.limit),
         },
       );
       return reply.code(200).send({ jobs });

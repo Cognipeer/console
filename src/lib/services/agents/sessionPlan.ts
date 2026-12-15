@@ -7,7 +7,7 @@
  * read whole (it is compressed) and is the slow way.
  */
 
-import type { DatabaseProvider, IAgentConversation } from '@/lib/database';
+import type { DatabaseProvider, IAgentConversationWithMessages } from '@/lib/database';
 import type { IAgentPlanStep, IAgentTurnPlanSnapshot } from '@/lib/database/provider/types.domain';
 import { latestPlanOf } from '@/lib/shared/agentTurnFlow';
 import { loadConversationState } from './agentTurnState';
@@ -62,7 +62,7 @@ export function sessionPlanFromMessages(messages: ReadonlyArray<{ plans?: IAgent
  */
 export async function readSessionPlan(
     db: Pick<DatabaseProvider, 'findAgentConversationState' | 'saveAgentConversationState' | 'deleteAgentConversationState'>,
-    conversation: Pick<IAgentConversation, '_id' | 'messages'>,
+    conversation: Pick<IAgentConversationWithMessages, '_id' | 'messages' | 'messageCount'>,
     config: { runtime?: { planning?: { mode?: string } } } | undefined,
 ): Promise<SessionPlan | null> {
     const recorded = sessionPlanFromMessages(conversation.messages);

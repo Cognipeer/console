@@ -1,5 +1,9 @@
 import type {
   AgentStatus,
+  AgentTracingDailyQuery,
+  AgentTracingSessionRollupFields,
+  IAgentTracingDailyGroup,
+  IAgentTracingDailyRow,
   AgentTracingSessionEventDelta,
   AlertEventStatus,
   BrowserSessionStatus,
@@ -10,8 +14,16 @@ import type {
   IAgentConversationActivityRow,
   IAgentConversationListItem,
   IAgentConversationSearchHit,
+  IAgentConversationMessageHit,
+  IAgentConversationMessage,
+  IAgentConversationMessageTally,
+  IAgentConversationStoredMessage,
+  IAgentConversationWithMessages,
   AgentSessionRuntimeStatus,
   IAgentConversationState,
+  IAgentRunCheckpoint,
+  AgentRunCheckpointWrite,
+  AgentRunExecutionGuard,
   IAgentPendingAction,
   IAgentMessageFeedback,
   AgentMessageFeedbackFilter,
@@ -78,20 +90,26 @@ import type {
   IGuardrailEvaluationLog,
   IGuardrailWordList,
   IPiiPolicy,
+  IPiiScanLog,
   IIncident,
   IInferenceServer,
   IInferenceServerMetrics,
   IMcpAuditLog,
+  McpServerWriteFence,
   IMcpRequestAggregate,
   IMcpRequestLog,
   McpLogServerScope,
+  McpRequestLogFilter,
+  IMcpToolRequestSummary,
   IMcpServer,
   IModel,
   IAgentTurnUsageSummary,
   IModelUsageAggregate,
   IModelUsageLog,
   IUsageDaily,
+  IUsageDailyDayTotals,
   IUsageDailyIncrement,
+  UsageDailyDayQuery,
   EntityMetricsAggregateQuery,
   IEntityMetricAggregate,
   IEntityMetricIncrement,
@@ -136,8 +154,10 @@ import type {
   BetaAccessCodeStatus,
   IIamDoc,
   IamCollectionName,
+  RetentionBatchCursor,
   RetentionFilter,
   RetentionRedactField,
+  RetentionRow,
   IamPage,
   IamPageRequest,
   IamUserQuery,
@@ -153,12 +173,12 @@ import type {
   IGpuHost,
   IGpuSlice,
   ILlmDeployment,
-  IGpuFleetCommand,
-  IGpuFleetEvent,
-  IGpuFleetSettings,
+  IDeviceCenterCommand,
+  IDeviceCenterEvent,
+  IDeviceCenterSettings,
   ILlmPool,
   GpuHostStatus,
-  GpuFleetCommandStatus,
+  DeviceCenterCommandStatus,
   ProjectRole,
   IVectorIndexRecord,
   IVectorQueryLog,
@@ -182,6 +202,7 @@ import type {
   RagAclNodeType,
   RagDocumentListFilters,
   RagDocumentStatus,
+  RagQueryLogListOptions,
   ToolSourceType,
   ToolStatus,
   ISandboxRunner,
@@ -213,21 +234,53 @@ import type {
   IAnalysisDefinition,
   IAnalysisConversation,
   IAnalysisRun,
+  AnalysisRunUpdate,
   IAnalysisResult,
   IAnalysisResultReview,
   AnalysisResultFilter,
   AnalysisConversationSource,
   AnalysisRunStatus,
   OwnedResourceListFilter,
+  UserWriteGuard,
+  IOAuthApp,
+  IOAuthConnection,
+  OAuthAppUnsetKey,
+  OAuthConnectionFilter,
+  OAuthConnectionOwnerType,
+  OAuthConnectionUnsetKey,
 } from './types';
+import type {
+  AlertAverage,
+  AlertMetricWindow,
+  AnalysisRunAggregateField,
+  EvaluationRunAggregateField,
+  GuardrailDecisionTotals,
+  GuardrailEvaluationMetrics,
+  GuardrailEvaluationMetricsQuery,
+  InferenceServerMetricAverages,
+  InferenceServerMetricAveragesQuery,
+  RagFailedDocumentsQuery,
+} from './alertMetrics';
 import type { EnterpriseDbMethods } from '@/enterprise/registry';
+import type { AgentRunMetadataChangeOptions, AgentRunMetadataCondition } from './agentRunMetadataChange';
+import type {
+  AgentReminderSeriesFilter,
+  AgentReminderSeriesInsert,
+  AgentReminderSeriesPatch,
+  AgentReminderSeriesSlotTaken,
+  IAgentReminderSeries,
+} from './agentReminderSeriesRow';
 import type { MonthlyMeter, PlanLimitEvent, PlanLimitKind } from '@/lib/limits/types';
 
 // `EnterpriseDbMethods` is EMPTY in the community edition and augmented by the
-// enterprise overlay (gpu-fleet + sandbox methods). See the cognipeer-console-ee repo (docs/licensing/MANIFEST.md).
+// enterprise overlay (device-center + sandbox methods).
 export interface DatabaseProvider extends EnterpriseDbMethods {
   connect(): Promise<void>;
   disconnect(): Promise<void>;
+  /** Cheapest round trip that proves the database answers; rejects when it does not (health checks). */
+  ping(): Promise<void>;
+  /** Whether the store can look a record up by this id; false means "names nothing" (never throws). */
+  isValidId(id: unknown): id is string;
 
   // Tenant operations (uses main/shared database)
   createTenant(
@@ -235,8 +288,55 @@ export interface DatabaseProvider extends EnterpriseDbMethods {
   ): Promise<ITenant>;
   findTenantBySlug(slug: string): Promise<ITenant | null>;
   findTenantById(id: string): Promise<ITenant | null>;
-  listTenants(): Promise<ITenant[]>;
+  /**
+   * The open tenants: a tenant being purged or deleted (`lifecycleStatus` `purging` / `deleted`) is left out, so no
+   * sweep, schedule or listing reaches it. `includeClosed` lists them too (tenant management, slug checks, offboarding).
+   */
+  listTenants(options?: { includeClosed?: boolean }): Promise<ITenant[]>;
   updateTenant(id: string, data: Partial<ITenant>): Promise<ITenant | null>;
+  /**
+   * Offboarding: writes `patch` only while the stored tenant is still in the `expected` state, in one atomic update:
+   * the same lifecycle status (null = active) and the same `offboarding.etag`, the random id every offboarding write
+   * replaces (null = the tenant has no offboarding record yet, or one without an etag). Returns the updated tenant, or
+   * null when the row has moved on (a concurrent request, cancel or run wrote first) or is gone. Every offboarding
+   * state change goes through it (src/lib/tenancy/offboarding), with a new etag in `patch.offboarding`.
+   */
+  transitionTenantOffboarding(
+    id: string,
+    expected: { lifecycleStatus: NonNullable<ITenant['lifecycleStatus']> | null; etag: string | null },
+    patch: Partial<Pick<ITenant, 'lifecycleStatus' | 'offboarding' | 'licenseKey' | 'licensePayload'>>,
+  ): Promise<ITenant | null>;
+  /**
+   * Offboarding: removes the data of a tenant database, except the tables (collections) named in `keep`. With `keep`
+   * empty nothing is left: MongoDB drops the database, SQLite deletes the file, Postgres deletes the tenant's rows of
+   * every tenant table. Postgres deletes in batches of `batchSize`, at most `maxBatches` per call, and answers
+   * `done: false` while rows remain; the other two finish in one call. `removed` counts the rows (documents) per
+   * table. Called inside `runAsTenantPurge` (the tenant is closed by then). MongoDB's single-database mode refuses.
+   */
+  purgeTenantDatabase(
+    tenantDbName: string,
+    options: { keep: readonly string[]; batchSize: number; maxBatches: number },
+  ): Promise<{ done: boolean; removed: Record<string, number> }>;
+  /**
+   * Offboarding: deletes a tenant's rows from one main-database table, where `field` equals `tenantId` (`id` is the
+   * row key: `_id` on MongoDB). Names come from the offboarding registry, never from a request; a table this database
+   * does not have counts 0. Returns the rows deleted.
+   */
+  deleteTenantMainRows(table: string, field: string, tenantId: string): Promise<number>;
+  /**
+   * Offboarding preview: the rows (documents) of each table of a tenant database, tables without any left out. Reads
+   * only; a tenant database that does not exist counts nothing (SQLite does not create the file).
+   */
+  countTenantDatabase(tenantDbName: string): Promise<Record<string, number>>;
+  /** Offboarding preview: the rows `deleteTenantMainRows` would delete. */
+  countTenantMainRows(table: string, field: string, tenantId: string): Promise<number>;
+  /**
+   * Offboarding purge: the keys of up to `limit` of the tenant's rows in a main-database table, as text: `id`, or
+   * `rowid` where the table has none (`_id` on MongoDB). A table this database does not have lists none.
+   */
+  listTenantMainRowKeys(table: string, field: string, tenantId: string, limit: number): Promise<string[]>;
+  /** Offboarding purge: deletes the tenant's rows of a main-database table that have these keys. Returns the rows deleted. */
+  deleteTenantMainRowsByKeys(table: string, field: string, tenantId: string, keys: string[]): Promise<number>;
 
   // Switch to tenant-specific database
   switchToTenant(tenantDbName: string): Promise<void>;
@@ -270,7 +370,12 @@ export interface DatabaseProvider extends EnterpriseDbMethods {
   createUser(
     user: Omit<IUser, '_id' | 'createdAt' | 'updatedAt'>,
   ): Promise<IUser>;
-  updateUser(id: string, data: Partial<IUser>): Promise<IUser | null>;
+  /**
+   * With a `guard` the write happens only if the account still is what the guard says, checked and written as one atomic
+   * step (see {@link UserWriteGuard}); null then means the account is gone OR no longer matches (read it to tell which).
+   * Without one, null means it is gone.
+   */
+  updateUser(id: string, data: Partial<IUser>, guard?: UserWriteGuard): Promise<IUser | null>;
   deleteUser(id: string): Promise<boolean>;
   /**
    * The workspace's people. Accounts of kind `external` (people of a host application whose identity a trusted issuer
@@ -335,6 +440,8 @@ export interface DatabaseProvider extends EnterpriseDbMethods {
   ): Promise<IAuditLog>;
   listAuditLogs(filters?: {
     actorUserId?: string;
+    /** Exact match: the rows of one request, or of one operation that names itself (a hold release). */
+    requestId?: string;
     outcome?: IAuditLog['outcome'];
     service?: string;
     action?: string;
@@ -348,6 +455,7 @@ export interface DatabaseProvider extends EnterpriseDbMethods {
   }): Promise<IAuditLog[]>;
   countAuditLogs(filters?: {
     actorUserId?: string;
+    requestId?: string;
     outcome?: IAuditLog['outcome'];
     service?: string;
     action?: string;
@@ -421,6 +529,11 @@ export interface DatabaseProvider extends EnterpriseDbMethods {
   ): Promise<IAgentTracingSession>;
   countAgentTracingDistinctAgents(projectId?: string): Promise<number>;
   agentTracingAgentExists(agentName: string, projectId?: string): Promise<boolean>;
+  /**
+   * Hard-deletes sessions (and their events) older than `olderThan`. No request
+   * path calls it: tracing ages out under the tenant's retention policy
+   * (`src/lib/retention`, `trace` class), which records what it destroys.
+   */
   cleanupAgentTracingRetention(options: {
     projectId?: string;
     olderThan: Date;
@@ -466,9 +579,27 @@ export interface DatabaseProvider extends EnterpriseDbMethods {
     projectId?: string,
   ): Promise<{ sessions: IAgentTracingSession[]; total: number }>;
   aggregateAgentTracingDashboard(
-    filters?: { from?: string; to?: string; timezone?: string },
+    filters?: { from?: string; to?: string; timezone?: string; createdFrom?: string },
     projectId?: string,
   ): Promise<IAgentTracingDashboardAggregate>;
+
+  // ── agent_tracing_daily (services/tracing/tracingDailyRollup.ts) ──
+  /** Streams the sessions created in [from, to) to `onBatch`, a batch at a time (the daily rollup's compactor). */
+  forEachAgentTracingSessionCreated(
+    range: { from: Date; to: Date },
+    onBatch: (sessions: AgentTracingSessionRollupFields[]) => Promise<void> | void,
+  ): Promise<void>;
+  /** The earliest `createdAt` of the tenant's sessions; null when there are none. */
+  getEarliestAgentTracingSessionCreatedAt(): Promise<Date | null>;
+  /** Replaces the rollup rows of one compaction day: deletes the day's rows, then inserts `rows` in order. */
+  replaceAgentTracingDailyDay(day: string, rows: IAgentTracingDailyRow[]): Promise<void>;
+  /**
+   * The midnight after the latest compacted day (its 'day' marker), counting only the markers written at or before
+   * `settledBefore` when given; null when no day is compacted.
+   */
+  getAgentTracingDailyCoverage(options?: { settledBefore?: Date }): Promise<Date | null>;
+  /** Sums the rollup rows of a kind per group. One row per group; no cap (the groups are dimension values). */
+  aggregateAgentTracingDaily(query: AgentTracingDailyQuery): Promise<IAgentTracingDailyGroup[]>;
   listAgentTracingThreads(
     filters?: Record<string, unknown>,
     projectId?: string,
@@ -581,16 +712,22 @@ export interface DatabaseProvider extends EnterpriseDbMethods {
     promptId: string,
     options?: { versionId?: string; projectId?: string },
   ): Promise<IPromptComment[]>;
-  deletePromptComment(id: string): Promise<boolean>;
+  /** Deletes the comment only while it matches `scope` (project, prompt and, when given, author). */
+  deletePromptComment(
+    id: string,
+    scope?: { projectId?: string; promptId?: string; createdBy?: string },
+  ): Promise<boolean>;
   deletePromptCommentsByPromptId(promptId: string): Promise<number>;
 
   // Model usage logging (tenant-specific)
+  /** `createdAt` defaults to now; the usage logger passes the instant it also books the call's usage_daily day on. */
   createModelUsageLog(
-    log: Omit<IModelUsageLog, '_id' | 'createdAt'>,
+    log: Omit<IModelUsageLog, '_id' | 'createdAt'> & { createdAt?: Date },
   ): Promise<IModelUsageLog>;
   listModelUsageLogs(
     modelKey: string,
-    options?: { limit?: number; skip?: number; from?: Date; to?: Date },
+    /** `includeServedFor`: also the rows a fallback model wrote for this (device) model (`servedFor = modelKey`). */
+    options?: { limit?: number; skip?: number; from?: Date; to?: Date; includeServedFor?: boolean },
     projectId?: string,
   ): Promise<IModelUsageLog[]>;
   /** Dynamic LLM attribution rows (child + decider) a router caused, newest
@@ -629,6 +766,32 @@ export interface DatabaseProvider extends EnterpriseDbMethods {
     toDay?: string;
     limit?: number;
   }): Promise<IUsageDaily[]>;
+  /**
+   * Sums the matching usage_daily rows per UTC day, in the database (one row per day, oldest first, no cap): the
+   * history side of reports whose raw rows retention deletes.
+   */
+  aggregateUsageDailyByDay(query: UsageDailyDayQuery): Promise<IUsageDailyDayTotals[]>;
+  /**
+   * Visits the rows of one service over an inclusive day range, NEWEST DAY
+   * FIRST, at most `limit` rows, so a report can fold a long range one row at a
+   * time. `refKeys` matches any of the keys (an empty list matches nothing);
+   * the other filters are exact matches, '' included. `truncated` is true when
+   * the limit was reached: the rows of the oldest day visited may then be
+   * incomplete, and the caller must say so.
+   */
+  forEachUsageDaily(
+    filter: {
+      service: string;
+      refKeys?: string[];
+      projectId?: string;
+      userId?: string;
+      agentKey?: string;
+      fromDay: string;
+      toDay: string;
+      limit: number;
+    },
+    visit: (row: IUsageDaily) => void,
+  ): Promise<{ truncated: boolean }>;
 
   // Entity health rollup (tenant-specific): 5-minute buckets per
   // (project, entity type, entity key, source) with a latency histogram.
@@ -790,8 +953,11 @@ export interface DatabaseProvider extends EnterpriseDbMethods {
 
   /** Every file of an agent session (`purpose: 'conversation'`), oldest first. */
   listFileRecordsByConversation(conversationId: string): Promise<IFileRecord[]>;
-  /** Session files whose `expiresAt` has passed, for the retention sweep. */
-  listExpiredConversationFiles(before: Date, limit: number): Promise<IFileRecord[]>;
+  /**
+   * Session files whose `expiresAt` has passed, for the retention sweep; with `createdBefore`, also those created
+   * before it whatever their `expiresAt` (the retention cap in force over agent attachment days).
+   */
+  listExpiredConversationFiles(before: Date, limit: number, createdBefore?: Date): Promise<IFileRecord[]>;
 
   countFileRecords(filters?: {
     projectId?: string;
@@ -837,6 +1003,11 @@ export interface DatabaseProvider extends EnterpriseDbMethods {
     id: string,
     data: Partial<Omit<IProviderRecord, 'tenantId' | 'key'>>,
   ): Promise<IProviderRecord | null>;
+  /**
+   * Compare-and-set of a provider's stored credential: writes `credentialsEnc` only while the stored value is still
+   * `expectedCredentialsEnc` (null = none stored). False when it changed meanwhile, or the provider is gone.
+   */
+  swapProviderCredentials(id: string, expectedCredentialsEnc: string | null, credentialsEnc: string): Promise<boolean>;
   findProviderById(id: string): Promise<IProviderRecord | null>;
   findProviderByKey(
     tenantId: string,
@@ -883,6 +1054,16 @@ export interface DatabaseProvider extends EnterpriseDbMethods {
     windowSeconds: number,
     amount: number,
   ): Promise<{ count: number; resetAt: Date }>;
+  /**
+   * The live counters whose key starts with `prefix`, highest count first. A
+   * read: unlike `incrementRateLimit(key, …, 0)` it never creates a row, and a
+   * counter whose window has ended is not returned. With `suffix`, only keys
+   * that also end with it (exactly, case-sensitively), filtered before `limit`.
+   */
+  listRateLimitCounters(
+    prefix: string,
+    options: { limit: number; suffix?: string },
+  ): Promise<Array<{ key: string; count: number; resetAt: Date }>>;
 
   // Guardrail operations (tenant-specific)
   createGuardrail(
@@ -1026,16 +1207,68 @@ export interface DatabaseProvider extends EnterpriseDbMethods {
   ): Promise<IEvaluationRun>;
   updateEvaluationRun(
     id: string,
-    data: Partial<Omit<IEvaluationRun, 'tenantId' | 'suiteKey' | 'createdBy'>>,
+    data: Partial<Omit<IEvaluationRun, 'tenantId' | 'suiteKey' | 'createdBy' | 'actorType' | 'apiTokenId'>>,
   ): Promise<IEvaluationRun | null>;
   findEvaluationRunById(id: string): Promise<IEvaluationRun | null>;
+  /** Removes a run with the item results it holds. True when a run was removed. */
+  deleteEvaluationRun(id: string): Promise<boolean>;
   listEvaluationRuns(filters?: {
     projectId?: string;
     suiteKey?: string;
     status?: EvaluationRunStatus;
+    statuses?: EvaluationRunStatus[];
     limit?: number;
     skip?: number;
   }): Promise<IEvaluationRun[]>;
+  /** Atomic `pending` -> `running` (sets startedAt + heartbeatAt); null when the run is not pending. */
+  claimEvaluationRun(id: string, startedAt: Date): Promise<IEvaluationRun | null>;
+  /** Sets heartbeatAt only while the run is `running`. */
+  touchEvaluationRun(id: string, at: Date): Promise<boolean>;
+  /**
+   * pending -> cancelled; running -> cancelRequestedAt (status unchanged);
+   * terminal -> the run unchanged; missing -> null. Each transition is atomic.
+   */
+  requestEvaluationRunCancel(id: string, at: Date): Promise<IEvaluationRun | null>;
+  /** Fails `running` runs whose `heartbeatAt ?? startedAt` is older than the cutoff; returns how many changed. */
+  failStaleEvaluationRuns(heartbeatBefore: Date, message: string): Promise<number>;
+  /**
+   * Fails `pending` runs created before the cutoff, in one conditional write: a run a worker claims meanwhile is
+   * `running` and is not touched. Returns how many changed.
+   */
+  expirePendingEvaluationRuns(createdBefore: Date, message: string): Promise<number>;
+  /**
+   * Tenant-wide (no project filter), items projected out, ordered by createdAt then id. `after` continues from the
+   * last run of an earlier page (keyset paging: runs that leave the statuses meanwhile do not shift the pages).
+   */
+  listEvaluationRunsByStatus(
+    statuses: EvaluationRunStatus[],
+    opts?: { createdBefore?: Date; limit?: number; after?: { createdAt: Date; id: string } },
+  ): Promise<IEvaluationRun[]>;
+  /** Like listEvaluationRuns, but `items` is projected out (returned as `[]`). */
+  listEvaluationRunSummaries(filters: {
+    projectId?: string;
+    suiteKey?: string;
+    status?: EvaluationRunStatus;
+    statuses?: EvaluationRunStatus[];
+    limit?: number;
+    skip?: number;
+  }): Promise<IEvaluationRun[]>;
+  countEvaluationRuns(filters: {
+    projectId?: string;
+    suiteKey?: string;
+    status?: EvaluationRunStatus;
+    statuses?: EvaluationRunStatus[];
+  }): Promise<number>;
+  /**
+   * Atomic shallow merge of top-level metadata blocks (`undefined` unsets a
+   * key). With `unlessParityStatusIn` the write is skipped (null returned)
+   * when `metadata.parity.status` is in the list.
+   */
+  patchEvaluationDatasetMetadata(
+    id: string,
+    patch: Record<string, unknown>,
+    opts?: { unlessParityStatusIn?: string[] },
+  ): Promise<IEvaluationDataset | null>;
 
   // ── Red-team operations (tenant-specific) ──
   createRedTeamCampaign(
@@ -1171,9 +1404,18 @@ export interface DatabaseProvider extends EnterpriseDbMethods {
   createAnalysisRun(
     run: Omit<IAnalysisRun, '_id' | 'createdAt' | 'updatedAt'>,
   ): Promise<IAnalysisRun>;
-  updateAnalysisRun(
+  /** Changes the fields given; `error: null` removes a stored error. */
+  updateAnalysisRun(id: string, data: AnalysisRunUpdate): Promise<IAnalysisRun | null>;
+  /**
+   * Stores a run whose job stopped as `failed` (with `error` and `finishedAt`), in one conditional write: only while
+   * it is still in `expected.status` and nothing wrote it since `expected.staleBefore` (`updatedAt`, else
+   * `createdAt`). The job's heartbeat and result write `updatedAt`, so they win over a reader's stale snapshot.
+   * Returns the failed run, or null when it no longer matched (or is gone).
+   */
+  failStoppedAnalysisRun(
     id: string,
-    data: Partial<Omit<IAnalysisRun, 'tenantId' | 'definitionKey' | 'createdBy'>>,
+    expected: { status: 'pending' | 'running'; staleBefore: Date },
+    failure: { error: string; finishedAt: Date },
   ): Promise<IAnalysisRun | null>;
   findAnalysisRunById(id: string): Promise<IAnalysisRun | null>;
   listAnalysisRuns(filters?: {
@@ -1218,6 +1460,14 @@ export interface DatabaseProvider extends EnterpriseDbMethods {
     enabled?: boolean;
     search?: string;
   }): Promise<IPiiPolicy[]>;
+
+  // ── PII scan logs (metadata of PII API calls: no text, values or vault) ──
+  createPiiScanLog(log: Omit<IPiiScanLog, '_id' | 'createdAt'>): Promise<void>;
+  /** Newest first. */
+  listPiiScanLogs(
+    policyId: string,
+    options?: { limit?: number; skip?: number; from?: Date; to?: Date },
+  ): Promise<IPiiScanLog[]>;
 
   // ── Alert rule operations (tenant-specific) ──
   // `projectId`, when given, filters by project inside the query (a rule of
@@ -1280,6 +1530,17 @@ export interface DatabaseProvider extends EnterpriseDbMethods {
    * (the database arbitrates); false when it was already claimed.
    */
   claimSchedulerSlot(key: string, expiresAt: Date): Promise<boolean>;
+  /**
+   * A lease on `key` (the same table, so no migration): taken, in one atomic step decided by the database, only when the
+   * key is not held or its holder's lease ended (`expiresAt <= now`). True for the single caller that took it, on every
+   * node. The holder frees it with {@link releaseSchedulerLease}; a holder that dies just lets it run out.
+   */
+  claimSchedulerLease(key: string, now: Date, expiresAt: Date): Promise<boolean>;
+  /**
+   * Frees a lease, only while it still is the one that ends at `expiresAt`: a lease that ended and was taken by another
+   * holder in the meantime is left alone.
+   */
+  releaseSchedulerLease(key: string, expiresAt: Date): Promise<void>;
   /** Retention: removes claims whose expiresAt is before `olderThan`; returns the number removed. */
   cleanupSchedulerClaims(olderThan: Date): Promise<number>;
 
@@ -1290,14 +1551,41 @@ export interface DatabaseProvider extends EnterpriseDbMethods {
   retentionCount(collection: string, filter: RetentionFilter): Promise<number>;
   /** Deletes up to `limit` matching rows; returns the number deleted. */
   retentionDeleteBatch(collection: string, filter: RetentionFilter, limit: number): Promise<number>;
-  /** Clears the content fields of up to `limit` matching rows that still hold any of them; returns the number changed. */
-  retentionRedactBatch(collection: string, filter: RetentionFilter, fields: RetentionRedactField[], limit: number): Promise<number>;
+  /**
+   * Clears the content fields of up to `limit` matching rows that still hold any of them; returns the number changed.
+   * `cursor`, when given, receives where the batch got to (RetentionBatchCursor) if the provider batches in time order.
+   */
+  retentionRedactBatch(
+    collection: string,
+    filter: RetentionFilter,
+    fields: RetentionRedactField[],
+    limit: number,
+    cursor?: RetentionBatchCursor,
+  ): Promise<number>;
   /** Rows matching the filter that still hold content in any of `fields` (the redaction preview). */
   retentionCountRedactable(collection: string, filter: RetentionFilter, fields: RetentionRedactField[]): Promise<number>;
-  /** The distinct non-empty values of `field` among up to `limit` matching rows (the parent ids of a cascade). */
+  /**
+   * The distinct non-empty values of `field` among up to `limit` matching rows (the parent ids of a cascade). `_id`
+   * selects the row ids themselves, as strings (`_id` on MongoDB, `id` on SQLite and PostgreSQL).
+   */
   retentionSelectValues(collection: string, filter: RetentionFilter, field: string, limit: number): Promise<string[]>;
   /** Deletes every row whose `field` is one of `values`; returns the number deleted. */
   retentionDeleteWhereIn(collection: string, field: string, values: string[]): Promise<number>;
+  /**
+   * Up to `limit` matching rows in id order, only those after `afterId` when given (a keyset walk over the rows
+   * that point at files): each row's id and the values of `fields`.
+   */
+  retentionSelectRows(collection: string, filter: RetentionFilter, fields: string[], limit: number, afterId?: string): Promise<RetentionRow[]>;
+  /** Deletes the rows with these ids; returns the number deleted. */
+  retentionDeleteByIds(collection: string, ids: string[]): Promise<number>;
+  /**
+   * Deletes the row with this id only if it still matches the filter, in one statement: the claim a deletion through a
+   * service takes before it removes anything that belongs to the row, so a row that changed after it was selected (a
+   * turn started, an expiry renewed) stays. True when this call deleted the row.
+   */
+  retentionDeleteIfMatches(collection: string, filter: RetentionFilter, id: string): Promise<boolean>;
+  /** Clears `fields` on the rows with these ids; returns the number changed. */
+  retentionClearByIds(collection: string, ids: string[], fields: RetentionRedactField[]): Promise<number>;
 
   // ── Agent triggers (tenant-specific) ──
   createAgentTrigger(record: NewAgentTrigger): Promise<IAgentTrigger>;
@@ -1458,7 +1746,19 @@ export interface DatabaseProvider extends EnterpriseDbMethods {
     id: string,
     data: Partial<Omit<IRagDocument, 'tenantId' | 'ragModuleKey' | 'createdBy'>>,
   ): Promise<IRagDocument | null>;
+  /**
+   * `updateRagDocument` that answers the row as it was just before this write, read in the same atomic step
+   * (null when there is no such document). The module totals move by what a lifecycle write changed, so the
+   * "before" must be the row this write replaced, not a copy read earlier: two re-ingests, an ingest and a
+   * delete can overlap on one document.
+   */
+  updateRagDocumentReturningPrevious(
+    id: string,
+    data: Partial<Omit<IRagDocument, 'tenantId' | 'ragModuleKey' | 'createdBy'>>,
+  ): Promise<IRagDocument | null>;
   deleteRagDocument(id: string): Promise<boolean>;
+  /** `deleteRagDocument` that answers the row it removed, read in the same atomic step (null when there was none). */
+  deleteRagDocumentReturningPrevious(id: string): Promise<IRagDocument | null>;
   findRagDocumentById(id: string): Promise<IRagDocument | null>;
   findRagDocumentByFileName(
     ragModuleKey: string,
@@ -1507,27 +1807,29 @@ export interface DatabaseProvider extends EnterpriseDbMethods {
   ): Promise<void>;
   findRagChunksByVectorIds(vectorIds: string[]): Promise<IRagChunk[]>;
   findRagChunksByDocumentId(documentId: string): Promise<IRagChunk[]>;
+  /**
+   * One page of a document's chunk rows in `chunkIndex` order (ties by insertion), with how many rows the document has:
+   * the records list of a table document, which can hold tens of thousands of rows.
+   */
+  findRagChunksPageByDocumentId(
+    documentId: string,
+    page: { limit: number; offset: number },
+  ): Promise<{ chunks: IRagChunk[]; total: number }>;
   deleteRagChunksByDocumentId(documentId: string): Promise<number>;
+  /** The chunk rows of one document with these vector ids (one ingest run's); the document's other rows stay. */
+  deleteRagChunksByVectorIds(documentId: string, vectorIds: string[]): Promise<number>;
 
   // ── RAG Query Log operations (tenant-specific) ──
   createRagQueryLog(
     log: Omit<IRagQueryLog, '_id' | 'createdAt'>,
   ): Promise<IRagQueryLog>;
+  /** The module's queries, newest first. */
   listRagQueryLogs(
     ragModuleKey: string,
-    options?: {
-      limit?: number;
-      skip?: number;
-      from?: Date;
-      to?: Date;
-      /** Only queries that returned nothing — the content-gap feed. */
-      zeroOnly?: boolean;
-      /** Scope to one project; module keys are unique only within a project. */
-      projectId?: string;
-      /** Only the queries this person made (the log a non-administrator may read). */
-      userId?: string;
-    },
+    options?: RagQueryLogListOptions & { limit?: number; skip?: number },
   ): Promise<IRagQueryLog[]>;
+  /** How many rows `listRagQueryLogs` has under the same filter, ignoring its limit and skip: a page's total. */
+  countRagQueryLogEntries(ragModuleKey: string, options?: RagQueryLogListOptions): Promise<number>;
   countRagQueryLogs(
     ragModuleKey: string,
     options?: { from?: Date; to?: Date; projectId?: string },
@@ -1892,7 +2194,7 @@ export interface DatabaseProvider extends EnterpriseDbMethods {
   ): Promise<IConfigAuditLog>;
   listConfigAuditLogs(
     configKey: string,
-    options?: { limit?: number; skip?: number; from?: Date; to?: Date },
+    options?: { limit?: number; skip?: number; from?: Date; to?: Date; projectId?: string },
   ): Promise<IConfigAuditLog[]>;
 
   // ── Tool operations (tenant-specific) ──
@@ -1928,15 +2230,17 @@ export interface DatabaseProvider extends EnterpriseDbMethods {
       status?: string;
       actionKey?: string;
       keyword?: string;
+      /** Only the rows of this project (tool keys are unique per project, not per tenant). */
+      projectId?: string;
     },
   ): Promise<IToolRequestLog[]>;
   countToolRequestLogs(
     toolKey: string,
-    options?: { from?: Date; to?: Date; status?: string; actionKey?: string; keyword?: string },
+    options?: { from?: Date; to?: Date; status?: string; actionKey?: string; keyword?: string; projectId?: string },
   ): Promise<number>;
   aggregateToolRequestLogs(
     toolKey: string,
-    options?: { from?: Date; to?: Date; groupBy?: 'hour' | 'day' | 'month' },
+    options?: { from?: Date; to?: Date; groupBy?: 'hour' | 'day' | 'month'; projectId?: string },
   ): Promise<IToolRequestAggregate>;
 
   // ── Agent operations (tenant-specific) ──
@@ -1947,14 +2251,26 @@ export interface DatabaseProvider extends EnterpriseDbMethods {
     id: string,
     data: Partial<Omit<IAgent, 'tenantId' | 'key' | 'createdBy'>>,
   ): Promise<IAgent | null>;
+  /**
+   * Writes `data` only while the agent's `metadata.revision` is still `expectedRevision` (`null`: it has none), in one
+   * atomic step, and says whether it did (false too when the agent is gone). A writer that builds an agent from what it
+   * read puts a new revision in `data.metadata` (which replaces the stored one whole); when this answers false, it reads
+   * the agent again and builds again, so a change written in between is never lost. A write that leaves what was read as
+   * it is (making the version of that revision the one that runs) leaves `metadata` out and keeps the revision.
+   */
+  updateAgentIfRevision(
+    id: string,
+    expectedRevision: string | null,
+    data: Partial<Omit<IAgent, 'tenantId' | 'key' | 'createdBy'>>,
+  ): Promise<boolean>;
   deleteAgent(id: string): Promise<boolean>;
   findAgentById(id: string): Promise<IAgent | null>;
   findAgentByKey(key: string, projectId?: string): Promise<IAgent | null>;
   /**
-   * Lists the agents users manage. Hidden agents owned by a flow node (`owner`)
-   * are EXCLUDED unless `owned` opts in: `'include'` lists both, `'only'` just
-   * the owned ones. `ownerFlowId` narrows to one flow's agents (and implies
-   * `'only'`).
+   * Lists the agents users manage. Hidden agents owned by a flow node or a
+   * person (`owner`) are EXCLUDED unless `owned` opts in: `'include'` lists
+   * both, `'only'` just the owned ones. `ownerFlowId` narrows to one flow's
+   * agents, `ownerUserId` to one person's own agents (each implies `'only'`).
    */
   listAgents(filters?: {
     projectId?: string;
@@ -1962,10 +2278,11 @@ export interface DatabaseProvider extends EnterpriseDbMethods {
     search?: string;
     owned?: 'include' | 'only';
     ownerFlowId?: string;
+    ownerUserId?: string;
   }): Promise<IAgent[]>;
-  /** Counts the agents users manage; owned (flow-hidden) agents are excluded unless `owned: 'include'`. */
+  /** Counts the agents users manage; owned (hidden) agents are excluded unless `owned: 'include'`. */
   countAgents(projectId?: string, options?: { owned?: 'include' }): Promise<number>;
-  /** The keys of the hidden agents flows own (of one project, or all): what the session and run lists leave out. */
+  /** The keys of the hidden agents flows and people own (of one project, or all): what the session and run lists leave out. */
   listOwnedAgentKeys(projectId?: string): Promise<string[]>;
 
   // ── Agent Version operations (tenant-specific) ──
@@ -1993,6 +2310,12 @@ export interface DatabaseProvider extends EnterpriseDbMethods {
     data: Partial<Omit<IAgentConversation, 'tenantId' | 'agentKey' | 'createdBy'>>,
   ): Promise<IAgentConversation | null>;
   /**
+   * Sets the title only while it is still `expected` (`null`: none), in one atomic step, and says whether it did. A
+   * writer that names a conversation from what it read earlier (the end of its first turn) never overwrites a title
+   * written in between (a generated title, a rename).
+   */
+  setAgentConversationTitleIf(id: string, title: string, expected: string | null): Promise<boolean>;
+  /**
    * Writes only the runtime fields (`runtimeStatus`, `stopReason`,
    * `pendingActionIds`, `lastEventSeq`, `transcriptHash`, and the session `budget` / `spentUsd`;
    * `budget: null` removes the budget) — no `updatedAt` bump, no re-read. The
@@ -2006,6 +2329,8 @@ export interface DatabaseProvider extends EnterpriseDbMethods {
    * before owners were recorded), and the result says whether it did — `false`
    * means a newer turn has taken over and the caller must not report its own end
    * (anything else — `true`, or nothing from a minimal implementation — means written).
+   * A room the merge has fenced (`fenceAgentConversationForMerge`) takes no runtime
+   * write at all (`false`): the fence and a turn's claim on the room exclude each other.
    */
   updateAgentConversationRuntime(
     id: string,
@@ -2013,11 +2338,22 @@ export interface DatabaseProvider extends EnterpriseDbMethods {
     options?: { onlyIfTurn?: string },
   ): Promise<boolean | void>;
   /**
+   * The turn that owns the session's runtime fields now (`runtimeTurnId`; null: none recorded, or no such session). As
+   * internal as the field, which no other read returns: for a writer that reads now and writes later with `onlyIfTurn`,
+   * so a turn that started in between keeps what it wrote.
+   */
+  findAgentConversationTurnOwner(id: string): Promise<string | null>;
+  /**
    * Atomically moves the session's running spend total (`spentUsd`): first up to
    * `atLeastUsd` when it is below that (a missing total counts as 0), then by
    * `addUsd`. The database does the arithmetic, so two writers that spend at the
    * same time both land — reading the total and writing back a sum lets the last
    * writer erase the other's. Never lowers the total.
+   *
+   * While the conversation still keeps an inline transcript (before the message store migration has run), the floor
+   * is also what that transcript's answers cost (`inlineTranscriptCost`), read in the same write; the migration drops
+   * the transcript raising the total to the same floor (`placeAgentConversationTranscriptHead` with `dropInline`), so a
+   * turn settled before, during or after it counts once.
    */
   addAgentConversationSpend(id: string, change: { addUsd?: number; atLeastUsd?: number }): Promise<void>;
   /**
@@ -2031,6 +2367,7 @@ export interface DatabaseProvider extends EnterpriseDbMethods {
    */
   findRestrictedAgentConversations(ids: string[]): Promise<Array<Pick<IAgentConversation, '_id' | 'createdBy' | 'kbRestricted'>>>;
   deleteAgentConversation(id: string): Promise<boolean>;
+  /** The conversation, or null; a room the merge has fenced (`fenceAgentConversationForMerge`) is not found. */
   findAgentConversationById(id: string): Promise<IAgentConversation | null>;
   /**
    * The sessions `createdBy` started on `agentKey` in `projectId` whose last chat-completions turn left
@@ -2066,6 +2403,21 @@ export interface DatabaseProvider extends EnterpriseDbMethods {
     limit?: number;
     skip?: number;
   }): Promise<IAgentConversationSearchHit[]>;
+  /**
+   * The user and assistant messages of `conversationIds` (in `projectId`) whose text holds any of `patterns`
+   * (case-insensitive the way `searchAgentConversations` is, literal: no wildcard), newest first (`timestamp`, then
+   * `seq`), at most `limit` (1..500). `after` (inclusive) and `before` (exclusive) narrow it by the message's time. Only
+   * messages of the transcript are found (on MongoDB a row past the conversation's end is not). An empty
+   * `conversationIds` or `patterns` matches nothing; at most 500 ids and 32 patterns of 100 characters are used.
+   */
+  searchAgentConversationMessages(filter: {
+    projectId: string;
+    conversationIds: string[];
+    patterns: string[];
+    after?: Date;
+    before?: Date;
+    limit: number;
+  }): Promise<IAgentConversationMessageHit[]>;
   /**
    * A page of a project's conversations, newest created first (`createdAt`, then
    * id), without their transcripts. `runtimeStatus: 'idle'` also matches a
@@ -2110,8 +2462,9 @@ export interface DatabaseProvider extends EnterpriseDbMethods {
    * A project's conversations for Analysis, most recently updated first (`updatedAt`, then id).
    * `agentKeys` narrows to those agents and `ids` to those conversations (at most 500); an empty list
    * matches nothing. `ownOnly` as in `listAgentConversationPage`; `before` is the keyset of the last row
-   * of the previous page. `fields: 'meta'` returns every message as `{ role, content: '', timestamp }`
-   * (enough to count and version a transcript); `'full'` returns the transcript. Step payloads stay.
+   * of the previous page. Each row carries its transcript from the message store: `fields: 'meta'` returns
+   * every message as `{ id, seq, role, content: '', timestamp }` (enough to count and version a transcript);
+   * `'full'` returns the messages whole.
    */
   listAgentConversationsForAnalysis(filters: {
     projectId: string;
@@ -2124,7 +2477,162 @@ export interface DatabaseProvider extends EnterpriseDbMethods {
     /** 1..500 */
     limit: number;
     fields: 'meta' | 'full';
-  }): Promise<IAgentConversation[]>;
+  }): Promise<IAgentConversationWithMessages[]>;
+  // ── Agent conversation messages (tenant-specific): the transcript, one row per message ──
+  /**
+   * Appends `messages` at the end of the conversation's transcript, in order, and returns them as stored: `seq`
+   * continues from the conversation's `messageCount`, and a message without an `id` gets
+   * `messageIdOf(conversationId, seq, message)`. The conversation's `messageCount`, `lastMessageAt` and
+   * `updatedAt` move with it. The places are taken atomically, so two writers appending at the same time each
+   * get their own. An unknown conversation stores nothing and returns `[]`.
+   *
+   * A conversation that still keeps a transcript inline (written before the message store, until the migration has
+   * run) counts its inline messages as taken places: the first append after the release goes after them, and the
+   * migration writes them into the places before it (`placeAgentConversationTranscriptHead`), so the two never meet.
+   *
+   * Every message-store write of a conversation (append, replace, truncate, prepend, place) runs alone: SQLite and
+   * PostgreSQL in a transaction that locks the conversation's row, MongoDB under the conversation's writer hold; a
+   * failed append gives back exactly the places it took. A write that returns has committed. A write to a room the
+   * merge has fenced throws `ConversationMergingError` and writes nothing. On MongoDB, a writer that waits too long for
+   * the hold throws `MessageStoreBusyError`, and so does a writer that stalled past the hold's lease and was taken
+   * over: it commits nothing, the rows it wrote are never read, and it cannot change what its successor wrote.
+   */
+  appendAgentConversationMessages(
+    conversationId: string,
+    messages: IAgentConversationMessage[],
+  ): Promise<IAgentConversationStoredMessage[]>;
+  /**
+   * The conversation's messages in transcript order (`seq` ascending). `fromSeq` (inclusive) and `toSeq`
+   * (exclusive) narrow the range; `limit` caps it, counted from the start, or from the end with `latest`
+   * (the last `limit` messages of the range, still returned in order).
+   */
+  listAgentConversationMessages(
+    conversationId: string,
+    options?: { fromSeq?: number; toSeq?: number; limit?: number; latest?: boolean },
+  ): Promise<IAgentConversationStoredMessage[]>;
+  /** One message, by its place in the transcript or by its stable id. */
+  findAgentConversationMessage(
+    conversationId: string,
+    ref: { seq: number } | { id: string },
+  ): Promise<IAgentConversationStoredMessage | null>;
+  /**
+   * Writes `message` over the stored message at `seq` and says whether one was there. Its `seq` stays; its id is
+   * `message.id`, else derived as on append (so the stored message written back keeps its id, and a new answer in
+   * its place - a regenerate, which has a new timestamp - gets a new one). Bumps the conversation's `updatedAt`.
+   * A `message.id` that names another stored message of the conversation (it moved since it was read: a room merge
+   * put earlier messages before it) writes nothing and returns false, so no other message is overwritten. MongoDB
+   * writes over the version of the message it read only: `MessageStoreBusyError` when a writer that lost its hold
+   * changed it meanwhile.
+   */
+  replaceAgentConversationMessage(
+    conversationId: string,
+    seq: number,
+    message: IAgentConversationMessage,
+  ): Promise<boolean>;
+  /**
+   * Removes the messages from `fromSeq` on (an edit that resends an earlier message, a regenerate that drops what
+   * followed) and sets `messageCount` to `fromSeq`; returns how many were removed. Bumps `updatedAt`. (MongoDB: the
+   * count moves first, and from then on no read returns those messages; their rows are removed right after.)
+   */
+  truncateAgentConversationMessages(conversationId: string, fromSeq: number): Promise<number>;
+  /**
+   * What a summary counts of each listed conversation's messages, in transcript order, keyed by conversation id
+   * (a conversation without messages has an empty list). Never message bodies or step payloads.
+   */
+  listAgentConversationMessageTallies(conversationIds: string[]): Promise<Record<string, IAgentConversationMessageTally[]>>;
+  /**
+   * Writes `messages` at the start of the conversation's transcript in one step: the messages it holds move up by
+   * their number (`seq`), and `messageCount` / `lastMessageAt` follow. A message keeps its `id` when it has one, else
+   * it is derived from its new place (as on append). Returns how many were written (0 for an unknown conversation).
+   * The room merge's write (Enterprise, the message store migration); turns append.
+   *
+   * All or nothing, and never while another write of the conversation is under way: on MongoDB it takes the writer
+   * hold (waiting a few seconds, else `MessageStoreBusyError`) and runs in a transaction; a MongoDB server without
+   * transactions (a standalone mongod) throws `MessageStoreTransactionsRequiredError` before writing anything. SQLite
+   * and PostgreSQL run it in one transaction that appends wait for.
+   *
+   * When the conversation holds the first or the last of `messages` (by `id`) already, another run moved them: it
+   * throws `MessageStoreAlreadyPresentError` and writes nothing. That check is made inside the same step, after any
+   * other write of the conversation has finished, so two room merges that copy the same room at once write it once.
+   */
+  prependAgentConversationMessages(
+    conversationId: string,
+    messages: Array<IAgentConversationMessage & { id?: string }>,
+  ): Promise<number>;
+
+  // ── The message store migration (scripts/migrate-conversation-messages.ts) ──
+  // What the app no longer reads: a transcript kept inline on the conversation (`messages`, before the message store)
+  // and a room's rotation fields (`rotatedFrom`, `closedAt`, `metadata.roomCarry`). Only the migration calls these.
+
+  /** Conversations that still keep messages inline, in id order after `afterId`, at most `limit`, with those messages. */
+  listInlineAgentConversationTranscripts(options: { afterId?: string; limit: number }): Promise<Array<{
+    conversationId: string;
+    messages: IAgentConversationMessage[];
+  }>>;
+  /**
+   * Writes an inline transcript into the message store at the places it had (`seq` 0..n-1, each message under its
+   * `id`): the places an append left for it (see `appendAgentConversationMessages`), so the messages written since the
+   * release stay where they are. A place that holds its message already is left alone, so a run that stopped half way
+   * is completed by the next; when a place holds another message, nothing is written. Then reads the places back:
+   * `complete` when every one holds the message meant for it (only then may the inline copy go), false when one is
+   * empty or holds another message. Returns how many rows it wrote. Writes nothing for an unknown conversation
+   * (`complete` false).
+   *
+   * With `dropInline`, a complete transcript's inline copy goes in the same step (one message-store write, so no edit
+   * or truncation comes between the check and the drop), with what the conversation counts: `messageCount` is at least
+   * the transcript's length, `lastMessageAt` is kept or else set to its last message's time, and the session's spend is
+   * raised to `spentAtLeastUsd` (what the transcript's answers cost, `inlineTranscriptCost`) when below it - the floor a
+   * turn's spend used while the transcript was there, so a turn settled on either side of this step counts once.
+   * `spendRaised` says whether it did. Moving messages is no activity: `updatedAt` stays.
+   */
+  placeAgentConversationTranscriptHead(
+    conversationId: string,
+    messages: Array<IAgentConversationMessage & { id: string }>,
+    options?: { dropInline?: { spentAtLeastUsd: number } },
+  ): Promise<{ written: number; complete: boolean; spendRaised: boolean }>;
+  /**
+   * Conversations a room scope opened (`scopeKind` set, `adhoc` aside), oldest first, with the rotation fields a
+   * rotated room still carries.
+   */
+  listScopedAgentRoomConversations(): Promise<Array<IAgentConversation & { rotatedFrom?: string | null; closedAt?: Date | null }>>;
+  /**
+   * Points what names conversation `fromId` in the core tables at `toId`: its message feedback, files, runs and
+   * pending actions. Its messages move with `prependAgentConversationMessages`. Returns how many rows changed.
+   */
+  moveAgentConversationBelongings(fromId: string, toId: string): Promise<number>;
+  /**
+   * The room merge's barrier on an earlier room, before it takes the room's messages: marks it as being merged into
+   * `targetId` (`mergingInto`) in one step, provided no message-store write of it is under way and no turn runs in it.
+   * A turn runs while `runtimeStatus` says running and the room shows activity (`updatedAt`, its newest session event)
+   * since `turnQuietSince`; the step fails when another turn took the room over since that was read. From then on every
+   * message-store write to it throws `ConversationMergingError` and `findAgentConversationById` does not find it, so no
+   * turn starts there and no writer that looks the room up writes to it. One attempt, no waiting: 'busy' when it could
+   * not (the room stays as it was; try again later), 'missing' for no such conversation. A room fenced for this target
+   * already is 'fenced'.
+   */
+  fenceAgentConversationForMerge(
+    conversationId: string,
+    targetId: string,
+    options: { turnQuietSince: Date },
+  ): Promise<'fenced' | 'busy' | 'missing'>;
+  /** Lifts the barrier of `fenceAgentConversationForMerge` (a merge that left the room for a later run). */
+  unfenceAgentConversationForMerge(conversationId: string, targetId: string): Promise<void>;
+  /**
+   * Deletes a fenced room the merge has moved: the conversation, its state, its event log and its message rows. What
+   * refers to it (feedback, files, runs, pending actions, people, routes) is left for the merge to move; nothing is
+   * deleted from a room that is not fenced. Says whether it deleted the conversation.
+   */
+  removeMergedAgentConversation(conversationId: string): Promise<boolean>;
+  /**
+   * Removes the room rotation fields: `rotatedFrom`, `closedAt` and `metadata.roomCarry` from every conversation, and
+   * `config.session.rotate` from every agent and agent version. Returns how many records changed.
+   */
+  clearAgentRoomRotationFields(): Promise<{ conversations: number; agents: number; versions: number }>;
+  /**
+   * Whether any record still carries a field `clearAgentRoomRotationFields` removes (a run that left its rooms or
+   * stopped before the end). Reads only; stops at the first one found.
+   */
+  hasAgentRoomRotationFields(): Promise<boolean>;
   /** The runtime state a conversation's last turn ended in — see `IAgentConversationState`. */
   findAgentConversationState(conversationId: string): Promise<IAgentConversationState | null>;
   /** Upsert by `conversationId`. */
@@ -2175,6 +2683,8 @@ export interface DatabaseProvider extends EnterpriseDbMethods {
   ): Promise<IAgentPendingAction | null>;
   /** `status = pending AND expiresAt < now`, oldest first — the reconciler's timeout sweep. */
   listExpiredAgentPendingActions(now: Date, limit?: number): Promise<IAgentPendingAction[]>;
+  /** Every `status = pending` action of the tenant, oldest request first — a tenant-wide waiting list (Governance). */
+  listPendingAgentActions(limit?: number): Promise<IAgentPendingAction[]>;
   deleteAgentPendingActions(conversationId: string): Promise<number>;
 
   // ── Message feedback (tenant-specific; a person's rating of an assistant message) ──
@@ -2250,9 +2760,14 @@ export interface DatabaseProvider extends EnterpriseDbMethods {
   createMcpServer(
     server: Omit<IMcpServer, '_id' | 'createdAt' | 'updatedAt'>,
   ): Promise<IMcpServer>;
+  /**
+   * `fence`: write only if the server was not written since it was read (its `updatedAt` is still the one given),
+   * atomically; null when it was (or the server is gone). For a write that awaited the network on what it read.
+   */
   updateMcpServer(
     id: string,
     data: Partial<Omit<IMcpServer, 'tenantId' | 'createdBy'>>,
+    fence?: McpServerWriteFence,
   ): Promise<IMcpServer | null>;
   deleteMcpServer(id: string): Promise<boolean>;
   findMcpServerById(id: string): Promise<IMcpServer | null>;
@@ -2276,19 +2791,17 @@ export interface DatabaseProvider extends EnterpriseDbMethods {
   ): Promise<IMcpRequestLog>;
   listMcpRequestLogs(
     scope: McpLogServerScope,
-    options?: {
-      limit?: number;
-      skip?: number;
-      from?: Date;
-      to?: Date;
-      status?: string;
-      keyword?: string;
-    },
+    options?: McpRequestLogFilter & { limit?: number; skip?: number },
   ): Promise<IMcpRequestLog[]>;
   countMcpRequestLogs(
     scope: McpLogServerScope,
-    options?: { from?: Date; to?: Date; status?: string; keyword?: string },
+    options?: McpRequestLogFilter,
   ): Promise<number>;
+  /** Per-tool call counts over a window, for the monitor. */
+  summarizeMcpRequestLogsByTool(
+    scope: McpLogServerScope,
+    options?: { from?: Date; to?: Date },
+  ): Promise<IMcpToolRequestSummary[]>;
   aggregateMcpRequestLogs(
     scope: McpLogServerScope,
     options?: { from?: Date; to?: Date; groupBy?: 'hour' | 'day' | 'month' },
@@ -2304,12 +2817,70 @@ export interface DatabaseProvider extends EnterpriseDbMethods {
     log: Omit<IMcpAuditLog, '_id' | 'createdAt'>,
   ): Promise<IMcpAuditLog>;
   listMcpAuditLogs(options?: {
-    projectId?: string;
+    /** A project id, or `null` for the rows written without a project (tenant-wide servers). */
+    projectId?: string | null;
     serverKey?: string;
     action?: string;
     limit?: number;
     skip?: number;
   }): Promise<IMcpAuditLog[]>;
+
+  // ── Workspace OAuth apps and their connections (tenant-specific; lib/services/oauth) ──
+  /** Stores a new app. Null when its `key` is taken (the key is unique in the workspace). */
+  createOAuthApp(input: Omit<IOAuthApp, '_id' | 'createdAt' | 'updatedAt'>): Promise<IOAuthApp | null>;
+  findOAuthAppById(id: string): Promise<IOAuthApp | null>;
+  findOAuthAppByKey(key: string): Promise<IOAuthApp | null>;
+  /** Every app of the workspace, oldest first. */
+  listOAuthApps(): Promise<IOAuthApp[]>;
+  /**
+   * Compare-and-set: merges `patch` (an `undefined` value changes nothing; `key`, `tenantId` and `createdAt` never
+   * change) and removes `unset`, only while the stored app still has `expectedRevision`. `patch.revision` is the new one.
+   * `'conflict'` when it changed meanwhile, null when there is no such app.
+   */
+  updateOAuthApp(
+    id: string,
+    expectedRevision: string,
+    patch: Partial<Omit<IOAuthApp, '_id' | 'tenantId' | 'key' | 'createdAt'>> & { revision: string },
+    unset?: OAuthAppUnsetKey[],
+  ): Promise<IOAuthApp | 'conflict' | null>;
+  /** Deletes an app; with `expectedRevision`, only while it still has that revision. */
+  deleteOAuthApp(id: string, expectedRevision?: string): Promise<boolean>;
+
+  findOAuthConnection(appId: string, ownerType: OAuthConnectionOwnerType, ownerId: string, accountKey: string): Promise<IOAuthConnection | null>;
+  findOAuthConnectionById(id: string): Promise<IOAuthConnection | null>;
+  /** The connections that match every given field, oldest first. */
+  listOAuthConnections(filter: OAuthConnectionFilter): Promise<IOAuthConnection[]>;
+  /**
+   * Stores a sign-in as a compare-and-set, with no clock involved: atomically, only while the stored connection of
+   * (appId, ownerType, ownerId, accountKey) is still the one read before the awaited work (`read`: that row with that
+   * `revision`; null: there was none), or there is none at all. The whole row is replaced; its id and `createdAt` stay.
+   * Null otherwise, and nothing is written.
+   */
+  putOAuthConnectionIfUnchanged(
+    input: Omit<IOAuthConnection, '_id' | 'createdAt' | 'updatedAt'>,
+    read: { _id: string; revision: string } | null,
+  ): Promise<IOAuthConnection | null>;
+  /**
+   * Merges `patch` and removes the `unset` fields. With `fence.leaseOwner`, writes only while that owner still holds
+   * the renewal lease. Null when nothing was written.
+   */
+  updateOAuthConnection(
+    id: string,
+    patch: Partial<Omit<IOAuthConnection, '_id' | 'tenantId' | 'appId' | 'ownerType' | 'ownerId' | 'accountKey' | 'createdAt'>>,
+    unset?: OAuthConnectionUnsetKey[],
+    fence?: { leaseOwner: string },
+  ): Promise<IOAuthConnection | null>;
+  /** Compare-and-set: takes the renewal lease when it is free, ended, or already `owner`'s. */
+  claimOAuthConnectionRefresh(id: string, owner: string, now: Date, until: Date): Promise<boolean>;
+  /** Frees the renewal lease if `owner` holds it. */
+  releaseOAuthConnectionRefresh(id: string, owner: string): Promise<void>;
+  /** Deletes a connection; with `fence`, only while it is still the sign-in that was read (same `revision`). */
+  deleteOAuthConnection(id: string, fence?: { revision: string }): Promise<boolean>;
+  /**
+   * Marks a sign-in's one-time value as spent: true the first time, false when it was spent already (a replayed
+   * callback). Values past `expiresAt` may be dropped.
+   */
+  spendOAuthStateNonce(nonce: string, expiresAt: Date): Promise<boolean>;
 
   // ── Browsers (tenant-specific) ──
   createBrowser(
@@ -2467,12 +3038,37 @@ export interface DatabaseProvider extends EnterpriseDbMethods {
    * applies while the job is still `running`. This prevents a late/duplicate
    * writer from clobbering a status another writer already finalized (e.g.
    * a cross-node cancel that raced the owning runner's own completion).
+   *
+   * `guard` narrows it further: `startedAt` to the run that claimed the job at
+   * that time (a runner whose job was restarted elsewhere cannot finish the
+   * new run), `updatedBefore` to a job nothing has written since (an orphan
+   * whose runner stopped, not a live one).
    */
   finalizeCrawlJob(
     id: string,
     tenantId: string,
     data: Partial<Omit<ICrawlJob, '_id' | 'tenantId' | 'createdAt'>>,
+    guard?: { startedAt?: Date; updatedBefore?: Date },
   ): Promise<ICrawlJob | null>;
+  /**
+   * A running job's heartbeat: bumps `updatedAt` while the job is still
+   * `running` under the claim made at `startedAt`. Returns the job (so the
+   * runner sees a cancel request), or `null` once this run no longer owns it.
+   */
+  touchCrawlJob(id: string, tenantId: string, startedAt: Date): Promise<ICrawlJob | null>;
+  /**
+   * Acknowledges the publish of a job put back to `queued`: stores `metadata`
+   * (the job's metadata without its `publishPending` mark) only while the job
+   * is still `queued` with that very mark (`token`). A late acknowledgement of
+   * an earlier publish thus never clears the mark of a later requeue. Returns
+   * whether it was stored.
+   */
+  clearCrawlJobPublishPending(
+    id: string,
+    tenantId: string,
+    token: string,
+    metadata: Record<string, unknown>,
+  ): Promise<boolean>;
   findCrawlJobById(id: string): Promise<ICrawlJob | null>;
   listCrawlJobs(
     tenantId: string,
@@ -2513,17 +3109,21 @@ export interface DatabaseProvider extends EnterpriseDbMethods {
     tenantId: string,
     workerId: string,
     startedAt: Date,
+    /** `durable`: this execution checkpoints its turn (stored as `IAgentRun.durable`). */
+    options?: { durable?: boolean },
   ): Promise<IAgentRun | null>;
   /**
    * Update `heartbeatAt` for a run this worker still owns. Guarded by
    * `status = 'running' AND workerId = ?` so a worker that has already been
    * superseded (e.g. reclaimed by the reconciler) cannot resurrect a run by
-   * writing a fresh heartbeat to it.
+   * writing a fresh heartbeat to it. With `guard.generation`, also only while
+   * the row is still that execution's (see `AgentRunExecutionGuard`).
    */
   updateAgentRunHeartbeat(
     id: string,
     workerId: string,
     heartbeatAt: Date,
+    guard?: AgentRunExecutionGuard,
   ): Promise<IAgentRun | null>;
   /**
    * Record a cancellation request, scoped by tenantId + projectId (§12.11).
@@ -2544,12 +3144,15 @@ export interface DatabaseProvider extends EnterpriseDbMethods {
    * `succeeded` by an abandoned `invoke()` call that eventually settles
    * (§12.12) — the CAS guard, not the caller's discretion, is the actual
    * protection. A paused (`requires_action`) run can be finalized as well:
-   * a cancel, or a continuation that completed inline.
+   * a cancel, or a continuation that completed inline. With `guard.generation`,
+   * only while the row is still that execution's: one that was handed off or
+   * recovered elsewhere is running again, and is not this execution's to end.
    */
   finalizeAgentRun(
     id: string,
     tenantId: string,
     data: Partial<Omit<IAgentRun, '_id' | 'tenantId' | 'createdAt'>>,
+    guard?: AgentRunExecutionGuard,
   ): Promise<IAgentRun | null>;
   /**
    * Puts a paused (`requires_action`) run back in the queue to continue its
@@ -2566,6 +3169,30 @@ export interface DatabaseProvider extends EnterpriseDbMethods {
     resumeActionIds: string[],
     continuation?: { trigger: 'resume' | 'timeout'; userId?: string | null; apiTokenId?: string | null },
   ): Promise<IAgentRun | null>;
+  /**
+   * Durable runs: puts a `running` run back in the queue so another node
+   * continues it. CAS on `status: 'running'` and, when given, the worker that
+   * holds it (`fromWorkerId`, a handoff) or a heartbeat older than
+   * `staleBefore` (an orphan). Increments `queueGeneration` (the old
+   * execution's checkpoint writes and heartbeats are refused from then on) and,
+   * for an orphan, `recoveryCount`; sets `lastRecoveredAt` and the turn's
+   * ceiling (`recoveryDeadlineAt`); clears `workerId`. Null when the run was not in that state.
+   */
+  requeueAgentRunForRecovery(
+    id: string,
+    tenantId: string,
+    guard: { fromWorkerId?: string; staleBefore?: Date },
+    recovery: { reason: 'handoff' | 'orphaned'; deadlineAt: Date },
+  ): Promise<IAgentRun | null>;
+  /**
+   * Writes a run's checkpoint. `reset` replaces it (creating it when absent);
+   * `append` adds chunks to the stored one. Refused — false — when a newer
+   * execution of the run (`generation`) has written since, or, for `append`,
+   * when there is nothing stored to append to.
+   */
+  writeAgentRunCheckpoint(write: AgentRunCheckpointWrite): Promise<boolean>;
+  findAgentRunCheckpoint(runId: string, tenantId: string): Promise<IAgentRunCheckpoint | null>;
+  deleteAgentRunCheckpoint(runId: string, tenantId: string): Promise<void>;
   /**
    * Updates callback delivery bookkeeping ONLY (`callbackStatus`,
    * `callbackAttempts`) — deliberately NOT guarded by `status = 'running'`
@@ -2692,6 +3319,45 @@ export interface DatabaseProvider extends EnterpriseDbMethods {
    * `options.notBefore` moves the start time too (a reminder fired now, ahead of its time).
    */
   promoteScheduledAgentRun(runId: string, tenantId: string, options?: { notBefore?: Date }): Promise<IAgentRun | null>;
+  /**
+   * One atomic compare-and-set on a run's `metadata` (the state machine of a repeating reminder lives on its
+   * occurrences): applies only while the run's status is one of `when.status` and every key of `when.metadata` has
+   * that value (null = absent). Then merges `set` into the metadata (null removes a key; the other keys are kept) and,
+   * with `options.cancel`, cancels the run too — a `scheduled` run only. Of two concurrent calls whose conditions
+   * exclude each other, exactly one applies. Scoped by tenant + project; null when the run did not match (or does not
+   * exist). Keys are plain words (`[A-Za-z0-9_]`).
+   */
+  updateAgentRunMetadataIf(
+    runId: string,
+    tenantId: string,
+    projectId: string,
+    when: AgentRunMetadataCondition,
+    set: Record<string, string | null>,
+    options?: AgentRunMetadataChangeOptions,
+  ): Promise<IAgentRun | null>;
+
+  // ── Repeating reminders (tenant-specific; agentReminderSeriesRow.ts) ──
+  /**
+   * Inserts a series. `slot_taken` when its `capSlot` is held by another series of the same person and agent (the
+   * unique key decides): nothing is written.
+   */
+  createAgentReminderSeries(row: AgentReminderSeriesInsert): Promise<IAgentReminderSeries | AgentReminderSeriesSlotTaken>;
+  getAgentReminderSeries(id: string, tenantId: string, projectId: string): Promise<IAgentReminderSeries | null>;
+  listAgentReminderSeries(filter: AgentReminderSeriesFilter): Promise<IAgentReminderSeries[]>;
+  /**
+   * Compare-and-set: applies `patch` (and version + 1) only while the row is still at `version`. Null when it is not
+   * (or does not exist); `slot_taken` when `patch.capSlot` is held by another series. One write, nothing else changes.
+   */
+  updateAgentReminderSeriesIf(
+    id: string,
+    tenantId: string,
+    projectId: string,
+    version: number,
+    patch: AgentReminderSeriesPatch,
+  ): Promise<IAgentReminderSeries | null | AgentReminderSeriesSlotTaken>;
+  /** Retention: removes series whose `expiresAt` is before `before`; returns the number removed. */
+  deleteExpiredAgentReminderSeries(tenantId: string, before: Date, limit: number): Promise<number>;
+
   /** `deferred` `queued` rows (notBefore absent or <= `dueBefore`), oldest first: the dispatcher's input. */
   listQueuedDeferredAgentRuns(
     tenantId: string,
@@ -2758,6 +3424,11 @@ export interface DatabaseProvider extends EnterpriseDbMethods {
    * partial results the dead run already wrote. Returns the number deleted.
    */
   deleteCrawlResultsByJob(jobId: string): Promise<number>;
+  /**
+   * Delete one crawl result: the row a run wrote for a page and then found
+   * its job claimed by another run. Returns whether it was deleted.
+   */
+  deleteCrawlResult(id: string): Promise<boolean>;
 
   // ── OCR jobs (tenant-specific) ──
   createOcrJob(
@@ -2924,8 +3595,26 @@ export interface DatabaseProvider extends EnterpriseDbMethods {
   iamDocGet(collection: IamCollectionName, id: string): Promise<IIamDoc | null>;
   /** Insert-or-replace the whole document. */
   iamDocPut(collection: IamCollectionName, id: string, data: Record<string, unknown>): Promise<IIamDoc>;
-  /** Documents of a collection ordered by id; optional id prefix and limit (default 1000). */
-  iamDocList(collection: IamCollectionName, options?: { idPrefix?: string; limit?: number }): Promise<IIamDoc[]>;
+  /**
+   * Insert the document only when no document has this id, atomically: of two concurrent calls with the same id,
+   * exactly one creates it. Returns the document created, or null when one already existed (left as it was).
+   */
+  iamDocCreate(collection: IamCollectionName, id: string, data: Record<string, unknown>): Promise<IIamDoc | null>;
+  /**
+   * Compare-and-set: replace the document's data only when it exists and every top-level field in `expect` equals the
+   * stored value (strings, numbers, booleans), atomically. Returns the document written, or null when there is none
+   * or it no longer matches (left as it was). Of two callers expecting the same state exactly one wins.
+   */
+  iamDocUpdateIf(
+    collection: IamCollectionName,
+    id: string,
+    expect: Record<string, string | number | boolean>,
+    data: Record<string, unknown>,
+  ): Promise<IIamDoc | null>;
+  /** Compare-and-delete: like `iamDocUpdateIf`, deleting the document. True when it was deleted. */
+  iamDocDeleteIf(collection: IamCollectionName, id: string, expect: Record<string, string | number | boolean>): Promise<boolean>;
+  /** Documents of a collection ordered by id; optional id prefix, limit (default 1000) and `afterId` (ids after it: the next page). */
+  iamDocList(collection: IamCollectionName, options?: { idPrefix?: string; limit?: number; afterId?: string }): Promise<IIamDoc[]>;
   iamDocDelete(collection: IamCollectionName, id: string): Promise<boolean>;
   /** Delete every document of the collection (current tenant only); returns the count. */
   iamDocClear(collection: IamCollectionName): Promise<number>;
@@ -2955,10 +3644,19 @@ export interface DatabaseProvider extends EnterpriseDbMethods {
   /** How many API tokens match. */
   iamCountTokens(filter: IamTokenFilter): Promise<number>;
 
-  // ── GPU fleet + Agent Runtime Sandbox (tenant-scoped) ──
+  // ── Alert metric reads (rolling window aggregates; see provider/alertMetrics.ts) ──
+  averageAnalysisRunAggregate(field: AnalysisRunAggregateField, window: AlertMetricWindow): Promise<AlertAverage>;
+  averageEvaluationRunAggregate(field: EvaluationRunAggregateField, window: AlertMetricWindow): Promise<AlertAverage>;
+  countFailedRagDocuments(query: RagFailedDocumentsQuery): Promise<number>;
+  getGuardrailEvaluationMetrics(query: GuardrailEvaluationMetricsQuery): Promise<GuardrailEvaluationMetrics>;
+  getGuardrailDecisionTotals(query: GuardrailEvaluationMetricsQuery): Promise<GuardrailDecisionTotals>;
+  getInferenceServerMetricAverages(query: InferenceServerMetricAveragesQuery): Promise<InferenceServerMetricAverages>;
+  listRedTeamRunAggregates(window: AlertMetricWindow): Promise<unknown[]>;
+
+  // ── Device Center + Agent Runtime Sandbox (tenant-scoped) ──
   // EDITION SPLIT: these enterprise methods were moved to the overlay. In the enterprise
   // build they are re-added to this interface via declaration merging
   // (ee/overlay/src/enterprise/contract-augmentation.ts) and implemented by the
-  // SandboxMixin/GpuFleetMixin contributed through the enterprise registry. The community
-  // edition does not declare or implement them. See the cognipeer-console-ee repo (docs/licensing/MANIFEST.md).
+  // SandboxMixin/DeviceCenterMixin contributed through the enterprise registry. The community
+  // edition does not declare or implement them.
 }

@@ -85,6 +85,7 @@ import { sessionInspectorHref } from './sessionLinks';
 import CompareVersionsDrawer from '../studio/CompareVersionsDrawer';
 import { versionSelectData } from '../studio/StartSessionModal';
 import SessionSidePanel from './SessionSidePanel';
+import { useSessionRoomUi } from '@/components/enterprise/EnterpriseAgentRoomsUi';
 import SessionStatusBadge from './SessionStatusBadge';
 import StopNotice from './StopNotice';
 import TurnTimeline, { DEFAULT_TIMELINE_ZOOM, TIMELINE_ZOOM_LEVELS } from './TurnTimeline';
@@ -103,6 +104,9 @@ import LatestMessageBar from './LatestMessageBar';
 import { answerAnchorId, latestMessageOf } from './latestMessageUi';
 import StoredTurnFlow from './StoredTurnFlow';
 import { PlanDock } from './PlanCard';
+import BackgroundSubagentCards from './BackgroundSubagentCards';
+import BackgroundResultNote from './BackgroundResultNote';
+import { backgroundResultsOf, type BackgroundResultView } from './backgroundResultUi';
 import { currentPlanOf, type SessionPlanRecord } from './planUi';
 import { buildTurnFlow, delegationAnchorId, previousPlansOf, showInGroupExpansion } from './turnFlowUi';
 import type { AgentCompactionEvent, AgentPlanEvent, AgentSubagentEvent } from '@/lib/shared/agentTurnFlow';
@@ -153,9 +157,10 @@ import classes from './AgentSessionView.module.css';
 interface AgentSummary {
     key: string;
     name: string;
+    projectId?: string;
     description?: string;
     publishedVersion?: number | null;
-    config?: AgentToolConfig & { kind?: 'native' | 'external' | 'flow'; modelKey?: string; humanInTheLoop?: IAgentHumanInTheLoopConfig; attachments?: IAgentAttachmentsConfig; reminders?: { enabled?: boolean } };
+    config?: AgentToolConfig & { kind?: 'native' | 'external' | 'flow'; modelKey?: string; humanInTheLoop?: IAgentHumanInTheLoopConfig; attachments?: IAgentAttachmentsConfig; reminders?: { enabled?: boolean }; backgroundSubagents?: { enabled?: boolean } };
 }
 
 interface VersionOption {
@@ -230,6 +235,8 @@ export default function AgentSessionView({ agentId, sessionId }: AgentSessionVie
 
     const [agent, setAgent] = useState<AgentSummary | null>(null);
     const [session, setSession] = useState<SessionRecord | null>(null);
+    // A room only: whether the server lets the viewer stop its turn, set its budget and delete it (it says nothing for other sessions).
+    const [roomCanManage, setRoomCanManage] = useState<boolean | null>(null);
     const [versions, setVersions] = useState<VersionOption[]>([]);
     // The agent's models a turn can run on (main + additional); `''` = the agent's default / the session's last pick.
     const [agentModels, setAgentModels] = useState<Array<{ key: string; label: string; default: boolean }>>([]);
@@ -248,7 +255,7 @@ export default function AgentSessionView({ agentId, sessionId }: AgentSessionVie
     // from here. Only console sessions (or legacy ones without a source) take
     // new messages — the same rule the Sessions panel applies to Continue.
     const sessionSource = sessionSourceOf(session?.metadata);
-    const readOnly = !isContinuableSession(sessionSource);
+    const sourceReadOnly = !isContinuableSession(sessionSource);
     const sessionContext = session?.metadata?.runtimeContext as Record<string, unknown> | undefined;
     const [search, setSearch] = useState('');
     const [zoom, setZoom] = useState(DEFAULT_TIMELINE_ZOOM);
@@ -264,7 +271,7 @@ export default function AgentSessionView({ agentId, sessionId }: AgentSessionVie
     // Following a turn this page did not start: it shows the same live view as
     // one it ran itself, fed from the session event log instead.
     const [following, setFollowing] = useState(false);
-    const [followedUser, setFollowedUser] = useState<{ content: string; reminder?: { message: string; setAt?: string } } | null>(null);
+    const [followedUser, setFollowedUser] = useState<{ content: string; reminder?: { message: string; setAt?: string }; background?: BackgroundResultView[] } | null>(null);
     const [followDismissed, setFollowDismissed] = useState(false);
     const liveActive = sending || following;
     // Plan limit: the turn waits for a free agent slot until this time (null = not waiting).
@@ -282,6 +289,32 @@ export default function AgentSessionView({ agentId, sessionId }: AgentSessionVie
     const locale = useLocale();
     const openActions = useMemo(() => openActionsOf(messages), [messages]);
     const status = sessionStatusKind({ live: liveActive, openActions: openActions.length, runtimeStatus: session?.runtimeStatus });
+    const sessionActivityKey = `${session?.lastEventSeq ?? 0}:${session?.runtimeStatus ?? ''}:${messages.length}`;
+    // A session shared by scope (Session Rooms module): its people, routes and waiting messages, and how the composer
+    // behaves while the agent works. Nothing in the community build, which has no rooms.
+    const queuedRuntimeContext = useMemo(() => parseRuntimeContextJson(runtimeContextJson), [runtimeContextJson]);
+    const roomUi = useSessionRoomUi({
+        agentId,
+        sessionId,
+        projectId: agent?.projectId ? String(agent.projectId) : undefined,
+        agentName: agent?.name ?? '',
+        isRoom: Boolean(session?.scopeKind),
+        activityKey: sessionActivityKey,
+        working: liveActive || session?.runtimeStatus === 'running',
+        liveActive,
+        readOnly: sourceReadOnly && !session?.scopeKind,
+        input,
+        setInput,
+        // A message queued while the agent works carries the editor's runtime context, as a turn sent from here does.
+        runtimeContext: queuedRuntimeContext,
+        onQueued: () => void refreshSessionMeta(),
+    });
+    // A room (module on) takes messages from whoever its rule lets in, wherever it came in; otherwise the source decides.
+    const readOnly = sourceReadOnly && !roomUi.active;
+    // The routes behind Stop, the budget and Delete need the right to manage the session, which a room's own rule never
+    // gives: in a room the page offers them only to whoever the server says may. Files cannot be added to or removed
+    // from a room here either (the file routes take console sessions only).
+    const mayManage = !roomUi.active || roomCanManage === true;
     // What the SERVER says the viewer may do with the open requests (its own rule, decided by the policy engine):
     // said above them when the viewer cannot answer, instead of guessing from the agent's setting and their role.
     const [serverActions, setServerActions] = useState<ServerPendingAction[]>([]);
@@ -346,7 +379,7 @@ export default function AgentSessionView({ agentId, sessionId }: AgentSessionVie
     const attachmentsConfig = useMemo(() => resolveAttachmentsConfig(agent?.config?.attachments), [agent?.config?.attachments]);
     // The agent has files set up (on, with a bucket); a read-only session cannot add to them.
     const filesConfigured = !isConnected && agentTakesAttachments({ attachments: agent?.config?.attachments } as IAgentConfig);
-    const takesAttachments = !readOnly && filesConfigured;
+    const takesAttachments = !readOnly && filesConfigured && !roomUi.active;
 
     // A text-only model drops the images a person attaches; say so on the chip. A session pinned to a published
     // version runs that version's model, so the pinned snapshot is asked for it.
@@ -488,8 +521,9 @@ export default function AgentSessionView({ agentId, sessionId }: AgentSessionVie
             const agentData = await agentRes.json();
             const sessionData = await sessionRes.json();
             // This page is the chat for sessions started from the console. Any other is real traffic: the
-            // inspector shows it, and nothing below (follow, stream, composer) may start for it.
-            if (!isContinuableSession(sessionSourceOf(sessionData.session?.metadata))) {
+            // inspector shows it, and nothing below (follow, stream, composer) may start for it. A room stays here
+            // whatever its source: its own rule decides who writes (read-only here when the module is off).
+            if (!isContinuableSession(sessionSourceOf(sessionData.session?.metadata)) && !sessionData.session?.scopeKind) {
                 leaving = true;
                 setRedirecting(true);
                 router.replace(sessionInspectorHref(agentId, sessionId));
@@ -501,6 +535,7 @@ export default function AgentSessionView({ agentId, sessionId }: AgentSessionVie
             const rememberedModel = sessionData.session?.metadata?.activeModel?.modelKey;
             setPickedModel(typeof rememberedModel === 'string' ? rememberedModel : '');
             setSession(sessionData.session);
+            setRoomCanManage(typeof sessionData.canManage === 'boolean' ? sessionData.canManage : null);
             setServerActions(Array.isArray(sessionData.pendingActions) ? sessionData.pendingActions : []);
             setSessionPlan(sessionData.plan ?? null);
             // A resumed turn's version badge, tokens and cost should read "what
@@ -769,7 +804,11 @@ export default function AgentSessionView({ agentId, sessionId }: AgentSessionVie
     };
 
     const sendMessage = async () => {
-        if ((!input.trim() && attached.length === 0) || uploadingNames.length > 0 || removingFiles.length > 0 || liveActive || readOnly || gate === 'blocked' || budgetBlocked) return;
+        if (roomUi.queueMode) {
+            await roomUi.queue();
+            return;
+        }
+        if ((!input.trim() && attached.length === 0) || uploadingNames.length > 0 || removingFiles.length > 0 || liveActive || readOnly || roomUi.locked || gate === 'blocked' || budgetBlocked) return;
         const message = input.trim();
         const sentFiles = attached;
         const startedAt = Date.now();
@@ -844,6 +883,13 @@ export default function AgentSessionView({ agentId, sessionId }: AgentSessionVie
                 body,
             });
 
+            if (res.status === 202 && await roomUi.takeQueuedResponse(res)) {
+                // The room's agent was already working (started elsewhere): the message waits for it instead.
+                setMessages(previous);
+                setAttached(sentFiles);
+                void refreshSessionMeta();
+                return;
+            }
             if (!res.ok || !res.body) {
                 // A 4xx here is a real rejection (bad request, no access) and
                 // retrying it unstreamed would only produce the same error
@@ -1065,7 +1111,13 @@ export default function AgentSessionView({ agentId, sessionId }: AgentSessionVie
                 await consumeSse(res.body, (event, frame) => {
                     if (!active) return;
                     const step = interpretSessionEvent(event, frame);
-                    if (step.kind === 'user') setFollowedUser({ content: step.content, ...(step.reminder ? { reminder: step.reminder } : {}) });
+                    if (step.kind === 'user') {
+                        setFollowedUser({
+                            content: step.content,
+                            ...(step.reminder ? { reminder: step.reminder } : {}),
+                            ...(step.background ? { background: step.background } : {}),
+                        });
+                    }
                     else if (step.kind === 'tool') setLiveSegments((current) => applyLiveToolEvent(current, step.event));
                     else if (step.kind === 'text') setLiveSegments((current) => appendLiveText(current, step.text));
                     else if (step.kind === 'reasoning') setLiveSegments((current) => appendLiveReasoning(current, step.text));
@@ -1246,7 +1298,7 @@ export default function AgentSessionView({ agentId, sessionId }: AgentSessionVie
                         <BudgetMeter
                             view={budgetView}
                             busy={liveActive || budgetBusy}
-                            readOnly={readOnly}
+                            readOnly={readOnly || !mayManage}
                             onSave={(budget) => void changeBudget(budget)}
                             onRemove={() => void changeBudget(null)}
                         />
@@ -1304,16 +1356,18 @@ export default function AgentSessionView({ agentId, sessionId }: AgentSessionVie
                         >
                             {tp('continue')}
                         </Button>
-                        <Button
-                            size="xs"
-                            variant="light"
-                            color="red"
-                            leftSection={<IconTrash size={14} />}
-                            loading={deleting}
-                            onClick={() => void deleteSession()}
-                        >
-                            {tp('delete')}
-                        </Button>
+                        {mayManage ? (
+                            <Button
+                                size="xs"
+                                variant="light"
+                                color="red"
+                                leftSection={<IconTrash size={14} />}
+                                loading={deleting}
+                                onClick={() => void deleteSession()}
+                            >
+                                {tp('delete')}
+                            </Button>
+                        ) : null}
                     </>
                 }
             >
@@ -1389,6 +1443,8 @@ export default function AgentSessionView({ agentId, sessionId }: AgentSessionVie
                                             if (matchedIndexes && !matchedIndexes.has(i)) return null;
                                             const previous = messages[i - 1];
                                             const reminder = msg.role === 'user' ? reminderOfMessage(msg) : null;
+                                            // Background sub-agents' results that woke the agent: a note of them, not the person's bubble
+                                            const backgroundResults = msg.role === 'user' ? backgroundResultsOf(msg.metadata) : null;
                                             return (
                                                 <Box
                                                     key={i}
@@ -1409,6 +1465,8 @@ export default function AgentSessionView({ agentId, sessionId }: AgentSessionVie
                                                         />
                                                     ) : reminder ? (
                                                         <ReminderNote message={reminder.message} at={reminder.setAt ?? msg.timestamp} />
+                                                    ) : backgroundResults ? (
+                                                        <BackgroundResultNote results={backgroundResults} text={msg.content} />
                                                     ) : (
                                                         <>
                                                             <Group gap={6} mb={4} align="center">
@@ -1455,6 +1513,8 @@ export default function AgentSessionView({ agentId, sessionId }: AgentSessionVie
                                         {following && followedUser ? (
                                             followedUser.reminder ? (
                                                 <ReminderNote message={followedUser.reminder.message} at={followedUser.reminder.setAt} />
+                                            ) : followedUser.background ? (
+                                                <BackgroundResultNote results={followedUser.background} text={followedUser.content} />
                                             ) : (
                                                 <Box>
                                                     <Group gap={6} mb={4}>
@@ -1530,6 +1590,14 @@ export default function AgentSessionView({ agentId, sessionId }: AgentSessionVie
                                         <PlanDock plan={currentPlan.plan} />
                                     </Box>
                                 ) : null}
+                                <BackgroundSubagentCards
+                                    agentId={agentId}
+                                    sessionId={sessionId}
+                                    enabled={!isConnected && agent?.config?.backgroundSubagents?.enabled === true}
+                                    refreshKey={remindersKey}
+                                    readOnly={readOnly || !mayManage}
+                                />
+                                {roomUi.strip}
                                 <AttachmentChips
                                     files={attached}
                                     uploading={uploadingNames}
@@ -1542,6 +1610,7 @@ export default function AgentSessionView({ agentId, sessionId }: AgentSessionVie
                                     ref={composerRef}
                                     placeholder={readOnly
                                         ? `Read-only — this session came in via ${sessionSourceLabel(sessionSource)}`
+                                        : roomUi.placeholder ? roomUi.placeholder
                                         : budgetBlocked
                                             ? tb('composerPlaceholder')
                                             : gate === 'blocked'
@@ -1558,7 +1627,7 @@ export default function AgentSessionView({ agentId, sessionId }: AgentSessionVie
                                     autosize
                                     minRows={1}
                                     maxRows={8}
-                                    disabled={liveActive || readOnly || gate === 'blocked' || budgetBlocked}
+                                    disabled={(liveActive && !roomUi.queueMode) || readOnly || roomUi.locked || gate === 'blocked' || budgetBlocked}
                                     leftSection={takesAttachments ? (
                                         <AttachButton
                                             disabled={liveActive || gate === 'blocked' || budgetBlocked}
@@ -1568,7 +1637,35 @@ export default function AgentSessionView({ agentId, sessionId }: AgentSessionVie
                                     ) : undefined}
                                     leftSectionPointerEvents="all"
                                     rightSectionPointerEvents="all"
-                                    rightSection={liveActive && !readOnly ? (
+                                    rightSectionWidth={roomUi.queueMode ? (mayManage ? 64 : 36) : undefined}
+                                    rightSection={roomUi.queueMode ? (
+                                        <Group gap={4} wrap="nowrap">
+                                            {mayManage ? (
+                                                <ActionIcon
+                                                    size="sm"
+                                                    variant="filled"
+                                                    color="red"
+                                                    aria-label={t('stopTurn')}
+                                                    title={t('stopTurn')}
+                                                    onClick={() => void stopTurn()}
+                                                >
+                                                    <IconPlayerStopFilled size={12} />
+                                                </ActionIcon>
+                                            ) : null}
+                                            <ActionIcon
+                                                size="sm"
+                                                variant="filled"
+                                                aria-label={roomUi.sendQueueLabel}
+                                                title={roomUi.sendQueueLabel}
+                                                loading={roomUi.queueing}
+                                                disabled={!input.trim()}
+                                                onClick={() => void roomUi.queue()}
+                                                data-testid="room-send-queue"
+                                            >
+                                                <IconSend size={14} />
+                                            </ActionIcon>
+                                        </Group>
+                                    ) : liveActive && !readOnly && mayManage ? (
                                         <ActionIcon
                                             size="sm"
                                             variant="filled"
@@ -1584,7 +1681,7 @@ export default function AgentSessionView({ agentId, sessionId }: AgentSessionVie
                                             size="sm"
                                             variant="filled"
                                             onClick={() => void sendMessage()}
-                                            disabled={(!input.trim() && attached.length === 0) || uploadingNames.length > 0 || removingFiles.length > 0 || liveActive || readOnly || gate === 'blocked' || budgetBlocked}
+                                            disabled={(!input.trim() && attached.length === 0) || uploadingNames.length > 0 || removingFiles.length > 0 || liveActive || readOnly || roomUi.locked || gate === 'blocked' || budgetBlocked}
                                         >
                                             <IconSend size={14} />
                                         </ActionIcon>
@@ -1634,7 +1731,8 @@ export default function AgentSessionView({ agentId, sessionId }: AgentSessionVie
                             status={status}
                             waitingElsewhere={Boolean(blockedReason)}
                             stopReason={session?.stopReason}
-                            activityKey={`${session?.lastEventSeq ?? 0}:${session?.runtimeStatus ?? ''}:${messages.length}`}
+                            activityKey={sessionActivityKey}
+                            extraTab={roomUi.tab ?? undefined}
                             createdAt={session?.createdAt}
                             updatedAt={session?.updatedAt}
                             agentName={agent.name}
@@ -1656,7 +1754,7 @@ export default function AgentSessionView({ agentId, sessionId }: AgentSessionVie
                                 items: sessionFiles,
                                 failed: sessionFilesFailed,
                                 maxFiles: filesConfigured ? attachmentsConfig.maxFiles : undefined,
-                                readOnly,
+                                readOnly: readOnly || roomUi.active,
                                 deleting: deletingFiles,
                                 onDelete: (file) => setFileToDelete(file),
                                 onRetry: () => void loadSessionFiles(),
@@ -1686,6 +1784,7 @@ export default function AgentSessionView({ agentId, sessionId }: AgentSessionVie
                     versions={versions.map((v) => v.version)}
                     initialMessage={[...messages].reverse().find((m) => m.role === 'user')?.content}
                 />
+                {roomUi.overlays}
             </DetailShell>
     );
 }

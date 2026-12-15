@@ -8,9 +8,6 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
 
 const hoisted = vi.hoisted(() => ({
   executeAgentChatLocal: vi.fn(),
@@ -37,7 +34,8 @@ vi.mock('@/lib/database', async (importOriginal) => {
 });
 
 import { getDatabase } from '@/lib/database';
-import { SQLiteProvider } from '@/lib/database/sqlite.provider';
+import type { SQLiteProvider } from '@/lib/database/sqlite.provider';
+import { openTestDatabase, type TestDatabase } from '@/__tests__/helpers/testDatabase';
 import { reloadConfig } from '@/lib/core/config';
 import {
   lookupIdempotentAgentRun,
@@ -45,7 +43,7 @@ import {
 import { queueAgentRun } from '../helpers/agent-runs';
 
 let db: SQLiteProvider;
-let tmpDir: string;
+let testDb: TestDatabase<SQLiteProvider>;
 let tenantId: string;
 const dbName = 'tenant_idempotency';
 const PROJECT_ID = 'proj-1';
@@ -67,9 +65,8 @@ function baseInput(conversationId: string, overrides: Partial<Parameters<typeof 
 beforeEach(async () => {
   vi.clearAllMocks();
   hoisted.executeAgentChatLocal.mockImplementation(() => new Promise(() => undefined));
-  tmpDir = mkdtempSync(path.join(tmpdir(), 'agent-run-idempotency-'));
-  db = new SQLiteProvider(tmpDir, 'test_main');
-  await db.connect();
+  testDb = await openTestDatabase<SQLiteProvider>();
+  db = testDb.db;
   (getDatabase as ReturnType<typeof vi.fn>).mockResolvedValue(db);
   const tenant = await db.createTenant({
     companyName: 'Acme',
@@ -88,8 +85,7 @@ beforeEach(async () => {
 afterEach(async () => {
   delete process.env.AGENT_RUN_MAX_ACTIVE_PER_TENANT;
   reloadConfig();
-  await db.disconnect();
-  rmSync(tmpDir, { recursive: true, force: true });
+  await testDb.close();
 });
 
 describe('Idempotency-Key (§12.15)', () => {

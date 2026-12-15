@@ -660,3 +660,80 @@ export function resolveParentWindow(
   const window = source.slice(start, end).trim();
   return window.length > 0 ? window : undefined;
 }
+
+/** The part of a chunk row cut from the text: `content` without the contextual header generated in front of it. */
+function chunkBody(row: { content: string; metadata?: Record<string, unknown> }): string {
+  const header = row.metadata?.contextualHeader;
+  if (typeof header === 'string' && header && row.content.startsWith(`${header}\n\n`)) {
+    return row.content.slice(header.length + 2);
+  }
+  return row.content;
+}
+
+/**
+ * The whitespace gap a row recorded at ingest (the string, or runs of `[char, count]`), when it is exactly `length`
+ * whitespace characters; undefined otherwise. The size is checked BEFORE anything is allocated: a row's metadata is
+ * stored data, and a run of a billion characters must cost nothing but its refusal.
+ */
+function decodeGap(value: unknown, length: number): string | undefined {
+  if (typeof value === 'string') return value.length === length && /^\s*$/.test(value) ? value : undefined;
+  if (!Array.isArray(value) || value.length > length) return undefined;
+  let total = 0;
+  for (const run of value) {
+    if (!Array.isArray(run) || typeof run[0] !== 'string' || run[0].length !== 1 || !/\s/.test(run[0])) return undefined;
+    if (!Number.isInteger(run[1]) || run[1] < 1) return undefined;
+    total += run[1];
+    if (total > length) return undefined;
+  }
+  if (total !== length) return undefined;
+  return (value as Array<[string, number]>).map(([char, count]) => char.repeat(count)).join('');
+}
+
+/**
+ * A parent window built from the chunk rows of one indexing run instead of the document's stored source.
+ *
+ * For a document indexed from SCREENED text (ingest PII / guardrail screening rewrote it), the rows' offsets refer to
+ * that text, not to the stored original: applying them to the original returns the wrong span and can bring back what
+ * screening removed. The rows hold the screened text itself, so the window is put together from them: each row's text
+ * sits at its offsets, overlaps are taken once, and a gap between two rows (whitespace the chunker trimmed) is filled
+ * with that whitespace when ingest recorded it on the row (`_gapBefore`), else with spaces of the same length, so every
+ * offset stays where it was. Rows whose text does not match their offsets are
+ * left out; when the chunk itself cannot be placed, there is no window and the match keeps its own text.
+ */
+export function resolveParentWindowFromChunks(
+  rows: Array<{ content: string; charStart?: number; charEnd?: number; metadata?: Record<string, unknown> }>,
+  chunk: { charStart?: number; charEnd?: number },
+  parentWindowSize: number | undefined,
+): string | undefined {
+  if (!parentWindowSize || parentWindowSize <= 0) return undefined;
+  if (typeof chunk.charStart !== 'number' || typeof chunk.charEnd !== 'number') return undefined;
+  const placed = rows
+    .map((row) => ({
+      start: row.charStart,
+      end: row.charEnd,
+      text: chunkBody(row),
+      gapBefore: row.metadata?._gapBefore,
+    }))
+    .filter((row): row is { start: number; end: number; text: string; gapBefore: unknown } =>
+      typeof row.start === 'number' && typeof row.end === 'number' && row.end - row.start === row.text.length)
+    .sort((a, b) => a.start - b.start);
+  if (!placed.some((row) => row.start <= chunk.charStart! && row.end >= chunk.charEnd!)) return undefined;
+
+  // Only the rows that can reach the window: anything further away cannot change it.
+  const reach = parentWindowSize;
+  const near = placed.filter((row) => row.end >= chunk.charStart! - reach && row.start <= chunk.charEnd! + reach);
+  const base = near[0].start;
+  let text = '';
+  for (const row of near) {
+    const cursor = base + text.length;
+    if (row.end <= cursor) continue;
+    if (row.start > cursor) {
+      // The whitespace the chunker trimmed there, recorded at ingest; spaces when it is not known.
+      const gap = row.start - cursor;
+      // Decoded only here, for a gap the window actually crosses, and only when it is exactly that gap.
+      text += decodeGap(row.gapBefore, gap) ?? ' '.repeat(gap);
+    }
+    text += row.text.slice(Math.max(0, cursor - row.start));
+  }
+  return resolveParentWindow(text, { charStart: chunk.charStart - base, charEnd: chunk.charEnd - base }, parentWindowSize);
+}

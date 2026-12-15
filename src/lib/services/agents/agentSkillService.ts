@@ -11,8 +11,15 @@
  *
  * Bundled scripts-as-tools (the SDK loader's third disclosure level) are not
  * supported: that needs a `SkillExecutionContext` wired to sandbox execution,
- * a materially bigger feature than "author and open a text skill". Every
- * skill built here has `listToolIndex`/`bindTools` return empty.
+ * a materially bigger feature than "author and open a text skill".
+ *
+ * A skill may name the tools it uses (`allowed-tools` frontmatter, see
+ * `skillFrontmatter.ts`). It never gets a tool the run does not already have,
+ * and those stay in the agent's always-on list, so nothing is bound:
+ * `bindTools` stays empty because on the turns after `open_skill` the SDK
+ * re-binds an opened skill's tools next to the always-on ones without
+ * deduplicating names (agent-sdk 0.26 `composeToolSets`), and providers refuse
+ * a tool listed twice. `open_skill` names the tools in the instructions instead.
  */
 
 import type { Skill } from '@cognipeer/agent-sdk';
@@ -20,17 +27,26 @@ import { runWithTenantScope, type IAgentSkill } from '@/lib/database';
 import { createLogger } from '@/lib/core/logger';
 import { mayUseSharedResource, type SharedResourceRun } from './sharedResourceAccess';
 import { isUsableByAgent } from './agentOwnedResources';
+import { parseSkillBody } from './skillFrontmatter';
 
 const logger = createLogger('agent-skills');
 
-/** Exported for direct testing — the field mapping is the whole contract with the SDK. */
-export function toSdkSkill(skill: IAgentSkill): Skill {
+/**
+ * Exported for direct testing — the field mapping is the whole contract with the SDK.
+ * `runToolNames`: the tools this run has; a tool the skill names outside it is ignored.
+ */
+export function toSdkSkill(skill: IAgentSkill, runToolNames: ReadonlySet<string> = new Set()): Skill {
+    const { body, allowedTools } = parseSkillBody(skill.body);
+    const tools = allowedTools.filter((name) => runToolNames.has(name));
     return {
         key: skill.key,
         title: skill.title,
         header: skill.header,
-        prompt: skill.body,
+        prompt: tools.length > 0 ? `${body}\n\nTools for this skill (already in your tool list): ${tools.join(', ')}.` : body,
         ...(skill.minModelTier ? { minModelTier: skill.minModelTier } : {}),
+        // shortcut: the skill names its tools in the prompt instead of binding them, because agent-sdk 0.26
+        // lists an already-present bound tool twice on the next invoke (skills/registry.ts concatenates without
+        // de-duplicating). Bind them once a fixed agent-sdk release is in use.
         listToolIndex: () => [],
         bindTools: () => [],
     };
@@ -54,6 +70,8 @@ export async function buildAgentSkills(
     run: SharedResourceRun,
     /** The agent the skills belong to: its own skills load, another agent's do not (`IAgentResourceOwner`). */
     agentId?: string,
+    /** The names of the tools this run has: the only ones a skill's `allowed-tools` can name. */
+    runToolNames?: ReadonlySet<string>,
 ): Promise<Skill[]> {
     if (!skillKeys || skillKeys.length === 0) return [];
 
@@ -79,7 +97,7 @@ export async function buildAgentSkills(
                     logger.info('Skill is not open to the person this run is made for; left out', { key });
                     continue;
                 }
-                skills.push(toSdkSkill(record));
+                skills.push(toSdkSkill(record, runToolNames));
             } catch (error) {
                 logger.warn('Failed to load skill; skipping', {
                     key,

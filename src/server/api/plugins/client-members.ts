@@ -17,6 +17,7 @@ import type { IGroup, IUser } from '@/lib/database';
 import { sendEmail } from '@/lib/email/mailer';
 import type { LicenseType } from '@/lib/license/license-manager';
 import { checkResourceQuota } from '@/lib/quota/quotaGuard';
+import { isValidEmailFormat } from '@/lib/utils/emailFormat';
 import {
   normalizeServicePermissions,
   RBAC_SERVICE_DEFINITIONS,
@@ -34,7 +35,7 @@ import { checkPermissionsEdit, targetOf } from '@/lib/services/users/peoplePolic
 import { loadTenantProjects } from '@/lib/services/users/projectGrants';
 import { cleanupDeletedUser, setUserStatus } from '@/lib/services/users/userLifecycle';
 import { isDirectoryManaged, isGroupDirectoryManaged } from '@/lib/iam/identity';
-import { canGrantAdminRole, clampRequestedPermissions, exceedsCallerPermissions, isUnscopedToken } from '../clientGrantPolicy';
+import { canGrantAdminRole, clampRequestedPermissions, permissionsForNewAccount, exceedsCallerPermissions, isUnscopedToken } from '../clientGrantPolicy';
 import { getClientIp, readJsonBody, sendApiTokenError, withClientApiRequestContext } from '../fastify-utils';
 import { sendPlanLimitRefusal } from '../planLimitReply';
 import { assertSeatForReEnable, assertSeats, planLimitsActive } from '@/lib/limits';
@@ -267,7 +268,7 @@ export const clientMembersApiPlugin: FastifyPluginAsync = async (app) => {
       if (!body.name || !body.email || !body.role) {
         return reply.code(400).send({ error: 'Name, email, and role are required' });
       }
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(body.email)) {
+      if (!isValidEmailFormat(body.email)) {
         return reply.code(400).send({ error: 'Invalid email format' });
       }
       if (!['user', 'admin', 'project_admin'].includes(body.role)) {
@@ -327,7 +328,7 @@ export const clientMembersApiPlugin: FastifyPluginAsync = async (app) => {
         password: hashedPassword,
         projectIds: initialProjectIds,
         role: body.role as 'user' | 'admin' | 'project_admin',
-        servicePermissions: clampRequestedPermissions(auth, body.servicePermissions),
+        servicePermissions: permissionsForNewAccount(auth, body.role, body.servicePermissions),
         tenantId: auth.tenantId,
       });
 
@@ -461,7 +462,9 @@ export const clientMembersApiPlugin: FastifyPluginAsync = async (app) => {
         if (roleParsed.role === 'admin' && !canGrantAdminRole(auth)) {
           return reply.code(403).send({ error: 'A scoped API token cannot grant the admin role' });
         }
-        patch.tenantRole = roleParsed.role;
+        // Clearing the role (null or '') is writing null: the SQLite provider leaves an undefined field alone, and the
+        // group would keep its role (as the console route, groups.ts).
+        patch.tenantRole = (roleParsed.role ?? null) as unknown as UserRole | undefined;
       }
       if (body.servicePermissions !== undefined) patch.servicePermissions = clampRequestedPermissions(auth, body.servicePermissions);
       const updated = await db.updateGroup(id, patch);

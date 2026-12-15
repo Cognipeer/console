@@ -1,4 +1,16 @@
 /**
+ * Raised when an ingest fenced by its caller (`fence`: the crawler's run, by its claim on the job) lost the right to write
+ * before it wrote: nothing of it is written, and the document is left as the caller that took the work over leaves it
+ * (a document left mid-way is in the state a crash at that point leaves; re-indexing rebuilds it from its stored source).
+ */
+export class RagIngestSupersededError extends Error {
+  constructor() {
+    super('The ingest was given up: its caller no longer owns the work, so nothing was written.');
+    this.name = 'RagIngestSupersededError';
+  }
+}
+
+/**
  * Raised when a Knowledge Engine module exists but an operator switched it off.
  * Routes answer it with a 409 instead of a 500; it is a caller-visible state,
  * not a fault of the knowledge base.
@@ -70,5 +82,39 @@ export class RagOcrIncompleteError extends Error {
   constructor(fileName: string, reason: string, readonly warnings: readonly string[]) {
     super(`Failed to convert "${fileName}" to text. OCR could not read it: ${reason}.`);
     this.name = 'RagOcrIncompleteError';
+  }
+}
+
+/** Why a table document request is refused. */
+export type RagTableRefusal =
+  /** The module screens what it indexes (`safety.ingest`): records are not screened yet, so tables are not taken. */
+  | 'table_screening_unsupported'
+  /** An import or an indexing run is working on the table: one at a time. */
+  | 'table_busy'
+  /** A table document changes by importing its file again, not by sending it new text or a file to convert. */
+  | 'table_reimport_required'
+  /** The document is not a table. */
+  | 'not_a_table'
+  /** No row of the sheet became a record. */
+  | 'table_no_records'
+  /** A re-import has rows that are not records: it would read them as records that left the file, so nothing is changed. */
+  | 'table_rows_rejected';
+
+const TABLE_REFUSAL_STATUS: Record<RagTableRefusal, number> = {
+  table_rows_rejected: 400,
+  table_screening_unsupported: 409,
+  table_busy: 409,
+  table_reimport_required: 409,
+  not_a_table: 400,
+  table_no_records: 400,
+};
+
+/** A table document request refused for a reason the caller can act on. Routes answer it with its status and code. */
+export class RagTableError extends Error {
+  readonly statusCode: number;
+  constructor(readonly code: RagTableRefusal, message: string) {
+    super(message);
+    this.name = 'RagTableError';
+    this.statusCode = TABLE_REFUSAL_STATUS[code];
   }
 }

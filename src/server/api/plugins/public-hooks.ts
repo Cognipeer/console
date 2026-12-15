@@ -24,6 +24,7 @@ import { getConfig } from '@/lib/core/config';
 import { createLogger } from '@/lib/core/logger';
 import { getDatabase, runWithTenantScope } from '@/lib/database';
 import { isServiceEnabled } from '@/lib/services/availability/serviceAvailability';
+import { isTenantSuspended } from '@/enterprise/tenant-access';
 import type { AgentTriggerOfType, AgentTriggerWebhookAuth, IAgentTrigger, ITenant } from '@/lib/database';
 import { authz } from '@/lib/iam/routeAuthz';
 import { apiErrorBody } from '@/lib/services/agents/agentRunService';
@@ -158,6 +159,9 @@ async function resolveHook(request: FastifyRequest, reply: FastifyReply): Promis
     return unavailable(reply);
   }
   if (!tenant?.dbName) return miss();
+  // A suspended tenant answers like an unknown hook (an unauthenticated caller learns nothing), without caching the
+  // miss: the hook works again as soon as the tenant is reactivated.
+  if (isTenantSuspended(String(tenant._id))) return notFound(reply);
   // A switched-off agents service answers like an unknown hook: no run is started.
   if (!(await isServiceEnabled({ tenantId: String(tenant._id) }, 'agents'))) return miss();
 

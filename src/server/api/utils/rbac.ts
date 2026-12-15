@@ -49,7 +49,7 @@ import type { ApiTokenContext } from '@/lib/services/apiTokenAuth';
 import { getAuthzClientIp, getRequestPathname } from './request';
 import { RbacAuthorizationError, AUTHORIZATION_RETRY_AFTER_SECONDS } from './rbacError';
 import { type ApiSessionContext, getSessionContext, requireSessionContext, loadSessionAuthz, resolveSessionRbacContext } from './session';
-import { requireApiTokenContext } from './apiToken';
+import { authenticateApiTokenRequest } from './apiToken';
 
 /** What a handler-level check may carry along so the user row and the groups are not read twice. */
 type SessionRbacHint = { user: IUser; groupGrants: GroupTenantGrant[]; groups?: IGroup[] };
@@ -158,7 +158,9 @@ function sessionRbacFor(request: FastifyRequest, session: ApiSessionContext): Pr
  */
 export async function refreshRequestPrincipal(request: FastifyRequest): Promise<void> {
   sessionRbacOfRequest.delete(request);
-  if (request.apiTokenContext) request.apiTokenContext = await requireApiTokenContext(request);
+  // The same steps as the first authentication (token, then the person a user token acts for): a delegated call is
+  // judged as the person again, and refused as it was when either credential or their access is gone.
+  if (request.apiTokenContext) request.apiTokenContext = await authenticateApiTokenRequest(request);
 }
 
 async function requestPrincipal(

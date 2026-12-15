@@ -116,6 +116,8 @@ describe('hasNoPage', () => {
   it('knows the folders without a page', () => {
     expect(hasNoPage(seg('/dashboard/redteam/campaigns/c1'), 2)).toBe(true);
     expect(hasNoPage(seg('/dashboard/redteam/campaigns/c1'), 3)).toBe(false);
+    expect(hasNoPage(seg('/dashboard/redteam/probes/builtin/jailbreak'), 3)).toBe(true);
+    expect(hasNoPage(seg('/dashboard/redteam/probes/builtin/jailbreak'), 2)).toBe(false);
     expect(hasNoPage(seg('/dashboard/models/m1'), 2)).toBe(false);
   });
 
@@ -231,7 +233,7 @@ describe('the breadcrumb of an IAM page', () => {
     expect(text()).toContain('Ayşe Demir');
     expect(text()).not.toContain('Principals');
     expect(hrefs()).toEqual(['/dashboard', '/dashboard/iam', '/dashboard/iam?tab=principals&principalType=user']);
-    expect(document.title).toBe('Ayşe Demir · People · IAM center - Cognipeer Console');
+    expect(document.title).toBe('Ayşe Demir · People · IAM center - Cognipeer');
   });
 
   it('leads People back to the remembered list view', async () => {

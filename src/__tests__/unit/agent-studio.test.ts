@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { IAgentConfig } from '@/lib/database/provider/types.domain';
 import {
+    ALL_TURNS,
     CONSOLE_AGENT_DEFAULTS,
     jsonSchemaToZod,
     resolveAgentRuntimeOptions,
@@ -52,7 +53,8 @@ describe('resolveAgentRuntimeOptions', () => {
         });
         expect(resolved.context).toEqual({
             policy: 'hybrid',
-            lastTurnsToKeep: CONSOLE_AGENT_DEFAULTS.lastTurnsToKeep,
+            // Every turn: the token limits and summarization alone bound the context.
+            lastTurnsToKeep: ALL_TURNS,
             toolResponsePolicy: 'summarize_archive',
         });
         expect(resolved.toolResponses?.toolResponseRetentionByTool).toEqual({ knowledge_search: 'keep_full' });
@@ -757,6 +759,15 @@ describe('memory tools', () => {
     it('tags them with the store they read and write', () => {
         const tools = collectConfiguredTools({ memory: MEM });
         expect(tools.every((tool) => tool.origin === 'memory' && tool.sourceKey === 'mem-1')).toBe(true);
+    });
+
+    it('adds conversation_search when conversation history is on, with or without a store', () => {
+        expect(collectConfiguredTools({ memory: { history: { enabled: true } } })).toEqual([
+            { name: 'conversation_search', origin: 'memory', sourceKey: 'conversation history' },
+        ]);
+        expect(collectConfiguredTools({ memory: { ...MEM, tools: 'read', history: { enabled: true } } }).map((t) => t.name))
+            .toEqual(['memory_search', 'conversation_search']);
+        expect(collectConfiguredTools({ memory: { history: { enabled: false } } })).toEqual([]);
     });
 });
 

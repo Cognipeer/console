@@ -1,6 +1,29 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createMockDb } from '../helpers/db.mock';
 
+/** What the auth routes' own logger was asked to write (the real logger still writes it). */
+const logs = vi.hoisted(() => ({ calls: [] as Array<{ level: string; message: unknown; meta: unknown }> }));
+vi.mock('@/lib/core/logger', async (importActual) => {
+  const actual = await importActual<typeof import('@/lib/core/logger')>();
+  return {
+    ...actual,
+    createLogger: (scope: string) => {
+      const logger = actual.createLogger(scope);
+      if (scope !== 'api:auth') return logger;
+      return new Proxy(logger, {
+        get(target, prop: string) {
+          const value = (target as unknown as Record<string, unknown>)[prop];
+          if (typeof value !== 'function' || !['info', 'warn', 'error'].includes(prop)) return value;
+          return (message: unknown, meta?: unknown) => {
+            logs.calls.push({ level: prop, message, meta });
+            return (value as (m: unknown, x?: unknown) => unknown)(message, meta);
+          };
+        },
+      });
+    },
+  };
+});
+
 vi.mock('@/lib/database', () => {
   const getDatabase = vi.fn();
   return {
@@ -85,6 +108,7 @@ describe('POST /api/auth/login', () => {
 
   beforeEach(async () => {
     vi.clearAllMocks();
+    logs.calls.length = 0;
     db = createMockDb();
     (getDatabase as ReturnType<typeof vi.fn>).mockResolvedValue(db);
     db.findTenantBySlug.mockResolvedValue(mockTenant);
@@ -381,7 +405,15 @@ describe('POST /api/auth/login', () => {
       // Same generic message as "not found" / "wrong password" — never leak
       // that a login-disabled ("Programmatic User") account exists.
       expect(body.error).toMatch(/invalid email or password/i);
-      expect(bcrypt.compare).not.toHaveBeenCalled();
+      // One comparison runs against a dummy hash (so timing matches), never the stored one.
+      expect(bcrypt.compare).not.toHaveBeenCalledWith(expect.anything(), mockUser.password);
+    });
+
+    it('costs one password comparison when the account does not exist', async () => {
+      db.findUserByEmail.mockResolvedValue(null);
+      const res = await login({ email: 'nobody@acme.com', password: 'password123', slug: 'acme-corp' });
+      expect(res.statusCode).toBe(401);
+      expect(bcrypt.compare).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -397,6 +429,39 @@ describe('POST /api/auth/login', () => {
         },
       ]);
       db.findTenantById.mockResolvedValue(mockTenant);
+    });
+
+    describe.each([['false'], ['true']])('a refusal for an address with no usable account (AUTH_LOGIN_TENANT_SCAN=%s)', (scan) => {
+      const second = { ...mockTenant, _id: 'tenant-2', slug: 'beta', dbName: 'tenant_beta', companyName: 'Beta' };
+
+      beforeEach(() => {
+        db.listTenants.mockResolvedValue([mockTenant, second]);
+      });
+
+      it('costs exactly one comparison for an unknown address', async () => {
+        db.listTenantsForUser.mockResolvedValue([]);
+        db.findUserByEmail.mockResolvedValue(null);
+        await withTenantScan(async () => {
+          const res = await login({ email: 'nobody@acme.com', password: 'password123' });
+          expect(res.statusCode).toBe(401);
+          expect(bcrypt.compare).toHaveBeenCalledTimes(1);
+        }, scan);
+      });
+
+      it('costs exactly one comparison for an address blocked in several workspaces', async () => {
+        db.listTenantsForUser.mockResolvedValue([
+          { tenantId: 'tenant-1', tenantSlug: 'acme-corp', tenantDbName: 'tenant_acme-corp', tenantCompanyName: 'Acme Corp', email: 'admin@acme.com' },
+          { tenantId: 'tenant-2', tenantSlug: 'beta', tenantDbName: 'tenant_beta', tenantCompanyName: 'Beta', email: 'admin@acme.com' },
+        ]);
+        db.findTenantById.mockImplementation(async (id: string) => (id === 'tenant-2' ? second : mockTenant));
+        db.findUserByEmail.mockResolvedValue({ ...mockUser, canLogin: false });
+        await withTenantScan(async () => {
+          const res = await login({ email: 'admin@acme.com', password: 'password123' });
+          expect(res.statusCode).toBe(401);
+          expect(bcrypt.compare).toHaveBeenCalledTimes(1);
+          expect(bcrypt.compare).not.toHaveBeenCalledWith(expect.anything(), mockUser.password);
+        }, scan);
+      });
     });
 
     it('returns 200 when user found via directory', async () => {
@@ -483,7 +548,8 @@ describe('POST /api/auth/login', () => {
       expect(res.statusCode).toBe(401);
       const body = parseJsonBody<{ error: string }>(res.body);
       expect(body.error).toMatch(/invalid email or password/i);
-      expect(bcrypt.compare).not.toHaveBeenCalled();
+      // One comparison runs against a dummy hash (so timing matches), never the stored one.
+      expect(bcrypt.compare).not.toHaveBeenCalledWith(expect.anything(), mockUser.password);
     });
 
     it('returns 401 without checking the password when a fallback (all-tenants) candidate has canLogin=false', async () => {
@@ -498,9 +564,336 @@ describe('POST /api/auth/login', () => {
         expect(res.statusCode).toBe(401);
         const body = parseJsonBody<{ error: string }>(res.body);
         expect(body.error).toMatch(/invalid email or password/i);
-        expect(bcrypt.compare).not.toHaveBeenCalled();
+        // One comparison runs against a dummy hash (so timing matches), never the stored one.
+        expect(bcrypt.compare).not.toHaveBeenCalledWith(expect.anything(), mockUser.password);
         expect(db.registerUserInDirectory).not.toHaveBeenCalled();
       });
+    });
+  });
+
+  describe('an account its directory (SSO, LDAP) signs in', () => {
+    beforeEach(() => {
+      db.listTenantsForUser.mockResolvedValue([
+        { tenantId: 'tenant-1', tenantSlug: 'acme-corp', tenantDbName: 'tenant_acme-corp', tenantCompanyName: 'Acme Corp', email: 'admin@acme.com' },
+      ]);
+      db.findTenantById.mockResolvedValue(mockTenant);
+      db.listTenants.mockResolvedValue([]);
+    });
+
+    const withWorkspace = { email: 'admin@acme.com', password: 'password123', slug: 'acme-corp' };
+    const withoutWorkspace = { email: 'admin@acme.com', password: 'password123' };
+
+    it.each([['oidc'], ['ldap'], ['saml']] as const)('is not opened by a password its row still holds (%s), with or without a workspace', async (authProvider) => {
+      // A password set before the directory took the account over (a sign-up, an invitation) is still a bcrypt hash.
+      db.findUserByEmail.mockResolvedValue({ ...mockUser, role: 'admin', authProvider, externalId: 'subject-1' });
+      for (const body of [withWorkspace, withoutWorkspace]) {
+        vi.mocked(bcrypt.compare).mockClear();
+        const res = await login(body);
+        expect(res.statusCode).toBe(401);
+        // The same generic failure as a wrong password: nothing says the account exists or how it signs in.
+        expect(parseJsonBody<{ error: string }>(res.body).error).toMatch(/invalid email or password/i);
+        // One comparison against a dummy hash (so the refusal takes as long as a wrong password), never the stored one.
+        expect(bcrypt.compare).toHaveBeenCalledTimes(1);
+        expect(bcrypt.compare).not.toHaveBeenCalledWith(expect.anything(), mockUser.password);
+      }
+      expect(TokenManager.generateToken).not.toHaveBeenCalled();
+    });
+
+    it('still opens the workspace owner\'s account with their password: their way in when the directory is down', async () => {
+      db.findUserByEmail.mockResolvedValue({ ...mockUser, role: 'owner', authProvider: 'oidc', externalId: 'subject-1' });
+      for (const body of [withWorkspace, withoutWorkspace]) {
+        const res = await login(body);
+        expect(res.statusCode).toBe(200);
+      }
+      expect(bcrypt.compare).toHaveBeenCalledWith('password123', mockUser.password);
+    });
+  });
+
+  describe('a person with an account in more than one workspace', () => {
+    // The 2026-11-19 case: the person owns a personal workspace on the free plan (first in the directory) and is an
+    // administrator of the company workspace, whose single sign-on refused them and sent them back with its hint.
+    const personal = { _id: 't-personal', companyName: 'Personal', slug: 'personal-ws', dbName: 'tenant_personal-ws', licenseType: 'FREE', ownerId: 'u-personal' };
+    const team = { _id: 't-team', companyName: 'Team', slug: 'team-ws', dbName: 'tenant_team-ws', licenseType: 'ENTERPRISE', ownerId: 'u-owner' };
+    const third = { _id: 't-third', companyName: 'Another', slug: 'another-ws', dbName: 'tenant_another-ws', licenseType: 'FREE', ownerId: 'u-x' };
+    const tenants = [personal, team, third];
+    const entry = (t: typeof personal) => ({ tenantId: t._id, tenantSlug: t.slug, tenantDbName: t.dbName, tenantCompanyName: t.companyName, email: 'person@team.test' });
+    let passwords: Record<string, string>;
+    let bound = '';
+
+    beforeEach(() => {
+      passwords = { 'tenant_personal-ws': 'personal-pass', 'tenant_team-ws': 'team-pass' };
+      db.listTenantsForUser.mockResolvedValue([entry(personal), entry(team)]);
+      db.findTenantById.mockImplementation(async (id: string) => tenants.find((t) => t._id === id) ?? null);
+      db.findTenantBySlug.mockImplementation(async (slug: string) => tenants.find((t) => t.slug === slug) ?? null);
+      (db.runWithTenant as unknown as ReturnType<typeof vi.fn>).mockImplementation(async (name: string, fn: () => unknown) => {
+        const previous = bound;
+        bound = name;
+        try { return await fn(); } finally { bound = previous; }
+      });
+      db.findUserByEmail.mockImplementation(async () => (passwords[bound] === undefined ? null : {
+        ...mockUser,
+        _id: `u-${bound}`,
+        email: 'person@team.test',
+        password: `hash:${passwords[bound]}`,
+        role: bound === 'tenant_team-ws' ? 'admin' as const : 'owner' as const,
+        tenantId: tenants.find((t) => t.dbName === bound)?._id ?? '',
+      }));
+      (bcrypt.compare as ReturnType<typeof vi.fn>).mockImplementation(async (password: string, hash: string) => hash === `hash:${password}`);
+    });
+
+    type Choice = { code?: string; error?: string; workspaces?: Array<{ slug: string; name: string }> };
+
+    it('asks which workspace when the password opens two, listing only those, and opens none of them', async () => {
+      passwords['tenant_team-ws'] = 'personal-pass';
+      passwords['tenant_another-ws'] = 'another-pass';
+      db.listTenantsForUser.mockResolvedValue([entry(personal), entry(team), entry(third)]);
+
+      const res = await login({ email: 'person@team.test', password: 'personal-pass' });
+
+      expect(res.statusCode).toBe(409);
+      const body = parseJsonBody<Choice>(res.body);
+      expect(body.code).toBe('workspace_choice_required');
+      expect(body.workspaces).toEqual([{ slug: 'personal-ws', name: 'Personal' }, { slug: 'team-ws', name: 'Team' }]);
+      expect(TokenManager.generateToken).not.toHaveBeenCalled();
+      expect(hasSetCookie(res.headers['set-cookie'], 'token')).toBe(false);
+    });
+
+    it('signs in to the workspace the person then chose', async () => {
+      passwords['tenant_team-ws'] = 'personal-pass';
+
+      const res = await login({ email: 'person@team.test', password: 'personal-pass', workspace: 'team-ws' });
+
+      expect(res.statusCode).toBe(200);
+      expect(TokenManager.generateToken).toHaveBeenCalledWith(expect.objectContaining({ tenantId: 't-team', tenantSlug: 'team-ws' }));
+    });
+
+    it('never silently opens the personal free workspace when the sign-in was for the company workspace and the password is the personal one', async () => {
+      const res = await login({ email: 'person@team.test', password: 'personal-pass', workspace: 'team-ws' });
+
+      expect(res.statusCode).toBe(409);
+      const body = parseJsonBody<Choice>(res.body);
+      expect(body.code).toBe('workspace_choice_required');
+      expect(body.workspaces).toEqual([{ slug: 'personal-ws', name: 'Personal' }]);
+      expect(TokenManager.generateToken).not.toHaveBeenCalled();
+      expect(hasSetCookie(res.headers['set-cookie'], 'token')).toBe(false);
+    });
+
+    it('opens the company workspace with its own password when the sign-in was for it', async () => {
+      const res = await login({ email: 'person@team.test', password: 'team-pass', workspace: 'team-ws' });
+
+      expect(res.statusCode).toBe(200);
+      expect(TokenManager.generateToken).toHaveBeenCalledWith(expect.objectContaining({ tenantId: 't-team' }));
+    });
+
+    it('keeps the one-workspace flow: without a hint, the only workspace the password opens is opened', async () => {
+      const res = await login({ email: 'person@team.test', password: 'personal-pass' });
+
+      expect(res.statusCode).toBe(200);
+      expect(TokenManager.generateToken).toHaveBeenCalledWith(expect.objectContaining({ tenantId: 't-personal' }));
+    });
+
+    it('treats a workspace the directory lists twice as one: the one-workspace flow, the password checked once', async () => {
+      // Mongo's directory has a non-unique email index, so the same (email, tenant) row can exist twice.
+      db.listTenantsForUser.mockResolvedValue([entry(personal), entry(personal), entry(team)]);
+
+      const res = await login({ email: 'person@team.test', password: 'personal-pass' });
+
+      expect(res.statusCode).toBe(200);
+      expect(TokenManager.generateToken).toHaveBeenCalledWith(expect.objectContaining({ tenantId: 't-personal' }));
+      const personalChecks = (bcrypt.compare as ReturnType<typeof vi.fn>).mock.calls.filter(([, hash]) => hash === 'hash:personal-pass');
+      expect(personalChecks).toHaveLength(1);
+    });
+
+    it('lists a workspace the directory holds twice once in the choice', async () => {
+      passwords['tenant_team-ws'] = 'personal-pass';
+      db.listTenantsForUser.mockResolvedValue([entry(personal), entry(team), entry(personal), entry(team)]);
+
+      const res = await login({ email: 'person@team.test', password: 'personal-pass' });
+
+      expect(res.statusCode).toBe(409);
+      expect(parseJsonBody<Choice>(res.body).workspaces).toEqual([{ slug: 'personal-ws', name: 'Personal' }, { slug: 'team-ws', name: 'Team' }]);
+    });
+
+    it('lists no workspace for a wrong password, whatever the hint', async () => {
+      for (const workspace of [undefined, 'team-ws']) {
+        const res = await login({ email: 'person@team.test', password: 'wrong-password', ...(workspace ? { workspace } : {}) });
+        expect(res.statusCode).toBe(401);
+        expect(res.body).not.toMatch(/personal-ws|team-ws|Personal|Team/);
+      }
+    });
+
+    it('asks too when the legacy tenant scan finds the password in two workspaces the directory does not list', async () => {
+      await withTenantScan(async () => {
+        passwords['tenant_team-ws'] = 'personal-pass';
+        db.listTenantsForUser.mockResolvedValue([]);
+        db.listTenants.mockResolvedValue([personal, team]);
+
+        const res = await login({ email: 'person@team.test', password: 'personal-pass' });
+
+        expect(res.statusCode).toBe(409);
+        expect(parseJsonBody<Choice>(res.body).workspaces).toEqual([{ slug: 'personal-ws', name: 'Personal' }, { slug: 'team-ws', name: 'Team' }]);
+        expect(db.registerUserInDirectory).toHaveBeenCalledWith(expect.objectContaining({ tenantId: 't-personal' }));
+        expect(db.registerUserInDirectory).toHaveBeenCalledWith(expect.objectContaining({ tenantId: 't-team' }));
+        expect(TokenManager.generateToken).not.toHaveBeenCalled();
+      });
+    });
+
+    describe('a directory that lists only some of the workspaces (legacy tenant scan on)', () => {
+      beforeEach(() => {
+        db.listTenantsForUser.mockResolvedValue([entry(personal)]);
+        db.listTenants.mockResolvedValue([personal, team]);
+      });
+
+      it('asks, and never opens the personal workspace, when the sign-in is for the company workspace the directory does not list', async () => {
+        await withTenantScan(async () => {
+          const res = await login({ email: 'person@team.test', password: 'personal-pass', workspace: 'team-ws' });
+
+          expect(res.statusCode).toBe(409);
+          expect(parseJsonBody<Choice>(res.body).workspaces).toEqual([{ slug: 'personal-ws', name: 'Personal' }]);
+          expect(TokenManager.generateToken).not.toHaveBeenCalled();
+        });
+      });
+
+      it('asks when the password also opens a workspace the directory does not list, and adds it to the directory', async () => {
+        await withTenantScan(async () => {
+          passwords['tenant_team-ws'] = 'personal-pass';
+
+          const res = await login({ email: 'person@team.test', password: 'personal-pass' });
+
+          expect(res.statusCode).toBe(409);
+          expect(parseJsonBody<Choice>(res.body).workspaces).toEqual([{ slug: 'personal-ws', name: 'Personal' }, { slug: 'team-ws', name: 'Team' }]);
+          expect(db.registerUserInDirectory).toHaveBeenCalledWith(expect.objectContaining({ tenantId: 't-team' }));
+          expect(TokenManager.generateToken).not.toHaveBeenCalled();
+        });
+      });
+
+      it('opens the hinted workspace the directory does not list when the password opens it', async () => {
+        await withTenantScan(async () => {
+          passwords['tenant_team-ws'] = 'personal-pass';
+
+          const res = await login({ email: 'person@team.test', password: 'personal-pass', workspace: 'team-ws' });
+
+          expect(res.statusCode).toBe(200);
+          expect(TokenManager.generateToken).toHaveBeenCalledWith(expect.objectContaining({ tenantId: 't-team' }));
+        });
+      });
+
+      it('still opens the only workspace the password opens when every workspace was read', async () => {
+        await withTenantScan(async () => {
+          const res = await login({ email: 'person@team.test', password: 'personal-pass' });
+
+          expect(res.statusCode).toBe(200);
+          expect(TokenManager.generateToken).toHaveBeenCalledWith(expect.objectContaining({ tenantId: 't-personal' }));
+        });
+      });
+    });
+
+    it('looks up the hinted workspace by its slug even without the legacy scan, when the directory does not list it', async () => {
+      await withTenantScan(async () => {
+        db.listTenantsForUser.mockResolvedValue([entry(personal)]);
+
+        const wrong = await login({ email: 'person@team.test', password: 'personal-pass', workspace: 'team-ws' });
+        expect(wrong.statusCode).toBe(409);
+        expect(parseJsonBody<Choice>(wrong.body).workspaces).toEqual([{ slug: 'personal-ws', name: 'Personal' }]);
+
+        const right = await login({ email: 'person@team.test', password: 'team-pass', workspace: 'team-ws' });
+        expect(right.statusCode).toBe(200);
+        expect(TokenManager.generateToken).toHaveBeenCalledTimes(1);
+        expect(TokenManager.generateToken).toHaveBeenCalledWith(expect.objectContaining({ tenantId: 't-team' }));
+        expect(db.listTenants).not.toHaveBeenCalled();
+      }, 'false');
+    });
+
+    describe('a workspace that could not be read', () => {
+      it('asks instead of opening the only other match when the account lookup of a listed workspace fails', async () => {
+        const lookup = db.findUserByEmail.getMockImplementation()!;
+        db.findUserByEmail.mockImplementation(async (email: string) => {
+          if (bound === 'tenant_team-ws') throw new Error('tenant database unavailable');
+          return lookup(email);
+        });
+
+        const res = await login({ email: 'person@team.test', password: 'personal-pass' });
+
+        expect(res.statusCode).toBe(409);
+        expect(parseJsonBody<Choice>(res.body).workspaces).toEqual([{ slug: 'personal-ws', name: 'Personal' }]);
+        expect(TokenManager.generateToken).not.toHaveBeenCalled();
+      });
+
+      it('asks when the tenant record of a listed workspace cannot be read', async () => {
+        db.findTenantById.mockImplementation(async (id: string) => {
+          if (id === 't-team') throw new Error('main database timeout');
+          return tenants.find((t) => t._id === id) ?? null;
+        });
+
+        const res = await login({ email: 'person@team.test', password: 'personal-pass' });
+
+        expect(res.statusCode).toBe(409);
+        expect(TokenManager.generateToken).not.toHaveBeenCalled();
+      });
+
+      it('asks when a workspace of the legacy scan cannot be read', async () => {
+        await withTenantScan(async () => {
+          db.listTenantsForUser.mockResolvedValue([entry(personal)]);
+          db.listTenants.mockResolvedValue([personal, team]);
+          const lookup = db.findUserByEmail.getMockImplementation()!;
+          db.findUserByEmail.mockImplementation(async (email: string) => {
+            if (bound === 'tenant_team-ws') throw new Error('tenant database unavailable');
+            return lookup(email);
+          });
+
+          const res = await login({ email: 'person@team.test', password: 'personal-pass' });
+
+          expect(res.statusCode).toBe(409);
+          expect(TokenManager.generateToken).not.toHaveBeenCalled();
+        });
+      });
+
+      it('still opens the hinted workspace when the password opens it, whatever another workspace answered', async () => {
+        const lookup = db.findUserByEmail.getMockImplementation()!;
+        db.findUserByEmail.mockImplementation(async (email: string) => {
+          if (bound === 'tenant_personal-ws') throw new Error('tenant database unavailable');
+          return lookup(email);
+        });
+
+        const res = await login({ email: 'person@team.test', password: 'team-pass', workspace: 'team-ws' });
+
+        expect(res.statusCode).toBe(200);
+        expect(TokenManager.generateToken).toHaveBeenCalledWith(expect.objectContaining({ tenantId: 't-team' }));
+      });
+    });
+  });
+
+  describe('sign-in outcome logs', () => {
+    const outcomes = () => logs.calls.map((c) => ({ message: c.message, ...(c.meta as Record<string, unknown>) }));
+
+    it('logs a finished sign-in with its outcome code, the workspace and the account ids, never the email or the password', async () => {
+      const res = await login({ email: 'admin@acme.com', password: 'password123', slug: 'acme-corp' });
+
+      expect(res.statusCode).toBe(200);
+      expect(outcomes()).toContainEqual({
+        message: 'Sign-in finished', outcome: 'signed_in', method: 'password', via: 'slug', tenantId: 'tenant-1', userId: 'user-1',
+      });
+      expect(JSON.stringify(logs.calls)).not.toMatch(/admin@acme\.com|password123|acme-corp|mock-jwt-token/);
+    });
+
+    it('logs a refused sign-in and a workspace choice with their outcome codes', async () => {
+      db.listTenantsForUser.mockResolvedValue([]);
+      db.listTenants.mockResolvedValue([]);
+      (bcrypt.compare as ReturnType<typeof vi.fn>).mockResolvedValue(false);
+      await login({ email: 'admin@acme.com', password: 'wrong-password' });
+      expect(outcomes()).toContainEqual(expect.objectContaining({ message: 'Sign-in refused', outcome: 'invalid_credentials', method: 'password' }));
+
+      const beta = { ...mockTenant, _id: 'tenant-2', slug: 'beta', dbName: 'tenant_beta', companyName: 'Beta' };
+      db.listTenantsForUser.mockResolvedValue([
+        { tenantId: 'tenant-1', tenantSlug: 'acme-corp', tenantDbName: 'tenant_acme-corp', tenantCompanyName: 'Acme Corp', email: 'admin@acme.com' },
+        { tenantId: 'tenant-2', tenantSlug: 'beta', tenantDbName: 'tenant_beta', tenantCompanyName: 'Beta', email: 'admin@acme.com' },
+      ]);
+      db.findTenantById.mockImplementation(async (id: string) => (id === 'tenant-2' ? beta : mockTenant));
+      (bcrypt.compare as ReturnType<typeof vi.fn>).mockResolvedValue(true);
+      const res = await login({ email: 'admin@acme.com', password: 'password123' });
+      expect(res.statusCode).toBe(409);
+      expect(outcomes()).toContainEqual({ message: 'Sign-in needs a workspace choice', outcome: 'workspace_choice_required', method: 'password', workspaces: 2 });
+      expect(JSON.stringify(logs.calls)).not.toMatch(/admin@acme\.com|password123|wrong-password|acme-corp|"beta"/);
     });
   });
 

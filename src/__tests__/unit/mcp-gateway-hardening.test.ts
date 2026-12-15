@@ -213,6 +213,18 @@ describe('Security tab helpers', () => {
     ]);
   });
 
+  it('label a tenant-wide guardrail that the project list cannot hold plainly, and "not found" only for one that is gone', () => {
+    const DEFAULT_RESULT_CHECK = 'mcp-result-check-default';
+    // The server's answer (`resolved`) says whether the key exists; the picker's list never holds a tenant-wide row.
+    expect(mcpGuardrailSelectData([], DEFAULT_RESULT_CHECK, true)).toEqual([{ value: DEFAULT_RESULT_CHECK, label: 'Default result check' }]);
+    expect(mcpGuardrailSelectData([], DEFAULT_RESULT_CHECK)).toEqual([{ value: DEFAULT_RESULT_CHECK, label: 'Default result check' }]);
+    expect(mcpGuardrailSelectData([], DEFAULT_RESULT_CHECK, false)).toEqual([{ value: DEFAULT_RESULT_CHECK, label: `${DEFAULT_RESULT_CHECK} · not found` }]);
+    expect(mcpGuardrailSelectData([], 'org-wide', true)).toEqual([{ value: 'org-wide', label: 'org-wide · workspace-wide' }]);
+    expect(mcpGuardrailSelectData([], 'gone', false)).toEqual([{ value: 'gone', label: 'gone · not found' }]);
+    // The tool default stays plain whatever the answer.
+    expect(mcpGuardrailSelectData([], DEFAULT_TOOL_GUARDRAIL_KEY, false)).toEqual([{ value: DEFAULT_TOOL_GUARDRAIL_KEY, label: 'Default tool guardrail' }]);
+  });
+
   it('offer the guardrail templates meant for MCP servers, recommended first', () => {
     expect(readMcpGuardrailTemplates({
       templates: [

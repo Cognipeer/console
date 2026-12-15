@@ -381,6 +381,13 @@ describeForEachProvider('Webhooks / conversation files / run attachments', (getD
     expect((await db.listExpiredConversationFiles(new Date(now), 10)).map((f) => f.name)).toEqual(['expired-a', 'expired-b', 'expired-c']);
     expect((await db.listExpiredConversationFiles(new Date(now), 2)).map((f) => f.name)).toEqual(['expired-a', 'expired-b']);
     expect(await db.listExpiredConversationFiles(new Date(now - 10_000_000), 10)).toEqual([]);
+
+    // With the retention cap in force: also every conversation file created before the cap's cut-off, whatever its
+    // own expiry (or none), and still no other file.
+    const all = await db.listExpiredConversationFiles(new Date(now), 10, new Date(now + 60_000));
+    expect(all.map((f) => f.name).sort()).toEqual(['expired-a', 'expired-b', 'expired-c', 'live', 'no-expiry']);
+    expect((await db.listExpiredConversationFiles(new Date(now), 10, new Date(now - 3_600_000))).map((f) => f.name))
+      .toEqual(['expired-a', 'expired-b', 'expired-c']);
   });
 
   it('the retention sweep and the session listing agree after a delete', async () => {

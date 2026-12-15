@@ -30,6 +30,16 @@ import type {
     IAgentPendingActionResolution,
     IAgentRun,
 } from '@/lib/database';
+import {
+    COWORK_EDITED_ARGS_MESSAGE,
+    COWORK_OWNER_ONLY_MESSAGE,
+    COWORK_REMEMBERED_FIELD,
+    COWORK_REMEMBERED_MAX,
+    coworkRememberEntry,
+    coworkRememberedFolders,
+    coworkToolMayBeRemembered,
+    isCoworkToolName,
+} from '@/enterprise/cowork';
 import { recordAuditLog } from '@/lib/services/audit/auditService';
 import type { AgentRuntimeContext } from '@/lib/services/runtimeContext';
 import {
@@ -60,6 +70,9 @@ import {
     parseClientToolAnswer,
     type EmbeddedRunContext,
 } from './agentClientTools';
+import { mcpOAuthRequestOf, parseMcpOAuthAnswer } from './agentMcpOAuth';
+import { hasMcpOAuthUserConnection } from '@/lib/services/mcp/oauth/connect';
+import { getPersonalAccountProvider } from '@/enterprise/personal-accounts';
 import {
     actionResolvedEventData,
     AgentResumeError,
@@ -67,11 +80,13 @@ import {
     dropPausedSnapshot,
     toPublicPendingAction,
     toSdkAnswerSet,
-    updateMessageSnapshots,
+    storeLatestMessageSnapshots,
     type PublicPendingAction,
 } from './agentPendingActions';
 import { createSessionEventWriter, type SessionStopReason } from './sessionEvents';
 import type { AgentCompactionEvent, AgentPlanEvent, AgentSubagentEvent } from '@/lib/shared/agentTurnFlow';
+import type { CanvasChange } from '@/enterprise/canvas';
+import type { AgentRunPlace } from './agentRunPlace';
 
 const logger = createLogger('agents:action-resolution');
 
@@ -162,6 +177,10 @@ export interface ResolveAgentActionInput {
         onCompaction?: (compaction: AgentCompactionEvent) => void;
         onPlan?: (plan: AgentPlanEvent) => void;
         onSubagent?: (event: AgentSubagentEvent) => void;
+        /** Each canvas write of the continuation (src/lib/canvas). */
+        onCanvas?: (change: CanvasChange) => void;
+        /** Where the agent's model runs (a personal-device model; `AgentPlaygroundChatRequest.onRunPlace`). */
+        onRunPlace?: (place: AgentRunPlace) => void;
         /** The continuation is waiting for a free agent session (plan limit): `run.queued`. */
         onRunQueued?: (info: { limit: number; active: number; retryInMs: number }) => void;
         /** The wait is over and the continuation starts: `run.started`. */
@@ -224,6 +243,76 @@ export function mayAnswerClientTool(
 
 const CLIENT_TOOL_OWNER_ONLY = 'Only the person this chat belongs to can answer for the page. You can give the call up instead.';
 
+/**
+ * A Cowork call runs on the device of the person the turn ran for (`action.createdBy`): only they answer its approval,
+ * whatever the workspace's approval rules appoint. Null when this is not what stops the caller.
+ */
+export function coworkApprovalProblem(
+    actor: Pick<ResolveActor, 'userId'>,
+    action: Pick<IAgentPendingAction, 'kind' | 'toolName' | 'createdBy'>,
+): { kind: 'forbidden'; message: string } | null {
+    if (action.kind !== 'tool_approval' || !isCoworkToolName(action.toolName)) return null;
+    return actor.userId && actor.userId === action.createdBy ? null : { kind: 'forbidden', message: COWORK_OWNER_ONLY_MESSAGE };
+}
+
+/**
+ * What "remember for this chat" adds to the conversation's metadata: the tool, whose approvals then stop asking in it
+ * (`hitlAllowedTools`), or, for a Cowork read, only its folder for a while (`coworkRemembered`, the seam's
+ * `coworkRememberEntry`); a Cowork call that cannot be remembered adds nothing. Undefined: nothing to change.
+ */
+export function rememberedMetadata(
+    metadata: Record<string, unknown> | undefined,
+    toolName: string,
+    args: unknown,
+    now: Date,
+): Record<string, unknown> | undefined {
+    const current = metadata ?? {};
+    if (isCoworkToolName(toolName)) {
+        const entry = coworkRememberEntry(toolName, args, now);
+        if (!entry) return undefined;
+        const kept = coworkRememberedFolders(current, now).filter((folder) => folder.prefix !== entry.prefix);
+        return { ...current, [COWORK_REMEMBERED_FIELD]: [...kept, entry].slice(-COWORK_REMEMBERED_MAX) };
+    }
+    return {
+        ...current,
+        hitlAllowedTools: [...new Set([
+            ...(Array.isArray(current.hitlAllowedTools) ? current.hitlAllowedTools as string[] : []),
+            toolName,
+        ])],
+    };
+}
+
+const MCP_OAUTH_OWNER_ONLY = 'Only the person whose account is needed can say it is connected. You can give the call up instead.';
+const MCP_OAUTH_NOT_CONNECTED_YET = 'Your account is not connected to this MCP server yet. Connect it, then continue.';
+
+/**
+ * Why a "connected" answer to an `mcp_oauth` action is refused, or null: only the person who started the turn (whose
+ * own account the call uses) says it, and only once they hold an active connection to that server. Giving the call
+ * up is open to whoever may answer.
+ */
+async function mcpOAuthAnswerProblem(
+    db: DatabaseProvider,
+    tenant: { tenantId: string; tenantDbName: string },
+    action: IAgentPendingAction,
+    actor: Pick<ResolveActor, 'userId'>,
+    resolution: IAgentPendingActionResolution,
+): Promise<ResolveOutcome | null> {
+    if (action.kind !== 'mcp_oauth' || resolution.connected !== true) return null;
+    if (!actor.userId || actor.userId !== action.createdBy) return { kind: 'forbidden', message: MCP_OAUTH_OWNER_ONLY };
+    const request = mcpOAuthRequestOf(action);
+    if (!request) return { kind: 'invalid', message: 'This request names no MCP server' };
+    // A personal account of another module (a personal connector): that module says whether the person holds a usable one.
+    const provider = getPersonalAccountProvider();
+    if (provider?.owns(request.serverId)) {
+        const connected = await provider.isConnected({ ...tenant, userId: actor.userId }, request.serverId).catch(() => false);
+        return connected ? null : { kind: 'invalid', message: MCP_OAUTH_NOT_CONNECTED_YET };
+    }
+    const server = await db.findMcpServerById(request.serverId).catch(() => null);
+    // Only a grant of the server's current app, for its address and by the current client, counts (the resolver uses no other).
+    const usable = server !== null && await hasMcpOAuthUserConnection(db, server, actor.userId).catch(() => false);
+    return usable ? null : { kind: 'invalid', message: MCP_OAUTH_NOT_CONNECTED_YET };
+}
+
 // ── Reading the request ───────────────────────────────────────────────
 
 type Parsed =
@@ -237,6 +326,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 /** The request body as a resolution — or the 400 message. */
 export function parseResolution(action: IAgentPendingAction, body: Record<string, unknown>): Parsed {
     if (action.kind === 'client_tool') return parseClientToolAnswer(body);
+    if (action.kind === 'mcp_oauth') return parseMcpOAuthAnswer(body);
     if (action.kind === 'tool_approval') {
         const decision = body.decision;
         if (decision !== 'allow' && decision !== 'deny') return { ok: false, message: '`decision` must be "allow" or "deny"' };
@@ -244,17 +334,25 @@ export function parseResolution(action: IAgentPendingAction, body: Record<string
         if (body.rememberForSession !== undefined && typeof body.rememberForSession !== 'boolean') {
             return { ok: false, message: '`rememberForSession` must be a boolean' };
         }
+        const cowork = isCoworkToolName(action.toolName);
         if (body.approvedArgs !== undefined) {
             if (!isPlainObject(body.approvedArgs)) return { ok: false, message: '`approvedArgs` must be a JSON object' };
             if (decision === 'deny') return { ok: false, message: '`approvedArgs` only applies to an approval' };
+            // A Cowork approval is bound to the call's arguments: the same ones may be sent back, never changed ones.
+            if (cowork && !isDeepStrictEqual(body.approvedArgs, action.args ?? {})) return { ok: false, message: COWORK_EDITED_ARGS_MESSAGE };
         }
         return {
             ok: true,
             resolution: {
                 decision,
                 ...(typeof body.comment === 'string' && body.comment ? { comment: body.comment } : {}),
-                ...(isPlainObject(body.approvedArgs) ? { approvedArgs: body.approvedArgs } : {}),
-                ...(body.rememberForSession === true && decision === 'allow' ? { rememberForSession: true } : {}),
+                ...(isPlainObject(body.approvedArgs) && !cowork ? { approvedArgs: body.approvedArgs } : {}),
+                // A Cowork write, transfer or command is never remembered (every later call would run unseen on the
+                // person's device): the approval goes through, the "remember" is dropped. A read remembers its folder.
+                ...(body.rememberForSession === true && decision === 'allow'
+                    && (!cowork || coworkToolMayBeRemembered(action.toolName))
+                    ? { rememberForSession: true }
+                    : {}),
             },
         };
     }
@@ -344,7 +442,9 @@ export async function hitlSettingsFor(db: DatabaseProvider, action: IAgentPendin
         const snapshot = await db.findAgentVersion(String(agent._id), action.agentVersion);
         if (snapshot) config = snapshot.snapshot.config;
     }
-    return resolveHitlConfig(config?.humanInTheLoop);
+    const resolved = resolveHitlConfig(config?.humanInTheLoop);
+    // A Cowork call runs on the person's own Mac: its owner approves it, never an administrator on their behalf.
+    return action.kind === 'tool_approval' && isCoworkToolName(action.toolName) ? { ...resolved, approvers: 'owner' } : resolved;
 }
 
 /**
@@ -392,7 +492,8 @@ function auditResolution(
             apiTokenId: actor.apiTokenId,
             event: action.kind === 'tool_approval'
                 ? 'agent.tool_approval.resolve'
-                : action.kind === 'client_tool' ? 'agent.client_tool.resolve' : 'agent.question.resolve',
+                : action.kind === 'client_tool' ? 'agent.client_tool.resolve'
+                    : action.kind === 'mcp_oauth' ? 'agent.mcp_oauth.resolve' : 'agent.question.resolve',
             ipAddress: input.audit?.ipAddress,
             userAgent: input.audit?.userAgent,
             requestId: input.audit?.requestId,
@@ -479,11 +580,15 @@ function clientToolResultEvent(
     };
 }
 
-/** Puts a just-recorded answer back to `pending` (the continuation could not start). */
+/**
+ * Puts a just-recorded answer back to `pending` (the continuation could not start). `turn`: the session's turn owner as
+ * read before the answer was recorded (see `writeOpenActionIds`).
+ */
 async function undoResolution(
     db: DatabaseProvider,
     action: IAgentPendingAction,
     conversation: IAgentConversation,
+    turn: string | null,
 ): Promise<void> {
     await db.updateAgentPendingAction(String(action._id), {
         status: 'pending',
@@ -493,8 +598,38 @@ async function undoResolution(
         resolution: null as unknown as undefined,
     }, { onlyIfStatus: 'resolved' }).catch(() => undefined);
     // The message copy was updated with the answer; restore the original wording.
-    const messages = updateMessageSnapshots(conversation.messages ?? [], new Map([[String(action._id), { status: 'pending' as const }]]));
-    await db.updateAgentConversation(String(conversation._id), { messages }).catch(() => undefined);
+    await storeLatestMessageSnapshots(db, String(conversation._id), new Map([[String(action._id), { status: 'pending' as const }]]))
+        .catch(() => undefined);
+    // The session waits on it again.
+    await writeOpenActionIds(db, String(conversation._id), turn);
+}
+
+/**
+ * Writes what the session waits on as it is now: the ids of its open (`pending`) actions. A session waits on nobody once
+ * the last request of its pause is answered, though the turn that carries on from the answers has not ended yet: until
+ * then a reload must not report an answered request as open.
+ *
+ * `turn` is the session's `runtimeTurnId` as read before the answer was recorded: the turn that paused. The write
+ * happens only while that turn still owns the session's runtime fields (one conditional write: the check and the write
+ * cannot be separated). A continuation that started in the meantime - another answer's, the timeout sweep's - took the
+ * session and writes its own requests when it pauses again; ids computed from this earlier read must not replace them.
+ * No turn read (a session from before turns were named): only while none is stored.
+ */
+async function writeOpenActionIds(
+    db: DatabaseProvider,
+    conversationId: string,
+    turn: string | null | undefined,
+    open?: Array<Pick<IAgentPendingAction, '_id'>>,
+): Promise<void> {
+    try {
+        const ids = (open ?? (await db.listAgentPendingActions(conversationId, { status: 'pending' }))).map((entry) => String(entry._id));
+        await db.updateAgentConversationRuntime(conversationId, { pendingActionIds: ids }, { onlyIfTurn: turn ?? '' });
+    } catch (error) {
+        logger.warn('Could not write the open requests of a session', {
+            conversationId,
+            error: error instanceof Error ? error.message : String(error),
+        });
+    }
 }
 
 // ── A new message while something is open ──────────────────────────────
@@ -542,6 +677,8 @@ export async function checkAgentPendingActionResolution(
 
         const verdict = await askAuthorizer(input.authorize, { conversation, action, approvers: (await hitlSettingsFor(db, action)).approvers });
         if (!verdict.allowed) return forbidden(verdict);
+        const coworkProblem = coworkApprovalProblem(actor, action);
+        if (coworkProblem) return coworkProblem;
 
         if (input.requireActiveAgent) {
             const agent = await db.findAgentByKey(action.agentKey, projectId);
@@ -553,6 +690,8 @@ export async function checkAgentPendingActionResolution(
         if (action.kind === 'client_tool' && !mayAnswerClientTool(actor, conversation, action, parsed.resolution)) {
             return { kind: 'forbidden', message: CLIENT_TOOL_OWNER_ONLY };
         }
+        const mcpOAuthProblem = await mcpOAuthAnswerProblem(db, { tenantId, tenantDbName }, action, actor, parsed.resolution);
+        if (mcpOAuthProblem) return mcpOAuthProblem;
         const answersProblem = checkAnswers(action, parsed.resolution);
         return answersProblem ? { kind: 'invalid', message: answersProblem } : null;
     });
@@ -578,10 +717,15 @@ export async function resolveAgentPendingAction(input: ResolveAgentActionInput):
 
         const conversation = await db.findAgentConversationById(conversationId);
         if (!conversation || conversation.projectId !== projectId) return { kind: 'not_found' };
+        // The turn that paused, read before the answer is recorded: what this call writes about the session's open
+        // requests lands only while that turn still owns them (see writeOpenActionIds).
+        const pausedTurn = await db.findAgentConversationTurnOwner(conversationId);
 
         // 2. Who may answer: the policy engine's decision, asked by the caller (it has the principal).
         const verdict = await askAuthorizer(input.authorize, { conversation, action, approvers: (await hitlSettingsFor(db, action)).approvers });
         if (!verdict.allowed) return forbidden(verdict);
+        const coworkProblem = coworkApprovalProblem(actor, action);
+        if (coworkProblem) return coworkProblem;
 
         // A switched-off agent does not continue, and the answer is not recorded either:
         // switching it back on lets this same request be answered.
@@ -597,6 +741,8 @@ export async function resolveAgentPendingAction(input: ResolveAgentActionInput):
         if (action.kind === 'client_tool' && !mayAnswerClientTool(actor, conversation, action, resolution)) {
             return { kind: 'forbidden', message: CLIENT_TOOL_OWNER_ONLY };
         }
+        const mcpOAuthProblem = await mcpOAuthAnswerProblem(db, { tenantId, tenantDbName }, action, actor, resolution);
+        if (mcpOAuthProblem) return mcpOAuthProblem;
         const answersProblem = checkAnswers(action, resolution);
         if (answersProblem) return { kind: 'invalid', message: answersProblem };
         // How long the page took, from the moment the call was asked of it.
@@ -662,16 +808,10 @@ export async function resolveAgentPendingAction(input: ResolveAgentActionInput):
 
             const snapshots = new Map([[String(action._id), { status: 'resolved' as const, resolution }]]);
             const metadata = resolution.rememberForSession && action.toolName
-                ? {
-                    ...(conversation.metadata ?? {}),
-                    hitlAllowedTools: [...new Set([
-                        ...(Array.isArray(conversation.metadata?.hitlAllowedTools) ? conversation.metadata.hitlAllowedTools as string[] : []),
-                        action.toolName,
-                    ])],
-                }
+                ? rememberedMetadata(conversation.metadata, action.toolName, action.args, new Date())
                 : undefined;
-            const messages = updateMessageSnapshots(conversation.messages ?? [], snapshots);
-            await db.updateAgentConversation(conversationId, { messages, ...(metadata ? { metadata } : {}) });
+            await storeLatestMessageSnapshots(db, conversationId, snapshots);
+            if (metadata) await db.updateAgentConversation(conversationId, { metadata });
 
             const raisedBy = raisingRunId([action]);
             await writeSessionEvents(db, { tenantId, projectId, agentKey: action.agentKey, conversationId, ...(raisedBy ? { runId: raisedBy } : {}) }, [
@@ -684,6 +824,8 @@ export async function resolveAgentPendingAction(input: ResolveAgentActionInput):
                         ...(action.kind === 'client_tool'
                             ? { ok: resolution.error === undefined, durationMs: resolution.durationMs, ...(resolution.timedOut ? { timedOut: true } : {}) }
                             : {}),
+                        // `ok`: the account was connected and the call runs again.
+                        ...(action.kind === 'mcp_oauth' ? { ok: resolution.connected === true } : {}),
                         resolvedBy: actor.userId,
                         channel: actor.channel,
                     }),
@@ -698,13 +840,13 @@ export async function resolveAgentPendingAction(input: ResolveAgentActionInput):
             // 6. Other requests of the same pause still open: wait for them.
             const open = await db.listAgentPendingActions(conversationId, { status: 'pending' });
             if (open.length > 0) {
-                await db.updateAgentConversationRuntime(conversationId, {
-                    pendingActionIds: open.map((entry) => String(entry._id)),
-                }).catch(() => undefined);
+                await writeOpenActionIds(db, conversationId, pausedTurn, open);
                 return { kind: 'pending', pendingActions: open.map(toPublicPendingAction), ...(pausedRunId ? { runId: pausedRunId } : {}) };
             }
 
-            // 7. Everything is answered: continue the turn.
+            // 7. Everything is answered: continue the turn. The session waits on nobody from here on (a continuation that
+            // cannot start puts the answers back, and with them what it waits on).
+            await writeOpenActionIds(db, conversationId, pausedTurn, open);
             if (input.mode === 'background') {
                 const queued = await queueAgentRunResume({
                     tenantDbName,
@@ -720,7 +862,7 @@ export async function resolveAgentPendingAction(input: ResolveAgentActionInput):
                     trigger: 'resume',
                 });
                 if (queued.kind === 'conflict') {
-                    await undoResolution(db, action, { ...conversation, messages });
+                    await undoResolution(db, action, conversation, pausedTurn);
                     return { kind: 'busy' };
                 }
                 return { kind: 'queued', run: queued.run };
@@ -765,6 +907,8 @@ export async function resolveAgentPendingAction(input: ResolveAgentActionInput):
                     ...(input.stream?.onCompaction ? { onCompaction: input.stream.onCompaction } : {}),
                     ...(input.stream?.onPlan ? { onPlan: input.stream.onPlan } : {}),
                     ...(input.stream?.onSubagent ? { onSubagent: input.stream.onSubagent } : {}),
+                    ...(input.stream?.onCanvas ? { onCanvas: input.stream.onCanvas } : {}),
+                    ...(input.stream?.onRunPlace ? { onRunPlace: input.stream.onRunPlace } : {}),
                     ...(watch ? { signal: watch.signal } : input.stream?.signal ? { signal: input.stream.signal } : {}),
                     onInvokeStart: () => { invoking = true; },
                 });
@@ -798,14 +942,18 @@ export async function resolveAgentPendingAction(input: ResolveAgentActionInput):
     });
 }
 
-/** Puts every answered action of the current pause back to `pending`. */
+/**
+ * Puts every answered action of the current pause back to `pending`. Called by an inline continuation that failed to
+ * start, while it still holds the conversation (its reservation): no other turn can have taken the session, so its
+ * owner now is the one to write under.
+ */
 async function reopenAnsweredActions(db: DatabaseProvider, conversationId: string): Promise<void> {
     try {
         const answered = await db.listAgentPendingActions(conversationId, { status: 'resolved' });
         for (const entry of answered) {
             const conversation = await db.findAgentConversationById(conversationId);
             if (!conversation) return;
-            await undoResolution(db, entry, conversation);
+            await undoResolution(db, entry, conversation, await db.findAgentConversationTurnOwner(conversationId));
         }
     } catch (error) {
         logger.warn('Could not re-open the answers of a continuation that failed to start', {
@@ -855,6 +1003,8 @@ export async function sweepExpiredPendingActions(
         try {
             const first = actions[0];
             const conversation = await db.findAgentConversationById(conversationId);
+            // The turn that paused, read before the timeouts are recorded (see writeOpenActionIds).
+            const pausedTurn = await db.findAgentConversationTurnOwner(conversationId);
             if (!conversation || conversation.runtimeStatus !== 'requires_action') {
                 // The session moved on (a new message cancelled it, or it was deleted).
                 for (const action of actions) {
@@ -875,7 +1025,8 @@ export async function sweepExpiredPendingActions(
             let resolvedAny = false;
 
             for (const action of actions) {
-                if (hitl.onTimeout === 'cancel' && action.kind !== 'client_tool') {
+                // A sign-in nobody finished is, like a page that never answered, a failed call the model reads.
+                if (hitl.onTimeout === 'cancel' && action.kind !== 'client_tool' && action.kind !== 'mcp_oauth') {
                     const updated = await db.updateAgentPendingAction(String(action._id), {
                         status: 'expired', resolvedAt: now, resolvedBy: 'system:timeout', resolution: { cancelled: true },
                     });
@@ -897,7 +1048,9 @@ export async function sweepExpiredPendingActions(
                             timedOut: true,
                             durationMs: Math.max(0, now.getTime() - new Date(action.requestedAt).getTime()),
                         }
-                        : { cancelled: true };
+                        : action.kind === 'mcp_oauth'
+                            ? { connected: false, timedOut: true }
+                            : { cancelled: true };
                 const updated = await db.updateAgentPendingAction(String(action._id), {
                     status: 'resolved', resolvedAt: now, resolvedBy: 'system:timeout', resolution,
                 });
@@ -913,6 +1066,7 @@ export async function sweepExpiredPendingActions(
                         ...(resolution.decision ? { decision: resolution.decision } : {}),
                         ...(resolution.cancelled ? { cancelled: true } : {}),
                         ...(action.kind === 'client_tool' ? { ok: false, durationMs: resolution.durationMs, timedOut: true } : {}),
+                        ...(action.kind === 'mcp_oauth' ? { ok: false, timedOut: true } : {}),
                         expired: true,
                         resolvedBy: 'system:timeout',
                         channel: 'timeout',
@@ -921,12 +1075,11 @@ export async function sweepExpiredPendingActions(
             }
             if (snapshots.size === 0) continue;
 
-            const messages = updateMessageSnapshots(conversation.messages ?? [], snapshots);
-            await db.updateAgentConversation(conversationId, { messages });
+            await storeLatestMessageSnapshots(db, conversationId, snapshots);
 
             const open = await db.listAgentPendingActions(conversationId, { status: 'pending' });
             if (open.length > 0) {
-                await db.updateAgentConversationRuntime(conversationId, { pendingActionIds: open.map((entry) => String(entry._id)) });
+                await writeOpenActionIds(db, conversationId, pausedTurn, open);
                 await writeSessionEvents(db, scope, events);
                 continue;
             }
@@ -943,13 +1096,17 @@ export async function sweepExpiredPendingActions(
                 await db.updateAgentConversationRuntime(conversationId, {
                     runtimeStatus: 'idle', stopReason: 'cancelled', pendingActionIds: [],
                 });
-                events.push({ type: 'session.status_idle', data: { stopReason: 'cancelled' } });
+                events.push({ type: 'session.status_idle', data: { stopReason: 'cancelled', trigger: 'timeout' } });
                 await writeSessionEvents(db, scope, events);
                 await closePausedRuns(db, first);
                 continue;
             }
 
             await writeSessionEvents(db, scope, events);
+            // Every request is answered: the session waits on nobody. Written before the continuation can run - once queued, it
+            // may pause on a request of its own before the queueing returns, and its ids must not be overwritten. (Nothing is
+            // put back if the queueing is refused: the answers stay recorded, and the turn that holds the session writes its own.)
+            await writeOpenActionIds(db, conversationId, pausedTurn, open);
             const queued = await queueAgentRunResume({
                 tenantDbName,
                 tenantId: first.tenantId,

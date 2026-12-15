@@ -10,6 +10,7 @@ import { runWithTenantScope, type DatabaseProvider } from '@/lib/database';
 import type { IBrowser } from '@/lib/database';
 import type { BrowserView, CreateBrowserInput, UpdateBrowserInput } from './types';
 import { matchesProjectScope } from './internals';
+import { maskSessionConfig, mergeSessionConfigUpdate } from './sessionConfigSecrets';
 
 const logger = createLogger('browser:profile-service');
 
@@ -22,8 +23,13 @@ const logger = createLogger('browser:profile-service');
  * rather than at each call site.
  */
 function serializeBrowser(record: IBrowser): BrowserView {
-  const { _id, storageStateEnc: _enc, ...rest } = record;
-  return { ...rest, id: typeof _id === 'string' ? _id : _id?.toString() ?? '' };
+  const { _id, storageStateEnc: _enc, defaultSessionConfig, ...rest } = record;
+  return {
+    ...rest,
+    // Passwords and header values of the session settings are returned masked.
+    ...(defaultSessionConfig ? { defaultSessionConfig: maskSessionConfig(defaultSessionConfig) } : {}),
+    id: typeof _id === 'string' ? _id : _id?.toString() ?? '',
+  };
 }
 
 function canAccessBrowser(ctx: BrowserCtx, record: IBrowser | null | undefined): record is IBrowser {
@@ -74,7 +80,9 @@ export async function createBrowser(
       description: input.description,
       status: input.status ?? 'active',
       artifactBucketKey: input.artifactBucketKey,
-      defaultSessionConfig: input.defaultSessionConfig,
+      defaultSessionConfig: input.defaultSessionConfig
+        ? mergeSessionConfigUpdate(undefined, input.defaultSessionConfig)
+        : input.defaultSessionConfig,
       defaultModelKey: input.defaultModelKey,
       defaultRunOptions: input.defaultRunOptions,
       metadata: input.metadata,
@@ -127,7 +135,9 @@ export async function updateBrowser(
       description: input.description,
       status: input.status,
       artifactBucketKey: input.artifactBucketKey,
-      defaultSessionConfig: input.defaultSessionConfig,
+      defaultSessionConfig: input.defaultSessionConfig
+        ? mergeSessionConfigUpdate(existing.defaultSessionConfig, input.defaultSessionConfig)
+        : input.defaultSessionConfig,
       defaultModelKey: input.defaultModelKey,
       defaultRunOptions: input.defaultRunOptions,
       metadata: input.metadata,

@@ -4,6 +4,7 @@ import { createLogger } from '@/lib/core/logger';
 import { runWithTenantScope, type DatabaseProvider } from '@/lib/database';
 import { getProjectLevelsSince, ignoredProjectLevels } from '@/lib/iam/projectLevels';
 import { dropTokenDelegation } from '@/lib/iam/tokenDelegation';
+import { dropWorkloadTrust } from '@/lib/iam/workloadTrust';
 import type { LicenseType } from '@/lib/license/license-manager';
 import { checkResourceQuota } from '@/lib/quota/quotaGuard';
 import { removeDeletedProjectAlerts } from '@/lib/services/alerts/alertService';
@@ -1078,6 +1079,7 @@ export const projectsApiPlugin: FastifyPluginAsync = async (app) => {
         await invalidateApiTokenAuthCache(target.token.tokenHash);
         // what the token was set up to act for goes with it (nothing reads it any more; this only tidies, and keeps the sealed secrets from outliving it)
         await dropTokenDelegation(session.tenantDbName, id);
+        await dropWorkloadTrust(session.tenantDbName, id);
 
         return reply.code(200).send({ message: 'API token deleted successfully' });
       });

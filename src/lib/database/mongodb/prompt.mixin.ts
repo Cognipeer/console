@@ -321,11 +321,18 @@ export function PromptMixin<TBase extends Constructor<MongoDBProviderBase>>(Base
       }));
     }
 
-    async deletePromptComment(id: string): Promise<boolean> {
+    async deletePromptComment(
+      id: string,
+      scope?: { projectId?: string; promptId?: string; createdBy?: string },
+    ): Promise<boolean> {
       const db = this.getTenantDb();
+      const filter: Record<string, unknown> = { _id: new ObjectId(id) };
+      if (scope?.projectId) filter.projectId = scope.projectId;
+      if (scope?.promptId) filter.promptId = scope.promptId;
+      if (scope?.createdBy) filter.createdBy = scope.createdBy;
       const result = await db
         .collection<IPromptComment>(COLLECTIONS.promptComments)
-        .deleteOne({ _id: new ObjectId(id) });
+        .deleteOne(filter);
       return result.deletedCount === 1;
     }
 

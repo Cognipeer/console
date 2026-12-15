@@ -18,8 +18,10 @@ const rag = vi.hoisted(() => ({
 }));
 
 const tracing = vi.hoisted(() => ({
+  getDashboardOverview: vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => ({ analytics: {} })),
   getSessionDetail: vi.fn(),
-  listSessions: vi.fn(),
+  listRecentAgents: vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => ({ agents: [], total: 0 })),
+  listSessions: vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => ({ sessions: [], total: 0 })),
   // Who a session was made for and what it is marked with: nothing restricted here.
   getSessionAccessFacts: vi.fn(async () => null),
 }));
@@ -27,6 +29,7 @@ const tracing = vi.hoisted(() => ({
 vi.mock('@/lib/services/rag/ragService', () => rag);
 vi.mock('@/lib/services/agentTracing', () => ({ AgentTracingService: tracing }));
 
+import { getConsoleTool } from '@/lib/services/mcp/builtin/consoleTools';
 import { McpToolInputError } from '@/lib/services/mcp/errors';
 import { agentObservabilityProvider } from '@/lib/services/mcp/internal/agentObservabilityProvider';
 import { knowledgeBaseProvider } from '@/lib/services/mcp/internal/knowledgeBaseProvider';
@@ -129,8 +132,50 @@ describe('Agent Observability provider', () => {
     expect(unknownTool).not.toBeInstanceOf(McpToolInputError);
   });
 
+  it.each([
+    ['list_sessions', { from: 'last week' }, 'from'],
+    ['list_sessions', { to: 'notadate' }, 'to'],
+    ['list_agents', { from: '0000-01-01' }, 'from'],
+  ])('reports a %s bound that is not a date as an input error', async (tool, args, field) => {
+    const error = await run(tool, args).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(McpToolInputError);
+    expect((error as Error).message).toContain(`\`${field}\``);
+    expect(tracing.listSessions).not.toHaveBeenCalled();
+    expect(tracing.listRecentAgents).not.toHaveBeenCalled();
+  });
+
+  it('hands the tracing reads ISO text for ISO and epoch-ms bounds', async () => {
+    await run('list_sessions', { from: '1754006400000', to: '2025-08-02' });
+    expect(tracing.listSessions.mock.calls[0][2]).toMatchObject({
+      from: '2025-08-01T00:00:00.000Z',
+      to: '2025-08-02T00:00:00.000Z',
+    });
+    await run('list_agents', { from: '2025-08-01T03:00:00+03:00' });
+    expect(tracing.listRecentAgents.mock.calls[0][2]).toMatchObject({ from: '2025-08-01T00:00:00.000Z' });
+  });
+
   it('still returns a session', async () => {
     tracing.getSessionDetail.mockResolvedValueOnce({ session: { id: 's1' }, events: [{}, {}] });
     await expect(run('get_session_detail', { sessionId: 's1' })).resolves.toEqual({ session: { id: 's1' }, eventCount: 2 });
+  });
+});
+
+describe('console MCP get_dashboard_overview', () => {
+  const run = (args: Record<string, unknown>) =>
+    getConsoleTool('get_dashboard_overview')!.handler(args, { tenantDbName: 'tenant_db', projectId: 'project-a' });
+
+  it('reports a bound that is not a date as an input error', async () => {
+    const error = await run({ from: 'yesterday-ish' }).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(McpToolInputError);
+    expect((error as Error).message).toContain('`from`');
+    expect(tracing.getDashboardOverview).not.toHaveBeenCalled();
+  });
+
+  it('hands the overview ISO text for ISO and epoch-ms bounds', async () => {
+    await run({ from: '1754006400000', to: '2025-08-02T03:00:00+03:00' });
+    expect(tracing.getDashboardOverview.mock.calls[0][2]).toEqual({
+      from: '2025-08-01T00:00:00.000Z',
+      to: '2025-08-02T00:00:00.000Z',
+    });
   });
 });

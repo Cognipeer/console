@@ -6,15 +6,10 @@
  * guardrail hook plane: arguments at `tool.pre`, the result at `tool.post`. The
  * guardrail's own mode (enforce / monitor / disabled) decides what a finding
  * does; the server only selects the guardrail.
- * It replaces `aegis/mcpGuardrailHook.ts` with the SAME seam — the interface,
- * the context shape and the `{ current }` ref are untouched, so
- * `mcpService.ts:1710-1727` and `:1780-1786` keep working and the enterprise
- * overlay's registry only has to stop assigning its own implementation.
  *
  * ── `ctx.shieldId` IS DEAD AND IS IGNORED ──────────────────────────────────
- * Every persisted value in that field is an id from the `aegis_shields` table,
- * which no longer exists. Passing one to the engine as a guardrail key would
- * resolve nothing; passing it to the LEGACY facade would throw
+ * Every persisted value in that field is a dead reference. Passing one to the
+ * engine as a guardrail key would resolve nothing; passing it to the LEGACY facade would throw
  * `Guardrail with key "..." not found`, and that throw propagates out of
  * `beforeToolCall` into `executeMcpTool` — breaking EVERY tool call on every
  * server whose binding is not 'off'. The binding is resolved from the SERVER
@@ -28,6 +23,12 @@
  * evaluated" rather than to a broken server. Only a genuine engine failure
  * reaches the catch, and there the fail posture of the plane this replaces is
  * preserved exactly: closed in 'enforce', open otherwise.
+ *
+ * That choice is deliberate, and it is not silent: a server bound to a key that
+ * no longer resolves is logged here once per tenant, server and key (the engine
+ * logs it on every call) and shown by the MCP monitor as a guardrail that is
+ * missing (`guardrail.resolved`), so the operator can see it. Deleting a bound
+ * guardrail is also refused while a server references it.
  */
 
 import { randomUUID } from 'node:crypto';
@@ -39,7 +40,7 @@ import type { McpGuardrailContext, McpGuardrailHook } from '@/enterprise/registr
 
 import { GUARDRAIL_CONTRACT_VERSION, toolCallSubject, toolResultSubject } from './contract';
 import type { HookScope, HookSubject, HookVerdict } from './contract';
-import { DEFAULT_TOOL_GUARDRAIL_KEY, ensureDefaultToolGuardrail, runHook } from './engine';
+import { DEFAULT_TOOL_GUARDRAIL_KEY, ensureDefaultToolGuardrail, resolveGuardrail, runHook } from './engine';
 import { resolveTenantDbName } from './recordCache';
 
 const logger = createLogger('guardrail-mcp-hook');
@@ -77,6 +78,14 @@ const bindingCache = new Map<string, BindingEntry>();
  * cold read would be undone for a minute by the pre-save read it raced.
  */
 const inflightBinding = new Map<string, symbol>();
+
+/**
+ * Servers already reported as bound to a guardrail that does not exist, keyed
+ * `tenant x server x project x guardrail`; the first three parts are
+ * `bindingCacheKey`, so `invalidateMcpGuardrailBinding` clears them together.
+ * Bounded like the binding cache (FIFO): forgetting an entry costs one repeated line.
+ */
+const unresolvedReported = new Set<string>();
 
 function bindingCacheKey(tenantDbName: string, serverKey: string, projectId?: string): string {
   return `${tenantDbName}${SEP}${serverKey}${SEP}${projectId ?? ''}`;
@@ -155,6 +164,7 @@ export function invalidateMcpGuardrailBinding(tenantDbName?: string, serverKey?:
   if (!tenantDbName) {
     bindingCache.clear();
     inflightBinding.clear();
+    unresolvedReported.clear();
     return;
   }
   const prefix = serverKey
@@ -167,6 +177,50 @@ export function invalidateMcpGuardrailBinding(tenantDbName?: string, serverKey?:
   }
   for (const key of bindingCache.keys()) {
     if (key.startsWith(prefix)) bindingCache.delete(key);
+  }
+  // A rebind (or any save of the server) is a new situation: a key that is still missing is reported again.
+  for (const key of unresolvedReported) {
+    if (key.startsWith(prefix)) unresolvedReported.delete(key);
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// A bound key that does not resolve
+// ═══════════════════════════════════════════════════════════════════════════
+
+/**
+ * The engine answers an unresolvable key with a vacuous allow and logs it per
+ * call; this says it once per server and key, in words about the server. Only
+ * for a key the server names itself: the tenant default is created on first use.
+ * Never throws and never changes a verdict — a failed lookup only skips the line.
+ */
+async function reportUnresolvedBinding(
+  tenantDbName: string,
+  ctx: McpGuardrailContext,
+  guardrailKey: string,
+): Promise<void> {
+  const reportKey = `${bindingCacheKey(tenantDbName, ctx.serverKey, ctx.projectId)}${SEP}${guardrailKey}`;
+  try {
+    // The same cached read the engine just made.
+    const record = await resolveGuardrail(tenantDbName, guardrailKey, ctx.projectId);
+    if (record) {
+      unresolvedReported.delete(reportKey);
+      return;
+    }
+    if (unresolvedReported.has(reportKey)) return;
+    if (unresolvedReported.size >= MAX_BINDING_ENTRIES) {
+      const oldest = unresolvedReported.values().next();
+      if (!oldest.done) unresolvedReported.delete(oldest.value);
+    }
+    unresolvedReported.add(reportKey);
+    logger.warn('MCP server is bound to a guardrail that does not exist: its calls are not checked', {
+      tenantId: ctx.tenantId,
+      serverKey: ctx.serverKey,
+      guardrailKey,
+      mode: ctx.mode,
+    });
+  } catch (error) {
+    logger.debug('MCP guardrail binding check skipped', { serverKey: ctx.serverKey, error });
   }
 }
 
@@ -240,7 +294,7 @@ function buildScope(ctx: McpGuardrailContext, tenantDbName: string): HookScope {
 
 /**
  * The human-readable half of the seam's `reason`, which `mcpService` renders as
- * `Blocked by Aegis shield: <reason>`.
+ * `Blocked by guardrail: <reason>`.
  *
  * Finding messages are preferred over codes because the tool-policy family
  * kept the enforcement plane's own sentences verbatim (`Tool X is not allowed`,
@@ -315,7 +369,7 @@ async function evaluate<S extends HookSubject>(
     }
   }
 
-  return runHook<S>({
+  const verdict = await runHook<S>({
     contractVersion: GUARDRAIL_CONTRACT_VERSION,
     hook,
     subject,
@@ -323,6 +377,9 @@ async function evaluate<S extends HookSubject>(
     guardrailKeys: [guardrailKey],
     ...(log ? { logText: log.text, ...(log.mask ? { logMask: log.mask } : {}) } : {}),
   });
+  // `disabled` is the engine's "nothing was checked" flag (a guardrail that is off, or one that is not there).
+  if (bound && verdict.disabled) await reportUnresolvedBinding(tenantDbName, ctx, bound);
+  return verdict;
 }
 
 /**

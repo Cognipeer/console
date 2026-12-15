@@ -133,6 +133,11 @@ export interface TtsSynthesizeInput {
    * provider (it is not part of `extra`).
    */
   signal?: AbortSignal;
+  /**
+   * Called once the provider has answered that the speech is synthesized (a 2xx answer), before the audio body is
+   * read: from then on the text is billed even if the body never arrives. Not sent to the provider.
+   */
+  onSynthesized?: () => void;
 }
 
 export interface TtsUsage {

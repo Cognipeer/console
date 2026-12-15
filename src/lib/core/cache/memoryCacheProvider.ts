@@ -113,6 +113,14 @@ export class MemoryCacheProvider implements CacheProvider {
     }
   }
 
+  async extendLock(key: string, token: string, ttlSeconds: number): Promise<boolean> {
+    const now = Date.now();
+    const existing = this.locks.get(key);
+    if (!existing || existing.token !== token || existing.expiresAt <= now) return false;
+    existing.expiresAt = now + Math.max(1, Math.ceil(ttlSeconds)) * 1000;
+    return true;
+  }
+
   async destroy(): Promise<void> {
     if (this.evictionTimer) {
       clearInterval(this.evictionTimer);
