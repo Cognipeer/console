@@ -6,6 +6,8 @@
 [![Version](https://img.shields.io/github/v/tag/Cognipeer/console?filter=*-community&sort=semver&label=version)](https://github.com/Cognipeer/console/tags)
 [![Stars](https://img.shields.io/github/stars/Cognipeer/console?style=social)](https://github.com/Cognipeer/console)
 [![Docs](https://img.shields.io/badge/docs-docs.cognipeer.com-0A7CFF)](https://docs.cognipeer.com/console/)
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-cognipeer-console-0f574c6f/badge.svg)](https://www.tensorblock.co/mcp/servers/github-cognipeer-console-0f574c6f)
+
 
 [Docs](https://docs.cognipeer.com/console/) · [Quick start](#quick-start) · [Discussions](https://github.com/Cognipeer/console/discussions) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Contact](mailto:developer@cognipeer.com)
 
